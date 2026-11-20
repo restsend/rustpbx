@@ -3,6 +3,9 @@ pub mod log_writer;
 
 pub use cli::{Cli, Commands};
 pub use log_writer::{ActiveFileRollingWriteGuard, ActiveFileRollingWriter, LogRotationMode};
+pub(crate) use log_writer::{
+    await_app_with_file_log_reporting, file_log_writer, report_file_log_drops,
+};
 
 use crate::addons::Addon;
 use crate::app::{AppStateBuilder, create_router};
@@ -335,15 +338,14 @@ impl AppBuilder {
             }
             let mut file_layer = None;
             let mut guard_holder = None;
+            let mut file_log_errors = None;
             let mut fmt_layer = None;
             if let Some(ref log_file) = config.log_file {
                 let log_path = PathBuf::from(log_file);
                 let mode = LogRotationMode::from_config(&config.log_rotation);
                 let appender = ActiveFileRollingWriter::new(log_path, mode)?;
-                let (non_blocking, guard) =
-                    tracing_appender::non_blocking(ActiveFileRollingWriteGuard::from_writer(
-                        appender,
-                    ));
+                let (non_blocking, guard) = file_log_writer(appender);
+                file_log_errors = Some(non_blocking.error_counter());
                 guard_holder = Some(guard);
                 file_layer = Some(
                     tracing_subscriber::fmt::layer()
@@ -383,6 +385,10 @@ impl AppBuilder {
             }
 
             let _ = guard_holder; // keep the guard alive
+
+            let mut file_log_tick = tokio::time::interval(Duration::from_secs(15));
+            file_log_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut previously_sampled_log_drops = 0usize;
 
             // Route panics (including tokio worker threads) into tracing while keeping
             // the default stderr output. Must be installed after the subscriber is set.
@@ -538,7 +544,12 @@ impl AppBuilder {
 
                     info!("starting rustpbx on {}", state.config().http_addr);
                     let router = create_router(state.clone());
-                    let mut app_future = Box::pin(crate::app::run(state.clone(), router.clone()));
+                    let mut app_future = Box::pin(await_app_with_file_log_reporting(
+                        crate::app::run(state.clone(), router.clone()),
+                        file_log_errors.as_ref(),
+                        &mut file_log_tick,
+                        &mut previously_sampled_log_drops,
+                    ));
 
                     #[cfg(unix)]
                     let mut sigterm_stream = {
@@ -684,6 +695,9 @@ impl AppBuilder {
                 break;
             }
 
+            if let Some(ref errors) = file_log_errors {
+                report_file_log_drops(errors, &mut previously_sampled_log_drops);
+            }
             Ok(())
         })?;
 

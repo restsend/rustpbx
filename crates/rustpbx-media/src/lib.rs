@@ -19,6 +19,7 @@ pub mod media_health;
 pub mod media_recorder;
 pub mod mixer;
 pub mod negotiate;
+pub mod packet_diagnostics;
 pub mod pcm_analysis_tap;
 pub mod quality_stats;
 pub mod recorder;
