@@ -393,16 +393,22 @@ pub fn trunk_dest_host_port(dest: &str) -> Option<(String, u16)> {
     if dest.trim().is_empty() {
         return None;
     }
-    if let Ok(uri) = rsipstack::sip::Uri::try_from(dest) {
-        let host = uri.host().to_string();
-        let port = uri.host_with_port.port.map(|p| p.0).unwrap_or(5060);
-        if host.is_empty() {
-            return None;
+    let trimmed = dest.trim();
+    // rsipstack 0.8.x parses a bare `host:port` as a `user:host`-shaped URI
+    // (`voip.example.com:5060` → host "5060"), so only scheme'd forms go
+    // through the URI parser; bare destinations use the explicit split.
+    if trimmed.starts_with("sip:") || trimmed.starts_with("sips:") {
+        if let Ok(uri) = rsipstack::sip::Uri::try_from(trimmed) {
+            let host = uri.host().to_string();
+            let port = uri.host_with_port.port.map(|p| p.0).unwrap_or(5060);
+            if host.is_empty() {
+                return None;
+            }
+            return Some((host, port));
         }
-        return Some((host, port));
     }
     // Try as bare host:port
-    let parts: Vec<&str> = dest.split(':').collect();
+    let parts: Vec<&str> = trimmed.split(':').collect();
     let host = *parts.first()?;
     if host.is_empty() {
         return None;
