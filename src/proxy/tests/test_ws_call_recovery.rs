@@ -481,3 +481,111 @@ async fn exercise_outbound_connection_loss(loss: FlowLoss) {
     serving.abort();
     ws_serving.abort();
 }
+
+/// Security hardening (0.5.1 5d2ffe90): a WS flow that does not own the
+/// registration must never gain access to dialogs by Call-ID guessing —
+/// in-dialog INVITEs from unowned flows are consumed without any response.
+/// A 481 would confirm the Call-ID exists on this node.
+#[tokio::test]
+async fn websocket_in_dialog_invite_from_unregistered_flow_gets_no_response() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("rustpbx::proxy=debug")
+        .with_test_writer()
+        .try_init();
+    let port = portpicker::pick_unused_port().unwrap();
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let config = Arc::new(ProxyConfig {
+        addr: "127.0.0.1".into(),
+        udp_port: Some(port),
+        modules: Some(vec!["registrar".into(), "call".into()]),
+        ..Default::default()
+    });
+    let users = MemoryUserBackend::new(None);
+    for user in standard_test_users() {
+        users.create_user(user).await.unwrap();
+    }
+    let cancel = CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    let server = Arc::new(
+        SipServerBuilder::new(config)
+            .with_user_backend(Box::new(users))
+            .with_cancel_token(cancel.clone())
+            .register_module("registrar", RegistrarModule::create)
+            .register_module("call", CallModule::create)
+            .build()
+            .await
+            .unwrap(),
+    );
+    let inner = server.get_inner();
+    let endpoint = inner.endpoint.inner.clone();
+    let ws_cancel = cancel.clone();
+    let ws_router = axum::Router::new().route(
+        "/",
+        axum::routing::get(
+            async move |client: crate::handler::middleware::clientaddr::ClientAddr,
+                        upgrade: axum::extract::WebSocketUpgrade| {
+                upgrade.protocols(["sip"]).on_upgrade(async move |socket| {
+                    crate::proxy::ws::sip_ws_handler(ws_cancel, client, socket, endpoint, None)
+                        .await;
+                })
+            },
+        ),
+    );
+    let ws_serving = tokio::spawn(async move {
+        axum::serve(
+            ws_listener,
+            ws_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let serving = tokio::spawn({
+        let server = server.clone();
+        async move { server.serve().await }
+    });
+
+    // Flow A: the legitimate owner registers alice.
+    let mut ws = connect(ws_port).await;
+    register(&mut ws, ws_port, 1).await;
+
+    // Flow B: unregistered — knows alice's AOR + a guessed live Call-ID, and
+    // spoofs alice's Contact so the locator lookup finds the registration.
+    let mut unregistered = connect(ws_port).await;
+    let body = sdp(portpicker::pick_unused_port().unwrap());
+    let probe = format!(
+        "INVITE sip:alice@127.0.0.1:{ws_port} SIP/2.0\r\n\
+         Via: SIP/2.0/WS 127.0.0.1:9999;branch=z9hG4bK-ownership-probe\r\n\
+         From: <sip:alice@127.0.0.1>;tag=recovery-caller\r\n\
+         To: <sip:alice@127.0.0.1>;tag=guessed-remote\r\n\
+         Call-ID: ws-ownership-probe-call\r\n\
+         CSeq: 11 INVITE\r\n\
+         Contact: <sip:alice@127.0.0.1:9999;transport=ws>\r\n\
+         Max-Forwards: 70\r\n\
+         Content-Type: application/sdp\r\n\
+         Content-Length: {}\r\n\
+         \r\n{body}",
+        body.len()
+    );
+    unregistered
+        .send(Message::Text(probe.into()))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), receive(&mut unregistered))
+            .await
+            .is_err(),
+        "a flow that does not own the registration must never gain access to dialogs"
+    );
+
+    // Sanity: the legitimate owner's registration is untouched.
+    let mut ws2 = connect(ws_port).await;
+    register(&mut ws2, ws_port, 2).await;
+
+    drop(ws2);
+    drop(unregistered);
+    drop(ws);
+    cancel.cancel();
+    serving.abort();
+    ws_serving.abort();
+}

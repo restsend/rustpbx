@@ -2844,6 +2844,268 @@ impl CallModule {
     /// A peer that owns an old dialog may reach the phone through its new
     /// registration home. This is terminal delivery, not a request from the
     /// phone to be forwarded back to the dialog owner.
+    /// Relay a re-INVITE from a locally registered replacement WS flow to
+    /// the original dialog's SIP listener. Older owners already implement this
+    /// listener; no AMI capability or shared-schema upgrade is required.
+    async fn try_relay_ws_reinvite_to_owner(
+        &self,
+        tx: &mut Transaction,
+        dialog_id: &DialogId,
+    ) -> Result<bool> {
+        use rsipstack::sip::{Header, Method, SipMessage, StatusCode, ToTypedHeader};
+        use rsipstack::transaction::TransactionTimer;
+        use rsipstack::transaction::key::TransactionKey;
+        use rsipstack::transaction::transaction::TransactionEvent;
+        use rsipstack::transport::SipAddr;
+
+        let server = &self.inner.server;
+        if tx.original.method != Method::Invite
+            || dialog_id.local_tag.is_empty()
+            || dialog_id.remote_tag.is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(source) = tx.connection.as_ref().and_then(|c| c.get_remote_addr()) else {
+            return Ok(false);
+        };
+        // Only an endpoint's registered WS flow can initiate a relay. A peer
+        // hop never relays again, including stale-directory and delayed events.
+        if !matches!(
+            source.r#type,
+            Some(rsipstack::sip::Transport::Ws | rsipstack::sip::Transport::Wss)
+        ) {
+            return Ok(false);
+        }
+        // A selected outbound line can replace From with its caller ID.
+        // Contact retains the registered binding identity across reconnects.
+        let contact = tx.original.contact_header()?.typed()?.uri;
+        let locations = match server.locator.lookup(&contact).await {
+            Ok(locations) => locations,
+            Err(_) => {
+                tx.reply(StatusCode::ServiceUnavailable).await?;
+                return Ok(true);
+            }
+        };
+        let registered = locations.into_iter().any(|loc| {
+            loc.aor == contact
+                && loc.registered_aor.is_some()
+                && loc.destination.as_ref() == Some(&source)
+                && loc.home_proxy.as_ref().is_some_and(|home| {
+                    server
+                        .cluster_self_addr
+                        .as_ref()
+                        .is_some_and(|local| local.addr == home.addr)
+                })
+        });
+        if !registered {
+            // An unowned WS flow must learn nothing about this node's
+            // dialogs: consume the request without any response. A 481 would
+            // confirm the Call-ID exists here (cross-node probe hardening,
+            // 0.5.1 5d2ffe90). UDP/TCP peers never reach this arm — they keep
+            // the fast 481 teardown in the no-dialog tail below (zombie
+            // refresh fix, production 2026-10-30).
+            debug!(call_id = %dialog_id.call_id, contact = %contact,
+                "in-dialog INVITE from a WS flow that does not own the registration; dropped");
+            return Ok(true);
+        }
+        let owner = match server
+            .session_registry
+            .lookup_owner_checked(&dialog_id.call_id)
+            .await
+        {
+            Ok(owner) => owner,
+            Err(_) => {
+                tx.reply(StatusCode::ServiceUnavailable).await?;
+                return Ok(true);
+            }
+        };
+        // Both current and older owners publish this existing dialog alias
+        // before dialing. A missing alias is an explicit failure; never guess
+        // an owner from a phone-supplied Request-URI or fan out to peers.
+        let Some(owner) = owner else {
+            tx.reply(StatusCode::CallTransactionDoesNotExist).await?;
+            return Ok(true);
+        };
+        let destination = server.cluster_peers.iter().find_map(|peer| {
+            let addr = rsipstack::sip::HostWithPort::try_from(
+                format!("{}:{}", peer.addr, peer.sip_port).as_str(),
+            )
+            .ok()?;
+            let destination = SipAddr {
+                r#type: Some(rsipstack::sip::Transport::Udp),
+                addr,
+            };
+            if server
+                .cluster_self_addr
+                .as_ref()
+                .is_some_and(|local| local.addr == destination.addr)
+            {
+                return None;
+            }
+            let matches_owner =
+                owner == destination.to_string() || owner == destination.addr.to_string();
+            matches_owner.then_some(destination)
+        });
+        let Some(destination) = destination else {
+            tx.reply(StatusCode::ServiceUnavailable).await?;
+            return Ok(true);
+        };
+        if Self::extract_max_forwards(tx) <= 1 {
+            tx.reply(StatusCode::TooManyHops).await?;
+            return Ok(true);
+        }
+        let Some(home) = server.cluster_self_addr.as_ref() else {
+            return Ok(false);
+        };
+        let (connection, _) = server
+            .endpoint
+            .inner
+            .transport_layer
+            .lookup(&destination, None)
+            .await?;
+        let mut request = tx.original.clone();
+        request
+            .headers
+            .retain(|h| !matches!(h, Header::MaxForwards(_)));
+        request.headers.push(Header::MaxForwards(
+            (Self::extract_max_forwards(tx) - 1).into(),
+        ));
+        let via = server.endpoint.inner.get_via(Some(home.clone()), None)?;
+        request.headers = std::iter::once(Header::from(via))
+            .chain(request.headers.iter().cloned())
+            .collect::<Vec<_>>()
+            .into();
+        let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
+        let mut relay = Transaction::new_client(
+            key,
+            request,
+            server.endpoint.inner.clone(),
+            Some(connection.clone()),
+        );
+        relay.destination = Some(destination.clone());
+        relay.send().await?;
+        info!(call_id = %dialog_id.call_id, leg_id = %dialog_id, owner = %destination,
+            "Relaying re-INVITE from replacement WebSocket flow");
+        // Keep both transactions until the endpoint's matching ACK. This
+        // forwards retransmitted 2xx responses without manufacturing an ACK,
+        // and preserves the original dialog's CSeq and negotiation ownership.
+        let outcome = async {
+            let deadline = tokio::time::sleep(server.endpoint.inner.option.t1x64);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = deadline.as_mut() => return Err(anyhow!("dialog owner re-INVITE or ACK timed out")),
+                    event = relay.tu_receiver.recv() => {
+                        // rsipstack 0.6 receive() automatically ACKs final
+                        // INVITE responses. Consume the registered TU events
+                        // directly: only the originating phone owns this ACK.
+                        let mut response = match event {
+                            Some(TransactionEvent::Received(SipMessage::Response(response), _)) => response,
+                            Some(TransactionEvent::Timer(TransactionTimer::TimerA(key, duration))) => {
+                                if relay.timer_a.is_none() { continue; }
+                                connection.send(SipMessage::Request(relay.original.clone()), Some(&destination)).await?;
+                                let next = (duration * 2).min(server.endpoint.inner.option.t1x64);
+                                relay.timer_a = Some(server.endpoint.inner.timers.timeout(next,
+                                    TransactionTimer::TimerA(key, next)));
+                                continue;
+                            }
+                            Some(TransactionEvent::Timer(TransactionTimer::TimerB(_))) => {
+                                if relay.timer_b.is_none() { continue; }
+                                return Err(anyhow!("dialog owner re-INVITE timed out"));
+                            }
+                            None | Some(TransactionEvent::Terminate(_)) => return Ok::<_, anyhow::Error>(()),
+                            _ => continue,
+                        };
+                        if let Some(timer) = relay.timer_a.take() { server.endpoint.inner.timers.cancel(timer); }
+                        if let Some(timer) = relay.timer_b.take() { server.endpoint.inner.timers.cancel(timer); }
+                        let had_final = relay.last_response.as_ref().is_some_and(|last| last.status_code.code() >= 200);
+                        if had_final && response.status_code.code() < 200 { continue; }
+                        if !had_final && response.status_code.code() >= 200 {
+                            deadline.as_mut().reset(tokio::time::Instant::now() + server.endpoint.inner.option.t1x64);
+                        }
+                        relay.last_response = Some(response.clone());
+                        let rejected = response.status_code.code() >= 300;
+                        if rejected {
+                            // Non-2xx ACK is hop-by-hop, unlike the phone's
+                            // end-to-end 2xx ACK. The stored ACK also absorbs
+                            // retransmitted rejection responses after Drop.
+                            relay.state = rsipstack::transaction::TransactionState::Completed;
+                            relay.send_ack(Some(connection.clone())).await?;
+                        }
+                        let vias: Vec<_> = tx.original.headers.iter()
+                            .filter(|h| matches!(h, Header::Via(_))).cloned().collect();
+                        response.headers = vias.into_iter().chain(response.headers.iter()
+                            .filter(|h| !matches!(h, Header::Via(_))).cloned()).collect::<Vec<_>>().into();
+                        if tx.last_response.as_ref().is_some_and(|last| last.status_code.code() >= 200) {
+                            // 0.6 does not permit Completed -> Completed.
+                            // A retransmitted final response rides the same WS
+                            // flow without transitioning the server again.
+                            tx.connection.as_ref().ok_or_else(|| anyhow!("missing registered WS flow"))?
+                                .send(SipMessage::Response(response), tx.destination.as_ref()).await?;
+                        } else {
+                            tx.respond(response).await?;
+                        }
+                        if rejected { return Ok(()); }
+                    }
+                    message = tx.receive() => {
+                        let Some(SipMessage::Request(mut ack)) = message else { return Ok(()); };
+                        if ack.method != Method::Ack { continue; }
+                        let via = server.endpoint.inner.get_via(Some(home.clone()), None)?;
+                        let forwards = ack.max_forwards_header().ok()
+                            .and_then(|h| h.value().parse::<u32>().ok()).unwrap_or(70);
+                        ack.headers.retain(|h| !matches!(h, Header::MaxForwards(_)));
+                        ack.headers.push(Header::MaxForwards(forwards.saturating_sub(1).into()));
+                        ack.headers = std::iter::once(Header::from(via))
+                            .chain(ack.headers.iter().cloned()).collect::<Vec<_>>().into();
+                        connection.send(SipMessage::Request(ack.clone()), Some(&destination)).await?;
+                        relay.last_ack = Some(ack);
+                        let cancel = server.cancel_token.clone();
+                        let retention = server.endpoint.inner.option.t1x64;
+                        // The phone already ACKed: keep only this transaction
+                        // alive to replay that exact ACK if its UDP hop was
+                        // lost. Do not hold the call actor or resolve the old
+                        // Contact again during this bounded protocol window.
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {},
+                                _ = tokio::time::timeout(retention, async {
+                                    while let Some(event) = relay.tu_receiver.recv().await {
+                                        if let TransactionEvent::Received(SipMessage::Response(response), _) = event
+                                            && (200..300).contains(&response.status_code.code())
+                                            && let Some(ack) = relay.last_ack.as_ref()
+                                        {
+                                            let _ = connection.send(SipMessage::Request(ack.clone()), Some(&destination)).await;
+                                        }
+                                    }
+                                }) => {},
+                            }
+                            // 0.6's finished-transaction ACK routing re-resolves
+                            // Contact. Our fixed-owner window above owns this
+                            // replay; do not leave an incorrectly routed cache.
+                            relay.last_ack.take();
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+        }.await;
+        match outcome {
+            Ok(()) => {}
+            Err(error) => {
+                warn!(call_id = %dialog_id.call_id, leg_id = %dialog_id, %error,
+                    "Replacement WebSocket re-INVITE relay failed");
+                if tx
+                    .last_response
+                    .as_ref()
+                    .is_none_or(|r| r.status_code.code() < 200)
+                {
+                    tx.reply(StatusCode::from(504_u16)).await?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
     async fn try_deliver_peer_bye_to_local_ws(
         &self,
         tx: &mut Transaction,
@@ -2987,6 +3249,9 @@ impl CallModule {
         let mut dialog = match self.inner.dialog_layer.get_dialog(&dialog_id) {
             Some(dialog) => dialog,
             None => {
+                if self.try_relay_ws_reinvite_to_owner(tx, &dialog_id).await? {
+                    return Ok(());
+                }
                 if self.try_deliver_peer_bye_to_local_ws(tx, &dialog_id).await? {
                     return Ok(());
                 }
