@@ -98,6 +98,14 @@ pub struct RwiCallRecordGuard {
 struct RwiCallRecordGuardInner {
     gateway: StdWeak<RwLock<RwiGateway>>,
     call_id: CallId,
+    /// Owner registry + this session's instance token: a newer instance
+    /// owning the same key (transfer successor) disables the cleanup wipe.
+    owner: Option<(
+        std::sync::Weak<crate::proxy::active_call_registry::ActiveProxyCallRegistry>,
+        uuid::Uuid,
+    )>,
+    /// An old physical session must not clear a successor that reused its key.
+    cleanup_allowed: bool,
 }
 
 impl RwiCallRecordGuard {
@@ -106,6 +114,28 @@ impl RwiCallRecordGuard {
             _inner: StdArc::new(RwiCallRecordGuardInner {
                 gateway: StdArc::downgrade(gateway),
                 call_id,
+                owner: None,
+                cleanup_allowed: true,
+            }),
+        }
+    }
+
+    /// An old physical session must not clear a successor that reused its key.
+    pub(crate) fn for_session(
+        gateway: &RwiGatewayRef,
+        call_id: CallId,
+        registry: &StdArc<crate::proxy::active_call_registry::ActiveProxyCallRegistry>,
+        instance: uuid::Uuid,
+    ) -> Self {
+        let cleanup_allowed = registry
+            .get_handle(&call_id)
+            .is_none_or(|handle| handle.instance_token() == instance);
+        Self {
+            _inner: StdArc::new(RwiCallRecordGuardInner {
+                gateway: StdArc::downgrade(gateway),
+                call_id,
+                owner: Some((std::sync::Arc::downgrade(registry), instance)),
+                cleanup_allowed,
             }),
         }
     }
@@ -119,6 +149,19 @@ impl Drop for RwiCallRecordGuardInner {
         // `originate_call`, which releases before `cleanup()`).
         // The critical section is pure in-memory bookkeeping (microseconds),
         // so a blocking lock here is fine; do not defer it.
+        if !self.cleanup_allowed {
+            return;
+        }
+        if let Some((registry, instance)) = self.owner.as_ref()
+            && let Some(registry) = registry.upgrade()
+            && registry
+                .get_handle(&self.call_id)
+                .is_some_and(|handle| handle.instance_token() != *instance)
+        {
+            // A newer instance owns the same key: the successor decides when
+            // the gateway state clears — never from the old session's guard.
+            return;
+        }
         if let Some(gateway) = self.gateway.upgrade() {
             gateway.write().call_finished(&self.call_id);
         }

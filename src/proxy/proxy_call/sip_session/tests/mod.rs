@@ -16372,3 +16372,162 @@ async fn media_setup_separates_resource_negotiation_and_recording_errors() {
         drop(occupied);
     }
 }
+
+/// Recording ownership handoff (0.5.1 5d2ffe90): a suppressed consult must
+/// not publish its own CDR during normal cleanup — suppression covers the
+/// cleanup publication and the Drop safety net.
+#[tokio::test]
+async fn cleanup_suppressed_cdr_does_not_publish_a_second_record() {
+    use crate::call::{DialDirection, Dialplan};
+    use crate::proxy::proxy_call::reporter::CallReporter;
+    use crate::proxy::tests::common::create_test_request;
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "alice",
+        None,
+        "rustpbx.com",
+        None,
+    );
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx(Dialplan::new(
+        "suppressed-consult".into(),
+        request,
+        DialDirection::Inbound,
+    ))
+    .await;
+    let (records, mut received) = mpsc::channel(1);
+    session.reporter = Some(CallReporter {
+        server: session.server.clone(),
+        context: session.context.clone(),
+        call_record_sender: Some(records),
+    });
+    let recordings = crate::call::RecordingHandoff::default();
+    let (reply, completed) = tokio::sync::oneshot::channel();
+    assert!(
+        session
+            .execute_command(CallCommand::SuppressCallRecord { recordings, reply }, None)
+            .await
+            .success
+    );
+    assert!(completed.await.unwrap());
+    session.cleanup().await;
+    assert!(
+        received.try_recv().is_err(),
+        "a replaced consult must not publish its own CDR during normal cleanup"
+    );
+}
+
+/// A successor that closed (or timed out) cannot accept recording ownership:
+/// the old CDR survives and keeps the original session id.
+#[tokio::test]
+async fn closed_recording_successor_keeps_the_old_cdr() {
+    assert_closed_recording_successor_keeps_the_old_cdr(false).await;
+    assert_closed_recording_successor_keeps_the_old_cdr(true).await;
+}
+
+async fn assert_closed_recording_successor_keeps_the_old_cdr(timed_out: bool) {
+    use crate::call::{DialDirection, Dialplan};
+    use crate::proxy::tests::common::create_test_request;
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "alice",
+        None,
+        "rustpbx.com",
+        None,
+    );
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx(Dialplan::new(
+        "failed-successor".into(),
+        request,
+        DialDirection::Inbound,
+    ))
+    .await;
+    let (records, mut received) = mpsc::channel(1);
+    session.reporter = Some(CallReporter {
+        server: session.server.clone(),
+        context: session.context.clone(),
+        call_record_sender: Some(records),
+    });
+    let recordings = crate::call::RecordingHandoff::default();
+    let (reply, completed) = tokio::sync::oneshot::channel();
+    let completed = if timed_out {
+        // A successor that timed out can remain connected. Its recording
+        // destination stays open, but it can no longer commit the old CDR ID.
+        drop(completed);
+        None
+    } else {
+        assert!(recordings.take().is_none());
+        Some(completed)
+    };
+    session
+        .execute_command(CallCommand::SuppressCallRecord { recordings, reply }, None)
+        .await;
+    if let Some(completed) = completed {
+        assert!(
+            !completed.await.unwrap(),
+            "a finished successor cannot accept ownership"
+        );
+    }
+    session.cleanup().await;
+    assert_eq!(
+        received
+            .try_recv()
+            .expect("the old CDR must survive failed handoff")
+            .call_id,
+        session.context.session_id
+    );
+}
+
+/// A failed handoff must not clear a live successor's gateway state: the old
+/// session publishes its own CDR and the successor's user_data stays intact.
+#[tokio::test]
+async fn failed_replaced_record_cannot_clear_a_live_successors_gateway_state() {
+    use crate::call::{DialDirection, Dialplan};
+    use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+    let gateway = Arc::new(parking_lot::RwLock::new(
+        crate::rwi::gateway::RwiGateway::new(),
+    ));
+    let (server, _) =
+        create_test_server_with_rwi_gateway(crate::config::ProxyConfig::default(), gateway.clone())
+            .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "alice",
+        None,
+        "rustpbx.com",
+        None,
+    );
+    let plan = || Dialplan::new("shared-root".into(), request.clone(), DialDirection::Inbound);
+    let (mut old, _, _commands) = build_session_with_cmd_rx_on(server.clone(), plan()).await;
+    let (successor, successor_handle, _successor_commands) =
+        build_session_with_cmd_rx_on(server.clone(), plan()).await;
+    let id = old.context.session_id.clone();
+    server
+        .active_call_registry
+        .register_handle(id.clone(), successor_handle);
+    gateway
+        .write()
+        .set_user_data(
+            &id,
+            serde_json::Map::from_iter([("keep".into(), serde_json::json!("successor"))]),
+        )
+        .unwrap();
+    let (records, mut received) = mpsc::channel(1);
+    old.reporter = Some(CallReporter {
+        server: server.clone(),
+        context: old.context.clone(),
+        call_record_sender: Some(records),
+    });
+    old.cleanup().await;
+    drop(
+        received
+            .try_recv()
+            .expect("failed handoff still reports the old CDR"),
+    );
+    assert_eq!(
+        gateway.read().get_user_data(&id).get("keep"),
+        Some(&serde_json::json!("successor"))
+    );
+    drop(successor);
+}

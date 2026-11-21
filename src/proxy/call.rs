@@ -2508,16 +2508,18 @@ impl CallModule {
                         })
                         .unwrap_or_else(|| old_session_id.clone());
                     dialplan.session_id = Some(root_session_id.clone());
-                    // CDR suppression: the replaced (consult) session must
-                    // not produce its own CDR row — the replacement session
-                    // carries the transferred call's record under the root
-                    // session id.
-                    if replaced_confirmed
-                        && let Err(error) = old_handle
-                            .send_command_async(crate::call::domain::CallCommand::SuppressCallRecord)
-                            .await
-                    {
-                        warn!(%old_session_id, %error, "Failed to mark the replaced session CDR-suppressed");
+                    // Recording ownership handoff (0.5.1 5d2ffe90): the
+                    // replacement session carries the handoff channel; when
+                    // it connects it requests the replaced session's frozen
+                    // segments + record identity (5s confirmation window). An
+                    // unconfirmed handoff keeps the old record authoritative
+                    // and the replacement keeps its own runtime identity.
+                    if replaced_confirmed {
+                        dialplan.extensions.insert(crate::call::ReplacedSessionRecord {
+                            handle: old_handle.clone(),
+                            recordings: Default::default(),
+                            root_session_id: root_session_id.clone(),
+                        });
                     }
 
                     let server = self.inner.server.clone();

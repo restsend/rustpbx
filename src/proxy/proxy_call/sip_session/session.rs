@@ -1260,6 +1260,16 @@ impl SipSession {
                 .and_then(|m| m.get("route_name").cloned()),
         };
         let session_extensions = crate::proxy::proxy_call::session_hooks::SessionExtensions::new();
+        // Recording ownership handoff (0.5.1 5d2ffe90): carry the replaced
+        // session's record into the session extensions so the connected
+        // handler can request the handoff from the old session's actor.
+        if let Some(replaced) = context
+            .dialplan
+            .extensions
+            .get::<crate::call::ReplacedSessionRecord>()
+        {
+            session_extensions.write().insert(replaced.clone());
+        }
 
         let mut app_ctx = ApplicationContext::new(
             server.database.clone().unwrap_or_default(),
@@ -9000,6 +9010,46 @@ if self
             self.meta.ever_connected_callee = true;
         }
 
+        // Recording ownership handoff (0.5.1 5d2ffe90): a pending takeover
+        // must request the replaced session's frozen segments and adopt its
+        // record identity. An unconfirmed handoff keeps the old record
+        // authoritative and leaves this session's own runtime identity in
+        // place.
+        let replaced = if self.meta.connected_callee.is_some() {
+            self.extensions
+                .write()
+                .remove::<crate::call::ReplacedSessionRecord>()
+        } else {
+            None
+        };
+        if let Some(replaced) = replaced {
+            let (reply, completed) = tokio::sync::oneshot::channel();
+            if let Err(error) = replaced
+                .handle
+                .send_command(crate::call::domain::CallCommand::SuppressCallRecord {
+                    recordings: replaced.recordings.clone(),
+                    reply,
+                })
+            {
+                warn!(session_id = %self.id,
+                    old_session_id = %replaced.handle.session_id(), %error,
+                    "Could not request replaced recording handoff; old record remains authoritative");
+            } else if matches!(
+                tokio::time::timeout(Duration::from_secs(5), completed).await,
+                Ok(Ok(true))
+            ) || replaced.recordings.committed_or_close()
+            {
+                if let Some((identity, segments)) = replaced.recordings.take() {
+                    self.recording.completed_segments.extend(segments);
+                    self.extensions.write().insert(identity);
+                }
+            } else {
+                warn!(session_id = %self.id,
+                    old_session_id = %replaced.handle.session_id(),
+                    "Replaced recording handoff not confirmed; retaining the old record on failure");
+            }
+        }
+
         let mut timer_headers = vec![];
         if self
             .server
@@ -9656,7 +9706,14 @@ if self
             self.server
                 .rwi_gateway
                 .as_ref()
-                .map(|gw| crate::rwi::RwiCallRecordGuard::new(gw, self.context.session_id.clone()))
+                .map(|gw| {
+                    crate::rwi::RwiCallRecordGuard::for_session(
+                        gw,
+                        self.context.session_id.clone(),
+                        &self.server.active_call_registry,
+                        self.registry_instance,
+                    )
+                })
         } else {
             None
         };
@@ -9672,7 +9729,25 @@ if self
             }
         }
 
-        if let Some(reporter) = &self.reporter {
+        // Recording ownership handoff (0.5.1 5d2ffe90): pull the delivered
+        // segments + record identity out of the handoff channel.
+        if let Some(replaced) = self
+            .context
+            .dialplan
+            .extensions
+            .get::<crate::call::ReplacedSessionRecord>()
+            && let Some((identity, segments)) = replaced.recordings.take()
+        {
+            self.recording.completed_segments.extend(segments);
+            self.extensions.write().insert(identity);
+        }
+
+        // CDR publication is gated on the suppression latch: a replaced
+        // session that already handed its record to the successor must not
+        // publish a second row here.
+        if !self.event_progress.cdr_sent.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(reporter) = &self.reporter
+        {
             let snapshot = self.record_snapshot();
             reporter.report_with_rwi_guard(snapshot, rwi_state_guard.clone());
             self.event_progress.cdr_sent
@@ -11690,24 +11765,53 @@ impl SipSession {
                 CommandResult::success()
             }
 
-            CallCommand::SuppressCallRecord => {
-                // REFER-Replaces chain: the replaced (consult) session must
-                // not produce its own CDR row — the replacement session
-                // inherits the root session id and carries the transferred
-                // call's record. cdr_sent=true gates BOTH the cleanup CDR
-                // publication and the Drop safety net; the extension marker
-                // gates the CC call-session hook's cc_calls persist. The
-                // leg teardown / BYE / RWI hangup events stay intact.
-                self.event_progress
-                    .cdr_sent
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                self.extensions
-                    .write()
-                    .insert(crate::call::CdrSuppressedMarker);
-                info!(
-                    session_id = %self.id,
-                    "Call record suppressed (replaced by REFER-Replaces takeover)"
-                );
+            CallCommand::SuppressCallRecord { recordings, reply } => {
+                // REFER-Replaces chain: the replaced (consult) session hands
+                // its frozen recording segments and record identity to the
+                // replacement session through the handoff channel BEFORE
+                // suppressing its own CDR row. A failed/closed receiver keeps
+                // the old record authoritative; the leg teardown / BYE / RWI
+                // hangup events stay intact either way.
+                let finalized = if !self.media.recording.has_recorder_task() {
+                    true
+                } else {
+                    match self.stop_and_publish_recording().await {
+                        Ok(_) => true,
+                        Err(error) => {
+                            warn!(session_id = %self.id, %error,
+                                "Replaced recording handoff could not finalize the old recorder");
+                            false
+                        }
+                    }
+                };
+                let transferred = if finalized {
+                    let identity = self
+                        .extensions
+                        .read()
+                        .get::<crate::call::TransferredRecordIdentity>()
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            crate::call::TransferredRecordIdentity(
+                                self.context.session_id.clone(),
+                            )
+                        });
+                    recordings.deliver(identity, &mut self.recording.completed_segments, reply)
+                } else {
+                    let _ = reply.send(false);
+                    false
+                };
+                if transferred {
+                    self.event_progress
+                        .cdr_sent
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.extensions
+                        .write()
+                        .insert(crate::call::CdrSuppressedMarker);
+                    info!(
+                        session_id = %self.id,
+                        "Replaced call record transferred to its successor"
+                    );
+                }
                 CommandResult::success()
             }
 

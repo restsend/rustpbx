@@ -668,11 +668,15 @@ pub enum CallCommand {
     },
 
     /// The shared room ended; its owning session must hang up the participant.
-    /// REFER-Replaces chain: mark the REPLACED (consult) session so its end
-    /// suppresses the CDR row — the replacement session inherits the root
-    /// session id and carries the transferred call's record.
+    /// REFER-Replaces chain: the REPLACED (consult) session hands its frozen
+    /// recording segments and record identity to the replacement session
+    /// through the handoff channel, then suppresses its own CDR row. A
+    /// failed/closed receiver keeps the old record authoritative.
     #[serde(skip)]
-    SuppressCallRecord,
+    SuppressCallRecord {
+        recordings: crate::call::RecordingHandoff,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
 
     /// REFER-Replaces chain: the relayed replacement never reached a final
     /// REFER NOTIFY within the watchdog window. The session releases the
