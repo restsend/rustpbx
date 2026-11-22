@@ -133,6 +133,12 @@ impl AppBuilder {
             Config::default()
         };
 
+        // Pin the node identity BEFORE any cluster/CC code runs: it keys CC
+        // presence ownership, cluster_sync dedup, and the shared ACD queue's
+        // `enqueued_by`. Resolution: RUSTPBX_INSTANCE_ID env → `instance_id`
+        // config → [cluster].peers self-match → hostname (see utils).
+        crate::utils::init_instance_identity(&config);
+
         // Forwarding headers are only trusted when explicitly configured —
         // see `ClientAddr` / `trust_forward_headers` for the reasoning.
         crate::handler::middleware::clientaddr::set_trust_forwarded_headers(

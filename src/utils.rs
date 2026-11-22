@@ -22,29 +22,41 @@ static INSTANCE_ID: Mutex<Option<String>> = Mutex::new(None);
 /// "node" fields.
 ///
 /// Resolution order (first match wins):
-/// 1. `instance_id` in config.toml — explicit operator override;
+/// 1. `RUSTPBX_INSTANCE_ID` env or `instance_id` in config.toml — explicit
+///    operator override (env wins: the deployment knob beats the file);
 /// 2. the `[cluster].peers` entry that IS this node, matched against the
 ///    host's interface IPs — yields `"addr:sip_port"`, the same string other
 ///    peers see in `cluster_self_addr` and `"node"` fields;
-/// 3. the system hostname;
+/// 3. the system hostname (`HOSTNAME`/`HOST` env first, then the kernel);
 /// 4. `"unknown"`.
 pub fn init_instance_identity(config: &Config) {
     let mut guard = INSTANCE_ID.lock().unwrap();
     if guard.is_some() {
         return;
     }
-    let configured = config
-        .instance_id
-        .as_deref()
-        .map(str::trim)
+    // Env reads stay at the call sites so tests can exercise every branch
+    // without touching (and racing over) process env.
+    let env_override = std::env::var("RUSTPBX_INSTANCE_ID")
+        .ok()
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .or_else(|| {
+            config
+                .instance_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let hostname_env = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("HOST"))
+        .ok()
+        .filter(|h| !h.is_empty());
     // The system hostname is resolved inside `resolve_identity_from_parts`
     // when no explicit override applies.
     *guard = Some(resolve_identity_from_parts(
-        configured,
+        env_override,
         config.cluster.as_ref(),
-        None,
+        hostname_env,
         config.proxy.udp_port,
         &local_ips(),
     ));
@@ -60,8 +72,15 @@ pub fn instance_id() -> String {
         .get_or_insert_with(|| {
             // No config at hand (single-node processes, tests): skip the
             // configured override and the [cluster].peers self-match, and
-            // fall through to the system hostname.
-            resolve_identity_from_parts(None, None, None, None, &local_ips())
+            // fall through to the env/hostname chain.
+            let env_override = std::env::var("RUSTPBX_INSTANCE_ID")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let hostname_env = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("HOST"))
+                .ok()
+                .filter(|h| !h.is_empty());
+            resolve_identity_from_parts(env_override, None, hostname_env, None, &local_ips())
         })
         .clone()
 }
