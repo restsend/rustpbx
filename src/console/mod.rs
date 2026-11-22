@@ -663,6 +663,30 @@ impl ConsoleState {
                     perms.insert("departments:read".to_string());
                     perms.insert("departments:write".to_string());
                 }
+                // CC addon: the "cc" scope grants the contact-center console
+                // family (the cc_* resources the cc console handlers check).
+                // A bare "cc:*" wildcard does NOT match has_permission's
+                // exact/resource-wildcard lookups for cc_skill_group:write
+                // etc. (the regression harness's api token carries "cc").
+                "cc" => {
+                    for resource in [
+                        "cc_agent",
+                        "cc_skill",
+                        "cc_skill_group",
+                        "cc_supervisor",
+                        "cc_queue",
+                        "cc_reports",
+                        "cc_transfer",
+                        "cc_conference",
+                    ] {
+                        perms.insert(format!("{}:read", resource));
+                        perms.insert(format!("{}:write", resource));
+                    }
+                    perms.insert("cc_supervisor:monitor".to_string());
+                    perms.insert("cc_supervisor:takeover".to_string());
+                    perms.insert("cc_queue:realtime".to_string());
+                    perms.insert("cc_transfer:settings".to_string());
+                }
                 _ => {
                     if let Some((resource, action)) = scope.split_once(':') {
                         let _ = resource;
