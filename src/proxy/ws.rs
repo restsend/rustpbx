@@ -168,7 +168,18 @@ pub async fn sip_ws_handler(
                     match message {
                         Message::Text(text) => {
                             let text = text.to_string();
-                            match SipMessage::try_from(text.as_str()) {
+                            // Scheme-lenient ingest (same contract as the UDP
+                            // transport): legacy clients put bare host:port in
+                            // the Request-Line; rsipstack 0.8 drops those.
+                            // keep the raw text for the (TRACE) wire log — the
+                            // parse buffer gets the scheme inserted in place
+                            let mut bytes = text.clone().into_bytes();
+                            let raw_len = bytes.len();
+                            let len = crate::proxy::scheme_lenient_udp::normalize_scheme_less_request_uri(
+                                &mut bytes,
+                                raw_len,
+                            );
+                            match SipMessage::try_from(&bytes[..len]) {
                                 Ok(sip_msg) => {
                                     // Full SIP dumps are extremely chatty on a
                                     // busy proxy; TRACE keeps them available
@@ -204,7 +215,15 @@ pub async fn sip_ws_handler(
                                 }
                             }
                         }
-                        Message::Binary(bin) => match SipMessage::try_from(bin) {
+                        Message::Binary(bin) => {
+                            let mut bin = bin.to_vec();
+                            let raw_bin_len = bin.len();
+                            let bin_len =
+                                crate::proxy::scheme_lenient_udp::normalize_scheme_less_request_uri(
+                                    &mut bin,
+                                    raw_bin_len,
+                                );
+                            match SipMessage::try_from(&bin[..bin_len]) {
                             Ok(sip_msg) => {
                                 debug!(
                                     addr = %local_addr_clone,
@@ -233,6 +252,7 @@ pub async fn sip_ws_handler(
                             }
                             Err(e) => {
                                 warn!(addr = %local_addr_clone, "error parsing binary SIP message from WebSocket: {}", e);
+                            }
                             }
                         },
                         Message::Close(_) => {
