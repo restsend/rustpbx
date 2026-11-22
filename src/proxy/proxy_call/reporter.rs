@@ -159,7 +159,16 @@ impl CallReporter {
 
         // Helper to resolve call status (copied from proxy_call.rs logic)
         let status = if call_was_accepted {
-            "completed".to_string()
+            // The b2bua caller leg can be legitimately answered (immediate
+            // 200 or early-media tone) while the FAR-END INVITE failed —
+            // 0.5.1 semantics: a call that never reached its destination is
+            // not "completed". invite_final_status is locked at call setup
+            // (486/408/487...); a 2xx-or-absent value keeps the historical
+            // completed outcome.
+            match snapshot.invite_final_status {
+                Some(code) if code >= 400 => "failed".to_string(),
+                _ => "completed".to_string(),
+            }
         } else if snapshot.last_error.is_some() {
             "failed".to_string()
         } else {

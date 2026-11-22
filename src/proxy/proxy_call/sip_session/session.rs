@@ -2454,7 +2454,9 @@ impl SipSession {
                     StatusCode::RequestTerminated,
                     Some("Caller cancelled".to_string()),
                 ));
-                self.meta.invite_final_status.get_or_insert(487);
+                // Terminal (caller cancelled): the authoritative outcome —
+                // overwrite (see the dialplan-failure note above).
+                self.meta.invite_final_status = Some(487);
                 self.meta.hangup_reason = Some(CallRecordHangupReason::Canceled);
                 self.cleanup().await;
                 return Ok(());
@@ -2599,7 +2601,11 @@ impl SipSession {
             // Store error so cleanup/CDR can report the failure reason
             self.meta.last_error =
                 Some((StatusCode::Other(status_code, text.clone()), reason.clone()));
-            self.meta.invite_final_status.get_or_insert(status_code);
+            // Terminal dialplan failure (trunk backend rejects live here):
+            // the authoritative INVITE outcome — overwrite, never get_or_insert
+            // (a b2bua caller-leg accept locks 200 first and would keep a
+            // rejected call's CDR as "completed" forever).
+            self.meta.invite_final_status = Some(status_code);
             self.meta.hangup_reason = Some(sip_status_to_hangup_reason(status_code));
             // Ensure cleanup runs (generates CDR) even on early failure
             self.cleanup().await;
@@ -6840,7 +6846,21 @@ if self
                             "Callee rejected the call"
                         );
                         self.meta.last_error = Some((code.clone(), reason_str.clone()));
-                        self.meta.invite_final_status.get_or_insert(code.code());
+                        // The callee dialog's terminal code is the
+                        // AUTHORITATIVE far-end outcome: in b2bua topologies
+                        // the caller leg answers first (early media/tone —
+                        // which locks 200 at accept), and a get_or_insert
+                        // would keep that 200 forever, making the CDR report
+                        // a rejected/never-connected call as completed.
+                        // Queue flows are exempt: an agent leg's rejection
+                        // is a round event, not the call's outcome (the
+                        // queue redials other agents).
+                        if !matches!(
+                            &self.context.dialplan.flow,
+                            crate::call::DialplanFlow::Queue { .. }
+                        ) {
+                            self.meta.invite_final_status = Some(code.code());
+                        }
                         if self.meta.hangup_reason.is_none() {
                             self.meta.hangup_reason =
                                 Some(sip_status_to_hangup_reason(code.code()));
