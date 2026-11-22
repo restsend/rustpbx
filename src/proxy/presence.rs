@@ -300,6 +300,80 @@ pub trait BusinessStatusProvider: Send + Sync {
 #[async_trait]
 pub trait PresencePublishHook: Send + Sync {
     async fn on_publish(&self, identity: &str, state: &PresenceState, body: &[u8]) -> bool;
+
+    /// Addons can return a committed business result for an opted-in
+    /// publication. `response` (if present) is attached to the PUBLISH 200 OK
+    /// with `Content-Type: application/vnd.restsend.presence-result+json`,
+    /// mirroring the RFC 3842 MWI pattern (request opt-in via `Accept`,
+    /// committed state in the response body).
+    async fn confirm_publish(
+        &self,
+        identity: &str,
+        state: &PresenceState,
+        body: &[u8],
+    ) -> PresencePublishConfirmation {
+        PresencePublishConfirmation {
+            response: None,
+            consumed: self.on_publish(identity, state, body).await,
+            renew_lease: false,
+        }
+    }
+}
+
+/// Result of an opted-in PUBLISH seen by a [`PresencePublishHook`].
+pub struct PresencePublishConfirmation {
+    /// Business result body returned to the publisher (JSON), or `None` for
+    /// a plain 200 OK.
+    pub response: Option<Vec<u8>>,
+    /// The publication was fully consumed as an addon command.
+    pub consumed: bool,
+    /// Refresh the publication's lease expiry after the command committed.
+    pub renew_lease: bool,
+}
+
+/// MIME type of the committed business result carried in a PUBLISH 200 OK.
+pub(crate) const PRESENCE_RESULT_TYPE: &str = "application/vnd.restsend.presence-result+json";
+
+/// Whether a PUBLISH opted into a committed-result receipt.
+///
+/// The standard opt-in is an `Accept` header advertising the result MIME type
+/// (RFC 3261 §20.13 — body types acceptable in the response; the same pattern
+/// RFC 3842 MWI uses on REGISTER). The legacy `X-Restsend-Presence-Result:
+/// snapshot-v1` header is honoured for one transition release and will be
+/// removed — legacy clients trigger a deprecation warning.
+pub(crate) fn requests_presence_result(request: &rsipstack::sip::Request) -> bool {
+    if request.method != rsipstack::sip::Method::Publish {
+        return false;
+    }
+    let mut legacy = false;
+    for header in request.headers.iter() {
+        match header {
+            rsipstack::sip::Header::Accept(accept) => {
+                if accept
+                    .value()
+                    .split(',')
+                    .any(|mime| mime.trim().eq_ignore_ascii_case(PRESENCE_RESULT_TYPE))
+                {
+                    return true;
+                }
+            }
+            rsipstack::sip::Header::Other(name, value)
+                if name.eq_ignore_ascii_case("X-Restsend-Presence-Result")
+                    && value.trim() == "snapshot-v1" =>
+            {
+                legacy = true;
+            }
+            _ => {}
+        }
+    }
+    if legacy {
+        tracing::warn!(
+            "PUBLISH used the deprecated X-Restsend-Presence-Result opt-in; \
+             switch the client to `Accept: {PRESENCE_RESULT_TYPE}` (the legacy \
+             header is removed in the next release)"
+        );
+    }
+    legacy
 }
 
 /// Decision for a REGISTER recovering from Offline (pure, unit-tested): prefer
@@ -1582,6 +1656,7 @@ impl PresenceModule {
 
         // If authenticated, use the authenticated username to avoid spoofing
         // and support non-extension users.
+        let authenticated = auth_user.is_some();
         let identity = if let Some(user) = auth_user {
             user.username
         } else {
@@ -1719,8 +1794,30 @@ impl PresenceModule {
         // mirror (CC does exactly that for agent presence).
         let publish_body = tx.original.body.clone();
         let mut consumed = false;
+        // Opted-in publications (standard `Accept` negotiation, or the
+        // deprecated legacy header) may carry a committed business result
+        // back to the publisher in the 200 OK — the RFC 3842 MWI pattern.
+        let wants_confirmation =
+            authenticated && expires > 0 && requests_presence_result(&tx.original);
+        let mut confirmation = None;
         for hook in self.manager.publish_hooks() {
-            consumed |= hook.on_publish(&identity, &current, &publish_body).await;
+            if wants_confirmation {
+                let result = hook
+                    .confirm_publish(&identity, &current, &publish_body)
+                    .await;
+                consumed |= result.consumed;
+                if result.renew_lease {
+                    let lock = self.manager.publication_lock(&identity);
+                    let _guard = lock.lock().await;
+                    self.manager
+                        .update_publication_expiry(&identity, current.expires_at);
+                }
+                if confirmation.is_none() {
+                    confirmation = result.response;
+                }
+            } else {
+                consumed |= hook.on_publish(&identity, &current, &publish_body).await;
+            }
         }
         if consumed {
             // The addon owns this publication (e.g. ring-timeout ack). It is
@@ -1744,7 +1841,19 @@ impl PresenceModule {
                 .await;
         }
 
-        tx.reply(rsipstack::sip::StatusCode::OK).await.ok();
+        if let Some(body) = confirmation {
+            tx.reply_with(
+                rsipstack::sip::StatusCode::OK,
+                vec![rsipstack::sip::Header::ContentType(
+                    PRESENCE_RESULT_TYPE.into(),
+                )],
+                Some(body),
+            )
+            .await
+            .ok();
+        } else {
+            tx.reply(rsipstack::sip::StatusCode::OK).await.ok();
+        }
 
         Ok(())
     }

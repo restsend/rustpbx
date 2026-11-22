@@ -5,7 +5,8 @@ use crate::call::TransactionCookie;
 use crate::config::MediaProxyMode;
 use crate::proxy::ProxyAction;
 use crate::proxy::ProxyModule;
-use crate::proxy::presence::{PresenceModule, PresenceStatus};
+use crate::call::SipUser;
+use crate::proxy::presence::{PresenceModule, PresenceState, PresenceStatus};
 use anyhow::Result;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -151,6 +152,136 @@ async fn test_presence_e2e_busy() -> Result<()> {
     let notify_body = crate::proxy::presence::build_pidf_body("bob", "127.0.0.1", &state);
     assert!(notify_body.contains("<rpid:busy/>"));
     assert!(!notify_body.contains("rpid:away"));
+
+    server.stop();
+    Ok(())
+}
+
+// --- PUBLISH committed-result receipt (core protocol path) ---
+
+/// Records which hook method ran for each publication.
+#[derive(Default)]
+struct ReceiptProbeHook {
+    confirmed: std::sync::atomic::AtomicBool,
+    plain_published: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl crate::proxy::presence::PresencePublishHook for ReceiptProbeHook {
+    async fn on_publish(&self, _identity: &str, _state: &PresenceState, _body: &[u8]) -> bool {
+        self.plain_published
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    async fn confirm_publish(
+        &self,
+        _identity: &str,
+        _state: &PresenceState,
+        _body: &[u8],
+    ) -> crate::proxy::presence::PresencePublishConfirmation {
+        self.confirmed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::proxy::presence::PresencePublishConfirmation {
+            response: Some(br#"{"outcome":"committed"}"#.to_vec()),
+            consumed: true,
+            renew_lease: false,
+        }
+    }
+}
+
+fn publish_request(headers: Vec<rsipstack::sip::Header>) -> rsipstack::sip::Request {
+    let mut publish = create_test_request(
+        rsipstack::sip::Method::Publish,
+        "bob",
+        None,
+        "127.0.0.1",
+        None,
+    );
+    publish.body = br#"<?xml version="1.0" encoding="UTF-8"?><presence xmlns="urn:ietf:params:xml:ns:pidf"><tuple id="presence"><status><basic>open</basic></status></tuple></presence>"#.to_vec();
+    publish.headers.extend(headers);
+    publish
+}
+
+#[tokio::test]
+async fn test_publish_opt_in_runs_confirm_and_skips_mirror() -> Result<()> {
+    let (server, module) = setup_presence_e2e().await?;
+    let probe = std::sync::Arc::new(ReceiptProbeHook::default());
+    server
+        .server_ref
+        .presence_manager
+        .add_publish_hook(probe.clone());
+
+    // Opt-in via the standard Accept negotiation (RFC 3842 MWI pattern) and
+    // an authenticated identity: the receipt path must own the publication.
+    let mut publish = publish_request(vec![rsipstack::sip::Header::Accept(
+        rsipstack::sip::headers::Accept::new(
+            "application/pidf+xml, application/vnd.restsend.presence-result+json",
+        ),
+    )]);
+    let mut cookie = TransactionCookie::default();
+    cookie.set_user(SipUser {
+        username: "bob".into(),
+        ..Default::default()
+    });
+    let (mut tx, _) = create_transaction(publish).await;
+    let result = module
+        .on_transaction_begin(CancellationToken::new(), &mut tx, cookie)
+        .await?;
+    assert!(matches!(result, ProxyAction::Abort));
+
+    sleep(Duration::from_millis(50)).await;
+    assert!(
+        probe.confirmed.load(std::sync::atomic::Ordering::SeqCst),
+        "opted-in publish must run confirm_publish"
+    );
+    assert!(
+        !probe.plain_published.load(std::sync::atomic::Ordering::SeqCst),
+        "the receipt path must not double-run on_publish"
+    );
+    // consumed=true: the publication is an addon command, never mirrored.
+    let state = server.server_ref.presence_manager.get_state("bob");
+    assert!(
+        matches!(state.status, PresenceStatus::Offline),
+        "consumed publication must not mutate the mirror, got {:?}",
+        state.status
+    );
+
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_publish_without_opt_in_keeps_plain_path() -> Result<()> {
+    let (server, module) = setup_presence_e2e().await?;
+    let probe = std::sync::Arc::new(ReceiptProbeHook::default());
+    server
+        .server_ref
+        .presence_manager
+        .add_publish_hook(probe.clone());
+
+    // Authenticated but no Accept opt-in: historical on_publish path.
+    let publish = publish_request(vec![]);
+    let mut cookie = TransactionCookie::default();
+    cookie.set_user(SipUser {
+        username: "bob".into(),
+        ..Default::default()
+    });
+    let (mut tx, _) = create_transaction(publish).await;
+    let result = module
+        .on_transaction_begin(CancellationToken::new(), &mut tx, cookie)
+        .await?;
+    assert!(matches!(result, ProxyAction::Abort));
+
+    sleep(Duration::from_millis(50)).await;
+    assert!(
+        probe.plain_published.load(std::sync::atomic::Ordering::SeqCst),
+        "non-opted-in publish must run on_publish"
+    );
+    assert!(
+        !probe.confirmed.load(std::sync::atomic::Ordering::SeqCst),
+        "no opt-in means no receipt"
+    );
 
     server.stop();
     Ok(())

@@ -462,3 +462,64 @@ async fn test_presence_publish_bodyless_renewal() {
         assert!(notifications.try_recv().is_err());
     }
 }
+
+// --- PUBLISH committed-result opt-in (RFC 3842 MWI pattern) ---
+
+fn publish_with_headers(
+    headers: Vec<rsipstack::sip::Header>,
+) -> rsipstack::sip::Request {
+    let mut request = create_test_request(rsipstack::sip::Method::Publish, "bob", None, "rustpbx.com", None);
+    request.headers.extend(headers);
+    request
+}
+
+#[test]
+fn publish_accept_header_opts_into_presence_result() {
+    use crate::proxy::presence::{PRESENCE_RESULT_TYPE, requests_presence_result};
+    let request = publish_with_headers(vec![rsipstack::sip::Header::Accept(
+        rsipstack::sip::headers::Accept::new(format!(
+            "application/pidf+xml, {PRESENCE_RESULT_TYPE}"
+        )),
+    )]);
+    assert!(requests_presence_result(&request));
+}
+
+#[test]
+fn publish_legacy_header_opts_into_presence_result() {
+    use crate::proxy::presence::requests_presence_result;
+    let request = publish_with_headers(vec![rsipstack::sip::Header::Other(
+        "X-Restsend-Presence-Result".into(),
+        "snapshot-v1".into(),
+    )]);
+    // Deprecated wire: still honoured during the transition window.
+    assert!(requests_presence_result(&request));
+}
+
+#[test]
+fn publish_without_opt_in_gets_no_receipt() {
+    use crate::proxy::presence::requests_presence_result;
+    assert!(!requests_presence_result(&publish_with_headers(vec![])));
+    // Unrelated Accept values never opt in.
+    let request = publish_with_headers(vec![rsipstack::sip::Header::Accept(
+        rsipstack::sip::headers::Accept::new("application/pidf+xml"),
+    )]);
+    assert!(!requests_presence_result(&request));
+}
+
+#[test]
+fn receipt_opt_in_is_publish_only() {
+    use crate::proxy::presence::requests_presence_result;
+    let mut request = create_test_request(
+        rsipstack::sip::Method::Message,
+        "bob",
+        None,
+        "rustpbx.com",
+        None,
+    );
+    request.headers.extend(vec![rsipstack::sip::Header::Accept(
+        rsipstack::sip::headers::Accept::new(
+            "application/vnd.restsend.presence-result+json",
+        ),
+    )]);
+    assert!(!requests_presence_result(&request));
+}

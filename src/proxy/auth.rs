@@ -392,9 +392,13 @@ impl ProxyModule for AuthModule {
             }
         }
 
-        // Only authenticate INVITE and REGISTER requests (out-of-dialog)
+        // A versioned PUBLISH receipt can disclose account state. Authenticate
+        // opt-in requests with the configured token backends. Unauthenticated
+        // PUBLISH retains historical SIP behavior and receives no receipt.
+        let presence_result = super::presence::requests_presence_result(&tx.original);
         if tx.original.method != rsipstack::sip::Method::Invite
             && tx.original.method != rsipstack::sip::Method::Register
+            && !presence_result
         {
             return Ok(ProxyAction::Continue);
         }
@@ -428,6 +432,11 @@ impl ProxyModule for AuthModule {
 
         if cookie.is_spam() {
             return Ok(ProxyAction::Abort);
+        }
+        // An opted-in PUBLISH that no backend authenticated still publishes,
+        // but the handler grants no receipt (identity stays unauthenticated).
+        if presence_result {
+            return Ok(ProxyAction::Continue);
         }
 
         let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
