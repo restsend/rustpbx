@@ -27,6 +27,7 @@ pub mod locator_webhook;
 pub mod nat;
 pub mod number_pool;
 pub mod presence;
+pub mod scheme_lenient_udp;
 pub mod proxy_call;
 pub mod queue_files;
 pub mod registrar;

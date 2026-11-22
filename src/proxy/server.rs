@@ -820,15 +820,49 @@ impl SipServerBuilder {
                     )
                     .await?
                 } else {
-                    let udp_conn = UdpConnection::create_connection(
+                    // Bind ourselves and attach: the decorator normalizes
+                    // scheme-less Request-URIs on the recv path (0.5.1's
+                    // rsipstack 0.7 parsed them leniently; rsipstack 0.8
+                    // drops them, starving legacy soft clients).
+                    let std_socket = rsipstack::platform::net::socket_for(
                         local_addr,
+                        socket2::Type::DGRAM,
+                        socket2::Protocol::UDP,
+                    )
+                    .map_err(|e| {
+                        anyhow!("Failed to create UDP socket {}: {}", local_addr, e)
+                    })?;
+                    std_socket
+                        .set_nonblocking(true)
+                        .map_err(|e| anyhow!("UDP socket {}: {}", local_addr, e))?;
+                    std_socket
+                        .bind(&local_addr.into())
+                        .map_err(|e| anyhow!("Failed to bind UDP {}: {}", local_addr, e))?;
+                    let tokio_socket =
+                        tokio::net::UdpSocket::from_std(std_socket.into())?;
+                    let conn: std::sync::Arc<
+                        dyn rsipstack::platform::net::UdpSocket,
+                    > = std::sync::Arc::new(
+                        crate::proxy::scheme_lenient_udp::SchemeLenientUdpSocket::new(
+                            std::sync::Arc::new(tokio_socket),
+                        ),
+                    );
+                    let inner = rsipstack::transport::udp::UdpInner {
+                        conn,
+                        addr: rsipstack::transport::SipAddr {
+                            r#type: Some(Transport::Udp),
+                            addr: rsipstack::transport::SipConnection::resolve_bind_address(
+                                local_addr,
+                            )
+                            .into(),
+                        },
+                    };
+                    let udp_conn = UdpConnection::attach(
+                        inner,
                         external_addr,
                         Some(cancel_token.child_token()),
                     )
-                    .await
-                    .map_err(|e| {
-                        anyhow!("Failed to create proxy UDP connection {} {}", local_addr, e)
-                    })?;
+                    .await;
                     let conn: SipConnection = udp_conn.into();
                     info!("start proxy, udp port: {}", udp_port);
                     conn

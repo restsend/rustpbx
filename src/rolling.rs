@@ -126,6 +126,12 @@ impl rsipstack::platform::net::UdpSocket for SwitchableUdpSocket {
         match &*backend {
             UdpBackend::Open(sock) => {
                 let (len, addr) = tokio::net::UdpSocket::recv_from(sock, buf).await?;
+                // Same scheme-lenient ingest as the standard transport: the
+                // successor's public UDP serves legacy clients during (and
+                // after) the handover window.
+                let len = crate::proxy::scheme_lenient_udp::normalize_scheme_less_request_uri(
+                    buf, len,
+                );
                 Ok((len, rsipstack::platform::net::canonical_socket_addr(addr)))
             }
             // Parked forever: the serve loop is already cancelled at this
