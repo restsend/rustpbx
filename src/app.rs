@@ -1133,6 +1133,7 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
     // loops (the predecessor closes its own via the shared close token).
     if let Some(ref rolling) = rolling {
         rolling.mark_bound();
+        rolling.spawn_stream_listener_repair(&state);
     }
 
     // Check for HTTPS config

@@ -177,6 +177,16 @@ pub struct RollingRuntime {
     instance_id: u64,
     /// successor side: public listeners are owned (handover done).
     bind_done: AtomicBool,
+    /// `start_hello_pinger` latch — the pinger must run exactly once per
+    /// runtime (builder starts it at process creation; the post-bind call
+    /// below is a no-op).
+    pinger_started: AtomicBool,
+    /// Stream-listener repair latch — ONE repair per process lifetime.
+    /// Every rebuilt app spawns a fresh repair task; without the latch a
+    /// task racing its own app's `serve_listens` bind (the port is briefly
+    /// free) would re-trigger the rebuild and kill the generation it just
+    /// repaired.
+    repair_done: AtomicBool,
     /// successor side: last manifest refresh (unix ms).
     manifest_ms: AtomicI64,
     /// successor side: call-ids the predecessor still owns (manifest).
@@ -188,8 +198,11 @@ pub struct RollingRuntime {
     /// manifest arrived.
     pending: std::sync::Mutex<Vec<PendingForward>>,
     /// successor side: wired by the builder once the SIP server exists (the
-    /// ingress inspector needs local-dialog checks).
-    sip: std::sync::OnceLock<crate::proxy::server::SipServerRef>,
+    /// ingress inspector needs local-dialog checks). Released by the
+    /// successor's stream-listener repair once the predecessor is gone —
+    /// the ref pins the old transports and would stall the reload
+    /// port-wait.
+    sip: std::sync::Mutex<Option<crate::proxy::server::SipServerRef>>,
     /// predecessor side: channel-relay handles for the swapped UDP
     /// transports (inbound injection targets).
     udp_relays: std::sync::Mutex<Vec<UdpRelayHandle>>,
@@ -204,10 +217,10 @@ pub struct RollingRuntime {
     /// Cancels the serve loops of the public UDP transports
     /// (`UdpConnection`s created by `create_udp_transport`) so their sockets
     /// drop and the successor can bind at handover.
-    udp_close: CancellationToken,
+    udp_close: std::sync::RwLock<CancellationToken>,
     /// predecessor side: cancels the PUBLIC http/https accept loops without
     /// touching the established connections (app.rs owns the loops).
-    close_http: CancellationToken,
+    close_http: std::sync::RwLock<CancellationToken>,
     /// Shared HTTP client (loopback POSTs).
     http: reqwest::Client,
 }
@@ -234,17 +247,19 @@ impl RollingRuntime {
             instance_id: rand::random::<u64>(),
             last_hello_ms: AtomicI64::new(0),
             bind_done: AtomicBool::new(false),
+            pinger_started: AtomicBool::new(false),
+            repair_done: AtomicBool::new(false),
             manifest_ms: AtomicI64::new(0),
             old_calls: std::sync::RwLock::new(HashSet::new()),
             udp_sockets: std::sync::Mutex::new(Vec::new()),
             pending: std::sync::Mutex::new(Vec::new()),
-            sip: std::sync::OnceLock::new(),
+            sip: std::sync::Mutex::new(None),
             udp_relays: std::sync::Mutex::new(Vec::new()),
             real_closes: dashmap::DashMap::new(),
             busy_predicates: std::sync::Mutex::new(Vec::new()),
             token: CancellationToken::new(),
-            udp_close: CancellationToken::new(),
-            close_http: CancellationToken::new(),
+            udp_close: std::sync::RwLock::new(CancellationToken::new()),
+            close_http: std::sync::RwLock::new(CancellationToken::new()),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
@@ -267,7 +282,10 @@ impl RollingRuntime {
     /// Wire the local SIP server (called by the builder after the AppState
     /// exists — the UDP pump needs local-dialog checks).
     pub fn attach_sip_server(&self, sip: crate::proxy::server::SipServerRef) {
-        let _ = self.sip.set(sip);
+        let mut wired = self.sip.lock().unwrap();
+        if wired.is_none() {
+            *wired = Some(sip);
+        }
     }
 
     fn now_ms() -> i64 {
@@ -311,9 +329,17 @@ impl RollingRuntime {
 
     /// Hello heartbeat: POST `/rolling/v1/hello` to the predecessor every
     /// interval until the successor owns the public listeners. Started by
-    /// the builder right after the AppState is built.
+    /// the builder at process creation (NOT at first successful bind): the
+    /// documented flow starts the successor while the predecessor still
+    /// owns the ports, so the AppState build keeps failing in the wait
+    /// loop — a pinger started only after a successful bind could never
+    /// send a single hello before that bind, and the predecessor's SIGTERM
+    /// heartbeat gate (`successor_heartbeat_fresh`) would always fall back
+    /// to a plain drain. Standalone instances harmlessly self-ping (the
+    /// hello handler ignores its own instance id) until `mark_bound`
+    /// stops the loop at bind time. Idempotent: later calls are no-ops.
     pub fn start_hello_pinger(self: &Arc<Self>) {
-        if !self.enabled() {
+        if !self.enabled() || self.pinger_started.swap(true, Ordering::SeqCst) {
             return;
         }
         let runtime = self.clone();
@@ -359,10 +385,108 @@ impl RollingRuntime {
         }
     }
 
+    /// Successor-only: drop the wired SipServerRef once the window is over
+    /// (predecessor dead). The ref pins the old SIP server's transports —
+    /// without releasing it the old UDP listener never drops and the
+    /// builder's reload port-wait would spin forever.
+    pub fn release_sip_server(&self) {
+        self.sip.lock().unwrap().take();
+    }
+
+    /// Successor-side repair for STREAM listeners the predecessor still held
+    /// at takeover (TCP/TLS/native-WS). rsipstack has no listener-close or
+    /// re-serve API: `serve_listens` swallows a failed bind (`AddrInUse` —
+    /// the predecessor's accept task owns the socket until its process
+    /// exits), so that transport stays dead on the successor for the whole
+    /// window. UDP is unaffected (the predecessor's swap closes its socket
+    /// for real) and the WS bridging route rides the HTTP listener (also
+    /// closed for real) — this task only repairs the native stream
+    /// listeners.
+    ///
+    /// Probe the configured stream ports every 2s: as long as the probe
+    /// bind FAILS, someone owns the port (normally the predecessor; in the
+    /// healthy case THIS process does, and the loop spins harmlessly). The
+    /// moment the probe SUCCEEDS the port is free — the predecessor exited
+    /// without us ever inheriting the listener — and, with no live calls on
+    /// this generation, the repair flips `reload_requested` and cancels the
+    /// token: the builder's reload path rebuilds the app and re-serves
+    /// every listener on the now-free ports.
+    pub fn spawn_stream_listener_repair(self: &Arc<Self>, state: &crate::app::AppState) {
+        let stream_ports: Vec<u16> = state
+            .config()
+            .proxy
+            .tcp_port
+            .into_iter()
+            .chain(state.config().proxy.tls_port)
+            .chain(state.config().proxy.ws_port)
+            .collect();
+        if stream_ports.is_empty() {
+            return;
+        }
+        // One repair per process lifetime: rebuilt apps spawn fresh repair
+        // tasks whose first probe can race their own bind (port briefly
+        // free) — the latch stops a repair from killing the generation it
+        // just repaired.
+        if self.repair_done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let runtime = self.clone();
+        let state = state.clone();
+        crate::utils::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // immediate first tick — skip (probe before bind settles)
+            loop {
+                ticker.tick().await;
+                let all_free = stream_ports.iter().all(|p| {
+                    std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
+                });
+                if !all_free {
+                    continue;
+                }
+                let sip = state.sip_server();
+                if sip.inner.active_call_registry.count() > 0 {
+                    debug!("rolling: stream-listener repair deferred — live calls on this generation");
+                    continue;
+                }
+                warn!(
+                    ports = ?stream_ports,
+                    "rolling: stream listeners were never inherited (predecessor held the ports at \
+                     takeover and has now exited) — rebuilding this generation to re-serve them"
+                );
+                // Release the rolling runtime's pins FIRST: the wired
+                // SipServerRef pins the old transports, the registered
+                // PublicUdpSockets pin the old UDP listener, and the old
+                // detached HTTP accept loop holds the HTTP/WS-route port —
+                // the reload path below waits for exactly those to drop
+                // before rebuilding.
+                runtime.release_sip_server();
+                runtime.close_udp_sockets();
+                runtime.close_http.read().unwrap().cancel();
+                // Renew BOTH window tokens: the rebuilt generation's HTTP
+                // accept loop and UDP transports are wired with clones of
+                // these, and starting them on an already-cancelled token
+                // would kill them at birth.
+                runtime.renew_window_tokens();
+                state.reload_requested.store(true, Ordering::Relaxed);
+                state.token().cancel();
+                return;
+            }
+        });
+    }
+
     /// The token that closes the PUBLIC http/https accept loops at handover
     /// (established connections are preserved).
     pub fn close_http_token(&self) -> CancellationToken {
-        self.close_http.clone()
+        self.close_http.read().unwrap().clone()
+    }
+
+    /// Cancel the current window tokens and replace them with fresh ones —
+    /// the successor's post-repair rebuild wires its new listeners with
+    /// clones, and a clone of an already-cancelled token dies at birth.
+    pub fn renew_window_tokens(&self) {
+        *self.udp_close.write().unwrap() = CancellationToken::new();
+        *self.close_http.write().unwrap() = CancellationToken::new();
     }
 
     /// Refresh the predecessor's live call-id set (manifest push) and flush
@@ -424,7 +548,9 @@ impl RollingRuntime {
 
     fn locally_known(&self, call_id: &str) -> bool {
         self.sip
-            .get()
+            .lock()
+            .unwrap()
+            .as_ref()
             .map(|sip| {
                 sip.active_call_registry
                     .get_handle_by_call_id(call_id)
@@ -482,7 +608,7 @@ impl RollingRuntime {
     /// [`SwitchableUdpSocket`] alive, so closing the switch releases the OS
     /// socket and the successor can bind the port.
     fn close_udp_sockets(&self) {
-        self.udp_close.cancel();
+        self.udp_close.read().unwrap().cancel();
         let mut sockets = self.udp_sockets.lock().unwrap();
         for socket in sockets.iter() {
             socket.switch.close();
@@ -709,7 +835,7 @@ impl RollingRuntime {
         // 3. Stop accepting on the public HTTP/HTTPS listeners WITHOUT
         //    killing established connections (WS clients stay here).
         // Close the public HTTP/HTTPS accept loops (established conns kept).
-        self.close_http.cancel();
+        self.close_http.read().unwrap().cancel();
         // Release every public UDP socket (switchable backends closed, serve
         // loops cancelled) — the successor binds the instant the ports are
         // free.
@@ -1327,7 +1453,7 @@ impl RollingRuntime {
     /// Token handed to every public UDP transport; cancelling it stops their
     /// serve loops at handover so the successor can bind the ports.
     pub fn udp_close_token(&self) -> CancellationToken {
-        self.udp_close.child_token()
+        self.udp_close.read().unwrap().clone()
     }
 
     /// Predecessor-side UDP bridge installed at handover (换线).
@@ -1672,16 +1798,10 @@ async fn handoff_registrations_handler(State(state): State<AppState>, req: Reque
         let destination = entry
             .get("destination")
             .and_then(|v| v.as_str())
-            .and_then(|d| {
-                d.rsplit_once(':').and_then(|(host, port)| {
-                    let host = host.trim_matches(|c| c == '[' || c == ']');
-                    let ip: std::net::IpAddr = host.parse().ok()?;
-                    let port: u16 = port.parse().ok()?;
-                    Some(SipAddr {
-                        r#type: Some(Transport::Udp),
-                        addr: SocketAddr::new(ip, port).into(),
-                    })
-                })
+            .and_then(parse_sip_addr_display)
+            .map(|(transport, addr)| SipAddr {
+                r#type: transport.or(Some(Transport::Udp)),
+                addr: addr.into(),
             });
         let mut location = crate::call::Location {
             aor: uri,
@@ -1710,6 +1830,21 @@ fn loopback_only(req: &Request) -> bool {
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip().is_loopback())
         .unwrap_or(false)
+}
+
+/// Parse a `SipAddr` Display string back into (transport, socket addr).
+///
+/// The Display carries the transport prefix ("UDP 1.2.3.4:5060" — see the
+/// cross-boundary wire-format rule in the engineering notes: parse only the
+/// REAL serialized shape, never an assumed one, and close the loop from the
+/// production source object in `parse_sip_addr_display_roundtrip`).
+fn parse_sip_addr_display(s: &str) -> Option<(Option<Transport>, SocketAddr)> {
+    let (transport, rest) = match s.split_once(' ') {
+        Some((prefix, rest)) => (prefix.parse::<Transport>().ok(), rest),
+        None => (None, s),
+    };
+    let addr: SocketAddr = rest.parse().ok()?;
+    Some((transport, addr))
 }
 
 /// Rolling endpoints merged into the main router (and therefore served
@@ -1888,6 +2023,53 @@ mod tests {
 
     fn test_runtime() -> Arc<RollingRuntime> {
         RollingRuntime::new(RollingConfig::default(), "0.0.0.0:18081")
+    }
+
+    /// §cross-boundary rule: parse "data serialized by someone else" from
+    /// the PRODUCTION source object — SipAddr → to_string → parse must
+    /// roundtrip, for both the prefixed and bare shapes that appear in the
+    /// wild.
+    #[test]
+    fn parse_sip_addr_display_roundtrip() {
+        let cases: Vec<(SipAddr, SocketAddr, Option<Transport>)> = vec![
+            (
+                SipAddr {
+                    r#type: Some(Transport::Udp),
+                    addr: SocketAddr::from(([127, 0, 0, 1], 22243)).into(),
+                },
+                SocketAddr::from(([127, 0, 0, 1], 22243)),
+                Some(Transport::Udp),
+            ),
+            (
+                SipAddr {
+                    r#type: Some(Transport::Tcp),
+                    addr: SocketAddr::from(([192, 168, 3, 9], 5060)).into(),
+                },
+                SocketAddr::from(([192, 168, 3, 9], 5060)),
+                Some(Transport::Tcp),
+            ),
+            (
+                SipAddr {
+                    r#type: None,
+                    addr: SocketAddr::from(([10, 0, 0, 2], 15060)).into(),
+                },
+                SocketAddr::from(([10, 0, 0, 2], 15060)),
+                None,
+            ),
+        ];
+        for (sip_addr, expected_addr, expected_transport) in cases {
+            let display = sip_addr.to_string();
+            let (parsed_transport, addr) =
+                parse_sip_addr_display(&display).expect("display must parse");
+            assert_eq!(addr, expected_addr, "addr: {display}");
+            assert_eq!(parsed_transport, expected_transport, "transport: {display}");
+        }
+        // Registration destinations are UDP by default when the prefix is
+        // absent (the caller applies `.or(Some(Udp))`).
+        let (transport, addr) =
+            parse_sip_addr_display("127.0.0.1:22243").expect("bare addr must parse");
+        assert_eq!(transport, None);
+        assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], 22243)));
     }
 
     #[test]

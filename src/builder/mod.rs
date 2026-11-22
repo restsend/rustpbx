@@ -184,6 +184,14 @@ impl AppBuilder {
         // Rolling handover runtime: created ONCE before the retry loop
         // (recreating per attempt would stack hello pingers). Shared by
         // successor (waiting/serving) and predecessor (handover + window).
+        // NOTE: the hello pinger is started INSIDE the sip runtime below
+        // (`utils::spawn` needs a reactor context) — at process start, NOT
+        // at the first successful bind: the documented flow starts the
+        // successor while the predecessor still owns the ports, so the
+        // AppState build keeps failing in the wait loop and a post-bind
+        // pinger could never deliver the heartbeat the predecessor's
+        // SIGTERM gate requires. Standalone instances harmlessly self-ping
+        // (ignored by `note_hello`) until `mark_bound` stops the loop.
         let rolling: Option<Arc<crate::rolling::RollingRuntime>> = config
             .rolling
             .clone()
@@ -215,6 +223,14 @@ impl AppBuilder {
             .map_err(|e| anyhow::anyhow!("Failed to build SIP runtime: {}", e))?;
 
         let _result = sip_runtime.block_on(async move {
+            // Rolling: hello heartbeat from PROCESS START (inside the
+            // runtime — `utils::spawn` needs a reactor). The successor must
+            // ping while it is still WAITING for the ports; the
+            // predecessor's SIGTERM heartbeat gate requires it. The start
+            // is idempotent (the later post-bind call is a no-op).
+            if let Some(ref rolling) = rolling {
+                rolling.start_hello_pinger();
+            }
             // Everything that follows is the original async main body,
             // running inside the SIP-dedicated runtime.
             if matches!(cli.command, Some(Commands::CheckConfig)) {
@@ -507,7 +523,8 @@ impl AppBuilder {
                     };
 
                     // Rolling: wire the local dialog registry into the UDP
-                    // pump and start hello-pinging the predecessor.
+                    // pump (the hello pinger already runs from process
+                    // start — the call below is an idempotent no-op).
                     if let Some(ref rolling) = rolling {
                         rolling.attach_sip_server(state.sip_server().inner.clone());
                         rolling.start_hello_pinger();
@@ -579,18 +596,53 @@ impl AppBuilder {
                             }
                             _ = tokio::signal::ctrl_c() => {
                                 info!("received CTRL+C, initiating graceful drain");
-                                drain_and_stop(&state).await;
-                                let _ = app_future.await;
+                                // Detach the drain: running it inline would
+                                // freeze app_future — once one select arm
+                                // completes the losers stop being POLLED,
+                                // and app::run owns the SIP endpoint event
+                                // loop. A frozen endpoint cannot process the
+                                // BYEs the drain predicate waits for, so the
+                                // drain would never complete (masked in
+                                // practice by docker's SIGKILL).
+                                let drainer = {
+                                    let state = state.clone();
+                                    tokio::spawn(async move { drain_and_stop(&state).await })
+                                };
+                                let _ = (&mut app_future).await;
+                                let _ = drainer.await;
                             }
                             _ = sigterm_stream.recv() => {
                                 if let Some(ref rolling) = rolling {
                                     info!("received SIGTERM — rolling handover path");
-                                    rolling.handle_termination(&state, router).await;
+                                    // Same freeze hazard as CTRL+C, doubly so
+                                    // for rolling: the handover spans the
+                                    // whole drain window and its traffic
+                                    // (relayed BYEs, established TCP/WS
+                                    // requests) needs a live endpoint.
+                                    let handover = {
+                                        let rolling = rolling.clone();
+                                        let state = state.clone();
+                                        let router = router.clone();
+                                        tokio::spawn(async move {
+                                            rolling.handle_termination(&state, router).await
+                                        })
+                                    };
+                                    let _ = (&mut app_future).await;
+                                    let _ = handover.await;
+                                    // The successor's stream-listener repair may
+                                    // request a rebuild (it cancels the token to
+                                    // get here) — surface it to the loop below.
+                                    reload_requested = reload_requested
+                                        || state.reload_requested.load(Ordering::Relaxed);
                                 } else {
                                     info!("received SIGTERM, initiating graceful drain");
-                                    drain_and_stop(&state).await;
+                                    let drainer = {
+                                        let state = state.clone();
+                                        tokio::spawn(async move { drain_and_stop(&state).await })
+                                    };
+                                    let _ = (&mut app_future).await;
+                                    let _ = drainer.await;
                                 }
-                                let _ = app_future.await;
                             }
                         }
                     }
@@ -607,8 +659,12 @@ impl AppBuilder {
                             }
                             _ = tokio::signal::ctrl_c() => {
                                 info!("received CTRL+C, initiating graceful drain");
-                                drain_and_stop(&state).await;
-                                let _ = app_future.await;
+                                let drainer = {
+                                    let state = state.clone();
+                                    tokio::spawn(async move { drain_and_stop(&state).await })
+                                };
+                                let _ = (&mut app_future).await;
+                                let _ = drainer.await;
                             }
                         }
                     }
