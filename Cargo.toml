@@ -242,6 +242,9 @@ name = "step_ivr_trace_e2e"
 [[test]]
 name = "rolling_handover"
 
+[[test]]
+name = "rolling_container"
+
 [dev-dependencies]
 portpicker = "0.1.1"
 tower = { version = "0.5", features = ["util"] }

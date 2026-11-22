@@ -6,9 +6,9 @@ use rsipstack::dialog::dialog_layer::DialogLayer;
 use rsipstack::dialog::invitation::InviteOption;
 use rsipstack::dialog::registration::Registration;
 use rsipstack::sip::prelude::HeadersExt;
+use rsipstack::sip::{Param, transport::Transport};
 use rsipstack::transaction::{EndpointBuilder, TransactionReceiver};
-use rsipstack::transport::TransportLayer;
-use rsipstack::transport::udp::UdpConnection;
+use rsipstack::transport::{SipAddr, TransportLayer, SipConnection, tcp::TcpConnection, udp::UdpConnection, websocket::WebSocketConnection};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -41,6 +41,41 @@ pub struct TestUaConfig {
     pub webrtc: bool,
 }
 
+/// SIP signaling transport the UA uses toward the proxy. `Udp` binds
+/// `local_port` as usual; `Tcp`/`Ws` dial the proxy as a stream client (the
+/// OS assigns the local port — it is written back into `config.local_port`
+/// once the connection is up so the Contact/Via reflect reality).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UaTransport {
+    #[default]
+    Udp,
+    Tcp,
+    Ws,
+}
+
+impl UaTransport {
+    /// `;transport=` URI param for this transport (empty for UDP — the
+    /// SIP default), so server-side routing resolves the right connection.
+    fn uri_param(self) -> Option<Param> {
+        match self {
+            UaTransport::Udp => None,
+            UaTransport::Tcp => Some(Param::Transport(Transport::Tcp)),
+            UaTransport::Ws => Some(Param::Transport(Transport::Ws)),
+        }
+    }
+
+    fn target(self, proxy_addr: SocketAddr) -> SipAddr {
+        SipAddr {
+            r#type: match self {
+                UaTransport::Udp => Some(Transport::Udp),
+                UaTransport::Tcp => Some(Transport::Tcp),
+                UaTransport::Ws => Some(Transport::Ws),
+            },
+            addr: proxy_addr.into(),
+        }
+    }
+}
+
 /// Simplified TestUa structure with essential fields only
 #[derive(Clone)]
 pub struct TestUa {
@@ -71,6 +106,9 @@ pub struct TestUa {
     webrtc_pc: Option<Arc<rustrtc::PeerConnection>>,
     /// Which transport the PeerConnection uses (DTLS-SRTP vs SDES-SRTP).
     media_mode: MediaMode,
+    /// SIP signaling transport toward the proxy (Udp default; Tcp/Ws dial
+    /// the proxy as a stream client — see [`UaTransport`]).
+    transport: UaTransport,
     /// Inbound RTP collector (plaintext, post-SRTP-unprotect) for the
     /// PeerConnection. Attached via [`TestUa::attach_webrtc_rx_tap`].
     webrtc_rx: Option<Arc<WebRtcRxTap>>,
@@ -187,7 +225,14 @@ pub enum TestUaEvent {
 
 impl TestUa {
     pub fn new(config: TestUaConfig) -> Self {
-        Self::new_inner(config, None, MediaMode::None)
+        Self::new_with_transport(config, UaTransport::Udp)
+    }
+
+    /// A UA that signals over TCP or WS (WebSocket) toward the proxy —
+    /// used by the rolling container-mode suite to cover every public
+    /// SIP transport across a handover.
+    pub fn new_with_transport(config: TestUaConfig, transport: UaTransport) -> Self {
+        Self::new_inner(config, None, MediaMode::None, transport)
     }
 
     /// Create a WebRTC UA whose PeerConnection advertises only `audio_caps`
@@ -197,7 +242,7 @@ impl TestUa {
         config: TestUaConfig,
         audio_caps: Vec<rustrtc::config::AudioCapability>,
     ) -> Self {
-        Self::new_inner(config, Some(audio_caps), MediaMode::WebRtc)
+        Self::new_inner(config, Some(audio_caps), MediaMode::WebRtc, UaTransport::Udp)
     }
 
     /// Create an SDES-SRTP UA (RFC 4568): the PeerConnection offers/answers
@@ -208,13 +253,14 @@ impl TestUa {
         audio_caps: Vec<rustrtc::config::AudioCapability>,
     ) -> Self {
         config.webrtc = false; // no DTLS offer; SDES offers `RTP/SAVP` + a=crypto
-        Self::new_inner(config, Some(audio_caps), MediaMode::Srtp)
+        Self::new_inner(config, Some(audio_caps), MediaMode::Srtp, UaTransport::Udp)
     }
 
     fn new_inner(
         config: TestUaConfig,
         webrtc_audio_caps: Option<Vec<rustrtc::config::AudioCapability>>,
         media_mode: MediaMode,
+        transport: UaTransport,
     ) -> Self {
         let webrtc_pc = if media_mode != MediaMode::None {
             let mut rtc_config = match media_mode {
@@ -261,6 +307,7 @@ impl TestUa {
             negotiated_answer_sdps: Arc::new(Mutex::new(HashMap::new())),
             webrtc_pc,
             media_mode,
+            transport,
             webrtc_rx,
         }
     }
@@ -275,12 +322,49 @@ impl TestUa {
         let transport_layer = TransportLayer::new(self.cancel_token.clone());
         let local_addr = format!("127.0.0.1:{}", self.config.local_port).parse::<SocketAddr>()?;
 
-        // Setup transport
-        let connection =
-            UdpConnection::create_connection(local_addr, None, Some(self.cancel_token.clone()))
-                .await
-                .map_err(|e| e.into_anyhow())?;
-        transport_layer.add_transport(connection.into());
+        // Setup transport. Udp binds `local_port`; Tcp/Ws dial the proxy as
+        // a stream client (the OS assigns the local port, written back into
+        // `config.local_port` so Contact/Via reflect reality).
+        let connection: SipConnection = match self.transport {
+            UaTransport::Udp => UdpConnection::create_connection(
+                local_addr,
+                None,
+                Some(self.cancel_token.clone()),
+            )
+            .await
+            .map_err(|e| e.into_anyhow())?
+            .into(),
+            UaTransport::Tcp => TcpConnection::connect(
+                &self.transport.target(self.config.proxy_addr),
+                Some(self.cancel_token.clone()),
+            )
+            .await
+            .map_err(|e| e.into_anyhow())?
+            .into(),
+            UaTransport::Ws => WebSocketConnection::connect_with_path(
+                &self.transport.target(self.config.proxy_addr),
+                Some("/ws"),
+                Some(self.cancel_token.clone()),
+            )
+            .await
+            .map_err(|e| e.into_anyhow())?
+            .into(),
+        };
+        let local_sip_addr = connection.get_addr().clone();
+        if self.transport != UaTransport::Udp {
+            self.config.local_port = local_sip_addr.addr.port.map(|p| p.value()).unwrap_or(0);
+        }
+        // UDP: `create_connection` already pumps its socket and the layer's
+        // UDP lookup falls back to `listens` — register as a listener.
+        // Tcp/Ws: client streams must be SERVED (a read loop feeds the
+        // responses) and cached by remote addr so request routing finds
+        // them — `add_connection` does both. `add_transport` (listens) would
+        // leave the socket unread and pollute the listen-address semantics
+        // (Via/Contact "where we receive" would claim the ephemeral port).
+        match self.transport {
+            UaTransport::Udp => transport_layer.add_transport(connection),
+            _ => transport_layer.add_connection(connection),
+        }
 
         let endpoint = EndpointBuilder::new()
             .with_cancel_token(self.cancel_token.clone())
@@ -318,15 +402,17 @@ impl TestUa {
             }
         });
 
-        // Create Contact URI
+        // Create Contact URI (actual local addr — the OS-assigned port for
+        // Tcp/Ws clients) carrying the transport param so the proxy routes
+        // in-dialog requests back over the same stream connection.
         self.contact_uri = Some(rsipstack::sip::Uri {
             scheme: Some(rsipstack::sip::Scheme::Sip),
             auth: Some(rsipstack::sip::Auth {
                 user: self.config.username.clone(),
                 password: None,
             }),
-            host_with_port: local_addr.into(),
-            params: vec![],
+            host_with_port: local_sip_addr.addr,
+            params: self.transport.uri_param().into_iter().collect(),
             headers: vec![],
         });
 
@@ -392,7 +478,7 @@ impl TestUa {
             scheme: Some(rsipstack::sip::Scheme::Sip),
             auth: None,
             host_with_port: self.config.proxy_addr.into(),
-            params: vec![],
+            params: self.transport.uri_param().into_iter().collect(),
             headers: vec![],
         };
 
@@ -427,10 +513,14 @@ impl TestUa {
         sdp_offer: Option<String>,
     ) -> Result<DialogId> {
         let callee_uri = format!(
-            "sip:{}@{}:{}",
+            "sip:{}@{}:{}{}",
             callee,
             self.config.proxy_addr.ip(),
-            self.config.proxy_addr.port()
+            self.config.proxy_addr.port(),
+            self.transport
+                .uri_param()
+                .map(|p| format!("{p}"))
+                .unwrap_or_default()
         )
         .try_into()
         .map_err(|e| anyhow!("Invalid callee URI: {:?}", e))?;
@@ -467,10 +557,14 @@ impl TestUa {
         extra_headers: Vec<(String, String)>,
     ) -> Result<DialogId> {
         let callee_uri = format!(
-            "sip:{}@{}:{}",
+            "sip:{}@{}:{}{}",
             callee,
             self.config.proxy_addr.ip(),
-            self.config.proxy_addr.port()
+            self.config.proxy_addr.port(),
+            self.transport
+                .uri_param()
+                .map(|p| format!("{p}"))
+                .unwrap_or_default()
         )
         .try_into()
         .map_err(|e| anyhow!("Invalid callee URI: {:?}", e))?;
@@ -493,10 +587,14 @@ impl TestUa {
         fake_ip: &str,
     ) -> Result<DialogId> {
         let callee_uri = format!(
-            "sip:{}@{}:{}",
+            "sip:{}@{}:{}{}",
             callee,
             self.config.proxy_addr.ip(),
-            self.config.proxy_addr.port()
+            self.config.proxy_addr.port(),
+            self.transport
+                .uri_param()
+                .map(|p| format!("{p}"))
+                .unwrap_or_default()
         )
         .try_into()
         .map_err(|e| anyhow!("Invalid callee URI: {:?}", e))?;
@@ -532,10 +630,19 @@ impl TestUa {
             realm: Some(self.config.realm.clone()),
         };
 
+        // The Route header must carry the transport param for Tcp/Ws UAs:
+        // strict-route target resolution reads it into the SipAddr, and a
+        // transport-less Route would miss the cached stream connection
+        // (keyed `(Tcp, addr)`) and fail out before the INVITE is ever
+        // sent. UDP UAs keep the bare form (falls back to the listener).
         let proxy_uri: rsipstack::sip::Uri = format!(
-            "sip:{}:{};lr",
+            "sip:{}:{};lr{}",
             self.config.proxy_addr.ip(),
-            self.config.proxy_addr.port()
+            self.config.proxy_addr.port(),
+            self.transport
+                .uri_param()
+                .map(|p| p.to_string())
+                .unwrap_or_default()
         )
         .try_into()
         .map_err(|e| anyhow!("Invalid proxy URI: {:?}", e))?;
