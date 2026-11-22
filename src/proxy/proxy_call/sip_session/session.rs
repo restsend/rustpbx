@@ -108,7 +108,6 @@ pub(crate) struct PendingRefer {
 /// `LegConnected` on `target_leg` completes the hand-off (release + agent
 /// attribution + event); `LegFailed`/`LegEnded` restores the original
 /// customer↔agent bridge so a failed transfer keeps the call alive.
-#[derive(Clone)]
 pub(super) struct PendingCustomerTransferRelease {
     pub agent_leg: LegId,
     pub customer_leg: LegId,
@@ -118,6 +117,11 @@ pub(super) struct PendingCustomerTransferRelease {
     /// The attribution hand-over has run (answer events must enrich with the
     /// TARGET from here on); only the release half remains.
     pub attribution_handed_over: bool,
+    /// `Some` when the target leg is a routed IVR jump (`_ivr_resume`
+    /// route-point jump): the completion is owned by `complete_routed_jump`
+    /// (media gating + toivr fallback + jump events), not the generic
+    /// customer blind-transfer release.
+    pub routed_jump: Option<super::transfer::RoutedJump>,
 }
 
 pub(super) struct ConferenceAttachment {
@@ -6534,8 +6538,16 @@ if self
                     let mut pending_customer_transfer =
                         self.take_pending_customer_transfer_for(&leg_id);
                     if let Some(pending) = pending_customer_transfer.take() {
-                        pending_customer_transfer =
-                            Some(self.begin_pending_customer_transfer(pending));
+                        // A routed IVR jump keeps its attribution until
+                        // `complete_routed_jump` — the target leg is owned by
+                        // the LegConnected branch, and an early hand-over
+                        // would strip the agent identity before the jump even
+                        // answered (a failed jump falls back to the agent).
+                        pending_customer_transfer = if pending.routed_jump.is_some() {
+                            Some(pending)
+                        } else {
+                            Some(self.begin_pending_customer_transfer(pending))
+                        };
                     }
                     if let Some(pending) = pending_customer_transfer.take() {
                         self.pending_customer_transfer_release = Some(pending);
@@ -9526,6 +9538,16 @@ if self
 
 
     async fn cleanup(&mut self) {
+        // A routed IVR jump that never answered still holds route-table
+        // concurrency hints — release them before the teardown sweep.
+        if let Some(jump) = self
+            .pending_customer_transfer_release
+            .take()
+            .and_then(|pending| pending.routed_jump)
+        {
+            self.release_routed_jump_hints(jump).await;
+        }
+
         trace!(session_id = %self.context.session_id, "Cleaning up session");
         for (call_id, guard) in self.dialog_registry_guards.drain() {
             if let Err(error) = guard.release().await {
@@ -9861,7 +9883,7 @@ if self
             }
         }
 
-        self.emit_typed_rwi_event(&crate::rwi::CallHangup {
+        let hangup = crate::rwi::CallHangup {
             scope: if self.meta.child_leg_role.is_some() {
                 crate::rwi::CallHangupScope::Leg
             } else {
@@ -9886,7 +9908,24 @@ if self
             hangup_by,
             sip_status,
             duration_secs: Some(ended_duration_secs),
-        });
+        };
+        // A root session that completed a routed IVR jump enriches its final
+        // `call_hangup` with the jump result, so upstream systems can
+        // reconcile the jump against the call's final state.
+        if self.meta.child_leg_role.is_none()
+            && let Some(ivr_jump_result) = self
+                .extensions
+                .read()
+                .get::<crate::rwi::event::IvrJumpResult>()
+                .cloned()
+        {
+            self.emit_typed_rwi_event(&crate::rwi::event::RootHangupWithIvrJump {
+                hangup,
+                ivr_jump_result,
+            });
+        } else {
+            self.emit_typed_rwi_event(&hangup);
+        }
 
         // Tear down the transport-level RTP rewrite bridge (fast-path relay)
         // on both legs BEFORE destroying the engine session / closing the
@@ -10761,7 +10800,7 @@ impl SipSession {
         Ok(())
     }
 
-    fn mark_leg_connected_if_not_held(&mut self, leg_id: &LegId) {
+    pub(super) fn mark_leg_connected_if_not_held(&mut self, leg_id: &LegId) {
         // An in-dialog hold may be processed after ACK but before the queued
         // LegConnected command; the older connect event must not undo it.
         if !self
@@ -12420,6 +12459,21 @@ impl SipSession {
                     self.refresh_rwi_meta();
                 }
 
+                // Routed IVR jump (`_ivr_resume` route-point jump): the
+                // target leg's answer completes the JUMP, not the generic
+                // blind-transfer release — media-negotiated gating, the
+                // customer↔target bridge, the jump events and the toivr
+                // fallback all live in `complete_routed_jump`.
+                if self.pending_customer_transfer_release.as_ref().is_some_and(|pending| {
+                    pending.target_leg == leg_id && pending.routed_jump.is_some()
+                }) {
+                    let pending = self
+                        .take_pending_customer_transfer_for(&leg_id)
+                        .expect("IVR jump target leg");
+                    let result = self.complete_routed_jump(pending, answer_sdp).await;
+                    return Self::ok_or_failure(result);
+                }
+
                 // Customer-anchored blind transfer: hand the session
                 // attribution to the target BEFORE the leg's answer events
                 // fire — the per-leg `call_answered` (emitted by the state
@@ -13061,6 +13115,16 @@ impl SipSession {
             self.meta.hangup_trace_detail = cmd.trace_detail.clone();
         }
         self.bridge.clear();
+
+        // The caller died while a routed IVR jump was still dialling — its
+        // route-table hints die with the session.
+        if let Some(jump) = self
+            .pending_customer_transfer_release
+            .take()
+            .and_then(|pending| pending.routed_jump)
+        {
+            self.release_routed_jump_hints(jump).await;
+        }
 
         // Compensating session_end: an IVR flow suspended on a resumable
         // hand-off (bridge/queue return pending) dies with the session when

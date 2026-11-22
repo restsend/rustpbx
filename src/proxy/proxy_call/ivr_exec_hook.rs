@@ -138,6 +138,41 @@ pub(crate) fn fail_suspended_ivr_exec(extensions: &SessionExtensions, reason: &s
     true
 }
 
+/// Finalize a suspended invocation. `Ok(target)` = a successful SIP handoff
+/// (routed IVR jump) replaced the held peer — the executor learns the jump
+/// target and the held leg is forgotten; `Err(reason)` mirrors
+/// [`fail_suspended_ivr_exec`].
+pub(crate) fn finish_suspended_ivr_exec(
+    extensions: &SessionExtensions,
+    outcome: Result<String, &str>,
+) -> bool {
+    let mut guard = extensions.write();
+    let Some(state) = guard
+        .get_mut::<IvrExecState>()
+        .filter(|state| state.app_execution_id.is_none())
+    else {
+        return false;
+    };
+    let (status, reason, target) = match outcome {
+        Ok(target) => {
+            state.held_leg = None;
+            ("transferred", "transfer".to_string(), Some(target))
+        }
+        Err(reason) => ("failed", reason.to_string(), None),
+    };
+    guard.insert(IvrExecResult {
+        app_execution_id: None,
+        status: status.to_string(),
+        reason,
+        routing_target: target,
+        collected: HashMap::new(),
+        trace: Vec::new(),
+        duration_ms: 0,
+        completion_time: chrono::Utc::now().to_rfc3339(),
+    });
+    true
+}
+
 pub(crate) async fn wait_for_pending_ivr_exec_results(extensions: &SessionExtensions) {
     let wait = async {
         loop {

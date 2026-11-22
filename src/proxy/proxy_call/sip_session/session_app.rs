@@ -112,6 +112,18 @@ impl SipSession {
         }
     }
 
+    /// A routed IVR jump answered: complete the suspended executor with the
+    /// jump target, so the requesting invocation's completion carries the
+    /// `transferred` outcome (the webhook learns where the call went).
+    pub(super) async fn complete_suspended_ivr_exec_transferred(&mut self, target: String) {
+        if crate::proxy::proxy_call::ivr_exec_hook::finish_suspended_ivr_exec(
+            &self.extensions,
+            Ok(target),
+        ) {
+            self.handle_app_exited(None).await;
+        }
+    }
+
     pub(super) async fn fail_suspended_ivr_handoff(&mut self, reason: &str, detail: String) {
         if self.meta.ivr_flow_suspended {
             self.meta.ivr_flow_suspended = false;
