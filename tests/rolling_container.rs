@@ -72,6 +72,13 @@ async fn rolling_container_two_processes_handover_udp_tcp_ws() -> Result<()> {
 
     // Same public ports for both generations (that IS the handover
     // premise); RTP ranges staggered per the runbook red line.
+    // gen1's ACL admits ONLY the 127.0.0.2-sourced UDP UAs — this is the
+    // discriminator for the relayed-datagram source: the in-window BYE is
+    // relayed from gen2 to gen1 over loopback HTTP, and it completes only
+    // if gen1's ACL sees the ORIGINAL source (127.0.0.2, allowed) rather
+    // than the relay's (127.0.0.1, denied). gen2's ACL additionally admits
+    // the 127.0.0.1-sourced TCP/WS clients (their source is always the
+    // loopback they dial from).
     let old_cfg = gen_config(
         http_port,
         sip_udp_port,
@@ -79,6 +86,7 @@ async fn rolling_container_two_processes_handover_udp_tcp_ws() -> Result<()> {
         predecessor_port,
         30000,
         &dir.path().join("gen1.db"),
+        &["allow 127.0.0.2/32", "deny all"],
     );
     let new_cfg = gen_config(
         http_port,
@@ -87,6 +95,7 @@ async fn rolling_container_two_processes_handover_udp_tcp_ws() -> Result<()> {
         predecessor_port,
         31000,
         &dir.path().join("gen2.db"),
+        &["allow 127.0.0.2/32", "allow 127.0.0.1/32", "deny all"],
     );
     let old_conf = dir.path().join("gen1.toml");
     let new_conf = dir.path().join("gen2.toml");
@@ -107,19 +116,47 @@ async fn rolling_container_two_processes_handover_udp_tcp_ws() -> Result<()> {
     let sip_server: SocketAddr = format!("127.0.0.1:{sip_udp_port}").parse()?;
     let sip_tcp_server: SocketAddr = format!("127.0.0.1:{sip_tcp_port}").parse()?;
     let ws_server: SocketAddr = format!("127.0.0.1:{http_port}").parse()?;
+    // The ACL-allowed UDP source: a second loopback address (the whole
+    // 127/8 is loopback on Linux — no extra setup, and it is DISTINCT from
+    // 127.0.0.1, which gen1's ACL denies — that distinction is what makes
+    // the relayed-datagram source observable).
+    let allowed_source: std::net::IpAddr = "127.0.0.2".parse()?;
+    let denied_source: std::net::IpAddr = "127.0.0.1".parse()?;
 
     // ── UAs across all three transports, registered on gen1 ──────────────
     let mut udp_alice = step("register udp_alice", &log1, &mut child1,
-        start_ua("alice", UaTransport::Udp, sip_server, free_udp_port(&[sip_udp_port]))).await?;
+        start_ua("alice", UaTransport::Udp, sip_server, free_udp_port(&[sip_udp_port]), Some(allowed_source))).await?;
     let mut udp_bob = step("register udp_bob", &log1, &mut child1,
-        start_ua("bob", UaTransport::Udp, sip_server, free_udp_port(&[sip_udp_port]))).await?;
-    let tcp_carol = step("register tcp_carol", &log1, &mut child1,
-        start_ua("carol", UaTransport::Tcp, sip_tcp_server, 0)).await?;
+        start_ua("bob", UaTransport::Udp, sip_server, free_udp_port(&[sip_udp_port]), Some(allowed_source))).await?;
+    // TCP/WS clients source from 127.0.0.1 — DENIED by gen1's strict ACL.
+    // Their connections are still accepted (the transport accepts, the ACL
+    // rejects the transaction), so: connect + expect the REGISTER to fail
+    // with 403 — the direct-traffic discriminator proving gen1's ACL sees
+    // the true source and enforces the deny rule.
+    let tcp_carol = step("connect tcp_carol (register denied by ACL)", &log1, &mut child1, async {
+        let ua = start_ua_unregistered("carol", UaTransport::Tcp, sip_tcp_server, 0, None).await?;
+        register_must_be_denied(&ua, "carol@127.0.0.1 on gen1").await?;
+        Ok(ua)
+    }).await?;
     // ws_dave's only role is eviction fodder: an idle WS client the
     // predecessor must disconnect during the drain window (asserted via
-    // gen1's "idle connections evicted" log line below).
-    let _ws_dave = step("register ws_dave", &log1, &mut child1,
-        start_ua("dave", UaTransport::Ws, ws_server, 0)).await?;
+    // gen1's "idle connections evicted" log line below). His REGISTER is
+    // likewise ACL-denied (403); the bridged channel and its eviction
+    // handle exist from the CONNECT onward.
+    let _ws_dave = step("connect ws_dave (register denied by ACL)", &log1, &mut child1, async {
+        let ua = start_ua_unregistered("dave", UaTransport::Ws, ws_server, 0, None).await?;
+        register_must_be_denied(&ua, "dave@127.0.0.1 on gen1").await?;
+        Ok(ua)
+    }).await?;
+
+    // Deny control on the allowed transport: the same UDP flow from the
+    // DENIED source must fail with 403 — the exact mirror of alice/bob
+    // succeeding from 127.0.0.2.
+    let mallory = step("deny control: mallory@127.0.0.1", &log1, &mut child1, async {
+        let ua = start_ua_unregistered("mallory", UaTransport::Udp, sip_server, free_udp_port(&[sip_udp_port]), Some(denied_source)).await?;
+        register_must_be_denied(&ua, "mallory@127.0.0.1 on gen1").await?;
+        Ok(ua)
+    }).await?;
 
     // ── live UDP call on gen1 (its BYE will cross the handover) ──────────
     let caller_receiver = RtpReceiver::bind(0).await?;
@@ -184,7 +221,7 @@ async fn rolling_container_two_processes_handover_udp_tcp_ws() -> Result<()> {
     // ── registration handoff: an unregistered UA can call gen1's alice ───
     // alice registered on gen1 BEFORE the handover; gen2's locator was
     // preloaded via handoff_registrations — no re-REGISTER happened.
-    let udp_gina = start_ua_unregistered("gina", UaTransport::Udp, sip_server, free_udp_port(&[sip_udp_port])).await?;
+    let udp_gina = start_ua_unregistered("gina", UaTransport::Udp, sip_server, free_udp_port(&[sip_udp_port]), Some(allowed_source)).await?;
     let gina_receiver = RtpReceiver::bind(0).await?;
     let alice_receiver2 = RtpReceiver::bind(0).await?;
     let gina_sdp = make_sdp(gina_receiver.port()?);
@@ -220,9 +257,9 @@ async fn rolling_container_two_processes_handover_udp_tcp_ws() -> Result<()> {
     // AND gen2's stream-listener repair rebuilt the listeners. Retry
     // through that window.
     let tcp_frank = step("register tcp_frank on gen2", &log2, &mut child2,
-        start_ua_with_retry("frank", UaTransport::Tcp, sip_tcp_server, 0, 40)).await?;
+        start_ua_with_retry("frank", UaTransport::Tcp, sip_tcp_server, 0, 40, None)).await?;
     let ws_eve = step("register ws_eve on gen2", &log2, &mut child2,
-        start_ua_with_retry("eve", UaTransport::Ws, ws_server, 0, 40)).await?;
+        start_ua_with_retry("eve", UaTransport::Ws, ws_server, 0, 40, None)).await?;
     println!("fresh TCP and WS clients registered on gen2");
 
     // gen2's stream-listener repair rebuilds the app — the in-memory
@@ -235,10 +272,16 @@ async fn rolling_container_two_processes_handover_udp_tcp_ws() -> Result<()> {
         udp_bob.register().await?;
         Ok(())
     }).await?;
+    // mallory rides the repair too: gen2's ACL allows his (denied-on-gen1)
+    // source — the same source IP is allowed on one generation and denied
+    // on the other, each honoring ITS OWN rules after the handover.
+    step("re-register mallory on gen2 (allowed there)", &log2, &mut child2, async {
+        mallory.register().await
+    }).await?;
 
 
     // ── fresh traffic per transport, entirely on gen2 ─────────────────────
-    let mut tcp_gina2 = start_ua("gina2", UaTransport::Tcp, sip_tcp_server, 0).await?;
+    let mut tcp_gina2 = start_ua("gina2", UaTransport::Tcp, sip_tcp_server, 0, None).await?;
 
     let r1 = RtpReceiver::bind(0).await?;
     let r2 = RtpReceiver::bind(0).await?;
@@ -306,7 +349,7 @@ fn free_udp_port(avoid: &[u16]) -> u16 {
 
 fn test_users() -> Vec<SipUser> {
     let names = [
-        "alice", "bob", "carol", "dave", "eve", "frank", "gina", "gina2",
+        "alice", "bob", "carol", "dave", "eve", "frank", "gina", "gina2", "mallory",
     ];
     names
         .iter()
@@ -334,6 +377,7 @@ fn gen_config(
     predecessor_port: u16,
     rtp_base: u16,
     db_file: &std::path::Path,
+    acl_rules: &[&str],
 ) -> Config {
     Config {
         http_addr: format!("127.0.0.1:{}", http_port),
@@ -355,6 +399,7 @@ fn gen_config(
             // the public HTTP port — the one the rolling eviction covers.
             ws_handler: Some("/ws".to_string()),
             modules: Some(vec![
+                "acl".to_string(),
                 "auth".to_string(),
                 "registrar".to_string(),
                 "call".to_string(),
@@ -363,6 +408,10 @@ fn gen_config(
                 users: Some(test_users()),
             }],
             media_proxy: rustpbx::config::MediaProxyMode::All,
+            // Source-IP ACL exercised end-to-end: gen1 allows only the
+            // 127.0.0.2 UA subnet, gen2 must also serve the 127.0.0.1-sourced
+            // TCP/WS clients. First match wins; everything else denied.
+            acl_rules: Some(acl_rules.iter().map(|r| r.to_string()).collect()),
             ensure_user: Some(false),
             ..Default::default()
         },
@@ -533,14 +582,37 @@ fn password_for() -> String {
     "password123".to_string()
 }
 
+/// Assert a UA is ACL-DENIED: denied requests are silently dropped (the
+/// transaction is spam-marked and exempt from the fallback reply), so "not
+/// admitted within the window" — timeout or any error — is the pass
+/// condition. A successful REGISTER is the failure.
+async fn register_must_be_denied(ua: &TestUa, label: &str) -> Result<()> {
+    match tokio::time::timeout(Duration::from_secs(4), ua.register()).await {
+        Err(_) => Ok(()), // dropped: no answer, as designed
+        Ok(Ok(())) => anyhow::bail!("{label}: REGISTER was ADMITTED — ACL deny rule did not fire"),
+        Ok(Err(e)) => {
+            let msg = format!("{e:#}");
+            anyhow::ensure!(
+                !msg.contains("200"),
+                "{label}: unexpected admission response: {msg}"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Start + register a UA on whichever generation currently owns the ports.
+/// `bind_ip` pins the UDP source address (None = 127.0.0.1); TCP/WS dial
+/// from the OS-assigned loopback source and ignore it.
 async fn start_ua(
     username: &str,
     transport: UaTransport,
     proxy_addr: SocketAddr,
     local_port: u16,
+    bind_ip: Option<std::net::IpAddr>,
 ) -> Result<TestUa> {
-    let ua = start_ua_unregistered(username, transport, proxy_addr, local_port).await?;
+    let ua =
+        start_ua_unregistered(username, transport, proxy_addr, local_port, bind_ip).await?;
     ua.register()
         .await
         .map_err(|e| anyhow::anyhow!("{username} register over {transport:?} failed: {e}"))?;
@@ -554,6 +626,7 @@ async fn start_ua_unregistered(
     transport: UaTransport,
     proxy_addr: SocketAddr,
     local_port: u16,
+    bind_ip: Option<std::net::IpAddr>,
 ) -> Result<TestUa> {
     let config = TestUaConfig {
         webrtc: false,
@@ -563,7 +636,13 @@ async fn start_ua_unregistered(
         local_port,
         proxy_addr,
     };
-    let mut ua = TestUa::new_with_transport(config, transport);
+    let mut ua = if transport == UaTransport::Udp {
+        // UDP always goes through the bind-IP constructor: None means the
+        // default 127.0.0.1.
+        TestUa::new_udp_bound_to(config, bind_ip.unwrap_or_else(|| "127.0.0.1".parse().unwrap()))
+    } else {
+        TestUa::new_with_transport(config, transport)
+    };
     ua.start().await?;
     Ok(ua)
 }
@@ -577,10 +656,11 @@ async fn start_ua_with_retry(
     proxy_addr: SocketAddr,
     local_port: u16,
     attempts: usize,
+    bind_ip: Option<std::net::IpAddr>,
 ) -> Result<TestUa> {
     let mut last = None;
     for _ in 0..attempts {
-        match start_ua(username, transport, proxy_addr, local_port).await {
+        match start_ua(username, transport, proxy_addr, local_port, bind_ip).await {
             Ok(ua) => return Ok(ua),
             Err(e) => {
                 last = Some(e);

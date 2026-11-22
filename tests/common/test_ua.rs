@@ -109,6 +109,10 @@ pub struct TestUa {
     /// SIP signaling transport toward the proxy (Udp default; Tcp/Ws dial
     /// the proxy as a stream client — see [`UaTransport`]).
     transport: UaTransport,
+    /// Source IP the UDP socket binds (None = 127.0.0.1). Lets tests
+    /// exercise source-IP-dependent paths (ACL rules, trunk-by-IP) using a
+    /// second loopback address (127.0.0.2 — the whole 127/8 is loopback).
+    udp_bind_ip: Option<std::net::IpAddr>,
     /// Inbound RTP collector (plaintext, post-SRTP-unprotect) for the
     /// PeerConnection. Attached via [`TestUa::attach_webrtc_rx_tap`].
     webrtc_rx: Option<Arc<WebRtcRxTap>>,
@@ -235,6 +239,21 @@ impl TestUa {
         Self::new_inner(config, None, MediaMode::None, transport)
     }
 
+    /// A UDP UA bound to a specific source IP (e.g. 127.0.0.2) so tests can
+    /// exercise source-IP-dependent server paths — ACL allow/deny rules,
+    /// trunk-by-IP resolution, per-source bans. The whole 127/8 range is
+    /// loopback on Linux, so distinct addresses need no extra setup.
+    pub fn new_udp_bound_to(config: TestUaConfig, bind_ip: std::net::IpAddr) -> Self {
+        let mut ua = Self::new_inner(config, None, MediaMode::None, UaTransport::Udp);
+        ua.udp_bind_ip = Some(bind_ip);
+        ua
+    }
+
+    fn with_udp_bind_ip(mut self, bind_ip: std::net::IpAddr) -> Self {
+        self.udp_bind_ip = Some(bind_ip);
+        self
+    }
+
     /// Create a WebRTC UA whose PeerConnection advertises only `audio_caps`
     /// in its offer (e.g. PCMU-only to exercise the same-codec fastpath, or
     /// Opus-only to force transcoding toward a PCMU callee).
@@ -262,6 +281,8 @@ impl TestUa {
         media_mode: MediaMode,
         transport: UaTransport,
     ) -> Self {
+        let udp_bind_ip = None;
+
         let webrtc_pc = if media_mode != MediaMode::None {
             let mut rtc_config = match media_mode {
                 MediaMode::WebRtc => rustpbx::media::TransportMode::WebRtc,
@@ -308,6 +329,7 @@ impl TestUa {
             webrtc_pc,
             media_mode,
             transport,
+            udp_bind_ip,
             webrtc_rx,
         }
     }
@@ -326,14 +348,20 @@ impl TestUa {
         // a stream client (the OS assigns the local port, written back into
         // `config.local_port` so Contact/Via reflect reality).
         let connection: SipConnection = match self.transport {
-            UaTransport::Udp => UdpConnection::create_connection(
-                local_addr,
-                None,
-                Some(self.cancel_token.clone()),
-            )
-            .await
-            .map_err(|e| e.into_anyhow())?
-            .into(),
+            UaTransport::Udp => {
+                let bind = SocketAddr::new(
+                    self.udp_bind_ip.unwrap_or(local_addr.ip()),
+                    self.config.local_port,
+                );
+                UdpConnection::create_connection(
+                    bind,
+                    None,
+                    Some(self.cancel_token.clone()),
+                )
+                .await
+                .map_err(|e| e.into_anyhow())?
+                .into()
+            }
             UaTransport::Tcp => TcpConnection::connect(
                 &self.transport.target(self.config.proxy_addr),
                 Some(self.cancel_token.clone()),

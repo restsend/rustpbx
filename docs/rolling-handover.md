@@ -180,7 +180,7 @@ compose 无法编排（同端口映射第二个容器起不来）；用裸 `dock
 | 套件 | 形态 | 覆盖 |
 |---|---|---|
 | `cargo test --test rolling_handover` | **单进程双代**（真实 app 栈 + 直接调 `handle_termination`） | UDP 中继、注册交接、ACD 队列门控、AMI 转发、TLS 手工 accept、任务泄露哨兵 |
-| `cargo test --test rolling_container` | **双真实进程**（`CARGO_BIN_EXE_rustpbx` + `--conf` + 真 SIGTERM）——两台 `docker run` host 网络容器的等价物，无 compose 依赖 | WS/TCP/UDP 三传输跨交接、等待期 hello 心跳（pinger 进程创建即启动的回归守卫）、端口竞争 bind-wait、TCP 窗口期存活、WS 限速驱逐、注册交接行为化验证、BYE 中继 + 老进程退出、新代三传输全新呼叫、**禁止降级断言**（`falling back to plain drain` 不得出现） |
+| `cargo test --test rolling_container` | **双真实进程**（`CARGO_BIN_EXE_rustpbx` + `--conf` + 真 SIGTERM）——两台 `docker run` host 网络容器的等价物，无 compose 依赖 | WS/TCP/UDP 三传输跨交接、等待期 hello 心跳（pinger 进程创建即启动的回归守卫）、端口竞争 bind-wait、TCP 窗口期存活、WS 限速驱逐、注册交接行为化验证、BYE 中继 + 老进程退出、新代三传输全新呼叫、**源 IP ACL 端到端**（127.0.0.2 允许 / 127.0.0.1 拒绝——直接流量与**中继流量都按原始源地址判定**，中继注入保留真实源；拒绝=静默丢弃是设计行为）、**禁止降级断言**（`falling back to plain drain` 不得出现） |
 
 container 套件的关键回归守卫：hello pinger 必须在**进程创建时**启动。曾
 经的实现把 pinger 放在首次成功绑定之后——而成功绑定要等 predecessor 放
