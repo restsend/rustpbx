@@ -69,6 +69,7 @@ package-lock.json
 node_modules/
 tests/bench/
 !scripts/run_bench_report.sh
+!scripts/rolling_container_smoke.sh
 todo_lists/
 recordings/
 records/
