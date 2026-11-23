@@ -257,6 +257,17 @@ pub struct SipSession {
 
     pub cancel_token: CancellationToken,
     pub pending_hangup: HashSet<DialogId>,
+    /// Non-looping media plays currently in flight (incremented when
+    /// `handle_play` starts the tracks, decremented by the completion task
+    /// before the `AudioComplete`/`ResumeMedia` dispatch). A `ResumeMedia`
+    /// restore processed while this is non-zero is a LAGGING restore of an
+    /// already-superseded playback — it must not re-select the route, or the
+    /// re-selection tears down the newer play's egress source (observed: the
+    /// agent connects mid transfer-prompt, the queue app starts the service
+    /// prompt, and the transfer prompt's lagging restore kills it 0.3ms
+    /// later). The newer play's own completion sends a fresh `ResumeMedia`,
+    /// so the restore chain self-heals.
+    pub(crate) pending_media_plays: Arc<std::sync::atomic::AtomicU64>,
     /// Transferors detached from media after successful REFER; await their BYE.
     /// Keyed by the dialing target leg; also holds app hand-offs, which have
     /// no transferor (see [`PendingRefer`]).
@@ -1442,6 +1453,7 @@ impl SipSession {
                 lr
             },
             pending_hangup: HashSet::new(),
+            pending_media_plays: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending_refers: HashMap::new(),
             pending_customer_transfer_release: None,
             app_media_leg: Arc::new(RwLock::new(None)),
@@ -10946,6 +10958,24 @@ impl SipSession {
             }
 
             CallCommand::ResumeMedia => {
+                // Supersede check: a restore queued by an already-finished
+                // play must not run while a NEWER non-looping play is still
+                // active — `update_media_path` would re-select the route and
+                // tear down the newer play's egress source (the service
+                // prompt killed 0.3ms after its start). The newer play's own
+                // completion queues a fresh `ResumeMedia`, so the eventual
+                // restore still happens.
+                let pending = self
+                    .pending_media_plays
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if pending > 0 {
+                    debug!(
+                        session_id = %self.id,
+                        pending_plays = pending,
+                        "ResumeMedia superseded by a newer playback — skipping route restore"
+                    );
+                    return CommandResult::success();
+                }
                 // `self.bridge.legs` can be empty for bridges established via
                 // direct media-pair selection, so recover the pair from the
                 // MediaBridge — but ONLY when playback itself tore down an
@@ -15125,12 +15155,22 @@ impl SipSession {
             loop_playback,
             "media.play started"
         );
+        // Track non-looping plays so a lagging `ResumeMedia` restore (queued
+        // by an EARLIER finished play) can be told apart from the restore this
+        // play will itself need when it finishes. Looping plays never
+        // complete on their own (no completion dispatch), so they don't
+        // participate.
+        if !loop_playback {
+            self.pending_media_plays
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let events = self.app_event_bridge.clone();
         let gateway = self.server.rwi_gateway.clone();
         let session_id = self.id.clone();
         let target_id = leg_id.map(|id| id.to_string());
         let handle = self.handle.clone();
         let cancel = self.cancel_token.clone();
+        let pending_plays = Arc::clone(&self.pending_media_plays);
         let complete = async move {
             let mut interrupted = false;
             for playback in handles {
@@ -15138,6 +15178,13 @@ impl SipSession {
                     .await
                     .map(|result| result.interrupted)
                     .unwrap_or(true);
+            }
+            // Release the slot BEFORE the dispatch: the queued `ResumeMedia`
+            // must observe this play as finished by the time it is processed,
+            // while a play started meanwhile keeps the counter above zero and
+            // supersedes the restore.
+            if !loop_playback {
+                pending_plays.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
             Self::dispatch_playback_completion(
                 &events,
