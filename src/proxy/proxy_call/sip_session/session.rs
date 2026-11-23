@@ -6855,21 +6855,14 @@ if self
                             "Callee rejected the call"
                         );
                         self.meta.last_error = Some((code.clone(), reason_str.clone()));
-                        // The callee dialog's terminal code is the
-                        // AUTHORITATIVE far-end outcome: in b2bua topologies
-                        // the caller leg answers first (early media/tone —
-                        // which locks 200 at accept), and a get_or_insert
-                        // would keep that 200 forever, making the CDR report
-                        // a rejected/never-connected call as completed.
-                        // Queue flows are exempt: an agent leg's rejection
-                        // is a round event, not the call's outcome (the
-                        // queue redials other agents).
-                        if !matches!(
-                            &self.context.dialplan.flow,
-                            crate::call::DialplanFlow::Queue { .. }
-                        ) {
-                            self.meta.invite_final_status = Some(code.code());
-                        }
+                        // NOTE: deliberately get_or_insert — this arm fires
+                        // for every callee-dialog termination, including
+                        // ANSWERED-then-BYE flows (the reason parser maps a
+                        // BYE to 486), where overwriting would corrupt the
+                        // completed call's CDR status. Trunk backend
+                        // rejections reach the terminal-overwrite sites in
+                        // the dialplan-failure path instead.
+                        self.meta.invite_final_status.get_or_insert(code.code());
                         if self.meta.hangup_reason.is_none() {
                             self.meta.hangup_reason =
                                 Some(sip_status_to_hangup_reason(code.code()));
