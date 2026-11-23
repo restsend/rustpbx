@@ -2571,9 +2571,11 @@ impl SipSession {
                 .as_ref()
                 .is_none_or(|d| d.state().is_terminated())
             // 0.5.1 semantics: a BUSY (486) callee means the user is on
-            // another call — the caller gets the busy tone + 486, never a
-            // voicemail greeting (busy ≠ absent).
-            && *status_code != 486
+            // another call, and a ring-timeout (408) means nobody answered —
+            // in both cases the caller gets the tone + the code, never a
+            // voicemail greeting (busy ≠ absent; no-answer ≠ leave-a-message
+            // unless the user opted in via their own call-forwarding).
+            && !matches!(*status_code, 486 | 408)
             // Trunk-originated callers never land in an internal user's
             // voicemail either: external callers get the failure tone + the
             // backend's own code. Internal callers keep the voicemail chain
