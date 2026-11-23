@@ -1465,16 +1465,6 @@ impl QueueApp {
         {
             debug!(file = %audio_file, "Queue: starting hold music");
             self.hold_playback = Some(ctrl.play_audio(audio_file, true).await?);
-        } else {
-            // 0.5.1 semantics: a waiting caller never sits in silence — a
-            // queue that configures no hold audio still plays the built-in
-            // default (`sounds/phone-calling.wav`), looped until an agent
-            // answers or the wait ends.
-            debug!(file = crate::call::DEFAULT_QUEUE_HOLD_AUDIO, "Queue: starting default hold music");
-            self.hold_playback = Some(
-                ctrl.play_audio(crate::call::DEFAULT_QUEUE_HOLD_AUDIO, true)
-                    .await?,
-            );
         }
         Ok(())
     }
