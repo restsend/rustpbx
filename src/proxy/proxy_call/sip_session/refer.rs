@@ -538,6 +538,27 @@ impl SipSession {
                             replaces: replaces.to_string(),
                             started_at: std::time::Instant::now(),
                         });
+                        // Materialization registry: the replacement must
+                        // arrive here as an INVITE(Replaces) — the Refer-To
+                        // is rewritten to a node-reachable address, so a
+                        // compliant transferee UA's INVITE traverses this
+                        // server and consumes the entry (call.rs). A final
+                        // 2xx NOTIFY with the entry still present is a
+                        // VACUOUS success (the UA reported a replacement it
+                        // never performed) — handle_dialog_notify routes it
+                        // into the transfer-room fallback instead of
+                        // tearing down both live dialogs.
+                        {
+                            let replaced_call_id = replaces.split(';').next().unwrap_or_default().trim().to_string();
+                            if !replaced_call_id.is_empty() {
+                                let mut awaited =
+                                    self.server.relayed_refer_replacements.lock();
+                                // Hygiene: drop entries from relays that
+                                // already terminated without consuming.
+                                awaited.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(60));
+                                awaited.insert(replaced_call_id, std::time::Instant::now());
+                            }
+                        }
                         // Watchdog: a silent transferee must not hold the
                         // referrer hostage past the dial timeout.
                         if let Some(cmd_tx) = self.cmd_tx.clone() {

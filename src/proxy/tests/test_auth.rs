@@ -527,6 +527,7 @@ async fn test_guest_call_allowed_extension() {
         sipflow_config: Arc::new(ArcSwap::new(Arc::new(None))),
         sip_flow: None,
         active_call_registry: Arc::new(ActiveProxyCallRegistry::new()),
+        relayed_refer_replacements: parking_lot::Mutex::new(HashMap::new()),
         frequency_limiter: None,
         call_record_hooks: Arc::new(Vec::new()),
         runnings_tx: Arc::new(AtomicUsize::new(0)),

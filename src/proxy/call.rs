@@ -2132,6 +2132,15 @@ impl CallModule {
                 from_tag = %replaces_from_tag,
                 "Incoming INVITE contains Replaces header"
             );
+            // The replacement MATERIALIZED here — consume the relayed-REFER
+            // await entry so the transferee's final 2xx NOTIFY is trusted
+            // (an entry still present at NOTIFY time = a vacuous success;
+            // see SipServerInner::relayed_refer_replacements).
+            self.inner
+                .server
+                .relayed_refer_replacements
+                .lock()
+                .remove(&replaces_call_id);
 
             // The replacement session's Call-ID — captured BEFORE any
             // processing consumes the transaction headers (needed by the

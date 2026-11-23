@@ -111,6 +111,16 @@ pub struct SipServerInner {
     pub recording_policy: Arc<arc_swap::ArcSwap<Option<RecordingPolicy>>>,
     pub sip_flow: Option<SipFlow>,
     pub active_call_registry: Arc<ActiveProxyCallRegistry>,
+    /// Relayed REFER (REFER-Replaces chain) replacements still awaited:
+    /// keyed by the REPLACED dialog's bare Call-ID, armed when the REFER is
+    /// relayed to the transferee UA and consumed when the replacement
+    /// INVITE(Replaces) arrives. A final 2xx NOTIFY whose entry is still
+    /// present means the UA reported success WITHOUT the replacement ever
+    /// materializing here (observed: sipbot accepts the REFER and NOTIFYs
+    /// 200 vacuously) — the transfer must fall back to the transfer room
+    /// instead of tearing down both original dialogs and killing the media.
+    pub(crate) relayed_refer_replacements:
+        parking_lot::Mutex<HashMap<String, std::time::Instant>>,
     pub frequency_limiter: Option<Arc<dyn FrequencyLimiter>>,
     pub call_record_hooks: Arc<Vec<Box<dyn crate::callrecord::CallRecordHook>>>,
     pub runnings_tx: Arc<AtomicUsize>,
@@ -1403,6 +1413,7 @@ impl SipServerBuilder {
             }),
             sip_flow,
             active_call_registry,
+            relayed_refer_replacements: parking_lot::Mutex::new(HashMap::new()),
             frequency_limiter: self.frequency_limiter,
             call_record_hooks: Arc::new(self.call_record_hooks),
             runnings_tx: Arc::new(AtomicUsize::new(0)),

@@ -1,5 +1,6 @@
 use crate::call::SipUser;
 use crate::config::{MediaProxyMode, ProxyConfig, RtpConfig, SipContactConfig};
+use std::collections::HashMap;
 use crate::proxy::active_call_registry::ActiveProxyCallRegistry;
 use crate::proxy::server::SipServerInner;
 use crate::proxy::user::MemoryUserBackend;
@@ -173,6 +174,7 @@ async fn create_test_server_with_dependencies(
         sip_flow: sipflow_backend
             .map(|backend| crate::callrecord::sipflow::SipFlow::new(Some(backend), Vec::new())),
         active_call_registry: Arc::new(ActiveProxyCallRegistry::new()),
+        relayed_refer_replacements: parking_lot::Mutex::new(HashMap::new()),
         frequency_limiter: None,
         call_record_hooks: Arc::new(Vec::new()),
         runnings_tx: Arc::new(AtomicUsize::new(0)),

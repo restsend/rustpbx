@@ -5935,6 +5935,84 @@ if self
                         return Ok(());
                     }
                     if (200..300).contains(&sip_status) {
+                        // Vacuous-2xx guard: trust the NOTIFY only when the
+                        // replacement INVITE(Replaces) actually materialized
+                        // here (the arming registered the replaced dialog;
+                        // the INVITE path consumed it). A UA that reports a
+                        // replacement it never performed (observed: sipbot
+                        // accepts REFER-Replaces and NOTIFYs 200 vacuously)
+                        // would otherwise tear down both live dialogs and
+                        // kill the media — route it into the room fallback
+                        // instead, same as a reported failure.
+                        let replaced_call_id = pending
+                            .replaces
+                            .split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let still_armed = !replaced_call_id.is_empty() && {
+                            // Short grace for an INVITE racing the NOTIFY.
+                            // No guard is held across the sleep (parking_lot
+                            // guards are !Send and the session future must
+                            // stay Send).
+                            let armed_now = self
+                                .server
+                                .relayed_refer_replacements
+                                .lock()
+                                .contains_key(&replaced_call_id);
+                            if armed_now {
+                                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                            }
+                            self.server
+                                .relayed_refer_replacements
+                                .lock()
+                                .remove(&replaced_call_id)
+                                .is_some()
+                        };
+                        if still_armed {
+                            self.pending_relayed_refer = None;
+                            warn!(session_id = %self.id,
+                                sip_status,
+                                "Relayed REFER reported 2xx but the replacement never materialized — falling back to the transfer room"
+                            );
+                            let fallback = self
+                                .run_transfer_room_fallback(
+                                    &pending.source_dialog,
+                                    &pending.replaces,
+                                )
+                                .await;
+                            let status = match &fallback {
+                                Ok(()) => 200,
+                                Err((status, reason)) => {
+                                    warn!(session_id = %self.id, %reason, status, "Transfer room fallback failed");
+                                    *status
+                                }
+                            };
+                            if status == 200 {
+                                let target_uri = pending.refer_to.split('?').next().unwrap_or(&pending.refer_to).to_string();
+                                self.stash_transfer_source(None);
+                                self.mark_transferred_with(Some(serde_json::json!({"target": target_uri, "kind": "sip"})));
+                                self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
+                                    call_id: self.context.session_id.clone(), transfer_target: Some(target_uri),
+                                    transfer_target_type: Some("sip".into()), transfer_source: None,
+                                });
+                            }
+                            if let Some(Dialog::Invite(dialog)) = self.server.dialog_layer.get_dialog(&pending.source_dialog) {
+                                if let Err(error) = SipSession::notify_refer_bounded(
+                                    &dialog,
+                                    rsipstack::sip::StatusCode::from(status),
+                                    "terminated;reason=noresource",
+                                )
+                                .await
+                                {
+                                    warn!(session_id = %self.id, %error, "Failed to send deferred REFER NOTIFY");
+                                } else {
+                                    info!(session_id = %self.id, status, "Sent deferred REFER NOTIFY after fallback");
+                                }
+                            }
+                            return Ok(());
+                        }
                         info!(session_id = %self.id,
                             sip_status,
                             "Relayed REFER replacement answered — completing the transfer"
@@ -5943,6 +6021,21 @@ if self
                         // delivers the deferred referrer NOTIFY and clears it.
                     } else {
                         self.pending_relayed_refer = None;
+                        // The relay is terminal — its await entry must not
+                        // outlive it (the timeout arm clears its own).
+                        let replaced_call_id = pending
+                            .replaces
+                            .split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        if !replaced_call_id.is_empty() {
+                            self.server
+                                .relayed_refer_replacements
+                                .lock()
+                                .remove(&replaced_call_id);
+                        }
                         warn!(session_id = %self.id,
                             sip_status,
                             "Relayed REFER replacement failed — falling back to the transfer room"
@@ -6009,6 +6102,20 @@ if self
                     // REFER-Replaces chain: the referrer's final NOTIFY was
                     // deferred until this outcome — deliver it now.
                     if let Some(pending) = self.pending_relayed_refer.take() {
+                        // The relay is terminal — clear its await entry.
+                        let replaced_call_id = pending
+                            .replaces
+                            .split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        if !replaced_call_id.is_empty() {
+                            self.server
+                                .relayed_refer_replacements
+                                .lock()
+                                .remove(&replaced_call_id);
+                        }
                         if let Some(Dialog::Invite(dialog)) =
                             self.server.dialog_layer.get_dialog(&pending.source_dialog)
                         {
@@ -12005,6 +12112,22 @@ impl SipSession {
                     refer_to = %pending.refer_to,
                     "Relayed REFER replacement timed out — failing the transfer"
                 );
+                // The relay is terminal — clear its await entry.
+                {
+                    let replaced_call_id = pending
+                        .replaces
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if !replaced_call_id.is_empty() {
+                        self.server
+                            .relayed_refer_replacements
+                            .lock()
+                            .remove(&replaced_call_id);
+                    }
+                }
                 if let Some(Dialog::Invite(dialog)) =
                     self.server.dialog_layer.get_dialog(&pending.source_dialog)
                 {
