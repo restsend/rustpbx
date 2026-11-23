@@ -2570,6 +2570,11 @@ impl SipSession {
                 .caller_dialog
                 .as_ref()
                 .is_none_or(|d| d.state().is_terminated())
+            // Trunk-originated callers never land in an internal user's
+            // voicemail: external callers get the failure tone + the
+            // backend's own code (0.5.1 semantics). Internal callers keep
+            // the voicemail chain.
+            && self.context.cookie.get_extension::<TrunkContext>().is_none()
             && let Some(ext) = self.voicemail_owner_of_targets().await
         {
             info!(session_id = %self.id,
@@ -10847,6 +10852,24 @@ impl SipSession {
         match command {
             CallCommand::Answer { leg_id } => {
                 if leg_id.0 == "caller" {
+                    // Trunk b2bua: an auto-answer that fires while the backend
+                    // dial is still unresolved answers the caller BEFORE the
+                    // far end accepts — a rejected/never-connected call then
+                    // ends as in-band tone + BYE with a "completed" CDR.
+                    // Defer instead: the backend's 200 accepts the caller
+                    // through finalize_callee_connection, and its failure
+                    // plays the configured failure tone as 183 early media
+                    // and rejects with the backend's code (reject_with_tone).
+                    // Non-trunk dial routes keep the upfront answer.
+                    let trunk_deferred = self
+                        .context
+                        .cookie
+                        .get_extension::<TrunkContext>()
+                        .is_some()
+                        && self.meta.connected_callee_dialog_id.is_none();
+                    if trunk_deferred {
+                        return CommandResult::success();
+                    }
                     let answer_sdp = if self.app_runtime.is_running() {
                         self.prepare_app_caller_media_bridge().await
                     } else {
