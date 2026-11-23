@@ -4,6 +4,7 @@
 //! `CallApp` / `AppEventLoop` framework.
 
 use async_trait::async_trait;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{RwLock, mpsc};
@@ -49,6 +50,12 @@ pub struct DefaultAppRuntime {
     /// Incremented on every successful `start_app`.
     app_generation: Arc<AtomicU64>,
     last_invocation: Arc<parking_lot::RwLock<Option<crate::call::app::AppInvocationContext>>>,
+    /// DTMF digits received while NO app was running (the early-digit case:
+    /// keys pressed between the previous app's exit and the next app's
+    /// start — e.g. the CSAT score pressed while the call-end processing
+    /// was still running). Capped FIFO; drained into the next app's event
+    /// channel at start so the app's on_dtmf sees them.
+    pending_dtms: Arc<parking_lot::Mutex<VecDeque<String>>>,
 }
 
 /// Factory trait for creating CallApp instances.
@@ -76,6 +83,7 @@ impl DefaultAppRuntime {
             app_factory: None,
             app_generation: Arc::new(AtomicU64::new(0)),
             last_invocation: Arc::new(parking_lot::RwLock::new(None)),
+            pending_dtms: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
         }
     }
     pub fn with_factory(mut self, factory: Arc<dyn AppFactory>) -> Self {
@@ -203,6 +211,13 @@ impl AppRuntime for DefaultAppRuntime {
 
         // Create event channel for app events (DTMF, hangup, etc.)
         let (event_tx, event_rx) = mpsc::unbounded_channel::<ControllerEvent>();
+
+        // Deliver the early digits (buffered while no app was running) to
+        // the new app's event loop first — the app's on_dtmf sees them as
+        // the leading DtmfReceived events (0.5.1 early-digit semantics).
+        for digit in self.drain_buffered_dtmfs() {
+            let _ = event_tx.send(ControllerEvent::DtmfReceived(digit));
+        }
 
         // Create controller — it owns the timer sender, we get the receiver back.
         let (controller, timer_rx) = CallController::new(self.handle.for_application(), event_rx);
@@ -385,6 +400,22 @@ impl AppRuntime for DefaultAppRuntime {
             }
             None => Err(AppRuntimeError::NotRunning),
         }
+    }
+
+    /// Buffer a DTMF digit received while no app is running (0.5.1
+    /// early-digit semantics: keys pressed in the app-transition window
+    /// reach the next app's DTMF collection). Capped FIFO.
+    fn buffer_dtmf_digit(&self, digit: char) {
+        let mut q = self.pending_dtms.lock();
+        q.push_back(digit.to_string());
+        if q.len() > 16 {
+            q.pop_front();
+        }
+    }
+
+    fn drain_buffered_dtmfs(&self) -> Vec<String> {
+        let mut q = self.pending_dtms.lock();
+        q.drain(..).collect()
     }
 
     fn inject_event(&self, event: serde_json::Value) -> AppResult<()> {

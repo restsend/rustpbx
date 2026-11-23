@@ -111,6 +111,17 @@ pub trait AppRuntime: Send + Sync {
     /// # Returns
     /// * `Ok(())` - Event injected successfully
     /// * `Err(AppRuntimeError)` - Injection failed (e.g., no app running)
+    /// Buffer a DTMF digit received while no app is running (0.5.1
+    /// early-digit semantics: keys pressed in the app-transition window
+    /// reach the next app's DTMF collection). Default: drop (no buffering).
+    fn buffer_dtmf_digit(&self, _digit: char) {}
+
+    /// Drain the buffered early digits (delivered to the newly started
+    /// app's event loop). Default: none.
+    fn drain_buffered_dtmfs(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn inject_event(&self, event: serde_json::Value) -> AppResult<()>;
 
     /// Check if an application is currently running

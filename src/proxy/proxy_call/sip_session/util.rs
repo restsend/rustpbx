@@ -300,7 +300,13 @@ pub(super) fn inject_dtmf_into_app(
     source: crate::media::ingress_tap::DtmfSource,
 ) -> bool {
     if !app_runtime.is_running() {
-        return false;
+        // 0.5.1 early-digit semantics: buffer the digit for the NEXT app
+        // (e.g. the CSAT score pressed while the call-end processing was
+        // still running — the survey app starts moments later and the
+        // buffered digit is delivered to its DTMF collection).
+        app_runtime.buffer_dtmf_digit(digit);
+        debug!(session_id = %session_id, digit = %digit, "DTMF buffered (no app running)");
+        return true;
     }
     let digit_str = digit.to_string();
     let event = serde_json::json!({
