@@ -2570,10 +2570,14 @@ impl SipSession {
                 .caller_dialog
                 .as_ref()
                 .is_none_or(|d| d.state().is_terminated())
+            // 0.5.1 semantics: a BUSY (486) callee means the user is on
+            // another call — the caller gets the busy tone + 486, never a
+            // voicemail greeting (busy ≠ absent).
+            && *status_code != 486
             // Trunk-originated callers never land in an internal user's
-            // voicemail: external callers get the failure tone + the
-            // backend's own code (0.5.1 semantics). Internal callers keep
-            // the voicemail chain.
+            // voicemail either: external callers get the failure tone + the
+            // backend's own code. Internal callers keep the voicemail chain
+            // for the other failure outcomes (unreachable/timeout).
             && self.context.cookie.get_extension::<TrunkContext>().is_none()
             && let Some(ext) = self.voicemail_owner_of_targets().await
         {
@@ -10852,22 +10856,21 @@ impl SipSession {
         match command {
             CallCommand::Answer { leg_id } => {
                 if leg_id.0 == "caller" {
-                    // Trunk b2bua: an auto-answer that fires while the backend
-                    // dial is still unresolved answers the caller BEFORE the
-                    // far end accepts — a rejected/never-connected call then
-                    // ends as in-band tone + BYE with a "completed" CDR.
-                    // Defer instead: the backend's 200 accepts the caller
-                    // through finalize_callee_connection, and its failure
-                    // plays the configured failure tone as 183 early media
-                    // and rejects with the backend's code (reject_with_tone).
-                    // Non-trunk dial routes keep the upfront answer.
-                    let trunk_deferred = self
-                        .context
-                        .cookie
-                        .get_extension::<TrunkContext>()
-                        .is_some()
-                        && self.meta.connected_callee_dialog_id.is_none();
-                    if trunk_deferred {
+                    // B2BUA dial flows: an auto-answer that fires while the
+                    // backend dial is still unresolved (pending_dynamic_
+                    // dialogs non-empty) answers the caller BEFORE the far
+                    // end accepts — a rejected/never-connected call then ends
+                    // as in-band tone + BYE with a "completed" CDR. Defer
+                    // instead: the backend's 200 accepts the caller through
+                    // finalize_callee_connection, and its failure plays the
+                    // configured failure tone as 183 early media and rejects
+                    // with the backend's code (reject_with_tone). 0.5.1
+                    // semantics. App-only calls (IVR/queue answering without
+                    // a backend dial — pending_dynamic_dialogs empty) accept
+                    // immediately as before.
+                    let backend_dial_in_flight =
+                        !self.pending_dynamic_dialogs.is_empty();
+                    if backend_dial_in_flight {
                         return CommandResult::success();
                     }
                     let answer_sdp = if self.app_runtime.is_running() {
@@ -11110,6 +11113,68 @@ impl SipSession {
                     .caller_dialog
                     .as_ref()
                     .is_some_and(|d| d.state().is_confirmed() || d.state().waiting_ack());
+                // 0.5.1 semantics: a prompt requested with send_progress
+                // plays as 183 EARLY MEDIA (Pranswer — the caller stays
+                // unanswered) so a far-end rejection still reaches the
+                // caller as a final response and the CDR records the real
+                // outcome, instead of answering the caller for an in-band
+                // prompt.
+                let wants_progress = options.as_ref().is_some_and(|o| o.send_progress);
+                let caller_unanswered = !self
+                    .caller_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.state().is_confirmed() || d.state().waiting_ack());
+                if plays_to_caller && wants_progress && caller_unanswered {
+                    let file_path = match &source {
+                        crate::call::domain::MediaSource::File { path } => path.clone(),
+                        crate::call::domain::MediaSource::Url { url } => url.clone(),
+                        _ => {
+                            return CommandResult::failure(
+                                "Only file/URL sources support early-media playback".to_string(),
+                            );
+                        }
+                    };
+                    let loop_playback =
+                        options.as_ref().map(|o| o.loop_playback).unwrap_or(false);
+                    let track_id = options
+                        .as_ref()
+                        .and_then(|o| o.track_id.clone())
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    let target_id = leg_id.clone().map(|id| id.to_string());
+                    info!(session_id = %self.id, %file_path,
+                        "media.play early media (183, caller unanswered)");
+                    let playback = match self.send_early_media(&file_path, loop_playback).await {
+                        Ok(playback) => playback,
+                        Err(e) => {
+                            return CommandResult::failure(format!("early media failed: {e}"));
+                        }
+                    };
+                    let events = self.app_event_bridge.clone();
+                    let gateway = self.server.rwi_gateway.clone();
+                    let session_id = self.id.clone();
+                    let handle = self.handle.clone();
+                    let cancel = self.cancel_token.clone();
+                    if let Some(playback) = playback {
+                        let complete = async move {
+                            let interrupted =
+                                Self::await_playback_done(playback.done, &cancel)
+                                    .await
+                                    .map(|result| result.interrupted)
+                                    .unwrap_or(true);
+                            Self::dispatch_playback_completion(
+                                &events,
+                                &gateway,
+                                &session_id,
+                                &target_id,
+                                &track_id,
+                                interrupted,
+                                &handle,
+                            );
+                        };
+                        crate::utils::spawn(complete);
+                    }
+                    return Self::ok_or_failure(Ok(()));
+                }
                 if plays_to_caller
                     && self.app_runtime.current_app().as_deref() == Some("queue")
                     && (!caller_dialog_ready || self.media_leg(&LegId::from("caller")).is_none())

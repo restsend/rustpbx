@@ -949,14 +949,10 @@ mod tests {
 
         stack.enter().await;
 
-        // Should answer the call (for busy prompt audio playback)
-        stack
-            .assert_cmd(2000, "AcceptCall", |c| {
-                matches!(c, CallCommand::Answer { .. })
-            })
-            .await;
-
-        // Should play the busy prompt since no agents resolved
+        // 0.5.1 semantics: NO answer — the busy prompt plays as 183 early
+        // media (the caller stays unanswered so the busy outcome reaches
+        // them as a final response).
+        // Play the busy prompt since no agents resolved
         let busy_cmd = stack.next_cmd(2000).await.expect("busy prompt Play");
 
         stack.audio_complete(play_track_id(&busy_cmd));
@@ -6331,9 +6327,6 @@ mod tests {
 
         let mut stack = MockCallStack::run(Box::new(queue), "1001", "1002");
         stack.enter().await;
-        stack
-            .assert_cmd(2000, "Answer", |c| matches!(c, CallCommand::Answer { .. }))
-            .await;
         let _ = stack.next_cmd(2000).await.expect("busy prompt Play");
 
         // The late session kick arrives while the busy prompt is playing.

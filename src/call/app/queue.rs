@@ -1737,22 +1737,6 @@ impl QueueApp {
             .or(self.config.voice_prompts.as_ref())
     }
 
-    /// Answer the call if not already answered and a busy prompt is configured
-    /// (playing it requires a media path).
-    async fn answer_if_busy_prompt(&mut self, ctrl: &mut CallController) -> anyhow::Result<()> {
-        if self.busy_prompt_enabled
-            && !self.answered
-            && self
-                .prompts()
-                .and_then(|p| p.busy_prompt.as_ref())
-                .is_some()
-        {
-            ctrl.answer().await?;
-            self.answered = true;
-        }
-        Ok(())
-    }
-
     fn effective_ring_timeout(&self) -> Duration {
         const DEFAULT_RING_SECS: u64 = 30;
         let desk = self
@@ -2060,7 +2044,17 @@ impl QueueApp {
         // the fallback pending.
         let mut prompt_played = false;
         if let Some(path) = prompt_path {
-            match ctrl.play_audio(path.clone(), false).await {
+            // 0.5.1 semantics: an un-answered caller hears the failure cue as
+            // 183 EARLY MEDIA (Pranswer — the caller stays unanswered) so the
+            // busy/no-answer outcome still reaches them as a final response
+            // and the CDR records the real result. An answered caller (queue
+            // prompts after accept) keeps the in-band play.
+            let prompt = if self.answered {
+                ctrl.play_audio(path.clone(), false).await
+            } else {
+                ctrl.play_audio_early_media(path.clone(), false).await
+            };
+            match prompt {
                 Ok(token) => {
                     match reason {
                         AgentUnavailableReason::Busy => {
@@ -2956,8 +2950,6 @@ impl CallApp for QueueApp {
                 &crate::proxy::proxy_call::error_catalog::QUEUE_NO_AGENTS,
                 Some(serde_json::json!({ "queue": self.config.name })),
             );
-            // Answer first if we need to play a busy prompt (needs media path)
-            self.answer_if_busy_prompt(ctrl).await?;
             return self
                 .play_unavailable_prompt_and_then_fallback(ctrl, AgentUnavailableReason::Busy)
                 .await;
@@ -3067,8 +3059,6 @@ impl CallApp for QueueApp {
                         "skills": self.config.required_skills,
                     })),
                 );
-                // Answer first if we need to play a busy prompt (needs media path)
-                self.answer_if_busy_prompt(ctrl).await?;
                 return self
                     .play_unavailable_prompt_and_then_fallback(ctrl, AgentUnavailableReason::Busy)
                     .await;
@@ -3126,7 +3116,6 @@ impl CallApp for QueueApp {
                         "mode": "parallel",
                     })),
                 );
-                self.answer_if_busy_prompt(ctrl).await?;
                 return self
                     .play_unavailable_prompt_and_then_fallback(ctrl, AgentUnavailableReason::Busy)
                     .await;
