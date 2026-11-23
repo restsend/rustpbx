@@ -3172,6 +3172,7 @@ action = { type = "transfer", target = "100" }
                 held_leg: Some(crate::call::domain::LegId::from("callee")),
                 initiator_leg: crate::call::domain::LegId::from("callee"),
                 webhook_url: None,
+                webhook_allow_private_hosts: false,
                 app_name: "ivr".into(),
                 metadata: serde_json::Value::Null,
             });

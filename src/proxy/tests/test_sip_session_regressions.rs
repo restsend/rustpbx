@@ -3826,6 +3826,7 @@ async fn ivr_exec_app_exit_restores_held_route() {
             held_leg: Some(LegId::from("callee")),
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });
@@ -3905,6 +3906,7 @@ async fn ivr_exec_resumable_app_exit_preserves_hold_until_terminal_exit() {
             held_leg: Some(LegId::from("callee")),
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });
@@ -4047,6 +4049,7 @@ async fn suspended_ivr_exec_hangup_emits_failed_completion_and_cleans_up() {
             held_leg: None,
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });
@@ -6230,6 +6233,7 @@ async fn route_point_app_and_fallback_start_failure_terminates() {
             held_leg: None,
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });
@@ -6425,6 +6429,7 @@ async fn ivr_exec_toivr_handoff_rebinds_the_successor_generation() {
             held_leg: None,
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });

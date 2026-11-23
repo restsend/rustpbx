@@ -229,6 +229,7 @@ async fn ivr_exec_returns_exit_result_variables() {
             held_leg: None,
             initiator_leg: crate::call::domain::LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".into(),
             metadata: serde_json::Value::Null,
         });
@@ -2756,6 +2757,7 @@ async fn ivr_exec_terminal_transfer_reports_transferred_and_session_end() {
             held_leg: None,
             initiator_leg: crate::call::domain::LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".into(),
             metadata: serde_json::Value::Null,
         });
@@ -4692,6 +4694,7 @@ async fn ivr_exec_remote_hangup_reports_failed_and_notifies_provider() {
             held_leg: None,
             initiator_leg: crate::call::domain::LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".into(),
             metadata: serde_json::Value::Null,
         });

@@ -1895,6 +1895,7 @@ mod tests {
                 held_leg: None,
                 initiator_leg: LegId::from("callee"),
                 webhook_url: None,
+                webhook_allow_private_hosts: false,
                 app_name: "ivr".to_string(),
                 metadata: serde_json::Value::Null,
             });
@@ -1926,6 +1927,7 @@ mod tests {
             held_leg: None,
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });

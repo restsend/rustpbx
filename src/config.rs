@@ -1943,6 +1943,13 @@ pub struct ProxyConfig {
     /// a built-in IVR; if no rule matches, use `default`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ivr_fallback: Option<IvrFallbackConfig>,
+    /// Allow `ivr.exec` result webhooks to target private/loopback hosts.
+    /// The webhook URL arrives via SIP INFO payload parameters (any in-call
+    /// client can supply it), so the default keeps the SSRF guard: only
+    /// public hosts are POSTed. Set `true` for trusted deployments and test
+    /// harnesses whose receivers live on loopback/private addresses.
+    #[serde(default)]
+    pub ivr_exec_webhook_allow_private_hosts: bool,
     #[serde(default)]
     pub recording: Option<RecordingPolicy>,
     /// External realtime inspection service; offline transcript addon is independent.
@@ -2775,6 +2782,7 @@ impl Default for ProxyConfig {
         Self {
             presence_sweep_secs: None,
             locator_sweep_secs: None,
+            ivr_exec_webhook_allow_private_hosts: false,
             acl_rules: Some(vec!["allow all".to_string(), "deny all".to_string()]),
             ua_white_list: Some(vec![]),
             ua_black_list: Some(vec![]),

@@ -393,6 +393,11 @@ impl SipSession {
                 },
                 initiator_leg: initiator_leg.clone(),
                 webhook_url,
+                webhook_allow_private_hosts: self
+                    .server
+                    .proxy_config
+                    .load()
+                    .ivr_exec_webhook_allow_private_hosts,
                 app_name: app_name.clone(),
                 metadata,
             });

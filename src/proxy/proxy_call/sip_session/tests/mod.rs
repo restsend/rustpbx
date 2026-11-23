@@ -1102,6 +1102,7 @@ async fn ivr_exec_busy_rejects_before_replacing_active_invocation() {
         held_leg: None,
         initiator_leg: LegId::from("callee"),
         webhook_url: None,
+        webhook_allow_private_hosts: false,
         app_name: "ivr".to_string(),
         metadata: serde_json::Value::Null,
     });
