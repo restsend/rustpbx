@@ -8,16 +8,25 @@ use parking_lot::Mutex as ParkMutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::{StreamExt, StreamMap, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 pub use crate::AudioFrame;
 
 /// Frames held per participant before the oldest is dropped. Bounds the extra
 /// latency a transport burst can add (5 x 20 ms at the room rate).
 const INPUT_BUFFER_FRAMES: usize = 5;
+
+/// Mixed-audio output channel depth per participant. The forward loop
+/// (conference_media_bridge) drains this into the leg egress; if that path
+/// stalls (runtime stall, slow encode), a deep queue would replay stale
+/// audio as sustained seconds-long delay (observed 2026-11-23: merged-call
+/// delay grew to seconds after repeated egress pacing stalls). Cap to 3
+/// frames (60ms): a stall becomes a brief skip, never accumulated lag.
+const MIXED_OUT_FRAMES: usize = 3;
 
 /// One participant frame placed on the room timeline. `timestamp` is the
 /// frame's first sample, counted in samples at the room rate — not an RTP
@@ -163,7 +172,7 @@ impl ConferenceAudioMixer {
         _codec: CodecType,
     ) -> Result<(mpsc::Sender<AudioFrame>, mpsc::Receiver<AudioFrame>)> {
         let (input_tx, input_rx) = mpsc::channel(INPUT_BUFFER_FRAMES);
-        let (output_tx, output_rx) = mpsc::channel(100);
+        let (output_tx, output_rx) = mpsc::channel(MIXED_OUT_FRAMES);
         self.send_command(MixerCommand::Add { leg_id, input_rx, output_tx }).await?;
         Ok((input_tx, output_rx))
     }
@@ -212,6 +221,11 @@ impl ConferenceAudioMixer {
         let mut participants: Vec<ConferenceParticipantAudio> = Vec::new();
         let mut inputs = StreamMap::new();
         let mut route_gains: HashMap<(LegId, LegId), f32> = HashMap::new();
+        // Rate-limit state for mixed-output drop warnings (see try_send below);
+        // maps leg -> (window start, drops since last report): drops arrive at
+        // most one per mix tick, so only the accumulated count can size the
+        // audible loss.
+        let mut drop_stats: HashMap<LegId, (std::time::Instant, u64)> = HashMap::new();
         let period = tokio::time::Duration::from_millis(
             ((frame_size as u64 * 1000) / sample_rate as u64).max(1),
         );
@@ -389,8 +403,46 @@ impl ConferenceAudioMixer {
                         }
                         let mut frame = AudioFrame::new(mixed, sample_rate);
                         frame.timestamp = clock;
+                        // try_send: when the participant's drain path is
+                        // stalled, drop the NEWEST frame — the queue keeps
+                        // a bounded 3-frame window so latency never
+                        // accumulates (content skips forward instead).
                         if output.output_tx.try_send(frame).is_err() {
                             counters.output_overflow_frames.fetch_add(1, Ordering::Relaxed);
+                            // Grade the drop: a shed big enough to hear
+                            // (>= ~250ms of content in the window) warns;
+                            // routine small drops under CPU throttling stay
+                            // at debug. Drops arrive at most one per mix
+                            // tick, so the accumulated count sizes the loss.
+                            let now = std::time::Instant::now();
+                            let entry = drop_stats.entry(output.leg_id.clone()).or_insert((
+                                now,
+                                0u64,
+                            ));
+                            if now - entry.0 >= Duration::from_secs(5) {
+                                *entry = (now, 0);
+                            }
+                            entry.1 += 1;
+                            let dropped_ms = entry.1 * (frame_size as u64) * 1000
+                                / sample_rate as u64;
+                            let warn_worthy = dropped_ms >= 250;
+                            if warn_worthy {
+                                warn!(
+                                    leg = %output.leg_id,
+                                    dropped_frames = entry.1,
+                                    dropped_ms,
+                                    "conference mixed-output backlog dropped \
+                                     (drain path stalled — skip, not lag)"
+                                );
+                            } else {
+                                debug!(
+                                    leg = %output.leg_id,
+                                    dropped_frames = entry.1,
+                                    dropped_ms,
+                                    "conference mixed-output frame dropped \
+                                     (routine under CPU throttling)"
+                                );
+                            }
                         }
                     }
 
@@ -836,10 +888,14 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().samples[0], 222);
 
         // Run the room clock well past the producer's (now stale) timeline,
-        // then deliver a frame that maps ~600 ms behind it.
+        // draining the bounded output window as the idle ticks emit silence —
+        // the output channel is capped (MIXED_OUT_FRAMES) and the drain path
+        // (the consumer here) must keep up, exactly as the live egress task
+        // does; a full window legally drops the newest frame.
         for _ in 0..31 {
             advance(Duration::from_millis(20)).await;
             tokio::task::yield_now().await;
+            while rx.try_recv().is_ok() {}
         }
         let mut stale = AudioFrame::new(vec![333i16; 320], 16_000);
         stale.timestamp = 1000;
@@ -850,8 +906,9 @@ mod tests {
         advance(Duration::from_millis(20)).await;
         tokio::task::yield_now().await;
 
-        // The idle ticks queued silence frames; drain until the re-anchored
-        // frame shows up (bounded so a regression fails instead of hanging).
+        // The re-anchored frame is mixed on this tick; drain across a few
+        // ticks (bounded so a regression fails instead of hanging) — each
+        // tick may still emit one silence frame ahead of it in the window.
         let mut reanchored = None;
         for _ in 0..64 {
             match rx.try_recv() {
@@ -859,8 +916,15 @@ mod tests {
                     reanchored = Some(frame);
                     break;
                 }
-                Ok(_) => continue,
-                Err(_) => break,
+                Ok(_) => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Err(_) => {
+                    // Window empty: nudge one more mix tick, then retry.
+                    advance(Duration::from_millis(20)).await;
+                    tokio::task::yield_now().await;
+                }
             }
         }
         let frame = reanchored.expect("re-anchored frame must play");

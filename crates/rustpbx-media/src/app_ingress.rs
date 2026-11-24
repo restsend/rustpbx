@@ -30,7 +30,7 @@ use rustrtc::rtp::RtpPacket;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::AudioFrame;
 use crate::leg_id::LegId;
@@ -52,6 +52,15 @@ const JITTER_FORCE_TICKS: u8 = 2;
 /// Decoded PCM bound (400 ms). A producer whose clock runs fast must not grow
 /// latency without limit; the oldest audio is trimmed instead.
 const MAX_PCM_BUFFER_MS: u64 = 400;
+
+/// Decoded-PCM backlog bound for the decode task: at most this many frames of
+/// decoded audio are kept when the decode task falls behind (runtime stalls,
+/// bursty packet arrival). Anything older is shed so a scheduling stall
+/// becomes a brief content skip instead of sustained downlink lag (observed
+/// as seconds-growing conference delay after repeated egress pacing stalls).
+/// Tighter than [`MAX_PCM_BUFFER_MS`] — that bound is the runaway safety net;
+/// this one is the throttle-as-norm operating bound.
+const DECODE_BACKLOG_FRAMES: usize = 3;
 
 #[derive(Default)]
 struct IngressCounters {
@@ -374,6 +383,7 @@ async fn decode_task(
     let mut interval = tokio::time::interval(Duration::from_millis(DEFAULT_PTIME_MS));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let max_buffer_samples = (sample_rate as u64 * MAX_PCM_BUFFER_MS / 1000) as usize;
+    let mut last_shed_warn: Option<std::time::Instant> = None;
     // Sample position of the next emitted frame on this tap's timeline.
     let mut next_timestamp: u64 = 0;
     let mut idle_ticks: u8 = 0;
@@ -426,6 +436,45 @@ async fn decode_task(
                     let excess = buffer.len() - max_buffer_samples;
                     buffer.drain(..excess);
                     counters.dropped_samples.fetch_add(excess as u64, Ordering::Relaxed);
+                }
+
+                // Absorbed more than the backlog bound -> this task was not
+                // polled for a while; shed the oldest PCM and jump to live so
+                // the stall becomes a brief content skip, not sustained lag.
+                // CPU throttling is expected in quota'd containers
+                // (throttle-as-norm): routine small sheds stay at debug; only
+                // a drop big enough to hear (>= ~250ms) warns.
+                if buffer.len() > pcm_per_frame * DECODE_BACKLOG_FRAMES {
+                    let shed = buffer.len() - pcm_per_frame * DECODE_BACKLOG_FRAMES;
+                    buffer.drain(..shed);
+                    let shed_ms = shed as u64 * 1000 / sample_rate as u64;
+                    let warn_worthy = shed_ms >= 250;
+                    let min_gap = if warn_worthy {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    let now = std::time::Instant::now();
+                    if last_shed_warn.map(|t| now - t >= min_gap).unwrap_or(true) {
+                        last_shed_warn = Some(now);
+                        if warn_worthy {
+                            warn!(
+                                leg = %leg,
+                                shed_ms,
+                                buffered_ms = buffer.len() as u64 * 1000 / sample_rate as u64,
+                                "app-ingress shed stale PCM to live \
+                                 (stall became a skip, not lag)"
+                            );
+                        } else {
+                            debug!(
+                                leg = %leg,
+                                shed_ms,
+                                total_shed_ms = shed as u64 * 1000 / sample_rate as u64,
+                                "app-ingress shed stale PCM to live \
+                                 (routine under CPU throttling)"
+                            );
+                        }
+                    }
                 }
 
                 let (samples, silence) = if buffer.len() >= pcm_per_frame {
