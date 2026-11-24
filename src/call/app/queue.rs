@@ -562,6 +562,13 @@ pub struct QueueApp {
     /// this the `max_wait_timeout` handler would re-grant it forever and the
     /// call could never fall back after a fully-triggered overflow chain.
     max_wait_grace_used: bool,
+    /// The max-wait fallback has taken the call (timeout → unavailable
+    /// prompt → hangup). A same-tick `agent_ring_timeout` fire (3s max-wait
+    /// vs 3s ring timeout raced in production: both timers armed at the
+    /// dial) must not resurrect the abandoned call into wait retention —
+    /// that parked it in the queue forever, looping
+    /// dial → ring-timeout → retention with both legs leaked.
+    max_wait_executed: bool,
     /// `queue_joined` was already broadcast by `SipSession::start_queue_app`
     /// (before agent resolution) so it stays the FIRST queue event. When set,
     /// `on_enter` must not emit a duplicate.
@@ -647,6 +654,7 @@ impl QueueApp {
             caller_agent_id: None,
             max_wait_armed: false,
             max_wait_grace_used: false,
+            max_wait_executed: false,
             joined_emitted_externally: false,
             join_attempt: 1,
             targeted_recovery: false,
@@ -1050,7 +1058,22 @@ impl QueueApp {
     }
 
     fn arm_queue_retry(&self, ctrl: &mut CallController) {
-        let secs = self.config.retry_interval_secs.max(1);
+        let mut secs = self.config.retry_interval_secs.max(1);
+        // The retention poll is what re-dispatches a call that yielded to the
+        // strict-FIFO head (or that entered retention with all agents busy).
+        // A poll interval longer than the wait budget can never fire — the
+        // caller would sit out the whole max_wait without a single dispatch
+        // attempt and then fall back (observed: file-configured queues
+        // default to 60s while a skill group's max_wait_secs can be 3s). The
+        // budget wins, with 1s of headroom: an equal-interval poll races the
+        // max_wait_timeout at the same instant and loses (observed again at
+        // max_wait=4 — both fired at t+4s and the fallback ran first, so the
+        // poll never dispatched). max_wait_secs = 0 (infinite wait) leaves
+        // the cadence untouched.
+        if self.config.max_wait_secs > 0 {
+            let budget = self.config.max_wait_secs.saturating_sub(1).max(1);
+            secs = secs.min(budget);
+        }
         ctrl.set_timeout("queue_retry", Duration::from_secs(secs));
     }
 
@@ -3750,6 +3773,34 @@ impl CallApp for QueueApp {
                     return Ok(AppAction::Continue);
                 }
 
+                // Third line of defense: the max-wait fallback already took
+                // the call (this timer was cancelled, but the fire may have
+                // been queued same-tick). Cancel the ringing legs so nobody
+                // keeps ringing, and do NOT resurrect the abandoned call
+                // into wait retention — that parked it in the queue forever,
+                // looping dial → ring-timeout → retention with both legs
+                // leaked (observed: the fallback played, the caller hung up,
+                // and the monitor still counted the call as waiting).
+                if self.max_wait_executed {
+                    warn!(
+                        state = ?self.state,
+                        "Queue: ignoring agent ring timeout after max-wait fallback (call abandoned)"
+                    );
+                    let legs: Vec<String> = self
+                        .pending_agents
+                        .iter()
+                        .map(|(_, leg_id)| leg_id.clone())
+                        .collect();
+                    if !legs.is_empty() {
+                        for leg_id in &legs {
+                            self.timed_out_legs.insert(leg_id.clone());
+                        }
+                        ctrl.remove_legs(&legs, "ring_timeout");
+                        self.pending_agents.clear();
+                    }
+                    return Ok(AppAction::Continue);
+                }
+
                 // Only reset agent(s) that THIS call is currently dialing.
                 // Look up the canonical agent_id via the registry so URI
                 // user-parts that differ from the registered agent_id are
@@ -3912,8 +3963,13 @@ impl CallApp for QueueApp {
                     return Ok(AppAction::Continue);
                 }
                 info!(call_id = %self.call_id, "Queue: max wait timeout, executing fallback");
-                ctrl.cancel_timeout("queue_retry");
                 // The wait is over — the fallback path owns the call now.
+                // Cancel the armed agent ring timer with the same rationale:
+                // a same-tick ring timeout would otherwise re-enter wait
+                // retention for an already-abandoned call.
+                ctrl.cancel_timeout("queue_retry");
+                ctrl.cancel_timeout("agent_ring_timeout");
+                self.max_wait_executed = true;
                 // Without this cancel a same-tick escalation_check could
                 // originate agent legs for an already-abandoned call (ghost
                 // rings / orphan legs on Transfer-style fallbacks).
