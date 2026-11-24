@@ -129,6 +129,20 @@ pub(super) struct ConferenceAttachment {
     pub conference_id: crate::call::runtime::ConferenceId,
 }
 
+/// Client-side local 3-way room (restsend `consult-state=merged` marker).
+/// The conference exists only inside the transferor's UA — the server never
+/// creates a room or mixes audio — so the `conference_*` event trio is
+/// synthesized at the terminal hop and latched here: re-sent markers and the
+/// `talk` edge stay idempotent, and member teardowns emit
+/// `conference_member_left` until the room is empty / the session ends.
+#[derive(Debug, Clone)]
+pub(super) struct LocalThreeWayRoom {
+    pub conf_id: String,
+    /// Legs that were live at the merge edge, with their `leg_role` snapshot
+    /// (roles must survive the leg registry removal at teardown).
+    pub members: Vec<(LegId, Option<String>)>,
+}
+
 /// Typed leg reference for RWI event emission — `leg_id` + `leg_role`
 /// resolved once by the single authority ([`SipSession::leg`]). Emission
 /// sites take both from here instead of hand-rolling role strings or
@@ -287,6 +301,9 @@ pub struct SipSession {
     pub(super) app_media_leg: Arc<RwLock<Option<LegId>>>,
     /// This session contributes one leg while retaining its SIP dialog ownership.
     pub(super) conference: Option<ConferenceAttachment>,
+    /// Latched client-side local 3-way room (see [`LocalThreeWayRoom`]).
+    /// Mutex because the member-left emitter runs on `&self` teardown paths.
+    local_three_way: parking_lot::Mutex<Option<LocalThreeWayRoom>>,
     pub meta: crate::proxy::proxy_call::call_meta::CallMeta,
     pub media: crate::proxy::proxy_call::media_state::MediaState,
     /// The dialed target's passthrough rule, reused for the custom headers
@@ -1480,6 +1497,7 @@ impl SipSession {
             pending_customer_transfer_release: None,
             app_media_leg: Arc::new(RwLock::new(None)),
             conference: None,
+            local_three_way: parking_lot::Mutex::new(None),
             context,
             owns_statistics,
             concurrent_call_lease,
@@ -4803,6 +4821,15 @@ impl SipSession {
             // swallowed the marker and the agent stayed on the pre-merge
             // label although the P2P consult path relays fine).
             use crate::call::domain::LegState;
+            // Legs the marker is relayed to — needed by the terminal-hop
+            // gate below: a relay target that is itself a home-proxy mirror
+            // leg (`remote_registered`) means this session is an intermediate
+            // hop and the peer node's session will process the same marker
+            // again (cluster daisy chain).
+            let mut relay_targets: Vec<crate::call::domain::LegId> = match target_side {
+                DialogSide::Callee => vec![LegId::from("callee")],
+                DialogSide::Caller => vec![LegId::from("caller")],
+            };
             let response: Option<rsipstack::sip::Response> = match self
                 .send_mid_dialog_request_to_side(
                     target_side,
@@ -4824,6 +4851,7 @@ impl SipSession {
                         })
                         .map(|(id, _)| id.clone())
                         .collect();
+                    relay_targets = targets.clone();
                     if targets.is_empty() {
                         return Err(side_err);
                     }
@@ -4859,6 +4887,21 @@ impl SipSession {
             };
             let response =
                 response.ok_or_else(|| anyhow!("consult_state UPDATE relay timed out"))?;
+
+            // Client-side local 3-way: `merged` announces the merge edge of a
+            // conference that exists only inside the transferor's UA (the
+            // server never creates a room). Synthesize the conference event
+            // trio once, at the TERMINAL hop only — an intermediate hop's
+            // relay target is a home-proxy mirror leg and the peer node's
+            // session will process this same marker again. `talk` (the
+            // complete-transfer downgrade edge) never creates a room.
+            let terminal_hop = relay_targets
+                .iter()
+                .any(|t| !self.legs.get(t).is_some_and(|leg| leg.remote_registered));
+            if phase == "merged" && terminal_hop {
+                self.note_local_three_way_merged();
+            }
+
             tx_handle
                 .respond(response.status_code.clone(), None, None)
                 .await
@@ -10048,6 +10091,23 @@ if self
             }
         }
 
+        // Client-side local 3-way room: members not yet reported leave the
+        // synthesized conference before the session event closes the call.
+        // Roles are the latch-time snapshot — the leg registry entries may
+        // already be removed here.
+        if let Some(room) = self.local_three_way.lock().take() {
+            for (leg_id, leg_role) in room.members {
+                info!(session_id = %self.id, conf_id = %room.conf_id, %leg_id,
+                    "Local 3-way member left at session teardown");
+                self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberLeft {
+                    conf_id: room.conf_id.clone(),
+                    call_id: self.context.session_id.clone(),
+                    leg_id: Some(leg_id.to_string()),
+                    leg_role,
+                });
+            }
+        }
+
         let hangup = crate::rwi::CallHangup {
             scope: if self.meta.child_leg_role.is_some() {
                 crate::rwi::CallHangupScope::Leg
@@ -13456,6 +13516,70 @@ impl SipSession {
     /// failure whose leg never carried media. On dial/consult legs WE are the
     /// UAC, so `UasBye` = the remote party hung up and `UacBye` = we tore the
     /// leg down ourselves.
+    /// Client-side local 3-way merge (`consult-state=merged` marker at the
+    /// terminal hop): the conference exists only inside the transferor's UA —
+    /// the server never creates a room or mixes audio — so the
+    /// `conference_created` + per-leg `conference_member_joined` events are
+    /// synthesized here, latched on the session (re-sent markers and later
+    /// `talk` edges are no-ops). Members are the legs live at the merge edge
+    /// with their role snapshot; teardowns emit `conference_member_left` (see
+    /// `emit_rwi_leg_hangup` / the session-teardown sweep).
+    fn note_local_three_way_merged(&mut self) {
+        {
+            // Already attached to a real PBX conference room — its own
+            // conference events fire; a synthesized client-side room here
+            // would double-report the same membership.
+            if self.conference.is_some() {
+                debug!(session_id = %self.id,
+                    "consult-state=merged ignored — session already attached to a PBX conference");
+                return;
+            }
+            let mut room = self.local_three_way.lock();
+            if room.is_some() {
+                debug!(session_id = %self.id, "consult-state=merged — local 3-way room already latched");
+                return;
+            }
+            let call_id = self.context.session_id.to_string();
+            let conf_id = format!("consult-{}", call_id);
+            let members: Vec<(LegId, Option<String>)> = self
+                .legs
+                .iter()
+                .filter(|(_, leg)| {
+                    matches!(leg.state, crate::call::domain::LegState::Connected | crate::call::domain::LegState::Hold)
+                })
+                .map(|(id, _)| {
+                    // Same role semantics as the call_* event stream — the
+                    // child-session callee slot carries the pinned role.
+                    let role = self.leg_role_of(id.as_str());
+                    (id.clone(), role)
+                })
+                .collect();
+            if members.is_empty() {
+                info!(session_id = %self.id, %conf_id,
+                    "consult-state=merged at terminal hop but no connected legs — conference events skipped");
+                return;
+            }
+            info!(session_id = %self.id, %conf_id, members = ?members,
+                "Synthesizing client-side local 3-way conference events");
+            *room = Some(LocalThreeWayRoom {
+                conf_id: conf_id.clone(),
+                members: members.clone(),
+            });
+            self.emit_typed_rwi_event(&crate::rwi::ConferenceCreated {
+                conf_id: conf_id.clone(),
+                call_id: Some(call_id.clone()),
+            });
+            for (leg_id, leg_role) in &members {
+                self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberJoined {
+                    conf_id: conf_id.clone(),
+                    call_id: call_id.clone(),
+                    leg_id: Some(leg_id.to_string()),
+                    leg_role: leg_role.clone(),
+                });
+            }
+        }
+    }
+
     fn emit_rwi_leg_hangup(&self, id: &LegId, reason: Option<String>) {
         // A teardown consequence: the session-scoped `call_hangup` (with
         // `hangup_by` + `duration_secs`) tells the whole story — and
@@ -13463,6 +13587,23 @@ impl SipSession {
         // CC-role legs before it.
         if self.cancel_token.is_cancelled() {
             return;
+        }
+        // Client-side local 3-way room: a member leg's teardown emits
+        // `conference_member_left` (latched at the `consult-state=merged`
+        // edge). Session teardown paths are handled by the cleanup sweep —
+        // this early-return above deliberately defers to it.
+        if let Some(room) = self.local_three_way.lock().as_mut() {
+            if let Some(pos) = room.members.iter().position(|(m, _)| m == id) {
+                let (leg_id, leg_role) = room.members.remove(pos);
+                info!(session_id = %self.id, conf_id = %room.conf_id, %leg_id,
+                    "Local 3-way member left the synthesized conference");
+                self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberLeft {
+                    conf_id: room.conf_id.clone(),
+                    call_id: self.context.session_id.clone(),
+                    leg_id: Some(leg_id.to_string()),
+                    leg_role,
+                });
+            }
         }
         let sip_status = reason
             .as_deref()

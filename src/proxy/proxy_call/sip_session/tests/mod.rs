@@ -14113,13 +14113,19 @@ async fn failed_blind_transfer_restores_agent_leg_locality() {
             }
         }
         session.cleanup().await;
-        assert_eq!(payloads.len(), 2);
+        // 0.5.1 hold semantics: a HOME-PROXY MIRROR leg's hold transition is
+        // suppressed (the registration node owns the leg-role-attributed
+        // stream — one logical hold must not report once per daisy-chain
+        // hop), so a remote original only contributes the leg hangup; a
+        // local original contributes hold + hangup with its agent role.
+        let expected = if original_remote { 1 } else { 2 };
+        assert_eq!(payloads.len(), expected);
         for payload in payloads {
             assert_eq!(payload["leg_id"], "callee");
             if original_remote {
-                assert!(
-                    payload.get("leg_role").is_none(),
-                    "remote original must remain suppressed: {payload}"
+                assert_eq!(
+                    payload["event_type"], "call_hangup",
+                    "remote original: hold suppressed, hangup remains: {payload}"
                 );
             } else {
                 assert_eq!(
@@ -14805,16 +14811,20 @@ async fn remote_registered_leg_events_carry_no_leg_role() {
     assert_eq!(answered.event.payload["leg_id"], "agent-remote");
     assert!(answered.event.payload.get("leg_role").is_none());
 
+    // 0.5.1 semantics (prd 2026-11-23): a home-proxy mirror leg's hold
+    // transition emits NOTHING here — the registration node owns the
+    // leg-role-attributed hold stream, so one logical hold must not report
+    // once per daisy-chain hop.
     session.fire_hold_transition_hooks(
         &LegId::from("agent-remote"),
         Some(crate::call::domain::LegState::Connected),
         crate::call::domain::LegState::Hold,
     )
     .await;
-    let held = events.try_recv().expect("leg held");
-    assert_eq!(held.event.event_type, "call_held");
-    assert_eq!(held.event.payload["leg_id"], "agent-remote");
-    assert!(held.event.payload.get("leg_role").is_none());
+    assert!(
+        events.try_recv().is_err(),
+        "mirror-leg hold transitions stay silent on the home-proxy hop"
+    );
 
     // A LOCAL agent leg in the same session is unaffected.
     let mut local_leg = crate::call::domain::Leg::new(LegId::from("agent-local"));

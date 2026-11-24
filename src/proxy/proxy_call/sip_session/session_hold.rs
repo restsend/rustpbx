@@ -524,6 +524,22 @@ impl SipSession {
                 .severity(crate::call_errors::ErrSeverity::Info),
             );
         }
+        // Home-proxy mirror legs (the dispatcher hop toward a peer-registered
+        // endpoint) never surface hold events or hooks: the dialog's
+        // registration node owns the leg-role-attributed stream (same
+        // contract as `leg_role_of` / `cc_leg_teardowns`). Emitting here
+        // would double-report the same logical hold beside the peer
+        // session's authoritative event (prd 2026-11-23: three-way
+        // `call_held` reported once per daisy-chain hop).
+        if self
+            .legs
+            .get(&leg_id)
+            .is_some_and(|leg| leg.remote_registered)
+        {
+            debug!(session_id = %self.id, %leg_id, entered_hold,
+                "Suppressed hold transition events for home-proxy mirror leg");
+            return;
+        }
         let ctx = self.session_hook_ctx();
         let leg_id_str = leg_id.to_string();
         for hook in self.server.session_hooks.iter() {
@@ -604,22 +620,31 @@ impl SipSession {
                 self.update_leg_state(&leg_id, LegState::Hold);
                 info!(session_id = %self.id, %leg_id, "Hold re-INVITE sent successfully");
 
-                if !self.server.session_hooks.is_empty() {
-                    let ctx = self.session_hook_ctx();
-                    let leg_id_str = leg_id.to_string();
-                    for hook in self.server.session_hooks.iter() {
-                        hook.on_call_held(&ctx, &leg_id_str).await;
+                // Home-proxy mirror legs stay silent (see the unified
+                // hold-transition reporter): the registration node's session
+                // owns this dialog's hold reporting.
+                if !self
+                    .legs
+                    .get(&leg_id)
+                    .is_some_and(|leg| leg.remote_registered)
+                {
+                    if !self.server.session_hooks.is_empty() {
+                        let ctx = self.session_hook_ctx();
+                        let leg_id_str = leg_id.to_string();
+                        for hook in self.server.session_hooks.iter() {
+                            hook.on_call_held(&ctx, &leg_id_str).await;
+                        }
                     }
-                }
 
-                // Core hold event — agent attribution (agent_id / agent_name /
-                // queue_id) is injected from the RWI call meta published at
-                // ringing/connected time (replaces the former `cc_held`).
-                self.emit_typed_rwi_event(&crate::rwi::CallHeld {
-                    leg_role: self.leg_role_of(leg_id.as_str()),
-                    call_id: self.context.session_id.clone(),
-                    leg_id: leg_id.to_string(),
-                });
+                    // Core hold event — agent attribution (agent_id / agent_name /
+                    // queue_id) is injected from the RWI call meta published at
+                    // ringing/connected time (replaces the former `cc_held`).
+                    self.emit_typed_rwi_event(&crate::rwi::CallHeld {
+                        leg_role: self.leg_role_of(leg_id.as_str()),
+                        call_id: self.context.session_id.clone(),
+                        leg_id: leg_id.to_string(),
+                    });
+                }
 
                 // Switch the held leg's media egress to hold music (looping) or
                 // CNG/silence. Mirrors propagate_hold_to_callee / _to_caller: without
@@ -830,19 +855,28 @@ impl SipSession {
             peer.set_ingress_quiet_expected(false);
         }
         self.update_leg_state(&leg_id, LegState::Connected);
-        if !self.server.session_hooks.is_empty() {
-            let ctx = self.session_hook_ctx();
-            let leg_id_str = leg_id.to_string();
-            for hook in self.server.session_hooks.iter() {
-                hook.on_call_unheld(&ctx, &leg_id_str).await;
+        // Home-proxy mirror legs stay silent (see the unified hold-transition
+        // reporter): the registration node's session owns this dialog's hold
+        // reporting.
+        if !self
+            .legs
+            .get(&leg_id)
+            .is_some_and(|leg| leg.remote_registered)
+        {
+            if !self.server.session_hooks.is_empty() {
+                let ctx = self.session_hook_ctx();
+                let leg_id_str = leg_id.to_string();
+                for hook in self.server.session_hooks.iter() {
+                    hook.on_call_unheld(&ctx, &leg_id_str).await;
+                }
             }
+            // Core unhold event (replaces the former `cc_unheld`).
+            self.emit_typed_rwi_event(&crate::rwi::CallUnheld {
+                leg_role: self.leg_role_of(leg_id.as_str()),
+                call_id: self.context.session_id.clone(),
+                leg_id: leg_id.to_string(),
+            });
         }
-        // Core unhold event (replaces the former `cc_unheld`).
-        self.emit_typed_rwi_event(&crate::rwi::CallUnheld {
-            leg_role: self.leg_role_of(leg_id.as_str()),
-            call_id: self.context.session_id.clone(),
-            leg_id: leg_id.to_string(),
-        });
         self.restore_recording_routes();
         Ok(())
     }
