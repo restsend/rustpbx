@@ -157,6 +157,7 @@ async fn inherited_session_id_session_with_enabled(
     inherited_delivery_session(header_id, uui_id, enabled, Some("agent"), false, false).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn inherited_delivery_session(
     header_id: &str,
     uui_id: Option<&str>,
@@ -165,6 +166,26 @@ async fn inherited_delivery_session(
     from_peer: bool,
     use_media_proxy: bool,
 ) -> SipSession {
+    inherited_delivery_session_opts(
+        header_id, uui_id, enabled, role, from_peer, use_media_proxy, false, false,
+    )
+    .await
+}
+
+/// Full-option variant: `device_custom_roots` flips
+/// `proxy.session_id_device_custom_root` on the test server; `from_trunk`
+/// inserts a `TrunkContext` (trunk-sourced INVITE).
+#[allow(clippy::too_many_arguments)]
+async fn inherited_delivery_session_opts(
+    header_id: &str,
+    uui_id: Option<&str>,
+    enabled: bool,
+    role: Option<&str>,
+    from_peer: bool,
+    use_media_proxy: bool,
+    device_custom_roots: bool,
+    from_trunk: bool,
+) -> SipSession {
     use crate::call::{DialDirection, Dialplan, TransactionCookie};
     use crate::config::ProxyConfig;
     use crate::proxy::tests::common::{
@@ -172,8 +193,10 @@ async fn inherited_delivery_session(
     };
 
     let gateway = crate::rwi::gateway::RwiGateway::new();
+    let mut proxy_config = ProxyConfig::default();
+    proxy_config.session_id_device_custom_root = device_custom_roots;
     let (mut server, _) = create_test_server_with_rwi_gateway(
-        ProxyConfig::default(),
+        proxy_config,
         Arc::new(parking_lot::RwLock::new(gateway)),
     )
     .await;
@@ -212,6 +235,13 @@ async fn inherited_delivery_session(
     let cookie = TransactionCookie::default();
     if from_peer {
         cookie.insert_extension(crate::call::CallerPeerContext("192.0.2.44:5060".into()));
+    }
+    if from_trunk {
+        cookie.insert_extension(crate::call::TrunkContext {
+            id: None,
+            name: "customer-x".to_string(),
+            did_numbers: vec![],
+        });
     }
     let context = CallContext {
         session_id: local_id.into(),
@@ -864,4 +894,89 @@ async fn session_id_peer_delivery_preserves_root_without_collapsing_local_ids() 
             }
         }
     }
+}
+
+/// LAN device (non-peer, non-trunk) CC leg carrying a CUSTOM (non-hex) UUI
+/// data part: with `session_id_device_custom_root` opted in the data part
+/// links as the logical root. Default-off, trunk-sourced, unknown-leg and
+/// illegal-shape forms stay unlinked (the entropy gate holds).
+#[tokio::test]
+async fn device_custom_root_linkage_is_opt_in() {
+    // Opted-in + LAN-device consult leg: the custom correlation root links.
+    let session = inherited_delivery_session_opts(
+        "", // non-hex does not ride the standard `Session-ID` header channel
+        Some("ORD-88923"),
+        true,
+        Some("consult"),
+        false,
+        false,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(
+        session.meta.root_session_id.as_deref(),
+        Some("ORD-88923"),
+        "opted-in device CC leg links the custom correlation root"
+    );
+    assert_eq!(
+        session.meta.dial_leg_role.as_deref(),
+        Some("consult"),
+        "device legs keep the stats-marker dial intent"
+    );
+
+    // Default-off (all else equal): no linkage.
+    let session = inherited_delivery_session_opts(
+        "",
+        Some("ORD-88923"),
+        true,
+        Some("consult"),
+        false,
+        false,
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(
+        session.meta.root_session_id.as_deref(),
+        None,
+        "without the opt-in the device data part must not root the call"
+    );
+
+    // Trunk-sourced: even opted in, the entropy gate holds (guessable
+    // external strings must not root a call).
+    let session = inherited_delivery_session_opts(
+        "",
+        Some("ORD-88923"),
+        true,
+        Some("consult"),
+        false,
+        false,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(
+        session.meta.root_session_id.as_deref(),
+        None,
+        "trunk-sourced INVITEs keep the entropy gate"
+    );
+
+    // Unknown leg intent: root linkage is a CC-leg concept.
+    let session = inherited_delivery_session_opts(
+        "",
+        Some("ORD-88923"),
+        true,
+        Some("weird"),
+        false,
+        false,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(
+        session.meta.root_session_id.as_deref(),
+        None,
+        "unknown leg= intents never root a call"
+    );
 }

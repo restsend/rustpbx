@@ -278,6 +278,29 @@ pub fn extract_from_source_header(request: &Request, name: &str) -> Option<Strin
 /// Derive the session id for a call we originate, honouring
 /// `session_id_inherit_callid`: when disabled the caller-provided id is never
 /// reused and a fresh id is generated (the Call-ID keeps its wire role only).
+/// Whether a NON-peer device INVITE's CC-UUI data part may seed root linkage
+/// as a CUSTOM (non-hex) correlation string.
+///
+/// All four gates must hold: the operator opted in
+/// (`proxy.session_id_device_custom_root`), the INVITE is not trunk-sourced
+/// (external callers keep the UUID-shape entropy gate — custom business ids
+/// are guessable), the source is not a cluster peer (the peer seam has its
+/// own unconditional custom channel), and the UUI declares a known `leg=`
+/// dial intent (root linkage is a CC-leg concept; arbitrary UUI data parts
+/// never root calls). The caller still applies `normalize_custom` to the
+/// data part itself.
+pub fn device_custom_root_linkage_allowed(
+    enabled: bool,
+    from_peer: bool,
+    from_trunk: bool,
+    leg: Option<&str>,
+) -> bool {
+    enabled
+        && !from_peer
+        && !from_trunk
+        && leg.is_some_and(crate::call::uui::is_known_leg_role)
+}
+
 pub fn derive_from_call_id(candidate: &str) -> String {
     if settings().inherit_callid {
         normalize_or_generate(candidate)
