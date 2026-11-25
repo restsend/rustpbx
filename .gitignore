@@ -92,3 +92,6 @@ Weixin*.png
 
 # Rotated runtime logs
 *.log.*
+
+# Console log fetcher (local troubleshooting tool, not committed)
+scripts/fetch_console_logs.py
