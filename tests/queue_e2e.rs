@@ -79,3 +79,7 @@ mod test_agent_event_contract_e2e;
 #[path = "queue_e2e/test_queue_blind_transfer_dispatch_e2e.rs"]
 #[cfg(feature = "addon-cc")]
 mod test_queue_blind_transfer_dispatch_e2e;
+
+#[path = "queue_e2e/test_inbound_self_queue_retransfer_e2e.rs"]
+#[cfg(feature = "addon-cc")]
+mod test_inbound_self_queue_retransfer_e2e;
