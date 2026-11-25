@@ -583,19 +583,30 @@ impl CallModule {
                     if let Some(id) =
                         crate::call::session_id::extract_from_source_header(original, name)
                     {
-                        // Same back-off as the cluster child-leg adoption: a
-                        // live local session already holding this id (the
-                        // trunk reusing a correlation value while the previous
-                        // call is still tearing down) must not collapse into
-                        // it — fall through to the Call-ID derivation.
-                        if server.active_call_registry.get(&id).is_some() {
-                            debug!(
-                                root = %id,
-                                "trunk correlation id already live on this node; keeping a unique session id"
-                            );
-                        } else {
+                        if server.active_call_registry.get(&id).is_none() {
                             return id;
                         }
+                        // LIVE on this node: either the same logical call
+                        // re-entering (the G↔R multi-hop chain — the far side
+                        // re-dials BEFORE releasing its bridge, so the
+                        // overlap is structural, not a teardown race) or a
+                        // foreign reuse of the correlation value. Adopt by
+                        // default: concurrent same-id sessions ride the
+                        // registry's latest-wins upsert and instance-guarded
+                        // teardown (the REFER-Replaces precedent);
+                        // `session_id_live_reentry_adopt = false` restores
+                        // the unique-id back-off.
+                        if server.proxy_config.load().session_id_live_reentry_adopt {
+                            info!(
+                                root = %id,
+                                "trunk correlation id live on this node; adopting as the same logical call re-entering"
+                            );
+                            return id;
+                        }
+                        warn!(
+                            root = %id,
+                            "trunk correlation id already live on this node; keeping a unique session id (session_id_live_reentry_adopt = false)"
+                        );
                     }
                 }
             }

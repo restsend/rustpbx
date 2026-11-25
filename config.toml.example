@@ -248,6 +248,12 @@ media_proxy = "auto"
 # caller. Enable only for first-party device fleets forwarding business
 # correlation ids.
 #session_id_device_custom_root = false
+# Adopt a trunk correlation header value that is already LIVE on this node
+# as the SAME logical call re-entering (the G<->R multi-hop transfer chain
+# re-dials before releasing its bridge, so the overlap is structural). true
+# (default) rides the registry's latest-wins upsert + instance-guarded
+# teardown; false restores the unique-id back-off on live occupancy.
+#session_id_live_reentry_adopt = true
 # Direct extension-to-extension (P2P) calls: when a callee has multiple
 # registered devices, ring ALL of them in parallel (first to answer wins).
 # Set to false to ring only the most recently registered device instead.

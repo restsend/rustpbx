@@ -2648,3 +2648,126 @@ async fn websocket_session_survives_transport_loss_but_stops_with_server() {
         );
     }
 }
+
+/// Session-id settings guard for the trunk-correlation re-entry contracts:
+/// installs a 16-length / source-header configuration for the test's scope
+/// and restores the previous settings on drop.
+struct TrunkCorrelationSettings {
+    prev: (usize, crate::call::session_id::SessionIdHeaderMode, bool, Option<String>),
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl TrunkCorrelationSettings {
+    fn install(header: &str) -> Self {
+        let guard = crate::call::session_id::settings_test_lock();
+        let s = crate::call::session_id::settings();
+        let prev = (s.length, s.header_mode, s.inherit_callid, s.source_header.clone());
+        crate::call::session_id::init_settings(
+            16,
+            crate::call::session_id::SessionIdHeaderMode::Native,
+            true,
+            Some(header.to_string()),
+        );
+        Self { prev, _guard: guard }
+    }
+}
+
+impl Drop for TrunkCorrelationSettings {
+    fn drop(&mut self) {
+        let (length, mode, inherit, header) = self.prev.clone();
+        crate::call::session_id::init_settings(length, mode, inherit, header);
+    }
+}
+
+fn trunk_correlation_invite(header: &str, value: &str, call_id: &str) -> rsipstack::sip::Request {
+    use crate::proxy::tests::common::create_test_request;
+    let mut request =
+        create_test_request(rsipstack::sip::Method::Invite, "alice", None, "rustpbx.com", None);
+    request.headers.push(rsipstack::sip::Header::Other(
+        header.to_string(),
+        value.to_string().into(),
+    ));
+    // SBC-rewritten Call-ID shape (host-qualified, not id-shaped).
+    let _ = call_id;
+    request
+}
+
+/// PRODUCTION REGRESSION CONTRACT — CDR #373296, the G↔R multi-hop transfer
+/// chain. The G side re-enters R with the correlation header while R's
+/// PREVIOUS leg of the same logical call is still live — the overlap is
+/// STRUCTURAL (the far side re-dials before releasing its bridge), so the
+/// occupancy back-off minted a fresh id and severed the correlation
+/// (production 2026-11-24: a859f71f1a805afa → 9e32d85099fae249).
+/// `session_id_live_reentry_adopt` (default ON) keeps the root verbatim;
+/// the resolution is independent of whether the prior leg is still live.
+#[tokio::test]
+async fn multi_hop_trunk_reentry_adopts_live_root_by_default() {
+    use crate::proxy::active_call_registry::{ActiveProxyCallEntry, ActiveProxyCallStatus};
+
+    const ROOT: &str = "a859f71f1a805afa";
+    const CORRELATION_HEADER: &str = "X-RustPBX-SessionID";
+    const SBC_CALL_ID: &str = "138322115724112026155122@10.68.144.75";
+    let (server, _config) = create_test_server().await;
+    server.data_context.trunks.insert(
+        "sbc-inbound".to_string(),
+        crate::proxy::routing::TrunkConfig::default(),
+    );
+    let cookie = TransactionCookie::default();
+    cookie.insert_extension(crate::call::TrunkContext {
+        id: Some(4),
+        name: "sbc-inbound".to_string(),
+        did_numbers: vec![],
+    });
+    let request = trunk_correlation_invite(CORRELATION_HEADER, ROOT, SBC_CALL_ID);
+
+    // The prior R leg of the same logical call is still up.
+    let dialplan = Dialplan::new(
+        "prior-leg".to_string(),
+        crate::proxy::tests::common::create_test_request(
+            rsipstack::sip::Method::Invite,
+            "alice",
+            None,
+            "rustpbx.com",
+            None,
+        ),
+        DialDirection::Inbound,
+    );
+    let (_session, handle, _rx) =
+        crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on(
+            server.clone(),
+            dialplan,
+        )
+        .await;
+    let now = chrono::Utc::now();
+    server.active_call_registry.upsert(
+        ActiveProxyCallEntry {
+            session_id: ROOT.to_string(),
+            caller: None,
+            callee: None,
+            direction: "inbound".to_string(),
+            started_at: now,
+            answered_at: Some(now),
+            status: ActiveProxyCallStatus::Talking,
+        },
+        handle,
+    );
+    let (resolved, adopted_after_teardown) = {
+        let _settings = TrunkCorrelationSettings::install(CORRELATION_HEADER);
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server, &cookie, &request, SBC_CALL_ID, true,
+        );
+        server.active_call_registry.remove(ROOT);
+        let adopted_after_teardown = CallModule::resolve_inbound_session_id(
+            &server, &cookie, &request, SBC_CALL_ID, true,
+        );
+        (resolved, adopted_after_teardown)
+    };
+    assert_eq!(
+        resolved, ROOT,
+        "a re-entering leg of a live logical call must keep the root session id"
+    );
+    assert_eq!(
+        adopted_after_teardown, ROOT,
+        "adoption must not depend on whether the prior leg is still live"
+    );
+}
