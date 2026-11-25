@@ -9603,15 +9603,6 @@ impl SipSession {
         let priority = crate::call::clamp_priority_u32_to_i32(priority);
         let mut expanded = Vec::new();
         let agent_registry = self.server.agent_registry.clone();
-        let excluded_agent_ids = match &agent_registry {
-            Some(registry) => registry
-                .find_agent_by_uri(&self.context.original_caller)
-                .await
-                .into_iter()
-                .map(|agent| agent.agent_id)
-                .collect::<Vec<_>>(),
-            None => Vec::new(),
-        };
 
         for location in locations {
             let uri_str = location.aor.to_string();
@@ -9629,7 +9620,7 @@ impl SipSession {
                         // Use the registry's resolve_target hook
                         // CC addon implements this to resolve skill-group: URIs
                         let agent_uris = registry
-                            .resolve_target_with_exclusions(&uri_str, None, &self.id.0, priority, &excluded_agent_ids)
+                            .resolve_target_with_exclusions(&uri_str, None, &self.id.0, priority, &[])
                             .await;
 
                         if agent_uris.is_empty() {
