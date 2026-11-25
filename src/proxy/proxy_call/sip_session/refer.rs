@@ -334,8 +334,40 @@ impl SipSession {
             Some(host_port) => Self::rewrite_refer_to_host(refer_to, &host_port),
             None => refer_to.to_string(),
         };
+        // Stamp the trunk correlation header ([proxy].session_id_default_header
+        // / trunk `session_id_header`) with the ROOT session id so the
+        // transferee's takeover INVITE re-enters under the SAME logical call.
+        // AudioCodes-style SBCs relay unknown in-dialog REFER headers onto the
+        // INVITE they generate; the custom header is the only correlation
+        // channel when the re-entry carries no Replaces ties (e.g. a transfer
+        // back into a queue extension over the trunk). Mirrors the standalone
+        // REFER execution branch below.
+        let mut relay_headers: Vec<rsipstack::sip::Header> = Vec::new();
+        let remote_uri = peer_dialog.snapshot().remote_uri;
+        let relay_target = crate::call::Location {
+            aor: remote_uri.clone(),
+            ..Default::default()
+        };
+        if let Some(name) = self
+            .server
+            .outbound_session_id_header(None, &relay_target, &remote_uri)
+            .await
+            && let Some(root) =
+                crate::call::session_id::normalize_custom(&self.context.session_id)
+        {
+            crate::call::session_id::set_correlation_header(
+                &mut relay_headers,
+                &name,
+                &root,
+            );
+            info!(
+                session_id = %self.context.session_id,
+                header = %name,
+                "Transfer REFER relay stamped with the trunk correlation header"
+            );
+        }
         let response = peer_dialog
-            .refer(refer_to.clone(), None, None)
+            .refer(refer_to.clone(), Some(relay_headers), None)
             .await
             .map_err(|e| anyhow!("REFER relay failed: {e}"))?;
         let code = response
