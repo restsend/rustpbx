@@ -3,7 +3,11 @@ use crate::call::user::SipUser;
 use crate::call::{Location, TransactionCookie};
 use crate::config::ProxyConfig;
 use crate::metrics;
-use crate::proxy::locator::{LocatorEvent, locations_without_active_bindings};
+use crate::proxy::locator::{
+    LocatorEvent, StreamBindingLiveness,
+    locations_without_active_bindings,
+    locations_without_active_bindings_with_stream_liveness,
+};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use rsipstack::sip::prelude::HeadersExt;
@@ -673,7 +677,7 @@ impl ProxyModule for RegistrarModule {
                     .original
                     .user_agent_header()
                     .map(|header| header.value().to_string()),
-                home_proxy,
+                home_proxy: home_proxy.clone(),
                 outbound_trunk: None,
             };
 
@@ -714,9 +718,22 @@ impl ProxyModule for RegistrarModule {
                     metrics::sip::registration_succeeded(&realm);
                     if let Some(locator_events) = &self.server.locator_events {
                         if location.expires == 0 {
-                            let removed = locations_without_active_bindings(
+                            // Judge the remaining bindings by reachability, not
+                            // mere presence: a sibling binding whose stream
+                            // connection is already gone (died inside the
+                            // unregister grace, so it lingers until its TTL)
+                            // must not keep this logout from ending the user's
+                            // registration — and the CC login interval behind
+                            // it. Peer-homed bindings stay their node's to
+                            // judge; UDP bindings and unanswerable queries
+                            // fail open to the plain remaining-bindings check.
+                            let removed = locations_without_active_bindings_with_stream_liveness(
                                 self.server.locator.as_ref().as_ref(),
                                 vec![location],
+                                &StreamBindingLiveness::attached(
+                                    self.server.endpoint.inner.clone(),
+                                ),
+                                home_proxy.as_ref(),
                             )
                             .await;
                             if let Some(location) = removed.into_iter().next() {

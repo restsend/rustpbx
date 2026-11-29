@@ -2259,3 +2259,465 @@ async fn test_ensure_session_id_column_patches_legacy_table() {
     );
     assert_eq!(count_rows(&db, table).await, 1);
 }
+
+// ── One writer per `call_id` row, and save retries ───────────────────────
+//
+// The session that minted the call id writes the row; a cluster child leg
+// that adopted the id does not (see `CdrRowOwner`). The adopted leg's record
+// must still run both hook phases — its recording and signaling uploads hang
+// off them — so the gate lives in the DB write, not in the pipeline.
+
+#[tokio::test]
+async fn test_persist_call_records_skips_rows_owned_by_another_node() {
+    use rustpbx_models::call_record::Entity;
+    use sea_orm::EntityTrait;
+
+    async fn call_ids(db: &DatabaseConnection) -> Vec<String> {
+        let mut ids: Vec<String> = Entity::find()
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.call_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut minted = make_record();
+    minted.call_id = "minted-node".to_string();
+    let mut carried = make_record();
+    carried.call_id = "adopted-leg".to_string();
+    carried.extensions.insert(CdrRowOwner(false));
+
+    // No owner writes the carried record's row here, so a zero wait keeps
+    // the test fast and leaves the skipping observable.
+    database::persist_call_records_waiting(&db, &[minted, carried.clone()], Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        call_ids(&db).await,
+        ["minted-node"],
+        "only the session that minted the id writes the row"
+    );
+
+    // A batch with no row owner writes nothing and is still a success: the
+    // row belongs to another node, which is not a failure of this one.
+    database::persist_call_records_waiting(&db, std::slice::from_ref(&carried), Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(call_ids(&db).await, ["minted-node"]);
+
+    // No marker = write: records built outside the session pipeline (console
+    // tools, direct callers) keep their behaviour.
+    assert!(carried.extensions.remove::<CdrRowOwner>().is_some());
+    assert!(carried.owns_cdr_row());
+    database::persist_call_records(&db, std::slice::from_ref(&carried))
+        .await
+        .unwrap();
+    assert_eq!(call_ids(&db).await, ["adopted-leg", "minted-node"]);
+}
+
+/// Both nodes process the same hangup at once; a leg this node only carries
+/// must not reach its post-save updates before the owner's row is there.
+#[tokio::test]
+async fn test_persist_call_records_waits_for_the_owner_row() {
+    use rustpbx_models::call_record::Entity;
+    use sea_orm::EntityTrait;
+
+    // File-backed: the owner's write below arrives on another connection,
+    // which an in-memory database would not share with this one.
+    let dir = TempDir::new().unwrap();
+    let db = crate::models::connect_db(&format!("sqlite://{}/cdr.db", dir.path().display()), None)
+        .await
+        .unwrap();
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut carried = make_record();
+    carried.call_id = "minted-elsewhere".to_string();
+    carried.extensions.insert(CdrRowOwner(false));
+    let mut minted = make_record();
+    minted.call_id = "minted-elsewhere".to_string();
+
+    // The owner's node writes its row 60ms after this node got to its save.
+    let owner_db = db.clone();
+    let owner = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        database::persist_call_records(&owner_db, std::slice::from_ref(&minted))
+            .await
+            .unwrap();
+    });
+    let started = Instant::now();
+    database::persist_call_records_waiting(
+        &db,
+        std::slice::from_ref(&carried),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    owner.await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(60),
+        "the save must not return before the owner's row exists"
+    );
+    let rows = Entity::find().all(&db).await.unwrap();
+    assert_eq!(rows.len(), 1, "this node added no row of its own");
+}
+
+#[tokio::test]
+async fn test_persist_call_records_gives_up_when_the_owner_never_writes() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut carried = make_record();
+    carried.extensions.insert(CdrRowOwner(false));
+
+    let started = Instant::now();
+    database::persist_call_records_waiting(
+        &db,
+        std::slice::from_ref(&carried),
+        Duration::from_millis(80),
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(80));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the wait is bounded by the budget"
+    );
+}
+
+#[test]
+fn test_row_ownership_defaults_to_write_without_marker() {
+    let mut record = make_record();
+    assert!(record.owns_cdr_row());
+    record.extensions.insert(CdrRowOwner(false));
+    assert!(!record.owns_cdr_row());
+    record.extensions.insert(CdrRowOwner(true));
+    assert!(record.owns_cdr_row());
+}
+
+/// `CallRecord` drops its extensions on clone; the one that decides the row's
+/// writer must survive, or a copied leg would be written after all.
+#[test]
+fn test_cloned_record_keeps_its_row_owner() {
+    let mut carried = make_record();
+    carried.extensions.insert(CdrRowOwner(false));
+    assert!(
+        !carried.clone().owns_cdr_row(),
+        "a copy of a carried leg must not turn into a writer"
+    );
+    let copy = make_record().clone();
+    assert!(copy.extensions.get::<CdrRowOwner>().is_none());
+    assert!(copy.owns_cdr_row(), "an unmarked record stays unmarked");
+}
+
+struct SeenCallIds {
+    enrich: Arc<Mutex<Vec<String>>>,
+    completed: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl CallRecordHook for SeenCallIds {
+    async fn on_record_enrich(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
+        let mut seen = self.enrich.lock().unwrap();
+        seen.extend(records.iter().map(|record| record.call_id.clone()));
+        Ok(())
+    }
+
+    async fn on_record_completed(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
+        let mut seen = self.completed.lock().unwrap();
+        seen.extend(records.iter().map(|record| record.call_id.clone()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_manager_runs_both_hook_phases_for_a_record_it_does_not_persist() {
+    use rustpbx_models::call_record::{Column, Entity};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    // The owner's row for the carried leg already exists, as it does when
+    // the same hangup is being processed on the minting node at this moment.
+    let mut owner_view = make_record();
+    owner_view.call_id = "adopted-leg".to_string();
+    owner_view.details.to_number = Some("+owner-view".to_string());
+    database::persist_call_records(&db, std::slice::from_ref(&owner_view))
+        .await
+        .unwrap();
+
+    let enrich = Arc::new(Mutex::new(Vec::new()));
+    let completed = Arc::new(Mutex::new(Vec::new()));
+    let manager = CallRecordManagerBuilder::new()
+        .with_main_db(db.clone())
+        .with_batch_size(2)
+        .with_hook(Box::new(SeenCallIds {
+            enrich: enrich.clone(),
+            completed: completed.clone(),
+        }))
+        .build()
+        .await
+        .unwrap();
+    let sender = manager.sender.clone();
+    let serve_handle = tokio::spawn(async move {
+        let mut manager = manager;
+        manager.serve().await;
+    });
+
+    let mut minted = make_record();
+    minted.call_id = "minted-node".to_string();
+    let mut carried = make_record();
+    carried.call_id = "adopted-leg".to_string();
+    carried.details.to_number = Some("+leg-view".to_string());
+    carried.extensions.insert(CdrRowOwner(false));
+    sender.send(minted).await.unwrap();
+    sender.send(carried).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while completed.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both records should reach the completed hook");
+    // The batch is fully processed; the manager's drain wait is not under test.
+    serve_handle.abort();
+
+    let mut enrich_seen = enrich.lock().unwrap().clone();
+    enrich_seen.sort();
+    assert_eq!(enrich_seen, ["adopted-leg", "minted-node"]);
+    let mut completed_seen = completed.lock().unwrap().clone();
+    completed_seen.sort();
+    assert_eq!(
+        completed_seen,
+        ["adopted-leg", "minted-node"],
+        "the skipped record must still run its uploads"
+    );
+
+    let rows = Entity::find()
+        .filter(Column::CallId.is_in(["minted-node", "adopted-leg"]))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.call_id.as_str())
+            .collect::<Vec<_>>(),
+        ["adopted-leg", "minted-node"],
+        "one row per call id"
+    );
+    assert_eq!(
+        rows[0].to_number.as_deref(),
+        Some("+owner-view"),
+        "the owner's snapshot is not overwritten by the leg's view"
+    );
+}
+
+/// Minimal `sqlx::error::DatabaseError` so tests can raise real driver-layer
+/// errors (`sea_orm::DbErr::Exec(SqlxError(..))`) without a database.
+#[derive(Debug)]
+struct FakeDatabaseError {
+    code: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for FakeDatabaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "error returned from database: {}: {}",
+            self.code, self.message
+        )
+    }
+}
+
+impl std::error::Error for FakeDatabaseError {}
+
+impl sqlx::error::DatabaseError for FakeDatabaseError {
+    fn message(&self) -> &str {
+        &self.message
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(std::borrow::Cow::Borrowed(self.code))
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+}
+
+fn database_error(code: &'static str, message: &str) -> anyhow::Error {
+    sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(Arc::new(
+        sqlx::Error::Database(Box::new(FakeDatabaseError {
+            code,
+            message: message.to_string(),
+        })),
+    )))
+    .into()
+}
+
+fn deadlock_error() -> anyhow::Error {
+    database_error(
+        "1213",
+        "Deadlock found when trying to get lock; try restarting transaction",
+    )
+}
+
+/// Fails with a fixed error for its first `failures` calls, then succeeds.
+struct FlakySaver {
+    failures: std::sync::atomic::AtomicU32,
+    error: fn() -> anyhow::Error,
+    attempts: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl CallRecordSaver for FlakySaver {
+    async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>> {
+        use std::sync::atomic::Ordering;
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        // Called only from the sequential retry loop: read-then-write is enough.
+        let left = self.failures.load(Ordering::SeqCst);
+        let failed = left > 0;
+        if failed {
+            self.failures.store(left - 1, Ordering::SeqCst);
+        }
+        if failed {
+            Err((self.error)())
+        } else {
+            Ok(records
+                .iter()
+                .map(|record| format!("fake/{}", record.call_id))
+                .collect())
+        }
+    }
+}
+
+fn flaky(failures: u32, error: fn() -> anyhow::Error) -> FlakySaver {
+    FlakySaver {
+        failures: std::sync::atomic::AtomicU32::new(failures),
+        error,
+        attempts: std::sync::atomic::AtomicU32::new(0),
+    }
+}
+
+#[tokio::test]
+async fn test_save_retries_a_deadlock_until_it_succeeds() {
+    use std::sync::atomic::Ordering;
+    let saver = flaky(1, deadlock_error);
+    let records = [make_record()];
+    let paths = save_with_retry(&saver, &records).await.unwrap();
+    assert_eq!(paths, ["fake/test-call-id"]);
+    assert_eq!(saver.attempts.load(Ordering::SeqCst), 2, "one retry");
+}
+
+#[tokio::test]
+async fn test_save_gives_up_after_the_last_retry() {
+    use std::sync::atomic::Ordering;
+    let saver = flaky(u32::MAX, deadlock_error);
+    let records = [make_record()];
+    let error = save_with_retry(&saver, &records)
+        .await
+        .expect_err("a batch that keeps deadlocking is reported");
+    assert!(error.to_string().contains("Deadlock"));
+    assert_eq!(
+        saver.attempts.load(Ordering::SeqCst),
+        SAVE_MAX_ATTEMPTS,
+        "bounded: the first try plus two retries"
+    );
+}
+
+#[tokio::test]
+async fn test_save_does_not_retry_other_errors() {
+    use std::sync::atomic::Ordering;
+    let records = [make_record()];
+
+    let saver = flaky(1, || {
+        database_error("1062", "Duplicate entry 'x' for key 'call_id'")
+    });
+    assert!(save_with_retry(&saver, &records).await.is_err());
+    assert_eq!(
+        saver.attempts.load(Ordering::SeqCst),
+        1,
+        "a constraint error is final"
+    );
+
+    let saver = flaky(u32::MAX, || {
+        anyhow::Error::msg("S3 upload failed: bucket is gone")
+    });
+    assert!(save_with_retry(&saver, &records).await.is_err());
+    assert_eq!(
+        saver.attempts.load(Ordering::SeqCst),
+        1,
+        "a non-database saver keeps its single attempt"
+    );
+}
+
+#[test]
+fn test_is_retryable_save_error_matches_only_lock_errors() {
+    use sea_orm::DbErr;
+
+    // InnoDB.
+    assert!(is_retryable_save_error(&deadlock_error()));
+    assert!(is_retryable_save_error(&database_error(
+        "1205",
+        "Lock wait timeout exceeded; try restarting transaction"
+    )));
+    // PostgreSQL: deadlock and serialization failure (SQLSTATEs).
+    assert!(is_retryable_save_error(&database_error(
+        "40P01",
+        "deadlock detected"
+    )));
+    assert!(is_retryable_save_error(&database_error(
+        "40001",
+        "could not serialize access due to concurrent update"
+    )));
+    // SQLite: busy/locked, including the extended result codes.
+    for code in ["5", "6", "261", "517"] {
+        assert!(
+            is_retryable_save_error(&database_error(code, "database is locked")),
+            "sqlite code {code} is a lost lock"
+        );
+    }
+    // A saver may wrap the driver error in context.
+    assert!(is_retryable_save_error(
+        &deadlock_error().context("persist batch")
+    ));
+
+    assert!(!is_retryable_save_error(&database_error(
+        "1062",
+        "Duplicate entry 'x' for key 'call_id'"
+    )));
+    assert!(!is_retryable_save_error(&database_error(
+        "1040",
+        "Too many connections"
+    )));
+    assert!(!is_retryable_save_error(
+        &DbErr::Custom("text mentioning 1213 is not a driver error".to_string()).into()
+    ));
+    assert!(!is_retryable_save_error(&anyhow::Error::msg(
+        "bucket is gone"
+    )));
+}

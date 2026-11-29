@@ -1011,6 +1011,10 @@ impl SipServerBuilder {
             tx
         });
         let locator_event_lock = Arc::new(tokio::sync::Mutex::new(()));
+        // Attached to the endpoint right after it is built; until then every
+        // query answers "unknown" and callers keep the time-grace behavior.
+        let mut stream_liveness =
+            crate::proxy::locator::StreamBindingLiveness::detached();
         // Let the backend report bindings it removes on its own (e.g. expired
         // rows pruned during `lookup`) as LocatorEvent::Offline.
         locator.set_event_sender(Some(locator_events.clone()));
@@ -1067,9 +1071,15 @@ impl SipServerBuilder {
                 locator.clone(),
                 locator_events.clone(),
                 locator_event_lock.clone(),
+                stream_liveness.clone(),
             ));
 
         let endpoint = endpoint_builder.build();
+        // The endpoint now owns the connection table the liveness oracle
+        // reads; from here on transport-close handling and the registrar's
+        // remaining-binding judgment can tell a dead connection from a
+        // freshly renewed one without the time-grace guesswork.
+        stream_liveness.attach(endpoint.inner.clone());
 
         let mut call_router = self.call_router;
         if call_router.is_none()

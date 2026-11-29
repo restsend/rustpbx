@@ -2178,6 +2178,11 @@ impl SipSession {
             }
             if let Some(caller) = session.legs.get_mut(&LegId::from("caller")) {
                 caller.agent_id = Some(cand.clone());
+                // The seat's own leg on an agent-initiated outbound dial:
+                // mark the dial intent so the raw role surface reads `agent`
+                // (the caller-slot rule keeps INBOUND roots `caller` — S17
+                // A10). The dialplan direction was already gated above.
+                caller.purpose = Some(crate::call::domain::LegPurpose::Agent);
             }
             debug!(
                 session_id = %session.context.session_id,
@@ -4277,11 +4282,22 @@ impl SipSession {
     /// `leg_role: "agent"`. Idempotent; no-op for non-agent callers.
     async fn stamp_caller_agent_identity(&mut self) {
         let caller_id = LegId::from("caller");
-        if self
-            .legs
-            .get(&caller_id)
-            .is_some_and(|leg| leg.agent_id.is_some())
-        {
+        // An agent-initiated OUTBOUND dial puts the seat's own leg in the
+        // caller slot: the dial-intent marker (`LegPurpose::Agent`) is what
+        // lifts the raw role above the caller-slot rule. Inbound roots keep
+        // purpose unset — their caller slot stays `caller` even when the
+        // caller extension is a registered agent (prd S17 A10: dispatcher
+        // root caller legs must not flip to agent).
+        let agent_initiated_outbound =
+            self.context.dialplan.direction == crate::call::DialDirection::Outbound;
+        if let Some(leg) = self.legs.get(&caller_id) {
+            // Idempotent: attribution present, and for the outbound shape the
+            // dial-intent marker too (the seed path may have stamped the
+            // identity without the marker).
+            if leg.agent_id.is_some() && (!agent_initiated_outbound || leg.purpose.is_some()) {
+                return;
+            }
+        } else {
             return;
         }
         let Some(user) = Self::uri_user_part(&self.context.original_caller) else {
@@ -4294,6 +4310,9 @@ impl SipSession {
             && let Some(leg) = self.legs.get_mut(&caller_id)
         {
             leg.agent_id = Some(user);
+            if agent_initiated_outbound {
+                leg.purpose = Some(crate::call::domain::LegPurpose::Agent);
+            }
         }
     }
 
@@ -8380,6 +8399,10 @@ impl SipSession {
                 overflow_overrides,
                 joined_emitted,
                 queue_enricher: queue_enricher_setup,
+                // A transfer-in entry inherits the transferrer's identity as
+                // caller ANI — their device must stay dispatchable when the
+                // call is transferred back into their own queue.
+                transfer_in: self.queue_entry_is_transfer_in(),
             });
         }
 
@@ -9603,6 +9626,25 @@ impl SipSession {
         let priority = crate::call::clamp_priority_u32_to_i32(priority);
         let mut expanded = Vec::new();
         let agent_registry = self.server.agent_registry.clone();
+        // The caller device can itself be a registered agent (self-dispatch —
+        // production 2026-11-15: 1003 dialed *81support and ACD handed the
+        // call BACK to 1003): exclude it from the pre-resolve. A transfer-in
+        // is the exception — the caller ANI is the transferrer's inherited
+        // identity and their device is a legitimate (sometimes the only)
+        // dispatch target (production 2026-11-26 transfer-back loop).
+        let excluded_agent_ids = if self.queue_entry_is_transfer_in() {
+            Vec::new()
+        } else {
+            match &agent_registry {
+                Some(registry) => registry
+                    .find_agent_by_uri(&self.context.original_caller)
+                    .await
+                    .into_iter()
+                    .map(|agent| agent.agent_id)
+                    .collect::<Vec<_>>(),
+                None => Vec::new(),
+            }
+        };
 
         for location in locations {
             let uri_str = location.aor.to_string();
@@ -9620,7 +9662,7 @@ impl SipSession {
                         // Use the registry's resolve_target hook
                         // CC addon implements this to resolve skill-group: URIs
                         let agent_uris = registry
-                            .resolve_target_with_exclusions(&uri_str, None, &self.id.0, priority, &[])
+                            .resolve_target_with_exclusions(&uri_str, None, &self.id.0, priority, &excluded_agent_ids)
                             .await;
 
                         if agent_uris.is_empty() {
@@ -10786,6 +10828,24 @@ impl SipSession {
             self.completed_recording_segments.extend(segments);
             self.extensions.write().insert(identity);
         }
+    }
+
+    /// Whether THIS queue entry was reached through a transfer: the raw
+    /// `transfer_source` stashed by the transfer flow (NOT
+    /// `stashed_transfer_source`, whose agent-attribution fallback would
+    /// misread a plain agent call as a transfer). A transfer-in entry
+    /// inherits the transferrer's identity as caller ANI, so the queue's
+    /// caller self-dispatch exclusion must stay off — a transfer back into
+    /// the transferrer's own skill group dispatches to their device
+    /// (production 2026-11-26).
+    fn queue_entry_is_transfer_in(&self) -> bool {
+        let Some(gw) = self.server.rwi_gateway.as_ref() else {
+            return false;
+        };
+        let g = gw.read();
+        g.meta_store
+            .get_sync(&self.context.session_id.to_string())
+            .is_some_and(|m| m.transfer_source.is_some())
     }
 
     pub async fn accept_call(&mut self, callee: Option<String>, sdp: Option<String>) -> Result<()> {
@@ -13383,13 +13443,23 @@ impl SipSession {
         // dialplan extensions (also HashMap<String, String>). Values are JSON
         // so structured entries (e.g. the `trace` array) persist cleanly.
         let mut extensions = self.context.dialplan.extensions.clone();
-        if let Some(identity) = self
+        let transferred_identity = self
             .extensions
             .read()
             .get::<crate::call::TransferredRecordIdentity>()
-        {
-            extensions.insert(identity.clone());
+            .cloned();
+        if let Some(identity) = transferred_identity.clone() {
+            extensions.insert(identity);
         }
+        // One node writes the `call_id` row: the session that minted the id
+        // (`owns_statistics`, stamped at birth). The one exception inherits
+        // the id — a REFER-Replaces successor — yet carries the record of the
+        // transferred call once the replaced session is suppressed, so it
+        // keeps writing. Every other adopted leg leaves the row to its
+        // minter and only updates it later with its own fragments.
+        extensions.insert(crate::callrecord::CdrRowOwner(
+            self.owns_statistics || transferred_identity.is_some(),
+        ));
         // Per-leg media counters, captured once: they feed both the CDR
         // `media_quality` metadata and the answered-but-silent-leg detection
         // below. Empty when no bridge legs exist.

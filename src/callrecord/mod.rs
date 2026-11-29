@@ -191,7 +191,36 @@ pub struct CallRecord {
     pub extensions: http::Extensions,
 }
 
+/// Which session writes the `rustpbx_call_records` row of a logical call.
+///
+/// One row per `call_id`, written by exactly one session: the one that
+/// **minted** the id — the birth-stamped verdict that already governs
+/// `cc_calls` through `CallSessionContext::owns_statistics`. A session that
+/// adopted the id from a cluster peer carries its leg but must not INSERT the
+/// row; a REFER-Replaces successor inherited the id yet carries the one
+/// record of the transferred call, so it writes.
+///
+/// Why: at hangup the minting node and the adopting node upserted the same
+/// `call_id` within milliseconds of each other. On MySQL that deadlocked
+/// (1213) in roughly 5% of two-node calls and the server rolled back the
+/// minting node's statement — the snapshot of the whole logical call — so its
+/// CDR was lost. The adopter's own facts still land: its recording and
+/// signaling uploads run from the hooks around the save and UPDATE the
+/// minting node's row by `call_id`.
+///
+/// Absent = write (records built outside the session pipeline: console tools
+/// and direct [`database::persist_call_records`] callers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CdrRowOwner(pub bool);
+
 impl CallRecord {
+    /// Whether this record INSERTs its `call_id` row; see [`CdrRowOwner`].
+    pub fn owns_cdr_row(&self) -> bool {
+        self.extensions
+            .get::<CdrRowOwner>()
+            .map_or(true, |owner| owner.0)
+    }
+
     fn persistence_metadata(&self) -> HashMap<String, Value> {
         let mut metadata_map = self.details.metadata.clone().unwrap_or_default();
         // SQL timestamp columns can round to seconds; retain the call's original precision.
@@ -248,9 +277,21 @@ impl Clone for CallRecord {
             sip_leg_roles: self.sip_leg_roles.clone(),
             leg_timeline: self.leg_timeline.clone(),
             details: self.details.clone(),
-            extensions: http::Extensions::new(), // extensions cannot be cloned
+            extensions: cloned_row_ownership(&self.extensions),
         }
     }
+}
+
+/// Extensions are runtime attachments and are not cloned, with one
+/// exception: which session writes the row is a fact about the record, and a
+/// copy that dropped it would count as an unmarked record and be written —
+/// bringing back the two-writer race [`CdrRowOwner`] exists to prevent.
+fn cloned_row_ownership(extensions: &http::Extensions) -> http::Extensions {
+    let mut cloned = http::Extensions::new();
+    if let Some(owner) = extensions.get::<CdrRowOwner>() {
+        cloned.insert(*owner);
+    }
+    cloned
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,6 +520,89 @@ pub type CallRecordReceiver = tokio::sync::mpsc::Receiver<CallRecord>;
 pub trait CallRecordSaver: Send + Sync {
     /// Persist a batch and return one storage path per input record, in order.
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>>;
+}
+
+/// Attempts for one batch save: the first try plus two retries.
+const SAVE_MAX_ATTEMPTS: u32 = 3;
+/// Base delay between save attempts. Doubled per retry and jittered so
+/// writers that collided once spread out instead of lining up again.
+const SAVE_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+
+/// Save one batch, retrying the lock errors the database asks to retry.
+///
+/// A failed batch used to be dropped, which for `rustpbx_call_records` loses
+/// the CDR of every call in it. A deadlock (1213) or lock wait timeout
+/// (1205) means the statement never took effect — InnoDB rolled it back, or
+/// never ran it — so running the batch again cannot write a row twice.
+/// Anything else — and every non-database saver — still returns after the
+/// first attempt.
+async fn save_with_retry(
+    saver: &dyn CallRecordSaver,
+    records: &[CallRecord],
+) -> Result<Vec<String>> {
+    let mut attempt = 1;
+    loop {
+        match saver.save(records).await {
+            Err(error) if attempt < SAVE_MAX_ATTEMPTS && is_retryable_save_error(&error) => {
+                tracing::warn!(
+                    attempt,
+                    max_attempts = SAVE_MAX_ATTEMPTS,
+                    batch_size = records.len(),
+                    error = %error,
+                    "CallRecordManager save hit a transient database lock error; retrying"
+                );
+                crate::metrics::cdr::save_retried();
+                tokio::time::sleep(retry_delay(attempt)).await;
+                attempt += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Exponential backoff from [`SAVE_RETRY_BASE_DELAY`], plus up to half of it
+/// again as jitter.
+fn retry_delay(attempt: u32) -> Duration {
+    let base = SAVE_RETRY_BASE_DELAY.saturating_mul(1 << (attempt - 1).min(5));
+    let jitter = rand::random::<u64>() % (base.as_millis() as u64 / 2 + 1);
+    base + Duration::from_millis(jitter)
+}
+
+/// Database errors that ask the caller to retry because a lock was lost to a
+/// concurrent writer: InnoDB deadlock (1213) and lock wait timeout (1205),
+/// PostgreSQL deadlock (40P01) and serialization failure (40001), SQLite
+/// busy/locked (result codes 5 and 6).
+///
+/// Walks the whole error chain because a saver may wrap the `sea_orm::DbErr`
+/// in context; an error with no database error in its chain is never retried.
+pub(crate) fn is_retryable_save_error(error: &anyhow::Error) -> bool {
+    use sea_orm::{DbErr, RuntimeErr};
+    fn sqlx_error(db_error: &DbErr) -> Option<&sqlx::Error> {
+        match db_error {
+            DbErr::Conn(RuntimeErr::SqlxError(error))
+            | DbErr::Exec(RuntimeErr::SqlxError(error))
+            | DbErr::Query(RuntimeErr::SqlxError(error)) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<DbErr>())
+        .filter_map(sqlx_error)
+        .filter_map(|inner| inner.as_database_error())
+        .filter_map(|database| database.code())
+        .any(|code| is_retryable_lock_code(&code))
+}
+
+/// `code()` is the vendor's own error code: MySQL numbers, PostgreSQL
+/// SQLSTATEs, SQLite result codes.
+fn is_retryable_lock_code(code: &str) -> bool {
+    if matches!(code, "1213" | "1205" | "40P01" | "40001") {
+        return true;
+    }
+    // SQLite's extended result codes keep the primary code in the low byte.
+    code.parse::<i32>()
+        .is_ok_and(|code| matches!(code & 0xff, 5 | 6))
 }
 
 pub async fn write_call_record_event<T: Serialize>(
@@ -1565,7 +1689,7 @@ impl CallRecordManager {
                         }
                     }
 
-                    match saver.save(&records).await {
+                    match save_with_retry(saver, &records).await {
                         Ok(file_names) => {
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {

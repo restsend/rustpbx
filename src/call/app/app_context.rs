@@ -177,6 +177,13 @@ pub struct PendingQueuePlan {
     /// paths build bare locations — without the setup the agent INVITE
     /// loses the screen-pop `Call-Info` / `User-to-User` headers.
     pub queue_enricher: Option<crate::call::app::queue::QueueLocationEnricherSetup>,
+    /// The queue entry was reached through a transfer (blind REFER / routed
+    /// transfer): the caller ANI is the transferrer's inherited identity, so
+    /// the queue app must NOT exclude that identity from dispatch — a
+    /// transfer back into the transferrer's own skill group may legitimately
+    /// dispatch to their device (production 2026-11-26). Direct queue dials
+    /// keep the caller self-dispatch exclusion (production 2026-11-15).
+    pub transfer_in: bool,
 }
 
 impl ApplicationContext {

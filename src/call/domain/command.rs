@@ -98,7 +98,10 @@ pub struct AnsweredConsultTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LegPurpose {
-    /// Queue / skill-group dispatch: the dialed party is a CC agent.
+    /// Queue / skill-group dispatch: the dialed party is a CC agent. Also
+    /// marks the seat's own leg on an agent-initiated outbound dial (the
+    /// caller slot then reads `agent` instead of the positional `caller`;
+    /// inbound roots stay unstamped — prd S17 A10).
     Agent,
     /// Consult (attended transfer) leg: agent B consulting target C.
     Consult,

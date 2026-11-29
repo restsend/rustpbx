@@ -546,6 +546,21 @@ pub struct QueueApp {
     /// which is transient phantom-release bookkeeping and is drained by
     /// `release_phantom_agents`.
     no_answer_agents: Vec<String>,
+    /// The caller device's own agent identity, resolved once on entry. When
+    /// set, every dispatch round excludes it — never self-dispatch
+    /// (production 2026-11-15: 1003 dialed *81support and ACD handed the
+    /// call BACK to 1003; the customer talked to themselves). NOT resolved
+    /// for transfer-in queue entries: a single-step transfer back into the
+    /// transferrer's own skill group carries the transferrer's identity as
+    /// the caller ANI, and the transfer's explicit routing means that
+    /// identity is a legitimate — sometimes the only — dispatch target
+    /// (production 2026-11-26; the guard is suppressed via
+    /// [`QueueApp::without_self_dispatch_guard`]).
+    caller_agent_id: Option<String>,
+    /// Whether the caller self-dispatch exclusion is active for this entry.
+    /// On for direct queue dials, off for transfer-in entries (see
+    /// `caller_agent_id`).
+    self_dispatch_guard: bool,
     /// Whether the `max_wait_timeout` has been armed for this queue entry.
     /// Re-entering wait retention (e.g. after a failed dial round) must NOT
     /// re-arm it — `set_timeout` replaces timers, which would extend the
@@ -585,6 +600,8 @@ impl QueueApp {
             location_enricher: None,
             call_id: String::new(),
             caller: String::new(),
+            caller_agent_id: None,
+            self_dispatch_guard: true,
             enqueued_at: None,
             pending_agents: Vec::new(),
             timed_out_legs: HashSet::new(),
@@ -644,6 +661,18 @@ impl QueueApp {
     /// must not emit it again.
     pub fn with_joined_emitted_externally(mut self) -> Self {
         self.joined_emitted_externally = true;
+        self
+    }
+
+    /// Suppress the caller self-dispatch exclusion for this entry: the queue
+    /// was reached through a transfer (single-step / blind REFER), so the
+    /// caller ANI is the transferrer's identity and their device is a
+    /// legitimate — sometimes the only — dispatch target (production
+    /// 2026-11-26: transferring a call back into the transferrer's own
+    /// skill group; the identity is inherited, not self-dialed). Direct
+    /// queue dials keep the guard (production 2026-11-15 no-self-dispatch).
+    pub fn without_self_dispatch_guard(mut self) -> Self {
+        self.self_dispatch_guard = false;
         self
     }
 
@@ -864,9 +893,41 @@ impl QueueApp {
     }
 
     /// Exclusions for the next dispatch round: the ring-timeout/no-answer
-    /// rotation.
+    /// rotation plus THE CALLER'S OWN identity (never self-dispatch — the
+    /// caller device can itself be a registered agent). The caller identity
+    /// is only resolved for direct queue dials; a transfer-in entry carries
+    /// the transferrer's identity as caller ANI and must stay dispatchable.
     fn dispatch_exclusions(&self) -> Vec<String> {
-        self.no_answer_agents.clone()
+        let mut excluded = self.no_answer_agents.clone();
+        if let Some(id) = &self.caller_agent_id
+            && !excluded.contains(id)
+        {
+            excluded.push(id.clone());
+        }
+        excluded
+    }
+
+    /// Resolve the caller URI to its agent identity once (the caller device
+    /// can itself be a registered agent — self-dispatch: 1003 dialed
+    /// *81support and ACD handed the call BACK to 1003, production
+    /// 2026-11-15). A non-agent caller — or a transfer-in entry, where the
+    /// caller ANI is the transferrer and their device is a legitimate
+    /// target — leaves this empty.
+    async fn resolve_caller_agent_id(&mut self) {
+        if self.caller_agent_id.is_some() || !self.self_dispatch_guard {
+            return;
+        }
+        if let Some(registry) = &self.agent_registry
+            && let Some(record) = registry.find_agent_by_uri(&self.caller).await
+        {
+            info!(
+                call_id = %self.call_id,
+                agent_id = %record.agent_id,
+                %self.caller,
+                "Queue: caller is itself a registered agent — excluded from dispatch (no self-dispatch)"
+            );
+            self.caller_agent_id = Some(record.agent_id);
+        }
     }
 
     /// Remember an agent id this queue entry dialed (for phantom release).
@@ -1308,8 +1369,15 @@ impl QueueApp {
         }
         // Start a new rotation only after every joined group has had a
         // chance to reserve a candidate that has not already no-answered.
-        // The fresh rotation drops the no-answer exclusions.
+        // The fresh rotation drops the no-answer exclusions but KEEPS the
+        // caller exclusion — a rotation reset must never dispatch the call
+        // back to the caller's own device (self-dispatch).
         if uris.is_empty() && !self.no_answer_agents.is_empty() {
+            let caller_exclusion = self
+                .caller_agent_id
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
             for group in &poll_groups {
                 uris = registry
                     .resolve_target_with_exclusions(
@@ -1317,7 +1385,7 @@ impl QueueApp {
                         None,
                         &self.call_id,
                         priority,
-                        &[],
+                        &caller_exclusion,
                     )
                     .await;
                 if !uris.is_empty() {
@@ -1646,6 +1714,13 @@ impl QueueApp {
 
     /// Resolve agents dynamically if agent registry is available.
     async fn resolve_agents(&mut self) {
+        // The caller identity resolves before any registry borrow: the
+        // caller device can itself be a registered agent (self-dispatch —
+        // production 2026-11-15: 1003 dialed *81support and ACD handed the
+        // call BACK to 1003) and every dispatch round must exclude it.
+        // Transfer-in entries keep the guard off (see
+        // `without_self_dispatch_guard`).
+        self.resolve_caller_agent_id().await;
         if let Some(ref registry) = self.agent_registry {
             let queue_id = self.config.name.as_str();
 
@@ -1672,13 +1747,21 @@ impl QueueApp {
             {
                 let priority = crate::call::clamp_priority_u32_to_i32(self.config.priority);
                 let target = format!("skill-group:{}", skill_group);
+                // dial-time exclusion: never self-dispatch — the caller's own device is
+                // excluded from the offer set (the caller device can itself be
+                // a registered agent).
+                let caller_exclusion = self
+                    .caller_agent_id
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
                 let uris = registry
                     .resolve_target_with_exclusions(
                         &target,
                         None,
                         &self.call_id,
                         priority,
-                        &[],
+                        &caller_exclusion,
                     )
                     .await;
                 if !uris.is_empty() {
@@ -2170,17 +2253,26 @@ impl QueueApp {
                 else {
                     break;
                 };
-                let next_uri_unavailable = matches!(
-                    Self::agent_availability(registry.as_ref(), &next_uri, &self.call_id).await,
-                    Some(false)
-                );
+                // Never ring the caller: the next seat in the rotation may be
+                // the caller's own device (the caller extension can itself be
+                // a member of the skill group — production 2026-11-15
+                // self-dispatch). Transfer-in entries keep the guard off.
+                let next_agent_id = self.agent_id_for_uri(&next_uri).await;
+                let is_the_caller = self
+                    .caller_agent_id
+                    .as_ref()
+                    .is_some_and(|caller| next_agent_id == *caller);
+                let next_uri_unavailable = is_the_caller
+                    || matches!(
+                        Self::agent_availability(registry.as_ref(), &next_uri, &self.call_id).await,
+                        Some(false)
+                    );
                 if next_uri_unavailable {
                     info!(call_id = %self.call_id, agent = %next_uri, "Queue: skipping agent (no longer available)");
                     self.current_agent_idx += 1;
                     self.dial_attempts += 1;
                     if skill_group_dispatch {
-                        let agent_id = self.agent_id_for_uri(&next_uri).await;
-                        self.record_no_answer_agent(agent_id);
+                        self.record_no_answer_agent(next_agent_id);
                         break;
                     }
                 } else {
@@ -2826,6 +2918,13 @@ impl CallApp for QueueApp {
         let queue_id = self.config.name.clone();
         info!(call_id = %self.call_id, queue = %queue_id, "Queue: entering queue application");
         self.caller = ctx.call_info.caller.clone();
+        // The caller's extension may itself be a registered agent (a helpdesk
+        // line staffed by the same people who call it). Resolve the identity
+        // once so every dispatch round can exclude the caller's own device.
+        // Transfer-in entries keep the guard off (the caller ANI is the
+        // transferrer — see `without_self_dispatch_guard`).
+        self.caller_agent_id = None;
+        self.resolve_caller_agent_id().await;
         self.state = QueueState::Answering;
         self.enqueued_at = Some(Instant::now());
         self.transfer_prompt_enabled = ctx.config.proxy.queue_transfer_prompt_enabled;
@@ -2891,6 +2990,20 @@ impl CallApp for QueueApp {
         // connect) always covers them.
         if let Some(registry) = self.agent_registry.clone() {
             for agent_id in registry.agents_ringing_for_call(&self.call_id).await {
+                // The ACD reserved the caller before this app started (the
+                // caller device can itself be a registered agent — production
+                // 2026-11-15: 1003 dialed *81support and was handed back to
+                // itself). The reservation is released instead of adopted so
+                // the excluded caller never gets rung. Transfer-in entries
+                // keep the guard off.
+                if self.caller_agent_id.as_deref() == Some(agent_id.as_str()) {
+                    registry
+                        .release_unanswered_reservation(&agent_id, &self.call_id)
+                        .await;
+                    info!(call_id = %self.call_id, agent_id = %agent_id,
+                        "Queue: excluded caller from pre-app reservation");
+                    continue;
+                }
                 info!(
                     agent = %agent_id,
                     "Queue: adopting pre-app reservation into attempted set"
@@ -3040,6 +3153,16 @@ impl CallApp for QueueApp {
                 let mut filtered = Vec::with_capacity(agents.len());
                 for agent in agents {
                     let uri = agent.aor.to_string();
+                    // dial-time exclusion: never self-dispatch — the caller's
+                    // own device is excluded from the parallel sweep (the
+                    // caller device can itself be a registered agent).
+                    if let Some(caller) = self.caller_agent_id.as_ref()
+                        && self.agent_id_for_uri(&uri).await == *caller
+                    {
+                        info!(call_id = %self.call_id, agent = %uri,
+                            "Queue: parallel dial excludes caller agent");
+                        continue;
+                    }
                     if matches!(
                         Self::agent_availability(registry.as_ref(), &uri, &self.call_id).await,
                         Some(false)
@@ -3971,26 +4094,43 @@ impl CallApp for QueueApp {
 mod dispatch_exclusion_tests {
     use super::*;
 
-    /// `dispatch_exclusions` carries ONLY the no-answer rotation set — the
-    /// caller's own agent identity is deliberately NOT excluded (the caller
-    /// exclusion / no-self-dispatch guard was removed 2026-11-26: transferring
-    /// a call back to the transferrer's own queue could never dispatch to
-    /// them, e.g. the external party single-step transferring the call back
-    /// to the agent's skill group). The rotation semantics are unchanged.
+    /// `dispatch_exclusions` carries the no-answer rotation PLUS the caller's
+    /// own agent identity while the self-dispatch guard is on (direct queue
+    /// dials — production 2026-11-15: 1003 dialed *81support and ACD handed
+    /// the call back to 1003). A transfer-in entry (`without_self_dispatch_
+    /// guard`) keeps only the rotation: the caller ANI is the transferrer's
+    /// inherited identity and their device is a legitimate dispatch target
+    /// (production 2026-11-26 transfer-back loop).
     #[test]
-    fn dispatch_exclusions_carry_only_the_no_answer_rotation() {
+    fn dispatch_exclusions_carry_the_caller_only_while_the_guard_is_on() {
         let mut app = QueueApp::new(QueuePlan::default(), QueueConfig {
             name: "sg_self".into(),
             ..Default::default()
         });
         app.no_answer_agents = vec!["1001".into(), "1002".into()];
+        app.caller_agent_id = Some("1003".into());
 
+        // Direct dial: the caller identity is excluded alongside the rotation.
         let excluded = app.dispatch_exclusions();
-        assert_eq!(excluded, vec!["1001".to_string(), "1002".to_string()]);
+        assert_eq!(
+            excluded,
+            vec!["1001".to_string(), "1002".to_string(), "1003".to_string()]
+        );
 
-        // Empty rotation: nothing excluded.
+        // Empty rotation: only the caller.
         app.no_answer_agents.clear();
-        assert!(app.dispatch_exclusions().is_empty());
+        assert_eq!(app.dispatch_exclusions(), vec!["1003".to_string()]);
+
+        // Transfer-in: the guard is off — the caller identity is never
+        // resolved (`resolve_caller_agent_id` no-ops) and the rotation is the
+        // only exclusion source.
+        let mut transferred_in = QueueApp::new(QueuePlan::default(), QueueConfig {
+            name: "sg_self".into(),
+            ..Default::default()
+        })
+        .without_self_dispatch_guard();
+        transferred_in.no_answer_agents = vec!["1001".into()];
+        assert_eq!(transferred_in.dispatch_exclusions(), vec!["1001".to_string()]);
     }
 }
 

@@ -524,6 +524,13 @@ impl BuiltinAppFactory {
 
                 let mut app = crate::call::app::queue::QueueApp::new(plan, config)
                     .with_call_id(context.call_info.session_id.clone());
+                // A transfer-in entry inherits the transferrer's identity as
+                // caller ANI — the self-dispatch exclusion must stay off or
+                // a transfer back into their own queue would never dispatch
+                // (production 2026-11-26).
+                if pending.transfer_in {
+                    app = app.without_self_dispatch_guard();
+                }
                 // `queue_joined` was already broadcast before agent resolution
                 // (strict ordering) — suppress the duplicate in `on_enter`.
                 if pending.joined_emitted {
@@ -618,6 +625,7 @@ mod tests {
             overflow_overrides: None,
             joined_emitted: false,
             queue_enricher: None,
+            transfer_in: false,
         });
 
         let app = BuiltinAppFactory::new(None, None)
@@ -715,6 +723,7 @@ mod tests {
                         overflow_overrides: None,
                         joined_emitted: false,
                         queue_enricher: None,
+                        transfer_in: false,
                     });
                     let app = BuiltinAppFactory::new(None, None)
                         .create_app("queue", None, &ctx)

@@ -137,6 +137,141 @@ async fn vendor_review_regression_statistics_owner_survives_attribution_reset() 
     }
 }
 
+/// A session of a cluster call as the production birth path builds it. The
+/// INVITE comes from a cluster peer (`trusted`) and, when `declared_root` is
+/// given, declares that root id with an `agent` leg intent: a peer's request
+/// that names the id the session ends up with is an adopted leg; everything
+/// else minted its own id.
+#[allow(clippy::too_many_arguments)]
+async fn cluster_call_session(
+    trusted: bool,
+    local_id: &'static str,
+    declared_root: Option<&str>,
+    callee: &str,
+) -> SipSession {
+    use crate::call::{DialDirection, Dialplan, TransactionCookie};
+    use crate::proxy::tests::common::{
+        create_test_request, create_test_server_with_rwi_gateway, create_transaction,
+    };
+
+    let gateway = crate::rwi::gateway::RwiGateway::new();
+    let (mut server, _) = create_test_server_with_rwi_gateway(
+        Default::default(),
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec!["192.0.2.10".parse().unwrap()];
+    let mut request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "source",
+        None,
+        "example.test",
+        None,
+    );
+    if let Some(declared_root) = declared_root {
+        request.headers.push(crate::call::uui::build_uui_header(
+            declared_root,
+            None,
+            None,
+            None,
+            Some("agent"),
+        ));
+    }
+    let (tx, _) = create_transaction(request.clone()).await;
+    let (state_tx, _states) = mpsc::unbounded_channel();
+    let dialog = server
+        .dialog_layer
+        .get_or_create_server_invite(&tx, state_tx, None, None)
+        .unwrap();
+    let cookie = TransactionCookie::default();
+    cookie.insert_extension(crate::call::CallerPeerContext(
+        if trusted {
+            "192.0.2.10:5060"
+        } else {
+            "192.0.2.99:5060"
+        }
+        .into(),
+    ));
+    let context = CallContext {
+        session_id: local_id.into(),
+        dialplan: Arc::new(Dialplan::new(
+            local_id.into(),
+            request,
+            DialDirection::Inbound,
+        )),
+        cookie,
+        start_time: Instant::now(),
+        original_caller: "sip:source@example.test".into(),
+        original_callee: callee.to_string(),
+        max_forwards: 70,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        metadata: None,
+    };
+    let (session, _handle, _commands) = SipSession::new(
+        server,
+        CancellationToken::new(),
+        None,
+        context,
+        dialog,
+        false,
+    );
+    session
+}
+
+/// The `rustpbx_call_records` row has one writer: the session that minted the
+/// call id, decided at birth. A cluster child leg that adopted the id leaves
+/// the row to its minter — except a REFER-Replaces successor, which inherited
+/// the id yet carries the one record of the transferred call.
+#[tokio::test]
+async fn snapshot_marks_the_row_owner_and_keeps_the_replaces_successor_writing() {
+    use crate::callrecord::CdrRowOwner;
+
+    let _settings_serial = lock_settings_serial();
+    const ROOT: &str = "11111111111141118111111111111111";
+    for (trusted, local_id, expected_owner) in [
+        // Adopted the peer's root id: the minter writes the row.
+        (true, ROOT, false),
+        // Parallel-leg guard: the root is already live here, so this leg
+        // minted its own id and owns that row.
+        (true, "22222222222242228222222222222222", true),
+        // Not from a cluster peer: minted, even when it declares a root.
+        (false, ROOT, true),
+    ] {
+        let mut session =
+            cluster_call_session(trusted, local_id, Some(ROOT), "sip:agent@example.test").await;
+        let row_owner = |session: &SipSession| {
+            session
+                .record_snapshot()
+                .extensions
+                .get::<CdrRowOwner>()
+                .copied()
+        };
+        assert_eq!(
+            row_owner(&session),
+            Some(CdrRowOwner(expected_owner)),
+            "the row belongs to the session that minted the id"
+        );
+        // The served agent may change mid-call; the row's writer may not.
+        session.clear_agent_attribution();
+        assert_eq!(row_owner(&session), Some(CdrRowOwner(expected_owner)));
+
+        // A REFER-Replaces successor inherited the id (it never minted it)
+        // yet carries the record of the transferred call once the replaced
+        // session is suppressed.
+        session
+            .extensions
+            .write()
+            .insert(crate::call::TransferredRecordIdentity(
+                "replaced-session".to_string(),
+            ));
+        assert_eq!(
+            row_owner(&session),
+            Some(CdrRowOwner(true)),
+            "the successor must keep writing the transferred call's row"
+        );
+    }
+}
+
 /// Settings 全局是进程级的：本模块内有用例改写 `header_mode`（Rfc7989），
 /// 有用例断言 Native 行为——并行交错会让后者读到错误模式（间歇红）。
 /// settings 依赖用例一律在 crate 级共享串行锁（`session_id::settings_test_lock`，
@@ -1097,4 +1232,186 @@ async fn external_direct_leg_uses_global_correlation_header_without_trunk_destin
             "external direct dials need the root while registration legs stay internal"
         );
     }
+}
+
+/// What a node does right after the save: a leg node's completed hooks
+/// upload its artifacts and UPDATE the call's row in place. This probe
+/// records that it ran and, for the leg node, performs that update with the
+/// production helper.
+struct NodeProbe {
+    completed: Arc<std::sync::Mutex<Vec<String>>>,
+    backfill: Option<sea_orm::DatabaseConnection>,
+}
+
+#[async_trait::async_trait]
+impl crate::callrecord::CallRecordHook for NodeProbe {
+    async fn on_record_completed(
+        &self,
+        records: &mut [crate::callrecord::CallRecord],
+    ) -> anyhow::Result<()> {
+        for record in records {
+            if let Some(db) = &self.backfill {
+                crate::models::call_record::update_sipflow_fragment(
+                    db,
+                    &record.call_id,
+                    "leg-b",
+                    "https://example.invalid/leg-b.jsonl",
+                )
+                .await?;
+            }
+            // Marked once the node is completely done with the record.
+            self.completed.lock().unwrap().push(record.call_id.clone());
+        }
+        Ok(())
+    }
+}
+
+/// One node's half of the 2026-11-26 hangup: the real session teardown
+/// (`cleanup`, the path a BYE ends on) reporting through a real `CallReporter`
+/// into a real `CallRecordManager`.
+async fn teardown_through_manager(
+    mut session: SipSession,
+    sender: crate::callrecord::CallRecordSender,
+) {
+    session.reporter = Some(CallReporter {
+        server: session.server.clone(),
+        context: session.context.clone(),
+        call_record_sender: Some(sender),
+    });
+    session.cleanup().await;
+}
+
+/// What the logs showed on 2026-11-26: the same BYE reaches the minting node
+/// and the leg node at once. Both report a record for the same call id; the
+/// minter's becomes the row, and the leg node's own facts must still land in
+/// it — even when the leg node gets to its save first, as it did in the logs.
+#[tokio::test]
+async fn bye_reaches_both_nodes_at_once_and_leaves_one_row_with_both_facts() {
+    use crate::callrecord::{CallRecordManagerBuilder, CdrRowOwner, create_call_record_table};
+    use rustpbx_models::call_record::{Column, Entity};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let _settings_serial = lock_settings_serial();
+
+    async fn hangup_on_both_nodes(root: &'static str, minter_delay: Duration, leg_delay: Duration) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db =
+            crate::models::connect_db(&format!("sqlite://{}/cdr.db", dir.path().display()), None)
+                .await
+                .unwrap();
+        create_call_record_table(&db, "rustpbx_call_records")
+            .await
+            .unwrap();
+
+        // One manager per node, as in production; both save into the shared
+        // database.
+        let minter_done = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let leg_done = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let minter_manager = CallRecordManagerBuilder::new()
+            .with_main_db(db.clone())
+            .with_batch_size(1)
+            .with_hook(Box::new(NodeProbe {
+                completed: minter_done.clone(),
+                backfill: None,
+            }))
+            .build()
+            .await
+            .unwrap();
+        let leg_manager = CallRecordManagerBuilder::new()
+            .with_main_db(db.clone())
+            .with_batch_size(1)
+            .with_hook(Box::new(NodeProbe {
+                completed: leg_done.clone(),
+                backfill: Some(db.clone()),
+            }))
+            .build()
+            .await
+            .unwrap();
+        let minter_sender = minter_manager.sender.clone();
+        let leg_sender = leg_manager.sender.clone();
+        let minter_task = tokio::spawn({
+            let mut manager = minter_manager;
+            async move { manager.serve().await }
+        });
+        let leg_task = tokio::spawn({
+            let mut manager = leg_manager;
+            async move { manager.serve().await }
+        });
+
+        // The minting node's session and the leg node's adopted session of
+        // the same logical call, telling their snapshots apart by callee.
+        // The minter's INVITE carries no leg intent; the leg node's comes
+        // from the minter, naming the call id it minted.
+        let minter = cluster_call_session(false, root, None, "sip:minter@example.test").await;
+        let leg =
+            cluster_call_session(true, root, Some(root), "sip:adopted-leg@example.test").await;
+        assert_eq!(
+            minter.record_snapshot().extensions.get::<CdrRowOwner>(),
+            Some(&CdrRowOwner(true))
+        );
+        assert_eq!(
+            leg.record_snapshot().extensions.get::<CdrRowOwner>(),
+            Some(&CdrRowOwner(false))
+        );
+
+        // The caller hangs up; each node tears down after its own delay.
+        tokio::join!(
+            async {
+                tokio::time::sleep(minter_delay).await;
+                teardown_through_manager(minter, minter_sender).await;
+            },
+            async {
+                tokio::time::sleep(leg_delay).await;
+                teardown_through_manager(leg, leg_sender).await;
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while minter_done.lock().unwrap().is_empty() || leg_done.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both nodes should finish their record");
+        minter_task.abort();
+        leg_task.abort();
+
+        let rows = Entity::find()
+            .filter(Column::CallId.eq(root))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one row per logical call");
+        assert_eq!(
+            rows[0].callee_uri.as_deref(),
+            Some("sip:minter@example.test"),
+            "the row is the minting node's snapshot, not overwritten by the leg's view"
+        );
+        assert_eq!(
+            rows[0].metadata.as_ref().and_then(|metadata| metadata
+                .get("sipflow_fragments")
+                .and_then(|fragments| fragments.get("leg-b"))
+                .and_then(|url| url.as_str())),
+            Some("https://example.invalid/leg-b.jsonl"),
+            "the leg node's own facts land in the minting node's row (minter +{minter_delay:?}, leg +{leg_delay:?})"
+        );
+    }
+
+    // Both nodes tear down in the same instant.
+    hangup_on_both_nodes("a859f71f1a805afa", Duration::ZERO, Duration::ZERO).await;
+    // As in the logs: the leg node reaches its save first, and the minter's
+    // row only lands 60ms later.
+    hangup_on_both_nodes(
+        "a859f71f1a805afb",
+        Duration::from_millis(60),
+        Duration::ZERO,
+    )
+    .await;
+    // The leg node is last: its record must not overwrite the minter's row.
+    hangup_on_both_nodes(
+        "a859f71f1a805afc",
+        Duration::ZERO,
+        Duration::from_millis(60),
+    )
+    .await;
 }
