@@ -152,7 +152,8 @@ impl IngressWatchState {
                 self.armed = true;
             }
             self.last_count = accepted;
-            self.last_advance_at = Some(now);
+            // Start the next silence window on the first unsuppressed poll.
+            self.last_advance_at = None;
             self.warned = false;
             return IngressWatchDecision::Quiet;
         }
@@ -183,10 +184,8 @@ impl IngressWatchState {
         if !self.armed || self.warned || self.episodes >= self.max_episodes {
             return IngressWatchDecision::Quiet;
         }
-        let Some(since) = self.last_advance_at else {
-            return IngressWatchDecision::Quiet;
-        };
-        let silent_for = now.duration_since(since);
+        let since = self.last_advance_at.get_or_insert(now);
+        let silent_for = now.duration_since(*since);
         if silent_for >= self.warn_after {
             self.warned = true;
             self.episodes += 1;
@@ -435,10 +434,10 @@ mod tests {
             assert_eq!(s.observe(t(sec), 250, true), IngressWatchDecision::Quiet);
         }
         // Unhold at t=66, still no media: fresh 10s countdown from t=66.
-        for sec in 66..=74u64 {
+        for sec in 66..=75u64 {
             assert_eq!(s.observe(t(sec), 250, false), IngressWatchDecision::Quiet, "tick {sec}");
         }
-        assert_eq!(s.observe(t(75), 250, false), IngressWatchDecision::Stalled { silent_for: Duration::from_secs(10) });
+        assert_eq!(s.observe(t(76), 250, false), IngressWatchDecision::Stalled { silent_for: Duration::from_secs(10) });
     }
 
     #[test]
@@ -455,10 +454,10 @@ mod tests {
             assert_eq!(s.observe(t(sec), 250, true), IngressWatchDecision::Quiet);
         }
         // Unhold: countdown restarts — no inherited edge from the pre-hold window.
-        for sec in 41..=49u64 {
+        for sec in 41..=50u64 {
             assert_eq!(s.observe(t(sec), 250, false), IngressWatchDecision::Quiet, "tick {sec}");
         }
-        assert_eq!(s.observe(t(50), 250, false), IngressWatchDecision::Stalled { silent_for: Duration::from_secs(10) });
+        assert_eq!(s.observe(t(51), 250, false), IngressWatchDecision::Stalled { silent_for: Duration::from_secs(10) });
         assert_eq!(s.episodes(), 1);
     }
 
