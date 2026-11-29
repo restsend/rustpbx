@@ -523,7 +523,8 @@ impl BuiltinAppFactory {
                 }
 
                 let mut app = crate::call::app::queue::QueueApp::new(plan, config)
-                    .with_call_id(context.call_info.session_id.clone());
+                    .with_call_id(context.call_info.session_id.clone())
+                    .with_trace_enqueued_at(pending.joined_at);
                 // A transfer-in entry inherits the transferrer's identity as
                 // caller ANI — the self-dispatch exclusion must stay off or
                 // a transfer back into their own queue would never dispatch
@@ -624,6 +625,7 @@ mod tests {
             skill_group_id: None,
             overflow_overrides: None,
             joined_emitted: false,
+            joined_at: None,
             queue_enricher: None,
             transfer_in: false,
         });
@@ -722,6 +724,7 @@ mod tests {
                         skill_group_id: Some("support".into()),
                         overflow_overrides: None,
                         joined_emitted: false,
+                        joined_at: None,
                         queue_enricher: None,
                         transfer_in: false,
                     });

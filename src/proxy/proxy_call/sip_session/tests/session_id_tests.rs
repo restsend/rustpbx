@@ -1,6 +1,182 @@
 use super::*;
 
 #[tokio::test]
+async fn attended_commit_on_home_dialog_reports_the_retained_agent_once() {
+    use crate::call::session_id::{CONSULT_PARENT_HEADER, CONSULT_SESSION_HEADER};
+    use crate::proxy::tests::common::create_test_request;
+    use rsipstack::sip::{Header, Method};
+
+    let mut invite = create_test_request(Method::Invite, "dispatcher", None, "example.test", None);
+    invite.headers.push(crate::call::uui::build_uui_header(
+        "aabbccddeeff0011", None, None, None, Some("agent"),
+    ));
+    invite.headers.push(Header::Other(CONSULT_PARENT_HEADER.into(), "root-call".into()));
+    invite.headers.push(Header::Other(CONSULT_SESSION_HEADER.into(), "consult-call".into()));
+    mark_consultation_data_join(&mut invite, 1);
+    let mut session = delivery_session_from_request(
+        invite, Some("consult-call"), true, true, false, false, false,
+    ).await;
+    let callee = LegId::from("callee");
+    let mut leg = Leg::new(callee.clone());
+    leg.agent_id = Some("agent-b".into());
+    session.legs.insert(callee.clone(), leg);
+    let gateway = session.server.rwi_gateway.as_ref().unwrap().clone();
+    let origin_recording = "12345678-1234-4123-8123-123456789abc";
+    let retained_recording = "87654321-4321-4321-8321-cba987654321";
+    gateway.write().set_recording_identity_lookup(Some(Arc::new(
+        move |call_id, agent_id, _| match (call_id, agent_id) {
+            ("root-call", "agent-a") => Some(origin_recording.into()),
+            ("consult-call", "agent-b") => Some(retained_recording.into()),
+            _ => None,
+        },
+    )));
+    let mut events = gateway.read().subscribe_events();
+    let dialog = session.caller_dialog.as_ref().unwrap().id();
+    session.update_leg_state(&callee, LegState::Connected);
+    let answered = events.try_recv().unwrap().event;
+    assert_eq!(answered.event_type, "call_answered");
+    assert_eq!(answered.payload["consultation_peer_dialog_id"], dialog.call_id);
+
+    for (root, marker, expected) in [
+        (None, true, false),
+        (Some("root-call"), false, false),
+        (Some("unrelated-root"), true, false),
+        (Some("root-call"), true, true),
+        (Some("root-call"), true, false),
+    ] {
+        let mut update = create_test_request(Method::Update, "dispatcher", None, "example.test", None);
+        if marker {
+            update.headers.push(Header::UserToUser("consult-state=talk".into()));
+        }
+        if let Some(root) = root {
+            let original = r#"{"caller_name":"customer-number","callee_name":"original-access"}"#;
+            update.headers.push(Header::Other(
+                "X-CC-Attended-Commit".into(),
+                format!("{root};consult-call;inbound;agent-a;{original}"),
+            ));
+        }
+        let (transaction, mut responses) = TransactionHandle::new();
+        // No handset dialog is needed to observe the business event. A failed
+        // handset relay does not roll back the already committed room.
+        let _ = session.handle_dialog_state(DialogState::Updated(
+            dialog.clone(), update, transaction,
+        )).await;
+        let response = responses.try_recv().ok();
+        if let Some(root) = root {
+            let rsipstack::dialog::dialog::TransactionCommand::Respond { status, headers, .. } =
+                response.expect("a commit request requires a PBX response even without a handset");
+            if root == "root-call" && marker {
+                assert_eq!(status, StatusCode::OK);
+                assert!(headers.unwrap_or_default().is_empty());
+            } else {
+                assert_eq!(status, StatusCode::Conflict);
+            }
+        } else {
+            assert!(response.is_none(), "plain talk cannot produce a PBX commit acknowledgement");
+        }
+        let retained = events.try_recv().ok().map(|entry| entry.event);
+        assert_eq!(retained.is_some(), expected, "commit root: {root:?}");
+        if let Some(retained) = retained {
+            assert_eq!(retained.event_type, "call_transfer_retained");
+            assert_eq!(retained.call_id.as_deref(), Some("consult-call"));
+            assert_eq!(retained.payload["session_id"], "consult-call");
+            assert_eq!(retained.payload["agent_id"], "agent-b");
+            assert_eq!(retained.payload["retained_transfer"]["root_session_id"], "root-call");
+            assert_eq!(retained.payload["retained_transfer"]["root"]["caller_name"], "customer-number");
+            assert_eq!(retained.payload["transfer_source"]["agent_id"], "agent-a");
+            assert_eq!(retained.payload["recording_id"], retained_recording);
+            assert_eq!(retained.payload["consultation_peer_dialog_id"], dialog.call_id);
+        }
+    }
+
+    // The recorder releases its reservation before the final hangup; its
+    // agent-scoped metadata is still available to the gateway at dispatch.
+    {
+        let mut gateway = gateway.write();
+        gateway.set_recording_identity_lookup(None);
+        let mut meta = gateway
+            .meta_store
+            .get_sync("consult-call")
+            .unwrap_or_default();
+        meta.agent_id = Some("agent-b".into());
+        meta.recording_id = Some(retained_recording.into());
+        gateway.meta_store.insert("consult-call".into(), meta);
+    }
+    let replay = gateway.read().get_events_for_call(&"consult-call".into());
+    let retained = replay
+        .iter()
+        .find(|entry| entry.event.event_type == "call_transfer_retained")
+        .unwrap();
+    assert_eq!(retained.event.payload["recording_id"], retained_recording);
+
+    session.cleanup().await;
+    let mut retained_releases = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "call_hangup" && entry.event.payload["leg_role"] == "agent" {
+            retained_releases.push(entry.event.payload);
+        }
+    }
+    assert_eq!(retained_releases.len(), 1);
+    assert_eq!(retained_releases[0]["retained_transfer"]["root_session_id"], "root-call");
+    assert_eq!(retained_releases[0]["retained_transfer"]["direction"], "inbound");
+    assert_eq!(retained_releases[0]["retained_transfer"]["root"]["callee_name"], "original-access");
+    assert_eq!(retained_releases[0]["recording_id"], retained_recording);
+    assert_eq!(retained_releases[0]["consultation_peer_dialog_id"], dialog.call_id);
+}
+
+fn mark_consultation_data_join(invite: &mut rsipstack::sip::Request, count: usize) {
+    use crate::call::session_id::CONSULT_DATA_JOIN_PARAM;
+    use rsipstack::sip::{Header, Param};
+    for header in invite.headers.iter_mut() {
+        if let Header::From(from) = header {
+            let mut from = from.typed().unwrap();
+            from.params.extend((0..count).map(|_| Param::Other(CONSULT_DATA_JOIN_PARAM.into(), None)));
+            *header = from.into();
+            return;
+        }
+    }
+    panic!("expected a generated From header");
+}
+
+#[tokio::test]
+async fn attended_consultation_data_join_requires_one_marker_from_trusted_peer() {
+    use crate::call::session_id::{CONSULT_PARENT_HEADER, CONSULT_SESSION_HEADER};
+    use crate::proxy::tests::common::create_test_request;
+    use rsipstack::sip::{Header, Method};
+
+    for (from_peer, marker_count, expected) in [
+        (true, 0, false), (true, 1, true), (true, 2, false), (false, 1, false),
+    ] {
+        let mut invite = create_test_request(Method::Invite, "dispatcher", None, "example.test", None);
+        invite.headers.push(crate::call::uui::build_uui_header(
+            "aabbccddeeff0011", None, None, None, Some("agent"),
+        ));
+        invite.headers.push(Header::Other(CONSULT_PARENT_HEADER.into(), "root-call".into()));
+        invite.headers.push(Header::Other(CONSULT_SESSION_HEADER.into(), "consult-call".into()));
+        // A location-supplied arbitrary extension header may pass through an
+        // old dispatcher, and cannot opt in without a generated From marker.
+        invite.headers.push(Header::Other("X-CC-Consult-Data-Join".into(), "1".into()));
+        mark_consultation_data_join(&mut invite, marker_count);
+        let mut session = delivery_session_from_request(
+            invite, Some("collided-call"), true, from_peer, false, false, false,
+        ).await;
+        let dialog = session.caller_dialog.as_ref().unwrap().id().call_id;
+        let gateway = session.server.rwi_gateway.as_ref().unwrap().clone();
+        let mut events = gateway.read().subscribe_events();
+        let callee = LegId::from("callee");
+        session.legs.insert(callee.clone(), Leg::new(callee.clone()));
+        session.update_leg_state(&callee, LegState::Connected);
+        let event = events.try_recv().unwrap().event;
+        assert_eq!(event.event_type, "call_answered");
+        assert_eq!(event.call_id.as_deref(), Some("collided-call"));
+        assert_eq!(
+            event.payload.get("consultation_peer_dialog_id").and_then(serde_json::Value::as_str),
+            expected.then_some(dialog.as_str()),
+        );
+    }
+}
+
+#[tokio::test]
 async fn session_id_peer_dialog_query_does_not_confuse_correlation_with_control() {
     for (from_peer, role, local_queue) in [
         (false, Some("agent"), false),
@@ -327,21 +503,8 @@ async fn inherited_delivery_session_opts(
     device_custom_roots: bool,
     from_trunk: bool,
 ) -> SipSession {
-    use crate::call::{DialDirection, Dialplan, TransactionCookie};
-    use crate::config::ProxyConfig;
-    use crate::proxy::tests::common::{
-        create_test_request, create_test_server_with_rwi_gateway, create_transaction,
-    };
+    use crate::proxy::tests::common::create_test_request;
 
-    let gateway = crate::rwi::gateway::RwiGateway::new();
-    let mut proxy_config = ProxyConfig::default();
-    proxy_config.session_id_device_custom_root = device_custom_roots;
-    let (mut server, _) = create_test_server_with_rwi_gateway(
-        proxy_config,
-        Arc::new(parking_lot::RwLock::new(gateway)),
-    )
-    .await;
-    Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec!["192.0.2.44".parse().unwrap()];
     let mut request = create_test_request(
         rsipstack::sip::Method::Invite,
         "alice",
@@ -363,16 +526,45 @@ async fn inherited_delivery_session_opts(
             id, None, None, None, role,
         ));
     }
+    delivery_session_from_request(
+        request,
+        Some("1234567890abcdef1234567890abcdef"),
+        enabled,
+        from_peer,
+        use_media_proxy,
+        device_custom_roots,
+        from_trunk,
+    )
+    .await
+}
+
+async fn delivery_session_from_request(
+    request: rsipstack::sip::Request,
+    local_id: Option<&str>,
+    enabled: bool,
+    from_peer: bool,
+    use_media_proxy: bool,
+    device_custom_roots: bool,
+    from_trunk: bool,
+) -> SipSession {
+    use crate::call::{DialDirection, Dialplan, TransactionCookie};
+    use crate::config::ProxyConfig;
+    use crate::proxy::tests::common::{create_test_server_with_rwi_gateway, create_transaction};
+
+    let mut proxy_config = ProxyConfig::default();
+    proxy_config.session_id_device_custom_root = device_custom_roots;
+    let (mut server, _) = create_test_server_with_rwi_gateway(
+        proxy_config,
+        Arc::new(parking_lot::RwLock::new(crate::rwi::gateway::RwiGateway::new())),
+    )
+    .await;
+    Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec!["192.0.2.44".parse().unwrap()];
     let (tx, _) = create_transaction(request.clone()).await;
     let (state_tx, _state_rx) = mpsc::unbounded_channel();
     let dialog = server
         .dialog_layer
         .get_or_create_server_invite(&tx, state_tx, None, None)
         .expect("server dialog");
-    let local_id = "1234567890abcdef1234567890abcdef";
-    let dialplan = Dialplan::new(local_id.into(), request, DialDirection::Inbound)
-        .with_caller("sip:alice@example.test".parse().unwrap())
-        .with_session_id_enabled(enabled);
     let cookie = TransactionCookie::default();
     if from_peer {
         cookie.insert_extension(crate::call::CallerPeerContext("192.0.2.44:5060".into()));
@@ -384,8 +576,20 @@ async fn inherited_delivery_session_opts(
             did_numbers: vec![],
         });
     }
+    let local_id = local_id.map(str::to_owned).unwrap_or_else(|| {
+        crate::proxy::call::CallModule::resolve_inbound_session_id(
+            &server,
+            &cookie,
+            &request,
+            &dialog.id().call_id,
+            enabled,
+        )
+    });
+    let dialplan = Dialplan::new(local_id.clone(), request, DialDirection::Inbound)
+        .with_caller("sip:alice@example.test".parse().unwrap())
+        .with_session_id_enabled(enabled);
     let context = CallContext {
-        session_id: local_id.into(),
+        session_id: local_id,
         dialplan: Arc::new(dialplan),
         cookie,
         start_time: Instant::now(),
@@ -577,6 +781,14 @@ async fn device_custom_root_linkage_is_opt_in() {
         Some("consult"),
         "device legs keep the stats-marker dial intent"
     );
+
+    let sentinel = inherited_delivery_session_opts(
+        "", Some("self-dial"), true, Some("consult"), false, false, true, false,
+    )
+    .await;
+    assert_eq!(sentinel.meta.root_session_id.as_deref(), None,
+        "the device's fallback marker must not correlate unrelated calls");
+    assert_eq!(sentinel.meta.dial_leg_role.as_deref(), Some("consult"));
 
     // 默认关（其余同参）：不链接。
     let session = inherited_delivery_session_opts(
@@ -1051,6 +1263,125 @@ async fn session_id_rfc_generic_target_preserves_short_root_and_existing_uui() {
         } else {
             assert_eq!(uui_headers.len(), 1);
         }
+    }
+}
+
+#[tokio::test]
+async fn consultation_peer_wire_preserves_routing_and_carries_trusted_business_ids() {
+    use crate::proxy::tests::common::create_test_request;
+    use rsipstack::sip::{
+        Header, Method,
+        headers::{CallId, SessionId},
+    };
+
+    const PARENT: &str = "0b9e6c1e1b404e8f9c212f5a8d3e7b61";
+    const PARENT_HEADER: &str = "X-CC-Consult-Parent";
+    const CHILD_HEADER: &str = "X-CC-Consult-Session";
+    let mut origin = inherited_session_id_session(PARENT, Some(PARENT)).await;
+    let child = origin.context.session_id.clone();
+    origin.meta.consult_parent_session_id = Some(PARENT.into());
+    let callee = LegId::from("callee");
+    let mut leg = Leg::new(callee.clone());
+    leg.purpose = Some(crate::call::domain::LegPurpose::Agent);
+    origin.legs.insert(callee.clone(), leg);
+    let target_aor: rsipstack::sip::Uri = "sip:bob@example.test".parse().unwrap();
+    let target = crate::call::Location {
+        aor: target_aor.clone(),
+        registered_aor: Some(target_aor),
+        home_proxy: Some(SipAddr::new(
+            rsipstack::sip::Transport::Udp,
+            rsipstack::sip::HostWithPort::try_from("192.0.2.44:5060").unwrap(),
+        )),
+        ..Default::default()
+    };
+    let (option, _, dialog_id, via_peer) = origin
+        .build_target_invite_option(&target, None, None)
+        .await
+        .expect("consultation INVITE");
+    assert!(via_peer);
+    assert_eq!(option.session_id.as_deref(), Some(PARENT));
+    let uui = header_value_of(&option, crate::call::uui::UUI_HEADER_NAME)
+        .and_then(|value| crate::call::uui::parse_uui(&value))
+        .expect("SIP UUI agent marker");
+    assert_eq!(uui.session_id, PARENT);
+    assert_eq!(uui.leg.as_deref(), Some("agent"));
+    assert_eq!(
+        header_value_of(&option, PARENT_HEADER).as_deref(),
+        Some(PARENT)
+    );
+    assert_eq!(
+        header_value_of(&option, CHILD_HEADER).as_deref(),
+        Some(child.as_str())
+    );
+
+    for (trusted, with_hints) in [(true, true), (true, false), (false, true)] {
+        let mut request = create_test_request(Method::Invite, "alice", None, "example.test", None);
+        request.uri = option.callee.clone();
+        request
+            .headers
+            .0
+            .retain(|header| !header.name().eq_ignore_ascii_case("Call-ID"));
+        request.headers.push(CallId::new(dialog_id.clone()).into());
+        request.headers.push(Header::from(SessionId::new(format!(
+            "{};remote={}",
+            option.session_id.as_deref().unwrap(),
+            SessionId::NIL,
+        ))));
+        request.headers.extend(
+            option
+                .headers
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|header| {
+                    with_hints
+                        || ![PARENT_HEADER, CHILD_HEADER]
+                            .iter()
+                            .any(|name| header.name().eq_ignore_ascii_case(name))
+                })
+                .cloned()
+                .collect(),
+        );
+        let mut receiver = delivery_session_from_request(request, None, true, trusted, false, false, false).await;
+        let expected_parent = (trusted && with_hints).then_some(PARENT);
+        let expected_consult = (trusted && with_hints).then_some(child.as_str());
+        let ctx = receiver.session_hook_ctx();
+        assert_eq!(ctx.logical_session_id(), PARENT);
+        assert_eq!(ctx.owns_statistics, !trusted);
+        if trusted {
+            assert_eq!(receiver.context.session_id, PARENT);
+        } else {
+            assert_ne!(receiver.context.session_id, PARENT);
+            assert_ne!(receiver.context.session_id, child);
+        }
+        let mut events = receiver
+            .server
+            .rwi_gateway
+            .as_ref()
+            .unwrap()
+            .read()
+            .subscribe_events();
+        receiver.legs.insert(callee.clone(), Leg::new(callee.clone()));
+        assert!(receiver.update_leg_state(&callee, LegState::Ringing));
+        let event = events.try_recv().expect("callee ringing event").event;
+        assert_eq!(event.event_type, "call_ringing");
+        assert_eq!(
+            event.call_id.as_deref(),
+            Some(receiver.context.session_id.as_str())
+        );
+        assert_eq!(event.payload["session_id"], PARENT);
+        assert_eq!(
+            event.payload["consult_parent_session_id"].as_str(),
+            expected_parent
+        );
+        assert_eq!(
+            event.payload["consult_session_id"].as_str(),
+            expected_consult
+        );
+        assert_eq!(
+            event.payload["leg_role"],
+            if trusted { "agent" } else { "callee" }
+        );
     }
 }
 

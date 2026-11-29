@@ -277,6 +277,22 @@ pub struct CallHangup {
 }
 rwi_event!(CallHangup, "call_hangup");
 
+/// Physical teardown of the agent leg whose business release belongs to the blind transfer.
+#[derive(Serialize)]
+pub(crate) struct BlindTransferLegHangup {
+    #[serde(flatten)]
+    pub hangup: CallHangup,
+    pub blind_transfer_release: BlindTransferRelease,
+}
+
+impl RwiEventSpec for BlindTransferLegHangup {
+    const TYPE: &'static str = CallHangup::TYPE;
+
+    fn call_id(&self) -> Option<&str> {
+        self.hangup.call_id()
+    }
+}
+
 /// A call leg was put on hold (re-INVITE with `sendonly`/`inactive`, or an
 /// explicit Hold command). Agent attribution (`agent_id` / `agent_name`) is
 /// injected via `EventCallContext` enrichment when a CC agent participates —
@@ -457,6 +473,100 @@ pub struct CallTransferred {
     pub transfer_source: Option<TransferSource>,
 }
 rwi_event!(CallTransferred, "call_transferred");
+
+/// Each producer carries the same committed release, independent of delivery order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BlindTransferRelease {
+    pub id: uuid::Uuid,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub root: String,
+    pub event: serde_json::Value,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BlindTransferDispatched {
+    #[serde(flatten)]
+    pub transfer: CallTransferred,
+    pub blind_transfer_release: BlindTransferRelease,
+}
+
+impl RwiEventSpec for BlindTransferDispatched {
+    const TYPE: &'static str = CallTransferred::TYPE;
+
+    fn call_id(&self) -> Option<&str> {
+        self.transfer.call_id()
+    }
+}
+
+/// The retained agent now owns the customer conversation on this leg.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct CallTransferRetained {
+    pub call_id: String,
+    pub session_id: String,
+    pub leg_id: String,
+    pub leg_role: String,
+    pub agent_id: String,
+    pub direction: String,
+    pub retained_transfer: crate::rwi::proto::RetainedTransfer,
+    pub transfer_source: TransferSource,
+}
+rwi_event!(CallTransferRetained, "call_transfer_retained");
+
+/// The originating agent's dialog, whose provisional app answer can precede the consulted agent.
+#[derive(Serialize)]
+pub(crate) struct CallConsultationOrigin<'a> {
+    pub call_id: &'a str,
+    pub session_id: &'a str,
+    pub consult_session_id: &'a str,
+    pub consult_parent_session_id: &'a str,
+    pub leg_id: &'static str,
+    pub leg_role: &'static str,
+    pub direction: &'static str,
+    pub agent_id: &'a str,
+    pub consultation_stage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sip_headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hangup_by: Option<&'a str>,
+}
+
+impl RwiEventSpec for CallConsultationOrigin<'_> {
+    const TYPE: &'static str = "call_consultation_origin";
+
+    fn call_id(&self) -> Option<&str> {
+        Some(self.call_id)
+    }
+}
+
+/// The dispatcher decided whether an original remote consultation leg
+/// continued in its attended-transfer room.
+#[derive(Serialize)]
+pub(crate) struct CallConsultationOutcome<'a> {
+    pub call_id: &'a str,
+    pub session_id: &'a str,
+    pub consult_session_id: &'a str,
+    pub consult_parent_session_id: &'a str,
+    pub consultation_outcome: &'static str,
+    pub sip_headers: &'a std::collections::HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consultation_peer_dialog_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_transfer: Option<&'a crate::rwi::proto::RetainedTransfer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_source: Option<&'a TransferSource>,
+}
+
+impl RwiEventSpec for CallConsultationOutcome<'_> {
+    const TYPE: &'static str = "call_consultation_outcome";
+
+    fn call_id(&self) -> Option<&str> {
+        Some(self.call_id)
+    }
+}
 
 /// An answered SIP handoff that originated in a route-point jump.
 #[derive(Serialize)]

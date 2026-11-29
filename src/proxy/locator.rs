@@ -87,6 +87,14 @@ pub struct LocatorStats {
     pub non_webrtc_locations: usize,
 }
 
+/// Current bindings pinned while an operation authorized by a registration is applied.
+#[derive(Default)]
+pub struct ActiveRegistrationSnapshot {
+    pub bindings: Vec<Location>,
+    pub(super) _database_lock: Option<sea_orm::DatabaseTransaction>,
+    pub(super) _local_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
 pub type LocatorEventSender = tokio::sync::broadcast::Sender<LocatorEvent>;
 pub type LocatorEventReceiver = tokio::sync::broadcast::Receiver<LocatorEvent>;
 pub type LocatorEventLock = Arc<tokio::sync::Mutex<()>>;
@@ -239,6 +247,17 @@ pub trait Locator: Send + Sync {
         }
         self.has_active_bindings(username, Some("localhost")).await
     }
+    /// Read exact active bindings without emitting expiry or registration events.
+    /// Shared stores hold a row lock across the caller's authorized operation.
+    async fn lock_active_registrations(
+        &self,
+        _username: &str,
+        _realm: Option<&str>,
+        _local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        Ok(ActiveRegistrationSnapshot::default())
+    }
+
     async fn unregister(&self, username: &str, realm: Option<&str>) -> Result<()>;
     async fn unregister_with_address(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>>;
     /// Grace-free [`Self::unregister_with_address`]: remove every binding on
@@ -1059,6 +1078,25 @@ impl Locator for MemoryLocator {
             .unwrap_or_default())
     }
 
+    async fn lock_active_registrations(
+        &self,
+        username: &str,
+        realm: Option<&str>,
+        local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        let identifier = self.get_identifier(username, realm).await;
+        let lock = local_lock.clone().lock_owned().await;
+        let now = Instant::now();
+        let bindings = self.locations.get(&identifier).map_or_else(Vec::new, |entry| {
+            entry.values().filter(|location| !location.is_expired_at(now)).cloned().collect()
+        });
+        Ok(ActiveRegistrationSnapshot {
+            bindings: sort_locations_by_recency(bindings),
+            _local_lock: Some(lock),
+            ..Default::default()
+        })
+    }
+
     /// Full scan: a registration may be keyed under ANY realm
     /// (`user`, `user@localhost`, `user@domain`) and the AOR user part can
     /// differ from the authenticated username, so a plain identifier lookup
@@ -1101,7 +1139,6 @@ impl Locator for MemoryLocator {
         if user.is_empty() {
             return Ok(Vec::new());
         }
-        let now = Instant::now();
         let key_prefix = format!("{user}@");
         let mut removed = Vec::new();
         self.locations.retain(|key, map| {

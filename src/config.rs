@@ -1378,6 +1378,10 @@ pub struct LocatorWebhookConfig {
     /// explicitly.
     #[serde(default)]
     pub track_queue_latency: Option<bool>,
+    /// Require a matching ACK for durable RWI events and use their confirmed
+    /// wire types. Enable only on receivers that support both. Defaults to HTTP 2xx.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_event_ack: Option<bool>,
 }
 
 /// Global recovery for Step IVR when the external provider cannot continue.
@@ -1577,7 +1581,8 @@ pub struct ProxyConfig {
     /// devices on CC UUI: a non-peer, non-trunk INVITE whose UUI carries
     /// `purpose=call-center`, a known `leg=` intent, and a
     /// `normalize_custom`-shaped data part gets that data part adopted as
-    /// the logical-call root (`meta.root_session_id`). Default false — the
+    /// the logical-call root (`meta.root_session_id`). The reserved
+    /// `self-dial` value only declares the leg's intent. Default false — the
     /// data part must stay UUID-shaped, because custom business correlation
     /// strings are guessable and a planted root merges the call's events /
     /// CDR / trunk correlation header into another logical call. Opt in only
@@ -2020,6 +2025,8 @@ where
 
 #[derive(Default)]
 pub struct DialplanHints {
+    /// Caller URI explicitly rewritten by the matched forward route.
+    pub rewritten_caller: Option<rsipstack::sip::Uri>,
     pub enable_recording: Option<bool>,
     pub recording: Option<RecordingPolicy>,
     pub bypass_media: Option<bool>,

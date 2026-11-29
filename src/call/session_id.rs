@@ -38,7 +38,49 @@
 
 use std::sync::RwLock;
 
-use rsipstack::sip::{Header, HeadersExt, Request};
+use rsipstack::sip::{Header, HeadersExt, Param, Request, ToTypedHeader};
+
+pub(crate) const CONSULT_PARENT_HEADER: &str = "X-CC-Consult-Parent";
+pub(crate) const CONSULT_SESSION_HEADER: &str = "X-CC-Consult-Session";
+pub(crate) const CONSULT_DATA_JOIN_PARAM: &str = "cc-consult-data-join-v1";
+
+/// A peer's generated From can opt into the data join. A custom header would
+/// also be copied from a registration by older dispatchers, which cannot
+/// produce the matching outcome.
+pub(crate) fn peer_consultation_uses_data_join(request: &Request) -> bool {
+    let mut from_headers = request.headers.iter().filter(|header| {
+        header.name().eq_ignore_ascii_case("From") || header.name().eq_ignore_ascii_case("f")
+    });
+    let Some(Header::From(from)) = from_headers.next() else {
+        return false;
+    };
+    if from_headers.next().is_some() {
+        return false;
+    }
+    let Ok(from) = from.typed() else {
+        return false;
+    };
+    let mut markers = from.params.iter().filter(|param| {
+        matches!(param, Param::Other(name, _) if name.value().eq_ignore_ascii_case(CONSULT_DATA_JOIN_PARAM))
+    });
+    matches!(markers.next(), Some(Param::Other(_, None))) && markers.next().is_none()
+}
+
+pub(crate) const ATTENDED_COMMIT_HEADER: &str = "X-CC-Attended-Commit";
+
+/// Additive consultation identity for cluster delivery. Callers must first
+/// verify the source is a cluster peer with a declared child-leg intent.
+pub(crate) fn extract_peer_consultation_ids(request: &Request) -> Option<(String, String)> {
+    let get = |name: &str| {
+        request.headers.iter().find_map(|header| match header {
+            Header::Other(key, value) if key.eq_ignore_ascii_case(name) => normalize_custom(value),
+            _ => None,
+        })
+    };
+    let parent = get(CONSULT_PARENT_HEADER)?;
+    let child = get(CONSULT_SESSION_HEADER)?;
+    (child != parent).then_some((parent, child))
+}
 
 /// Outgoing `Session-ID` header wire format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -282,24 +324,27 @@ pub fn derive_from_call_id(candidate: &str) -> String {
 /// Whether a NON-peer device INVITE's CC-UUI data part may seed root linkage
 /// as a CUSTOM (non-hex) correlation string.
 ///
-/// All four gates must hold: the operator opted in
-/// (`proxy.session_id_device_custom_root`), the INVITE is not trunk-sourced
+/// The operator must opt in (`proxy.session_id_device_custom_root`). The INVITE
+/// cannot be trunk-sourced
 /// (external callers keep the UUID-shape entropy gate — custom business ids
 /// are guessable), the source is not a cluster peer (the peer seam has its
 /// own unconditional custom channel), and the UUI declares a known `leg=`
 /// dial intent (root linkage is a CC-leg concept; arbitrary UUI data parts
-/// never root calls). The caller still applies `normalize_custom` to the
+/// never root calls). The fixed `self-dial` marker declares intent without
+/// carrying a root ID. The caller still applies `normalize_custom` to the
 /// data part itself.
 pub fn device_custom_root_linkage_allowed(
     enabled: bool,
     from_peer: bool,
     from_trunk: bool,
     leg: Option<&str>,
+    data: &str,
 ) -> bool {
     enabled
         && !from_peer
         && !from_trunk
         && leg.is_some_and(crate::call::uui::is_known_leg_role)
+        && !data.eq_ignore_ascii_case("self-dial")
 }
 
 /// Normalize a caller-provided id, generating a fresh id when it does not fit
@@ -449,27 +494,57 @@ mod tests {
     fn device_custom_root_linkage_gates_every_dimension() {
         // 默认关：不开不放行（设备侧任意串不种 root）。
         assert!(!device_custom_root_linkage_allowed(
-            false, false, false, Some("consult")
+            false,
+            false,
+            false,
+            Some("consult"),
+            "business-root"
         ));
         // 开启后：LAN 设备（非 peer 非 trunk）带已知 leg= 放行。
         assert!(device_custom_root_linkage_allowed(
-            true, false, false, Some("consult")
+            true,
+            false,
+            false,
+            Some("consult"),
+            "business-root"
         ));
         assert!(device_custom_root_linkage_allowed(
-            true, false, false, Some("transfer")
+            true,
+            false,
+            false,
+            Some("transfer"),
+            "business-root"
         ));
         // peer 不走设备通道（peer 有自己的无条件 custom 通道）。
         assert!(!device_custom_root_linkage_allowed(
-            true, true, false, Some("consult")
+            true,
+            true,
+            false,
+            Some("consult"),
+            "business-root"
         ));
         // trunk 来源保持熵门（外部可猜串不可种 root）。
         assert!(!device_custom_root_linkage_allowed(
-            true, false, true, Some("consult")
+            true,
+            false,
+            true,
+            Some("consult"),
+            "business-root"
         ));
         // 无 leg= / 未知 leg= 不放行（root 关联是 CC 腿概念）。
-        assert!(!device_custom_root_linkage_allowed(true, false, false, None));
         assert!(!device_custom_root_linkage_allowed(
-            true, false, false, Some("weird")
+            true,
+            false,
+            false,
+            None,
+            "business-root"
+        ));
+        assert!(!device_custom_root_linkage_allowed(
+            true,
+            false,
+            false,
+            Some("weird"),
+            "business-root"
         ));
     }
 

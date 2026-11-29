@@ -171,6 +171,7 @@ async fn start_harness(capture: &WebhookCapture) -> Result<ContractHarness> {
                 timeout_ms: Some(5000),
                 retries: None,
                 track_queue_latency: None,
+                require_event_ack: None,
             },
             rustpbx::rwi::webhook::WEBHOOK_CHANNEL_SIZE,
         ));
@@ -597,6 +598,7 @@ async fn test_agent_initiated_call_caller_leg_reports_agent_role() -> Result<()>
         Some(session_id.as_str()),
         "call_created call_id must be the root session id: {created}"
     );
+    assert_eq!(created["event"]["direction"], "internal");
 
     // The customer (callee) leg rings with the plain "callee" role.
     let ringing = wait_webhook_matching(
@@ -663,13 +665,16 @@ async fn test_agent_initiated_call_caller_leg_reports_agent_role() -> Result<()>
         session_id
     );
 
-    let hangup_result = bob.hangup(&dialog).await;
-    if let Err(e) = &hangup_result {
-        tracing::warn!("bob hangup failed: {e}");
-    }
-    wait_webhook_event(&capture, "call_hangup", Duration::from_secs(10))
-        .await
-        .expect("webhook must receive call_hangup");
+    bob.hangup(&dialog).await?;
+    let hangup = wait_webhook_matching(
+        &capture,
+        "call_hangup",
+        |event| event["event"]["scope"] == "call" && event["call_id"] == session_id.as_str(),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("webhook must receive the session hangup");
+    assert_eq!(hangup["event"]["hangup_by"], "caller");
 
     bob_pump.abort();
     alice_pump.abort();
@@ -1417,6 +1422,27 @@ async fn test_local_three_way_marker_synthesizes_conference_events() -> Result<(
             .count();
         assert_eq!(joined, 2, "exactly one member_joined per leg: {joined}");
     }
+
+    // The softphone returns to two separate dialogs without hanging up.
+    alice.send_update_with_headers(&dialog, vec![
+        rsipstack::sip::Header::UserToUser("consult-state=talk".into()),
+    ]).await?;
+    for role in ["caller", "agent"] {
+        wait_webhook_matching(
+            &capture,
+            "conference_member_left",
+            |v| v["event"]["leg_role"].as_str() == Some(role),
+            Duration::from_secs(3),
+        ).await.unwrap_or_else(|| panic!("retrieve must end membership for {role}"));
+    }
+    capture.received.lock().unwrap().retain(|v| {
+        !v["event_type"].as_str().is_some_and(|event| event.starts_with("conference_"))
+    });
+    alice.send_update_with_headers(&dialog, vec![
+        rsipstack::sip::Header::UserToUser("consult-state=merged;conference-scope=local".into()),
+    ]).await?;
+    wait_webhook_event(&capture, "conference_created", Duration::from_secs(3))
+        .await.expect("re-merge on the same dialog must create a room again");
 
     // Teardown: per-leg `conference_member_left` (LegEnded handler and/or the
     // session-teardown sweep — exactly once per member either way).

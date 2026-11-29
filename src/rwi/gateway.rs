@@ -20,6 +20,23 @@ pub struct EventCacheEntry {
     pub cached_at: DateTime<Utc>,
     pub call_id: CallId,
     pub event: RwiEvent,
+    #[serde(skip)]
+    pub(crate) delivery: Option<WebhookDelivery>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WebhookDelivery {
+    pub event_id: String,
+    pub wire_event_type: &'static str,
+    pub receipt: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
+}
+
+impl WebhookDelivery {
+    pub(crate) fn complete(&self, delivered: bool) {
+        if let Some(receipt) = self.receipt.lock().take() {
+            let _ = receipt.send(delivered);
+        }
+    }
 }
 
 /// Sender for pushing JSON-serialized events to a WebSocket session.
@@ -195,7 +212,7 @@ enum DispatchTarget<'a> {
     /// one session.
     FanOut(&'a str, Option<&'a SessionId>),
     /// Deliver to every online session (global events).
-    Broadcast,
+    Broadcast { webhook: bool },
 }
 
 impl RwiGateway {
@@ -500,14 +517,19 @@ impl RwiGateway {
         let event = self.snapshot_recording_identity(event);
         let event = &event;
         match target {
-            DispatchTarget::Broadcast => {
+            DispatchTarget::Broadcast { webhook } => {
                 let enriched = self.enrich_flat_event(event);
                 let entry = EventCacheEntry {
                     cached_at: chrono::Utc::now(),
                     call_id: enriched.call_id.clone().unwrap_or_default(),
                     event: enriched.clone(),
+                    delivery: None,
                 };
-                self.fanout_webhook_tap(&entry);
+                if webhook {
+                    self.fanout_webhook_tap(&entry);
+                } else {
+                    let _ = self.event_tap.send(entry);
+                }
                 for session_id in self.session_event_senders.keys() {
                     self.send_flat_to_session(session_id, &enriched);
                 }
@@ -538,6 +560,7 @@ impl RwiGateway {
                     cached_at: chrono::Utc::now(),
                     call_id: dispatch_call_id.clone(),
                     event: enriched.clone(),
+                    delivery: None,
                 };
                 self.fanout_webhook_tap(&entry);
                 if let Some(owner_id) = self.call_ownership.get(owner_call_id) {
@@ -551,6 +574,7 @@ impl RwiGateway {
                     cached_at: chrono::Utc::now(),
                     call_id: dispatch_call_id.clone(),
                     event: enriched.clone(),
+                    delivery: None,
                 };
                 self.fanout_webhook_tap(&entry);
                 if let Some(subscribers) = self.context_subscriptions.get(context) {
@@ -567,8 +591,12 @@ impl RwiGateway {
 
     fn snapshot_recording_identity(&self, event: &RwiEvent) -> RwiEvent {
         let mut snapshot = event.clone();
+        let consultation_released = event.event_type == crate::rwi::event::CallConsultationOrigin::TYPE
+            && event.payload["consultation_stage"] == "released";
         if !matches!(event.event_type, "call_created" | "call_ringing" | "call_answered"
-            | "call_hangup" | "call_held" | "call_unheld" | "call_transferred")
+            | "call_hangup" | "call_held" | "call_unheld" | "call_transferred"
+            | "call_transfer_retained")
+            && !consultation_released
         {
             return snapshot;
         }
@@ -789,6 +817,7 @@ impl RwiGateway {
             cached_at: now,
             call_id: call_id.clone(),
             event: event.clone(),
+            delivery: None,
         };
 
         cache_state.cache.push_back(entry);
@@ -848,7 +877,45 @@ impl RwiGateway {
     /// Call-scoped broadcasts are enriched with flat context (caller/callee/
     /// names/direction) from the `CallMetaStore` exactly like call_owner events.
     pub fn broadcast_event(&self, event: &RwiEvent) {
-        self.dispatch(&String::new(), event, DispatchTarget::Broadcast);
+        self.dispatch(&String::new(), event, DispatchTarget::Broadcast { webhook: true });
+    }
+
+    pub(crate) fn broadcast_event_without_webhook(&self, event: &RwiEvent) {
+        self.dispatch(&String::new(), event, DispatchTarget::Broadcast { webhook: false });
+    }
+
+    pub(crate) fn has_webhook(&self) -> bool {
+        self.webhook_tx
+            .as_ref()
+            .is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    /// Enqueue a durable event with a stable ID and an alternate wire type for ACK mode.
+    pub(crate) fn enqueue_confirmed_webhook(
+        &self,
+        event: RwiEvent,
+        event_id: String,
+        wire_event_type: &'static str,
+        cached_at: DateTime<Utc>,
+    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<bool>> {
+        let (receipt, receiver) = tokio::sync::oneshot::channel();
+        if let Some(tx) = &self.webhook_tx {
+            tx.send(EventCacheEntry {
+                cached_at,
+                call_id: event.call_id.clone().unwrap_or_default(),
+                event: self.enrich_flat_event(&event),
+                delivery: Some(WebhookDelivery {
+                    event_id,
+                    wire_event_type,
+                    receipt: Arc::new(Mutex::new(Some(receipt))),
+                }),
+            })
+            .map_err(|_| anyhow::anyhow!("RWI webhook handler is closed"))?;
+        } else {
+            // Another node may share the outbox and still have webhook delivery.
+            let _ = receipt.send(false);
+        }
+        Ok(receiver)
     }
 
     /// Resume a session after disconnect.
@@ -880,6 +947,7 @@ impl RwiGateway {
             cached_at: entry.cached_at,
             call_id: entry.call_id.clone(),
             event: self.enrich_flat_event(&entry.event),
+            delivery: None,
         }
     }
 
@@ -975,6 +1043,37 @@ impl RwiGateway {
         }
     }
 
+    pub(crate) fn blind_transfer_release(
+        &self,
+        transfer: &crate::rwi::CallTransferred,
+    ) -> Option<crate::rwi::event::BlindTransferRelease> {
+        let source = transfer.transfer_source.as_ref()?;
+        let agent = source.agent_id.as_deref()?.trim();
+        if agent.is_empty() || !matches!(source.source_type.as_str(), "agent" | "queue" | "refer") {
+            return None;
+        }
+        let flat = self.snapshot_recording_identity(&RwiEvent::from_spec(transfer, None));
+        let mut event = self.enrich_flat_event(&flat).payload;
+        let root = transfer.call_id.as_str();
+        let fields = event.as_object_mut()?;
+        if fields.get("session_id").and_then(serde_json::Value::as_str) != Some(root) {
+            return None;
+        }
+        // The inter-node SIP dialog only carries the data needed to reconstruct
+        // the release. Business user data is already replicated by the gateway.
+        fields.retain(|key, _| matches!(key.as_str(), "call_id" | "session_id" | "direction"
+            | "agent_id" | "queue_id" | "root" | "caller" | "callee" | "caller_name"
+            | "callee_name" | "transfer_source" | "transfer_target" | "transfer_target_type" | "node_ip"
+            | "recording_id"));
+        fields.insert("agent_id".into(), serde_json::json!(agent));
+        Some(crate::rwi::event::BlindTransferRelease {
+            id: uuid::Uuid::new_v4(),
+            at: Utc::now(),
+            root: root.to_owned(),
+            event,
+        })
+    }
+
     /// Preserve only business data before asynchronous delivery; other fields stay dispatch-time values.
     pub(crate) fn snapshot_user_data(&self, mut event: RwiEvent) -> RwiEvent {
         let root = event
@@ -1056,7 +1155,7 @@ impl RwiGateway {
 
     pub fn broadcast<E: RwiEventSpec>(&self, event: &E) {
         let flat = RwiEvent::from_spec(event, None);
-        self.dispatch(&String::new(), &flat, DispatchTarget::Broadcast);
+        self.dispatch(&String::new(), &flat, DispatchTarget::Broadcast { webhook: true });
     }
 
     pub fn send_to_owner<E: RwiEventSpec>(&self, event: &E) {
@@ -1066,6 +1165,23 @@ impl RwiGateway {
         };
         let flat = RwiEvent::from_spec(event, None);
         self.dispatch(&cid, &flat, DispatchTarget::Owner(&cid));
+    }
+
+    /// Publish a mirror transition only to the controlling WebSocket.
+    pub(crate) fn send_to_owner_socket<E: RwiEventSpec>(&self, event: &E) {
+        if let Some(call_id) = event.call_id()
+            && let Some(owner) = self.call_ownership.get(call_id)
+        {
+            let flat = RwiEvent::from_spec(event, None);
+            self.cache_event(&call_id.to_owned(), &flat);
+            self.send_flat_to_session(owner, &self.enrich_flat_event(&flat));
+        }
+    }
+
+    pub(crate) fn send_flat_to_owner(&self, event: &RwiEvent) {
+        if let Some(call_id) = event.call_id.as_ref() {
+            self.dispatch(call_id, event, DispatchTarget::Owner(call_id));
+        }
     }
 
     /// Send an event to the owner of an explicit `call_id` regardless of the
@@ -1401,6 +1517,34 @@ mod tests {
         assert_eq!(v["transfer_source"]["source_type"], "agent");
         assert_eq!(v["transfer_source"]["agent_id"], "2002");
         assert_eq!(v["transfer_source"]["agent_name"], "Bob");
+    }
+
+    #[test]
+    fn blind_transfer_release_preserves_the_transferors_recording_identity() {
+        let mut gw = RwiGateway::new();
+        gw.set_recording_identity_lookup(Some(Arc::new(|call, agent, event| {
+            (call == "root" && agent == "2002" && event == "call_transferred")
+                .then(|| "recording-a".to_owned())
+        })));
+        gw.meta_store.insert("root".into(), crate::rwi::proto::CallMeta {
+            session_id: Some("root".into()),
+            agent_id: Some("2002".into()),
+            ..Default::default()
+        });
+        let transfer = crate::rwi::CallTransferred {
+            call_id: "root".into(),
+            transfer_target: Some("sip:1003@example.test".into()),
+            transfer_target_type: Some("sip".into()),
+            transfer_source: Some(crate::rwi::TransferSource {
+                source_type: "agent".into(),
+                agent_id: Some("2002".into()),
+                ..Default::default()
+            }),
+        };
+        let release = gw.blind_transfer_release(&transfer).unwrap();
+        assert_eq!(release.event["recording_id"], "recording-a");
+        assert!(release.event.get("sip_headers").is_none());
+        assert!(release.event.get("user_data").is_none());
     }
 
     /// Every call-scoped event — not just `call_transferred` — carries the

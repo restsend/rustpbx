@@ -192,7 +192,32 @@ pub(crate) async fn persist_call_records(
     db: &DatabaseConnection,
     records: &[CallRecord],
 ) -> anyhow::Result<()> {
-    persist_call_records_waiting(db, records, OWNER_ROW_WAIT_BUDGET).await
+    // InnoDB rolls back the deadlocked statement. Rebuild the batch on each retry.
+    let mut backoff_ms = [5, 10, 20].into_iter();
+    loop {
+        let result = persist_call_records_waiting(db, records, OWNER_ROW_WAIT_BUDGET).await;
+        if let Err(error) = &result
+            && is_mysql_deadlock(error)
+            && let Some(delay) = backoff_ms.next()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            continue;
+        }
+        return result;
+    }
+}
+
+fn is_mysql_deadlock(error: &anyhow::Error) -> bool {
+    use sea_orm::{DbErr, RuntimeErr::SqlxError};
+
+    let Some(DbErr::Exec(SqlxError(error)) | DbErr::Query(SqlxError(error))) =
+        error.downcast_ref::<DbErr>()
+    else {
+        return false;
+    };
+    error.as_database_error()
+        .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+        .is_some_and(|error| error.number() == 1213)
 }
 
 /// [`persist_call_records`] with an explicit wait for the rows this node
