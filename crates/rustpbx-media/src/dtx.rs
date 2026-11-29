@@ -37,9 +37,8 @@ pub enum DecodedAudio {
         pcm: Vec<i16>,
         enter_dtx: bool,
     },
-    /// Explicit DTX / comfort-noise packet (PT 13 CN, standalone G.729B 2-byte
-    /// SID, or valid short Opus DTX marker). Decoder state was updated where
-    /// applicable without emitting CNG or PLC samples.
+    /// Standalone G.729B SID or valid short Opus DTX marker. Decoder state was
+    /// updated where applicable without emitting CNG or PLC samples.
     Silence,
     /// Empty or malformed packet — leave DTX state unchanged.
     Ignore,
@@ -69,6 +68,21 @@ pub fn short_opus_dtx(data: &[u8]) -> Option<bool> {
         }
         _ => None,
     }
+}
+
+/// Advance the decoder for a recognized short Opus DTX marker and discard
+/// its output. Keep the current channel count even if the marker differs.
+pub fn advance_opus_dtx_decoder(decoder: &mut dyn Decoder, data: &[u8], scratch: &mut [i16]) {
+    if !(1..=2).contains(&data.len()) {
+        return;
+    }
+    let stereo_bit = u8::from(decoder.channels() == 2) << 2;
+    let marker = [
+        (data[0] & !0x04) | stereo_bit,
+        data.get(1).copied().unwrap_or(0),
+    ];
+    // A multi-frame marker can exceed the decoder's 20 ms window.
+    let _ = decoder.decode_into(&marker[..data.len()], scratch);
 }
 
 /// Classify one inbound RTP packet's DTX effect without decoding it.
@@ -111,7 +125,8 @@ pub fn classify_codec_payload_dtx(codec: CodecType, data: &[u8]) -> PacketDtxSig
 /// Decode one RTP audio payload with DTX awareness while keeping stateful
 /// decoders (`G729`, `Opus`) synchronized.
 ///
-/// - RFC 3389 PT 13 CN returns [`DecodedAudio::Silence`] without touching `decoder`.
+/// Callers handle RFC 3389 PT 13 comfort noise before selecting a voice decoder.
+///
 /// - Standalone G.729B 2-byte SID syncs `decoder` and returns [`DecodedAudio::Silence`].
 /// - Mixed G.729B `10*N + 2` speech+SID syncs `decoder`, strips the trailing
 ///   80 SID CNG samples, and returns [`DecodedAudio::Speech`] with `enter_dtx: true`.
@@ -124,69 +139,29 @@ pub fn decode_audio_packet(
     decoder: &mut dyn Decoder,
     data: &[u8],
 ) -> DecodedAudio {
-    if data.is_empty() {
-        return DecodedAudio::Ignore;
-    }
-
-    match codec {
-        CodecType::Opus if codec.is_silence_frame(data) => match short_opus_dtx(data) {
-            Some(true) => {
-                // Keep the decoder's current channel count so an empty DTX
-                // marker with a different TOC stereo bit cannot reset it.
-                let stereo_bit = u8::from(decoder.channels() == 2) << 2;
-                let marker = [
-                    (data[0] & !0x04) | stereo_bit,
-                    data.get(1).copied().unwrap_or(0),
-                ];
-                // Advance decoder state when possible (valid multi-frame
-                // markers can exceed `OpusDecoder`'s 20 ms decode window).
-                let mut scratch = [0i16; 960 * 2];
-                let _ = decoder.decode_into(&marker[..data.len()], &mut scratch);
-                DecodedAudio::Silence
-            }
-            Some(false) => {
-                let pcm = decoder.decode(data);
-                if pcm.is_empty() {
-                    DecodedAudio::Ignore
-                } else {
-                    DecodedAudio::Speech {
-                        pcm,
-                        enter_dtx: false,
-                    }
-                }
-            }
-            None => DecodedAudio::Ignore,
-        },
-        CodecType::G729 => {
-            let has_sid = codec.is_silence_frame(data);
-            if !has_sid && data.len() < 10 {
-                return DecodedAudio::Ignore;
-            }
-            if has_sid && data.len() == 2 {
+    match (codec, classify_codec_payload_dtx(codec, data)) {
+        (_, PacketDtxSignal::Ignore) => DecodedAudio::Ignore,
+        (CodecType::Opus, PacketDtxSignal::EnterDtx) => {
+            let mut scratch = [0i16; 960 * 2];
+            advance_opus_dtx_decoder(decoder, data, &mut scratch);
+            DecodedAudio::Silence
+        }
+        (CodecType::G729, PacketDtxSignal::EnterDtx) => {
+            if data.len() == 2 {
                 // Standalone 2-byte Annex B SID: sync decoder state, suppress CNG.
                 let mut scratch = [0i16; 80];
                 let _ = decoder.decode_into(data, &mut scratch);
                 return DecodedAudio::Silence;
             }
+            // RFC 3551 §4.5.6: the trailing SID decodes to 80 comfort-noise samples.
             let mut pcm = decoder.decode(data);
-            if has_sid {
-                // RFC 3551 §4.5.6: trailing 2-byte SID decoded to 80 CNG samples.
-                let speech_len = pcm.len().saturating_sub(80);
-                pcm.truncate(speech_len);
-                if pcm.is_empty() {
-                    return DecodedAudio::Silence;
-                }
-                return DecodedAudio::Speech {
-                    pcm,
-                    enter_dtx: true,
-                };
-            }
+            pcm.truncate(pcm.len().saturating_sub(80));
             if pcm.is_empty() {
-                DecodedAudio::Ignore
+                DecodedAudio::Silence
             } else {
                 DecodedAudio::Speech {
                     pcm,
-                    enter_dtx: false,
+                    enter_dtx: true,
                 }
             }
         }

@@ -1,6 +1,9 @@
 use super::SipSession;
 use super::session::PendingCustomerTransferRelease;
 use crate::call::domain::{CallCommand, LegId, LegState, ReturnAppSpec};
+use crate::media::dtx::{
+    COMFORT_NOISE_PT, PacketDtxSignal, advance_opus_dtx_decoder, classify_codec_payload_dtx,
+};
 use crate::media::negotiate::MediaNegotiator;
 use anyhow::{Result, anyhow};
 use futures::{FutureExt, SinkExt, StreamExt};
@@ -99,7 +102,7 @@ enum ReverseAudio<'a> {
         enter_silence: bool,
     },
     /// Explicit DTX / comfort-noise packet (G.729B 2-byte SID, RFC 3389 PT 13
-    /// CN, Opus 1-byte TOC) — emit 20 ms digital silence frames until the next
+    /// CN, short Opus DTX) — emit 20 ms digital silence frames until the next
     /// active speech packet arrives.
     Silence,
 }
@@ -159,28 +162,23 @@ impl BridgeReverseDecoder {
     /// speech resumes. DTMF and unknown PTs return `None`.
     fn decode(&mut self, pt: u8, data: &[u8]) -> Option<ReverseAudio<'_>> {
         // RFC 3389 narrowband Comfort Noise (static PT 13).
-        if pt == 13 {
+        if pt == COMFORT_NOISE_PT {
             return Some(ReverseAudio::Silence);
         }
         let codec = self.resolve_codec(pt)?;
-        let opus_dtx = codec == audio_codec::CodecType::Opus
-            && codec.is_silence_frame(data)
-            && short_opus_dtx(data)?;
         let decoder = self
             .decoders
             .entry(codec.payload_type())
             .or_insert_with(|| audio_codec::create_decoder(codec));
-        if opus_dtx {
-            // Keep the current channel count so an empty packet cannot reset the decoder.
-            let stereo_bit = u8::from(decoder.channels() == 2) << 2;
-            let marker = [
-                (data[0] & !0x04) | stereo_bit,
-                data.get(1).copied().unwrap_or(0),
-            ];
-            // Update decoder state when possible. Valid markers can exceed its 20 ms buffer.
-            let _ = decoder.decode_into(&marker[..data.len()], &mut self.decode_buf);
-            return Some(ReverseAudio::Silence);
-        }
+        let has_g729_sid = match (codec, classify_codec_payload_dtx(codec, data)) {
+            (_, PacketDtxSignal::Ignore) => return None,
+            (audio_codec::CodecType::Opus, PacketDtxSignal::EnterDtx) => {
+                advance_opus_dtx_decoder(decoder.as_mut(), data, &mut self.decode_buf);
+                return Some(ReverseAudio::Silence);
+            }
+            (audio_codec::CodecType::G729, PacketDtxSignal::EnterDtx) => true,
+            _ => false,
+        };
         let mut written = decoder.decode_into(data, &mut self.decode_buf).ok()?;
         if decoder.channels() == 2 {
             // `OpusDecoder::decode_into` outputs interleaved stereo, whereas
@@ -195,7 +193,6 @@ impl BridgeReverseDecoder {
         }
         // RFC 3551 §4.5.6: an Annex B SID follows any speech frames and
         // decodes to 80 samples (10 ms). Keep that duration in mixed packets.
-        let has_g729_sid = codec == audio_codec::CodecType::G729 && codec.is_silence_frame(data);
         let sid_samples = if has_g729_sid { 80 } else { 0 };
         if written <= sid_samples {
             return has_g729_sid.then_some(ReverseAudio::Silence);
@@ -363,56 +360,27 @@ async fn bridge_forward_loop<S>(
     }
 }
 
-/// Classify a short Opus packet from its framing (RFC 6716 §3.2).
-/// Invalid framing leaves the current DTX state alone.
-fn short_opus_dtx(data: &[u8]) -> Option<bool> {
-    let (&toc, rest) = data.split_first()?;
-    match (toc & 3, rest) {
-        (0, []) | (1, []) | (2, [0]) | (3, [0x81]) => Some(true),
-        // A coded byte may carry audio even when the whole packet is short.
-        (0, [_]) => Some(false),
-        (3, [count @ 1..=48]) => {
-            // Code 3 can carry multiple empty CBR frames, up to 120 ms total.
-            let config = (toc >> 3) as usize;
-            let frame_duration = match config {
-                0..=11 => [4, 8, 16, 24][config & 3],
-                12..=15 => [4, 8][config & 1],
-                _ => 1 << (config & 3),
-            };
-            (usize::from(*count) * frame_duration <= 48).then_some(true) // 2.5 ms units
-        }
-        _ => None,
-    }
-}
-
 /// Discard stale RTP samples already buffered in a receiver track (e.g. 183
 /// early-media ringtone or pre-bridge IVR/hold audio sitting in `rustrtc`'s
-/// 64-slot ring). Retain G.729 or Opus DTX until a later speech packet clears it.
+/// 64-slot ring). Retain G.729 DTX, Opus DTX or RFC 3389 comfort noise until speech resumes.
 fn drain_audio_track(
     track: &dyn rustrtc::media::MediaStreamTrack,
     decoder: &BridgeReverseDecoder,
 ) -> (usize, bool) {
-    use audio_codec::CodecType;
     use rustrtc::media::MediaSample;
 
     let mut drained = 0usize;
     let mut in_dtx = false;
     while let Some(Ok(sample)) = track.recv().now_or_never() {
         drained += 1;
-        if let MediaSample::Audio(frame) = sample
-            && !frame.data.is_empty()
-            && let Some(codec) = frame.payload_type.and_then(|pt| decoder.resolve_codec(pt))
-        {
-            let data = frame.data.as_ref();
-            match codec {
-                CodecType::G729 if codec.is_silence_frame(data) => in_dtx = true,
-                CodecType::G729 if data.len() < 10 => {}
-                CodecType::Opus if codec.is_silence_frame(data) => {
-                    if let Some(opus_dtx) = short_opus_dtx(data) {
-                        in_dtx = opus_dtx;
-                    }
-                }
-                _ => in_dtx = false,
+        let MediaSample::Audio(frame) = sample else { continue };
+        if frame.payload_type == Some(COMFORT_NOISE_PT) {
+            in_dtx = true;
+        } else if let Some(codec) = frame.payload_type.and_then(|pt| decoder.resolve_codec(pt)) {
+            match classify_codec_payload_dtx(codec, &frame.data) {
+                PacketDtxSignal::EnterDtx => in_dtx = true,
+                PacketDtxSignal::Speech => in_dtx = false,
+                PacketDtxSignal::Ignore => {}
             }
         }
     }
@@ -5436,6 +5404,14 @@ mod tests {
 
         queue_audio(96, &[0; 22]);
         assert_eq!(drain_audio_track(track.as_ref(), &decoder), (1, true));
+
+        queue_audio(13, &[40]);
+        queue_audio(102, &[1, 0x0a, 0, 160]);
+        assert_eq!(drain_audio_track(track.as_ref(), &decoder), (2, true));
+
+        queue_audio(13, &[40]);
+        queue_audio(0, &[0x7f; 160]);
+        assert_eq!(drain_audio_track(track.as_ref(), &decoder), (2, false));
 
         queue_audio(106, &[0xf8]);
         queue_audio(106, &[0xfa]); // Code 2 requires a frame-length byte.
