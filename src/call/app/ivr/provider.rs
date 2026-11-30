@@ -65,6 +65,9 @@ pub trait ActionProvider: Send + Sync {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionContext {
     pub session_id: String,
+    /// Business root when the IVR runs on a distinct call-control session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<String>,
     pub app_execution_id: u64,
     pub caller: String,
     pub callee: String,

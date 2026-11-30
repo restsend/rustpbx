@@ -83,6 +83,7 @@ pub struct HeartbeatStats {
 
 pub struct ActiveProxyCallRegistry {
     entries: DashMap<String, ActiveProxyCallEntry>,
+    pending_ids: dashmap::DashSet<String>,
     handles: DashMap<String, SipSessionHandle>,
     // Lookup keys are either a full Dialog-ID or a plain Call-ID alias;
     // session ownership is indexed by bare SIP Call-ID (dialog tags not part of the key).
@@ -95,6 +96,17 @@ pub struct ActiveProxyCallRegistry {
     change_notify: Notify,
 }
 
+pub(crate) struct PendingCallId {
+    registry: Arc<ActiveProxyCallRegistry>,
+    id: String,
+}
+
+impl Drop for PendingCallId {
+    fn drop(&mut self) {
+        self.registry.pending_ids.remove(&self.id);
+    }
+}
+
 impl Default for ActiveProxyCallRegistry {
     fn default() -> Self {
         Self::new()
@@ -105,6 +117,7 @@ impl ActiveProxyCallRegistry {
     pub fn new() -> Self {
         Self {
             entries: DashMap::new(),
+            pending_ids: dashmap::DashSet::new(),
             handles: DashMap::new(),
             handles_by_dialog: DashMap::new(),
             dialog_by_session: DashMap::new(),
@@ -112,6 +125,17 @@ impl ActiveProxyCallRegistry {
             heartbeats: DashMap::new(),
             change_notify: Notify::new(),
         }
+    }
+
+    pub(crate) fn claim_pending_id(self: &Arc<Self>, id: &str) -> Option<PendingCallId> {
+        if !self.pending_ids.insert(id.to_owned()) {
+            return None;
+        }
+        let claim = PendingCallId {
+            registry: self.clone(),
+            id: id.to_owned(),
+        };
+        (!self.entries.contains_key(id)).then_some(claim)
     }
 
     /// Record a main-loop heartbeat for `session_id`.

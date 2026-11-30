@@ -576,7 +576,9 @@ async fn delivery_session_from_request(
             did_numbers: vec![],
         });
     }
-    let local_id = local_id.map(str::to_owned).unwrap_or_else(|| {
+    let (local_id, correlation) = if let Some(local_id) = local_id {
+        (local_id.to_owned(), None)
+    } else {
         crate::proxy::call::CallModule::resolve_inbound_session_id(
             &server,
             &cookie,
@@ -584,10 +586,14 @@ async fn delivery_session_from_request(
             &dialog.id().call_id,
             enabled,
         )
-    });
-    let dialplan = Dialplan::new(local_id.clone(), request, DialDirection::Inbound)
+        .await
+    };
+    let mut dialplan = Dialplan::new(local_id.clone(), request, DialDirection::Inbound)
         .with_caller("sip:alice@example.test".parse().unwrap())
         .with_session_id_enabled(enabled);
+    if let Some(correlation) = correlation {
+        dialplan.extensions.insert(correlation);
+    }
     let context = CallContext {
         session_id: local_id,
         dialplan: Arc::new(dialplan),
@@ -1211,9 +1217,19 @@ async fn session_id_rfc_generic_target_preserves_short_root_and_existing_uui() {
     ] {
         let mut session =
             inherited_session_id_session_with_enabled(short, Some(short), enabled).await;
+        let mut headers = Vec::new();
+        if enabled {
+            headers.push(
+                rsipstack::sip::headers::SessionId::new(
+                    "fedcba9876543210;remote=00000000000000000000000000000000".to_string(),
+                )
+                .into(),
+            );
+        }
+        headers.extend(supplied.cloned());
         let target = crate::call::Location {
             aor: "sip:bob@example.test".parse().unwrap(),
-            headers: supplied.map(|header| vec![header.clone()]),
+            headers: Some(headers),
             ..Default::default()
         };
         let (option, _, _, _) = session
@@ -1236,6 +1252,12 @@ async fn session_id_rfc_generic_target_preserves_short_root_and_existing_uui() {
         }
         let wire_id = option.session_id.expect("RFC wire ID");
         assert_eq!(wire_id, format!("{short:0>32}"));
+        assert!(
+            headers
+                .iter()
+                .all(|header| !header.name().eq_ignore_ascii_case("Session-ID")),
+            "the inherited dispatch ID must not accompany the generated Session-ID"
+        );
         let uui = uui_headers
             .iter()
             .find_map(|header| crate::call::uui::parse_uui(&header.value()));
@@ -1563,6 +1585,176 @@ async fn external_direct_leg_uses_global_correlation_header_without_trunk_destin
             "external direct dials need the root while registration legs stay internal"
         );
     }
+}
+
+#[tokio::test]
+async fn split_trunk_reentry_peer_uses_distinct_control_and_keeps_dispatch_binding() {
+    use crate::proxy::tests::common::create_test_request;
+    use rsipstack::sip::{Header, Method, Param, ToTypedHeader};
+
+    let dispatch = "0b9e6c1e1b404e8f";
+    let root = "external-root";
+    let mut request = create_test_request(Method::Invite, "alice", None, "example.test", None);
+    request.headers.push(crate::call::uui::build_uui_header(
+        dispatch, None, None, None, Some("agent"),
+    ));
+    request.headers.push(Header::Other(
+        "X-RustPBX-Reentry-Root".into(),
+        root.into(),
+    ));
+
+    for (trusted, marked, logical_root) in [
+        (true, true, root),
+        (true, true, dispatch),
+        (true, false, root),
+        (false, true, root),
+    ] {
+        let mut request = request.clone();
+        request.headers.retain(|header| {
+            !header.name().eq_ignore_ascii_case("X-RustPBX-Reentry-Root")
+        });
+        request.headers.push(Header::Other("X-RustPBX-Reentry-Root".into(), logical_root.into()));
+        if marked {
+            for header in request.headers.iter_mut() {
+                if let Header::From(from) = header {
+                    let mut parsed = from.typed().unwrap();
+                    parsed.params.push(Param::Other("rustpbx-reentry-v1".into(), None));
+                    *header = parsed.into();
+                }
+            }
+        }
+        let session = delivery_session_from_request(
+            request, None, true, trusted, false, false, false,
+        )
+        .await;
+        let ctx = session.session_hook_ctx();
+        let extensions = ctx.extensions.read();
+        let binding = extensions
+            .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+            .map(|id| id.0.as_str());
+        if trusted && marked {
+            assert_ne!(session.context.session_id, dispatch);
+            assert_eq!(ctx.logical_session_id(), logical_root);
+            assert_eq!(binding, Some(dispatch));
+            assert!(!ctx.owns_statistics, "the dispatcher owns statistics even if the delivery session has its own control ID");
+            assert_eq!(
+                session.record_snapshot().extensions.get::<crate::callrecord::CdrRowOwner>(),
+                Some(&crate::callrecord::CdrRowOwner(true)),
+                "the delivery session owns the CDR identified by its own control ID",
+            );
+        } else {
+            assert_ne!(ctx.logical_session_id(), root);
+            if trusted {
+                assert_eq!(session.context.session_id, dispatch);
+            }
+            assert_eq!(binding, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_trunk_dispatch_keeps_internal_id_off_the_handset_session_id() {
+    use crate::call::{DialDirection, Dialplan, TransactionCookie};
+    use crate::call::domain::LegPurpose;
+    use crate::proxy::tests::common::{create_test_request, create_test_server, create_transaction};
+    use rsipstack::sip::{Method, SipMessage, Transport};
+    use rsipstack::transport::{channel::ChannelConnection, connection::TransportEvent};
+
+    const ROOT: &str = "0b9e6c1e1b404e8f";
+    const DISPATCH: &str = "fedcba9876543210";
+    let _settings_serial = lock_settings_serial();
+    let _restore = CorrelationSettingsRestore(crate::call::session_id::settings());
+    crate::call::session_id::init_settings(
+        16, crate::call::session_id::SessionIdHeaderMode::Native, true, None,
+    );
+    let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let (mut server, _) = create_test_server().await;
+    Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec!["192.0.2.44".parse().unwrap()];
+    let (tx, _) = create_transaction(request.clone()).await;
+    let (state_tx, _state_rx) = mpsc::unbounded_channel();
+    let dialog = server.dialog_layer.get_or_create_server_invite(&tx, state_tx, None, None).unwrap();
+    let mut dialplan = Dialplan::new(DISPATCH.into(), request, DialDirection::Inbound)
+        .with_caller("sip:customer@example.test".parse().unwrap())
+        .with_session_id_enabled(true);
+    dialplan.extensions.insert(crate::proxy::call::TrunkReentryCorrelation(ROOT.into()));
+    let context = CallContext {
+        session_id: DISPATCH.into(),
+        dialplan: Arc::new(dialplan),
+        cookie: TransactionCookie::default(),
+        start_time: Instant::now(),
+        original_caller: "sip:customer@example.test".into(),
+        original_callee: "sip:ivr@example.test".into(),
+        max_forwards: 70,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        metadata: None,
+    };
+    let (mut origin, _, _commands) =
+        SipSession::new(server, CancellationToken::new(), None, context, dialog, false);
+    origin.set_root_session_id(ROOT.into());
+
+    let endpoint = &origin.server.endpoint.inner;
+    for addr in endpoint.transport_layer.get_addrs() {
+        endpoint.transport_layer.del_transport(&addr);
+    }
+    let local = SipAddr::new(Transport::Udp, "127.0.0.1:5060".try_into().unwrap());
+    let home = SipAddr::new(Transport::Udp, "192.0.2.44:5070".try_into().unwrap());
+    let (_incoming, incoming_rx) = mpsc::unbounded_channel();
+    let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel();
+    let channel = ChannelConnection::create_connection(incoming_rx, outgoing, local, None)
+        .await
+        .unwrap();
+    endpoint.transport_layer.add_transport(channel.into());
+
+    let agent: rsipstack::sip::Uri = "sip:agent@example.test".parse().unwrap();
+    let target = crate::call::Location {
+        aor: agent.clone(),
+        registered_aor: Some(agent.clone()),
+        home_proxy: Some(home),
+        headers: Some(vec![crate::call::uui::build_uui_header(
+            ROOT, Some("support"), None, None, None,
+        )]),
+        ..Default::default()
+    };
+    let leg_id = LegId::from("agent");
+    origin.legs.insert(leg_id.clone(), Leg::new(leg_id.clone()));
+    origin.initiate_sip_leg(&leg_id, target, Some(LegPurpose::Agent)).await.unwrap();
+    let invite = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match outgoing_rx.recv().await {
+                Some(TransportEvent::Incoming(SipMessage::Request(request), _, _))
+                    if request.method == Method::Invite => break request,
+                Some(_) => {}
+                None => panic!("SIP transport closed before sending INVITE"),
+            }
+        }
+    }).await.expect("dispatch INVITE");
+    assert!(
+        invite.headers.iter().all(|h| !h.name().eq_ignore_ascii_case("Session-ID")),
+        "the peer's legacy header passthrough must not see an internal Session-ID"
+    );
+    let uui = crate::call::uui::extract_cc_uui(&invite.headers).expect("dispatch UUI");
+    assert_eq!(uui.session_id, DISPATCH);
+    assert_eq!(uui.queue_id.as_deref(), Some("support"));
+    assert_eq!(uui.leg.as_deref(), Some("agent"));
+    assert_eq!(crate::call::session_id::extract_peer_reentry_root(&invite).as_deref(), Some(ROOT));
+
+    // A plain internal relay can have the regular Session-ID switch disabled.
+    // Verified peer reentry still has a business root to send to the handset.
+    let mut relay =
+        delivery_session_from_request(invite, None, false, true, false, false, false).await;
+    assert_eq!(relay.root_session_id_str(), ROOT);
+    let target = crate::call::Location {
+        aor: agent.clone(),
+        registered_aor: Some(agent),
+        ..Default::default()
+    };
+    let (handset, ..) = relay.build_target_invite_option(&target, None, None).await.unwrap();
+    assert_eq!(header_count_of(&handset, "Session-ID"), 1);
+    assert_eq!(
+        header_value_of(&handset, "Session-ID").unwrap().split(';').next(),
+        Some(ROOT)
+    );
+    origin.cancel_token.cancel();
 }
 
 /// What a node does right after the save: a leg node's completed hooks

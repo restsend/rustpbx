@@ -136,6 +136,17 @@ impl SessionRegistry for MemorySessionRegistry {
         Ok(())
     }
 
+    async fn claim(&self, info: &SessionInfo) -> Result<bool, RegistryError> {
+        let Entry::Vacant(entry) = self.sessions.entry(info.call_id.clone()) else {
+            return Ok(false);
+        };
+        entry.insert(RegistryEntry {
+            info: info.clone(),
+            last_update: Instant::now(),
+        });
+        Ok(true)
+    }
+
     async fn unregister(&self, info: &SessionInfo) -> Result<(), RegistryError> {
         self.sessions.remove_if(&info.call_id, |_, entry| {
             entry.info.node_id == info.node_id

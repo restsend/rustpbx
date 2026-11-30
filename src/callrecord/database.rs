@@ -1,7 +1,116 @@
-use sea_orm::{DatabaseConnection, DbBackend, EntityTrait, Set};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+    QuerySelect, Set, TransactionTrait,
+};
 use std::time::Duration;
 
 use crate::callrecord::CallRecord;
+
+/// Retain the canonical root row while storing later, physically disjoint
+/// episodes under their own existing call_id key.
+pub(super) async fn persist_call_record_batch(
+    db: &DatabaseConnection,
+    records: &mut [CallRecord],
+) -> anyhow::Result<()> {
+    let episode_ids = persist_records(db, records, OWNER_ROW_WAIT_BUDGET, true).await?;
+    for (index, id) in episode_ids {
+        records[index].extensions.insert(super::StoredCallRecordId(id));
+    }
+    Ok(())
+}
+
+fn is_mysql_deadlock(error: &anyhow::Error) -> bool {
+    use sea_orm::{DbErr, RuntimeErr::SqlxError};
+
+    let Some(DbErr::Exec(SqlxError(error)) | DbErr::Query(SqlxError(error))) =
+        error.downcast_ref::<DbErr>()
+    else {
+        return false;
+    };
+    error.as_database_error()
+        .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+        .is_some_and(|error| error.number() == 1213)
+}
+
+async fn persist_owned_episodes(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    owned: &[usize],
+    mut models: Vec<rustpbx_models::call_record::ActiveModel>,
+    mut roots: Vec<usize>,
+) -> anyhow::Result<Vec<(usize, String)>> {
+    use rustpbx_models::call_record::{Column, Entity};
+    use std::collections::HashMap;
+
+    roots.sort_by(|&a, &b| {
+        records[owned[a]]
+            .call_id
+            .cmp(&records[owned[b]].call_id)
+            .then_with(|| records[owned[a]].start_time.cmp(&records[owned[b]].start_time))
+    });
+    let tx = db.begin().await?;
+    // Insert first to serialize concurrent writers even when no root row exists yet.
+    Entity::insert_many(roots.iter().map(|&index| models[index].clone()))
+        .on_conflict_do_nothing_on([Column::CallId])
+        .exec_without_returning(&tx)
+        .await?;
+    type Times = (
+        String,
+        chrono::DateTime<chrono::Utc>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<serde_json::Value>,
+    );
+    let query = Entity::find()
+        .select_only()
+        .columns([Column::CallId, Column::StartedAt, Column::EndedAt, Column::Metadata])
+        .filter(Column::CallId.is_in(roots.iter().map(|&index| records[owned[index]].call_id.clone())));
+    let query = if db.get_database_backend() == DbBackend::Sqlite {
+        query
+    } else {
+        query.lock_exclusive()
+    };
+    let stored: HashMap<_, _> = query
+        .into_tuple::<Times>()
+        .all(&tx)
+        .await?
+        .into_iter()
+        .map(|(key, start, end, metadata)| (key, (start, end, metadata)))
+        .collect();
+
+    let mut episode_ids = Vec::new();
+    for index in roots {
+        let record = &records[owned[index]];
+        let (start, end, metadata) = stored
+            .get(&record.call_id)
+            .ok_or_else(|| anyhow::anyhow!("canonical CDR reservation returned no row"))?;
+        let precise_time = |field: &str| {
+            metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(field))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+                .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
+        };
+        let anchor_start = precise_time("start_time").unwrap_or(*start);
+        let anchor_end = precise_time("end_time").or(*end);
+        // Overlapping snapshots can be peer copies of the same episode.
+        if record.start_time != anchor_start
+            && (anchor_end.is_some_and(|end| record.start_time >= end)
+                || record.end_time <= anchor_start)
+        {
+            use base64::Engine;
+            use sha2::{Digest, Sha256};
+            let key = format!("{}:{}", record.call_id, record.start_time.to_rfc3339());
+            let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(key));
+            let id = format!("cdr-{digest}");
+            models[index].call_id = Set(id.clone());
+            episode_ids.push((owned[index], id));
+        }
+    }
+    upsert_call_record_models(&tx, models).await?;
+    tx.commit().await?;
+    Ok(episode_ids)
+}
 
 /// Null out a FK id when the referenced row no longer exists (e.g. an
 /// auto-created trunk / extension that was never persisted, or was deleted
@@ -207,19 +316,6 @@ pub(crate) async fn persist_call_records(
     }
 }
 
-fn is_mysql_deadlock(error: &anyhow::Error) -> bool {
-    use sea_orm::{DbErr, RuntimeErr::SqlxError};
-
-    let Some(DbErr::Exec(SqlxError(error)) | DbErr::Query(SqlxError(error))) =
-        error.downcast_ref::<DbErr>()
-    else {
-        return false;
-    };
-    error.as_database_error()
-        .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-        .is_some_and(|error| error.number() == 1213)
-}
-
 /// [`persist_call_records`] with an explicit wait for the rows this node
 /// does not write; for tests.
 pub(crate) async fn persist_call_records_waiting(
@@ -227,24 +323,33 @@ pub(crate) async fn persist_call_records_waiting(
     records: &[CallRecord],
     owner_wait: Duration,
 ) -> anyhow::Result<()> {
-    if records.is_empty() {
-        return Ok(());
-    }
+    persist_records(db, records, owner_wait, false).await?;
+    Ok(())
+}
 
-    // One node writes the row (see `CdrRowOwner`): the session that minted
-    // the call id. The other records in this batch are legs this node only
-    // carries. They still went through the enrich hooks before this call and
-    // still reach the completed hooks after it — those update the row in
-    // place (recording URL, signaling fragment, trace) — so return only
-    // once the owner's row is there for them to update.
-    let owned: Vec<&CallRecord> = records
-        .iter()
-        .filter(|record| record.owns_cdr_row())
-        .collect();
-    let carried: Vec<&CallRecord> = records
-        .iter()
-        .filter(|record| !record.owns_cdr_row())
-        .collect();
+async fn persist_records(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    owner_wait: Duration,
+    split_episodes: bool,
+) -> anyhow::Result<Vec<(usize, String)>> {
+    // Only the row owner inserts. Carrying nodes wait for its row before
+    // their completed hooks update recording and signaling fragments.
+    let mut owned = Vec::new();
+    let mut carried = Vec::new();
+    let mut roots = Vec::new();
+    let mut models = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        if record.owns_cdr_row() {
+            if split_episodes && record.session_id.as_deref() == Some(record.call_id.as_str()) {
+                roots.push(owned.len());
+            }
+            owned.push(index);
+            models.push(build_active_model(db, record).await?);
+        } else {
+            carried.push(record);
+        }
+    }
     if !carried.is_empty() {
         tracing::debug!(
             batch_size = records.len(),
@@ -253,23 +358,27 @@ pub(crate) async fn persist_call_records_waiting(
         );
         crate::metrics::cdr::skipped_non_owner(carried.len() as u64);
     }
-
-    if !owned.is_empty() {
-        upsert_owned_rows(db, &owned).await?;
-    }
+    let episode_ids = if roots.is_empty() {
+        upsert_call_record_models(db, models).await?;
+        Vec::new()
+    } else {
+        persist_owned_episodes(db, records, &owned, models, roots).await?
+    };
     wait_for_owner_rows(db, &carried, owner_wait).await;
-    Ok(())
+    Ok(episode_ids)
 }
 
-/// Upsert the rows this node owns (see [`CdrRowOwner`]).
-async fn upsert_owned_rows(db: &DatabaseConnection, owned: &[&CallRecord]) -> anyhow::Result<()> {
+async fn upsert_call_record_models(
+    db: &impl ConnectionTrait,
+    active_models: Vec<rustpbx_models::call_record::ActiveModel>,
+) -> anyhow::Result<()> {
     use rustpbx_models::call_record::{Column, Entity};
     use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func};
 
-    let mut active_models = Vec::with_capacity(owned.len());
-    for record in owned {
-        active_models.push(build_active_model(db, record).await?);
+    if active_models.is_empty() {
+        return Ok(());
     }
+    let batch_size = active_models.len();
     let incoming = |column| -> Expr {
         if db.get_database_backend() == DbBackend::MySql {
             Func::cust(Alias::new("VALUES")).arg(Expr::col(column)).into()
@@ -352,7 +461,7 @@ async fn upsert_owned_rows(db: &DatabaseConnection, owned: &[&CallRecord]) -> an
             return Err(e.into());
         }
         tracing::debug!(
-            batch_size = owned.len(),
+            batch_size,
             "call-record batch already stored with identical values"
         );
     }

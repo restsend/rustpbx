@@ -66,17 +66,20 @@ const WEBHOOK_EVENTS: &[&str] = &[
 /// entry; lifecycle endpoints (`/start`, `/end`) acknowledge fire-and-forget.
 struct StepProviderMock {
     url: String,
+    starts: Arc<Mutex<Vec<serde_json::Value>>>,
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
 async fn start_step_provider(script: Vec<serde_json::Value>) -> StepProviderMock {
     let idx = Arc::new(AtomicUsize::new(0));
+    let starts = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let script = Arc::new(script);
 
     let idx_step = idx.clone();
     let script_step = script.clone();
     let requests_step = requests.clone();
+    let start_bodies = starts.clone();
     let app = axum::Router::new()
         .route(
             "/ivr/step",
@@ -97,8 +100,12 @@ async fn start_step_provider(script: Vec<serde_json::Value>) -> StepProviderMock
         )
         .route(
             "/ivr/step/start",
-            axum::routing::post(|| async {
-                axum::Json(serde_json::json!({"status": "ok"}))
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let starts = start_bodies.clone();
+                async move {
+                    starts.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({"status": "ok"}))
+                }
             }),
         )
         .route(
@@ -114,6 +121,7 @@ async fn start_step_provider(script: Vec<serde_json::Value>) -> StepProviderMock
     });
     StepProviderMock {
         url: format!("http://127.0.0.1:{port}/ivr/step"),
+        starts,
         requests,
     }
 }
@@ -171,6 +179,14 @@ timeout_secs = 5
 }
 
 async fn start_harness(capture: &WebhookCapture, ivr_file: &Path) -> Result<E2eTestServer> {
+    start_harness_with_trunk(capture, ivr_file, false).await
+}
+
+async fn start_harness_with_trunk(
+    capture: &WebhookCapture,
+    ivr_file: &Path,
+    trunk: bool,
+) -> Result<E2eTestServer> {
     let gateway: RwiGatewayRef = Arc::new(parking_lot::RwLock::new({
         let mut gw = RwiGateway::new();
         gw.set_webhook_tx(start_rwi_webhook_handler(
@@ -200,6 +216,17 @@ async fn start_harness(capture: &WebhookCapture, ivr_file: &Path) -> Result<E2eT
     };
     proxy_config.ensure_user = Some(false);
     proxy_config.enable_latching = false;
+    if trunk {
+        proxy_config.trunks.insert(
+            "g-test".into(),
+            rustpbx::proxy::routing::TrunkConfig {
+                dest: "sip:127.0.0.1:5060".into(),
+                inbound_hosts: vec!["127.0.0.1".into()],
+                session_id_header: Some("X-RustPBX-SessionID".into()),
+                ..Default::default()
+            },
+        );
+    }
     proxy_config.routes = Some(vec![RouteRule {
         name: "route_to_step_ivr_trace".to_string(),
         priority: 10,
@@ -226,15 +253,16 @@ async fn start_harness(capture: &WebhookCapture, ivr_file: &Path) -> Result<E2eT
         ..Default::default()
     }];
 
-    E2eTestServer::start_with_inject(
-        proxy_config,
-        E2eTestServerInject {
-            users,
-            rwi_gateway: Some(gateway),
-            ..Default::default()
-        },
-    )
-    .await
+    let inject = E2eTestServerInject {
+        users,
+        rwi_gateway: Some(gateway),
+        ..Default::default()
+    };
+    if trunk {
+        E2eTestServer::start_with_acl_and_inject(proxy_config, inject).await
+    } else {
+        E2eTestServer::start_with_inject(proxy_config, inject).await
+    }
 }
 
 fn make_caller_ua(proxy_addr: std::net::SocketAddr) -> TestUa {
@@ -672,6 +700,101 @@ async fn assert_webhook_stream(
 }
 
 // ── Scenarios ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_step_ivr_does_not_use_ordinary_sip_id_as_business_root() -> Result<()> {
+    const ROOT: &str = "b56125aba949486d8879cafed0aa1020";
+    let provider = start_step_provider(vec![serde_json::json!({"type": "hangup"})]).await;
+    let capture = WebhookCapture::start().await;
+    let temp = tempfile::tempdir()?;
+    let ivr_path = temp.path().join("ivr.toml");
+    std::fs::write(&ivr_path, step_ivr_toml(&provider.url))?;
+
+    let server = start_harness(&capture, &ivr_path).await?;
+    let mut caller = make_caller_ua(server.proxy_addr);
+    caller.start().await?;
+    let pump = spawn_caller_pump(caller.clone());
+    let offer = create_test_sdp("127.0.0.1", portpicker::pick_unused_port().unwrap(), false);
+    caller
+        .make_call_with_headers(
+            IVR_NUMBER,
+            Some(offer),
+            vec![("Session-ID".into(), format!("{ROOT};remote={:032x}", 0))],
+        )
+        .await?;
+
+    wait_webhook_event(&capture, "ivr_step_trace", Duration::from_secs(10)).await?;
+    let start = provider.starts.lock().unwrap()[0].clone();
+    let control = start["session_id"].as_str().expect("IVR control ID");
+    assert_ne!(control, ROOT);
+    assert!(start.get("root_session_id").is_none());
+    for trace in collect_step_traces(&capture) {
+        assert_eq!(trace["session_id"], control);
+        assert!(trace.get("root_session_id").is_none());
+    }
+    pump.abort();
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_step_ivr_and_terminal_event_share_trunk_return_routing_id() -> Result<()> {
+    const ROOT: &str = "b56125aba949486d8879cafed0aa1021";
+    let temp = tempfile::tempdir()?;
+    let prompt = temp.path().join("held.wav");
+    write_sine_wav(&prompt, 530.0, 10_000)?;
+    let provider = start_step_provider(vec![
+        serde_json::json!({"type": "prompt", "file": prompt.to_string_lossy()}),
+        serde_json::json!({"type": "hangup"}),
+    ])
+    .await;
+    let capture = WebhookCapture::start().await;
+    let ivr_path = temp.path().join("ivr.toml");
+    std::fs::write(&ivr_path, step_ivr_toml(&provider.url))?;
+
+    let server = start_harness_with_trunk(&capture, &ivr_path, true).await?;
+    let mut caller = make_caller_ua(server.proxy_addr);
+    caller.start().await?;
+    let pump = spawn_caller_pump(caller.clone());
+    let offer = create_test_sdp("127.0.0.1", portpicker::pick_unused_port().unwrap(), false);
+    let headers = vec![("X-RustPBX-SessionID".into(), ROOT.into())];
+    let primary = caller
+        .make_call_with_headers(IVR_NUMBER, Some(offer.clone()), headers.clone())
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.requests.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await?;
+    assert_eq!(provider.starts.lock().unwrap()[0]["session_id"], ROOT);
+    caller
+        .make_call_with_headers(IVR_NUMBER, Some(offer), headers)
+        .await?;
+    wait_webhook_event(&capture, "call_hangup", Duration::from_secs(8)).await?;
+
+    let start = provider.starts.lock().unwrap()[1].clone();
+    let control = start["session_id"].as_str().expect("IVR control ID");
+    assert_ne!(control, ROOT);
+    assert_eq!(start["root_session_id"], ROOT);
+    let traces = collect_step_traces(&capture);
+    let trace = traces.iter().find(|trace| trace["call_id"] == control)
+        .expect("returned IVR trace");
+    assert_eq!(trace["session_id"], control);
+    assert_eq!(trace["root_session_id"], ROOT);
+    assert_eq!(trace["routing_session_id"], control);
+    {
+        let events = capture.received.lock().unwrap();
+        let hangup = events.iter().find(|event|
+            event["event_type"] == "call_hangup" && event["event"]["call_id"] == control)
+            .expect("returned call hangup");
+        assert_eq!(hangup["event"]["session_id"], ROOT);
+        assert_eq!(hangup["event"]["routing_session_id"], control);
+    }
+    caller.hangup(&primary).await?;
+    pump.abort();
+    server.stop();
+    Ok(())
+}
 
 /// Scenario A — natural completion: `[prompt, hangup]` script, caller listens.
 ///

@@ -1193,6 +1193,7 @@ impl StepIvrApp {
                 .get("session_id")
                 .cloned()
                 .unwrap_or_default(),
+            root_session_id: None,
             app_execution_id: 0,
             caller: self
                 .sess
@@ -2382,6 +2383,13 @@ impl CallApp for StepIvrApp {
 
         let sess_ctx = SessionContext {
             session_id: context.call_info.session_id.clone(),
+            root_session_id: context
+                .rwi_gateway
+                .as_ref()
+                .and_then(|gw| gw.read().meta_store.get_sync(&context.call_info.session_id))
+                .filter(|meta| meta.routing_session_id.as_ref() == Some(&context.call_info.session_id))
+                .and_then(|meta| meta.session_id)
+                .filter(|root| root != &context.call_info.session_id),
             app_execution_id: invocation.app_execution_id,
             caller: context.call_info.caller.clone(),
             callee: invocation.callee,
@@ -9896,6 +9904,7 @@ mod tests {
 
         let session = SessionContext {
             session_id: "test-session".to_string(),
+            root_session_id: None,
             app_execution_id: 2,
             caller: "1001".to_string(),
             callee: "2000".to_string(),

@@ -201,25 +201,39 @@ async fn mysql_concurrent_root_cdr_preserves_recording() -> anyhow::Result<()> {
     use sea_orm::{ConnectionTrait, Database};
 
     let base = std::env::var("RUSTPBX_TEST_MYSQL_URL")?;
-    let name = format!("rustpbx_cdr_test_{}", uuid::Uuid::new_v4().simple());
     let admin = Database::connect(&base).await?;
-    admin
-        .execute_unprepared(&format!("CREATE DATABASE `{name}`"))
-        .await?;
-    let db = Database::connect(format!("{}/{name}", base.trim_end_matches('/'))).await?;
-    let result = exercise_mysql_peer_cdr_writes(&db, &name).await;
-    admin
-        .execute_unprepared(&format!("DROP DATABASE `{name}`"))
-        .await?;
-    result
+    for write_batch in [false, true] {
+        let name = format!("rustpbx_cdr_test_{}", uuid::Uuid::new_v4().simple());
+        admin
+            .execute_unprepared(&format!("CREATE DATABASE `{name}`"))
+            .await?;
+        let db = Database::connect(format!("{}/{name}", base.trim_end_matches('/'))).await?;
+        let result = exercise_mysql_peer_cdr_writes(&db, &name, write_batch).await;
+        admin
+            .execute_unprepared(&format!("DROP DATABASE `{name}`"))
+            .await?;
+        result?;
+    }
+    Ok(())
 }
 
-async fn exercise_mysql_peer_cdr_writes(db: &DatabaseConnection, name: &str) -> anyhow::Result<()> {
+async fn exercise_mysql_peer_cdr_writes(
+    db: &DatabaseConnection,
+    name: &str,
+    write_batch: bool,
+) -> anyhow::Result<()> {
     use rustpbx_models::call_record::{Column, Entity};
     use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 
     create_call_record_table(db, "rustpbx_call_records").await?;
     let saver = BuiltinDatabaseSaver { db: db.clone() };
+    let save = async |record: &mut CallRecord| {
+        if write_batch {
+            save_with_retry(&saver, std::slice::from_mut(record)).await
+        } else {
+            saver.save(std::slice::from_ref(record)).await
+        }
+    };
     for i in 0..32 {
         let root = format!("peer-root-{i}");
         let mut owner = make_record();
@@ -227,10 +241,7 @@ async fn exercise_mysql_peer_cdr_writes(db: &DatabaseConnection, name: &str) -> 
         owner.session_id = Some(root.clone());
         let mut peer = owner.clone();
         owner.details.recording_url = Some("agent.wav".into());
-        let (owner_result, peer_result) = tokio::join!(
-            saver.save(std::slice::from_ref(&owner)),
-            saver.save(std::slice::from_ref(&peer)),
-        );
+        let (owner_result, peer_result) = tokio::join!(save(&mut owner), save(&mut peer));
         owner_result?;
         peer_result?;
         let row = Entity::find()
@@ -238,6 +249,9 @@ async fn exercise_mysql_peer_cdr_writes(db: &DatabaseConnection, name: &str) -> 
             .one(db)
             .await?
             .unwrap();
+        if write_batch {
+            assert_eq!(owner.database_writeback_id(), Some(root.as_str()));
+        }
         assert_eq!(row.recording_url.as_deref(), Some("agent.wav"));
     }
     // Hold the primary row first, as a concurrent updater can. The saver
@@ -261,6 +275,10 @@ async fn exercise_mysql_peer_cdr_writes(db: &DatabaseConnection, name: &str) -> 
     let mut later = make_record();
     later.call_id = root.into();
     later.session_id = Some(root.into());
+    if write_batch {
+        later.start_time += chrono::Duration::hours(1);
+        later.end_time += chrono::Duration::hours(1);
+    }
     later.details.recording_url = Some("later.wav".into());
     let peer = async {
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
@@ -285,11 +303,35 @@ async fn exercise_mysql_peer_cdr_writes(db: &DatabaseConnection, name: &str) -> 
         peer_tx.commit().await?;
         Ok::<_, anyhow::Error>(())
     };
-    let (saved, peer) = tokio::join!(saver.save(std::slice::from_ref(&later)), peer);
+    let (saved, peer) = tokio::join!(save(&mut later), peer);
     peer?;
     saved?;
-    let stored = Entity::find().filter(Column::CallId.eq(root)).one(db).await?.unwrap();
-    assert_eq!(stored.recording_url.as_deref(), Some("later.wav"));
+    if !write_batch {
+        let stored = Entity::find()
+            .filter(Column::CallId.eq(root))
+            .one(db)
+            .await?
+            .unwrap();
+        assert_eq!(stored.recording_url.as_deref(), Some("later.wav"));
+        return Ok(());
+    }
+
+    let stored_id = later.database_writeback_id().unwrap();
+    assert_ne!(stored_id, root);
+    let episodes = Entity::find()
+        .filter(Column::SessionId.eq(root))
+        .all(db)
+        .await?;
+    assert_eq!(episodes.len(), 2);
+    for row in episodes {
+        let expected = if row.call_id == root {
+            "agent.wav"
+        } else {
+            assert_eq!(row.call_id, stored_id);
+            "later.wav"
+        };
+        assert_eq!(row.recording_url.as_deref(), Some(expected));
+    }
     Ok(())
 }
 
@@ -2420,6 +2462,46 @@ async fn test_persist_call_records_skips_rows_owned_by_another_node() {
     assert_eq!(call_ids(&db).await, ["adopted-leg", "minted-node"]);
 }
 
+#[tokio::test]
+async fn test_builtin_save_batch_splits_only_owner_episodes() {
+    use rustpbx_models::call_record::Entity;
+    use sea_orm::EntityTrait;
+
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let saver = BuiltinDatabaseSaver { db: db.clone() };
+    let mut first = make_record();
+    first.session_id = Some(first.call_id.clone());
+    let mut later = first.clone();
+    later.start_time += chrono::Duration::hours(1);
+    later.end_time += chrono::Duration::hours(1);
+    let mut carried = later.clone();
+    carried.extensions.insert(CdrRowOwner(false));
+
+    save_with_retry(&saver, std::slice::from_mut(&mut first))
+        .await
+        .unwrap();
+    save_with_retry(&saver, std::slice::from_mut(&mut carried))
+        .await
+        .unwrap();
+    assert_eq!(
+        Entity::find().all(&db).await.unwrap().len(),
+        1,
+        "the carrying node must not manufacture a new episode"
+    );
+
+    save_with_retry(&saver, std::slice::from_mut(&mut later))
+        .await
+        .unwrap();
+    let episode = later.database_writeback_id().unwrap();
+    assert_ne!(episode, first.call_id);
+    let rows = Entity::find().all(&db).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.call_id == episode));
+}
+
 /// Both nodes process the same hangup at once; a leg this node only carries
 /// must not reach its post-save updates before the owner's row is there.
 #[tokio::test]
@@ -2725,8 +2807,8 @@ fn flaky(failures: u32, error: fn() -> anyhow::Error) -> FlakySaver {
 async fn test_save_retries_a_deadlock_until_it_succeeds() {
     use std::sync::atomic::Ordering;
     let saver = flaky(1, deadlock_error);
-    let records = [make_record()];
-    let paths = save_with_retry(&saver, &records).await.unwrap();
+    let mut records = [make_record()];
+    let paths = save_with_retry(&saver, &mut records).await.unwrap();
     assert_eq!(paths, ["fake/test-call-id"]);
     assert_eq!(saver.attempts.load(Ordering::SeqCst), 2, "one retry");
 }
@@ -2735,8 +2817,8 @@ async fn test_save_retries_a_deadlock_until_it_succeeds() {
 async fn test_save_gives_up_after_the_last_retry() {
     use std::sync::atomic::Ordering;
     let saver = flaky(u32::MAX, deadlock_error);
-    let records = [make_record()];
-    let error = save_with_retry(&saver, &records)
+    let mut records = [make_record()];
+    let error = save_with_retry(&saver, &mut records)
         .await
         .expect_err("a batch that keeps deadlocking is reported");
     assert!(error.to_string().contains("Deadlock"));
@@ -2750,12 +2832,12 @@ async fn test_save_gives_up_after_the_last_retry() {
 #[tokio::test]
 async fn test_save_does_not_retry_other_errors() {
     use std::sync::atomic::Ordering;
-    let records = [make_record()];
+    let mut records = [make_record()];
 
     let saver = flaky(1, || {
         database_error("1062", "Duplicate entry 'x' for key 'call_id'")
     });
-    assert!(save_with_retry(&saver, &records).await.is_err());
+    assert!(save_with_retry(&saver, &mut records).await.is_err());
     assert_eq!(
         saver.attempts.load(Ordering::SeqCst),
         1,
@@ -2765,7 +2847,7 @@ async fn test_save_does_not_retry_other_errors() {
     let saver = flaky(u32::MAX, || {
         anyhow::Error::msg("S3 upload failed: bucket is gone")
     });
-    assert!(save_with_retry(&saver, &records).await.is_err());
+    assert!(save_with_retry(&saver, &mut records).await.is_err());
     assert_eq!(
         saver.attempts.load(Ordering::SeqCst),
         1,

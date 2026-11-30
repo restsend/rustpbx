@@ -277,19 +277,23 @@ fn from_model(m: Model) -> SessionInfo {
     }
 }
 
+fn session_model(info: &SessionInfo) -> SessionActiveModel {
+    SessionActiveModel {
+        call_id: Set(info.call_id.clone()),
+        node_id: Set(info.node_id.clone()),
+        caller: Set(info.caller.clone()),
+        callee: Set(info.callee.clone()),
+        direction: Set(info.direction.clone()),
+        target_session_id: Set(info.target_session_id.clone()),
+        started_at: Set(info.started_at),
+        last_updated_at: Set(chrono::Utc::now()),
+    }
+}
+
 #[async_trait]
 impl SessionRegistry for DbSessionRegistry {
     async fn register(&self, info: &SessionInfo) -> Result<(), RegistryError> {
-        let model = SessionActiveModel {
-            call_id: Set(info.call_id.clone()),
-            node_id: Set(info.node_id.clone()),
-            caller: Set(info.caller.clone()),
-            callee: Set(info.callee.clone()),
-            direction: Set(info.direction.clone()),
-            target_session_id: Set(info.target_session_id.clone()),
-            started_at: Set(info.started_at),
-            last_updated_at: Set(chrono::Utc::now()),
-        };
+        let model = session_model(info);
         let mut conflict = OnConflict::column(Column::CallId);
         for (column, value) in [
             (Column::NodeId, Expr::value(info.node_id.clone())),
@@ -325,6 +329,19 @@ impl SessionRegistry for DbSessionRegistry {
             .await
             .map_err(|e| RegistryError::Unavailable(e.to_string()))?;
         Ok(())
+    }
+
+    async fn claim(&self, info: &SessionInfo) -> Result<bool, RegistryError> {
+        match Entity::insert(session_model(info))
+            .exec_without_returning(&self.db)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error) if matches!(error.sql_err(), Some(sea_orm::SqlErr::UniqueConstraintViolation(_))) => {
+                Ok(false)
+            }
+            Err(error) => Err(RegistryError::Unavailable(error.to_string())),
+        }
     }
 
     async fn unregister(&self, info: &SessionInfo) -> Result<(), RegistryError> {
@@ -599,6 +616,25 @@ mod tests {
         assert_eq!(full.caller, "1001");
         assert_eq!(r.list_by_node("node-2").await, vec!["b".to_string()]);
         assert_eq!(r.list_all(10).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_claims_preserve_first_root_owner() {
+        let registry = reg().await;
+        let a = info("trunk-root", "node-a");
+        let b = info("trunk-root", "node-b");
+        let (a_won, b_won) = tokio::join!(registry.claim(&a), registry.claim(&b));
+        let a_won = a_won.unwrap();
+        let b_won = b_won.unwrap();
+        assert_ne!(a_won, b_won);
+        let (owner, other) = if a_won { (&a, &b) } else { (&b, &a) };
+        registry.unregister(other).await.unwrap();
+        assert_eq!(
+            registry.lookup_owner(&owner.call_id).await.as_deref(),
+            Some(owner.node_id.as_str())
+        );
+        registry.unregister(owner).await.unwrap();
+        assert!(registry.claim(other).await.unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]

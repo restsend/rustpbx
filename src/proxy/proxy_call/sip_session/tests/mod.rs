@@ -742,8 +742,9 @@ async fn routed_consultation_cleanup_reports_each_agent_from_its_own_leg() {
         let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
         let caller = LegId::from("caller");
         let callee = LegId::from("callee");
-        session.set_caller_agent_identity("agent-a".into());
-        session.legs.get_mut(&caller).expect("original caller").state = LegState::Ended;
+        let caller_leg = session.legs.get_mut(&caller).expect("original caller");
+        caller_leg.agent_id = Some("agent-a".into());
+        caller_leg.state = LegState::Ended;
         let mut target = Leg::new(callee.clone());
         target.agent_id = Some("agent-b".into());
         target.state = LegState::Connected;

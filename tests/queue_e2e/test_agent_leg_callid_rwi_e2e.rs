@@ -684,6 +684,56 @@ async fn test_agent_initiated_call_caller_leg_reports_agent_role() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn test_internal_agent_to_agent_keeps_caller_role_through_first_bye() -> Result<()> {
+    let capture = WebhookCapture::start().await;
+    let harness = start_harness(&capture).await?;
+    let proxy = harness.server.proxy_addr;
+    harness
+        .cc_registry
+        .register("alice".into(), vec![], 1)
+        .await?;
+    harness
+        .cc_registry
+        .update_status("alice", rustpbx::addons::cc::agent::AgentStatus::Idle)
+        .await?;
+
+    let mut alice = make_ua(proxy, "alice");
+    alice.start().await?;
+    alice.register().await?;
+    let pump = spawn_answer_pump(alice.clone(), Arc::new(Mutex::new(Vec::new())));
+    let mut bob = make_ua(proxy, "bob");
+    bob.start().await?;
+    bob.register().await?;
+    let sdp = create_test_sdp(
+        "127.0.0.1",
+        portpicker::pick_unused_port().unwrap_or(30221),
+        false,
+    );
+    let dialog =
+        tokio::time::timeout(Duration::from_secs(15), bob.make_call("alice", Some(sdp))).await??;
+    let created = wait_webhook_event(&capture, "call_created", Duration::from_secs(10))
+        .await
+        .expect("internal call must emit call_created");
+    assert_eq!(created["event"]["direction"], "internal");
+    assert_eq!(created["event"]["leg_role"], "agent");
+    bob.hangup(&dialog).await?;
+    let hangup = wait_webhook_matching(
+        &capture,
+        "call_hangup",
+        |event| event["event"]["scope"] == "call" && event["call_id"] == created["call_id"],
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("internal call must emit call_hangup");
+    assert_eq!(hangup["event"]["hangup_by"], "agent");
+    pump.abort();
+    let _ = bob.stop();
+    let _ = alice.stop();
+    harness.server.stop();
+    Ok(())
+}
+
 /// ── Scenario ②: agent → BC consult ─────────────────────────────────────────
 ///
 /// Establish A→B, then send the exact owner-anchored consult command

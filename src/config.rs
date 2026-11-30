@@ -1590,16 +1590,10 @@ pub struct ProxyConfig {
     /// correlation ids (e.g. restsend-call consult legs).
     #[serde(default)]
     pub session_id_device_custom_root: bool,
-    /// Adopt a trunk correlation header whose value is already LIVE on this
-    /// node. The G↔R multi-hop chain re-enters while the previous leg is
-    /// still up — the far side re-dials BEFORE releasing its bridge, so the
-    /// overlap is structural, not a teardown race — and the occupancy check
-    /// would otherwise fork a fresh id and sever the logical-call
-    /// correlation (production 2026-11-24: a859f71f1a805afa →
-    /// 9e32d85099fae249). Default true: concurrent same-id sessions ride the
-    /// registry's latest-wins upsert and instance-guarded teardown (the
-    /// REFER-Replaces precedent). false restores the unique-id back-off on
-    /// collision.
+    /// Keep an occupied trusted trunk root as the logical session ID on
+    /// re-entry. The re-entering leg has an independent call ID for control
+    /// and record storage. The first leg still owns the root call ID.
+    /// Default true. False derives an independent ID without root linkage.
     #[serde(default = "default_session_id_live_reentry_adopt")]
     pub session_id_live_reentry_adopt: bool,
     pub t1_timer: Option<u64>,
