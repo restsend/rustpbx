@@ -284,10 +284,13 @@ pub fn trunk_dest_host_port(dest: &str) -> Option<(String, u16)> {
     if let Ok(uri) = rsipstack::sip::Uri::try_from(dest) {
         let host = uri.host().to_string();
         let port = uri.host_with_port.port.map(|p| p.0).unwrap_or(5060);
-        if host.is_empty() {
-            return None;
+        // rsipstack 0.8.x parses a bare `host:port` string (no scheme)
+        // ambiguously: the port digits can land in the host slot. Reject an
+        // all-numeric host and fall through to the explicit split below,
+        // which is unambiguous for trunk destinations of that shape.
+        if !host.is_empty() && !host.chars().all(|c| c.is_ascii_digit()) {
+            return Some((host, port));
         }
-        return Some((host, port));
     }
     // Try as bare host:port
     let parts: Vec<&str> = dest.split(':').collect();

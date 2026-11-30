@@ -339,7 +339,7 @@ async fn test_presence_publish_away_custom_detail_legacy() {
 async fn test_presence_publish_bodyless_renewal() {
     use crate::proxy::cluster_event::EventSource;
     use crate::proxy::presence::PresenceState;
-    use rsipstack::sip::{SipMessage, StatusCode};
+    use rsipstack::sip::StatusCode;
 
     let (server, config) = create_test_server().await;
     let manager = server.presence_manager.clone();
@@ -401,11 +401,11 @@ async fn test_presence_publish_bodyless_renewal() {
             )
             .await
             .unwrap();
-        let finished = endpoint.finished_transactions.get(&key).unwrap();
-        assert!(
-            matches!(finished.as_ref(), Some(SipMessage::Response(r))
-            if r.status_code == StatusCode::OK)
-        );
+        let finished = tx
+            .last_response
+            .as_ref()
+            .expect("the transaction must carry its final response");
+        assert_eq!(finished.status_code, StatusCode::OK);
         let after = manager.get_state("bob");
         assert_eq!(after.status, before.status);
         assert_eq!(after.note, before.note);
@@ -457,11 +457,11 @@ async fn test_presence_publish_bodyless_renewal() {
             )
             .await
             .unwrap();
-        let finished = endpoint.finished_transactions.get(&key).unwrap();
-        assert!(
-            matches!(finished.as_ref(), Some(SipMessage::Response(r))
-            if r.status_code == StatusCode::ConditionalRequestFailed)
-        );
+        let finished = tx
+            .last_response
+            .as_ref()
+            .expect("the transaction must carry its final response");
+        assert_eq!(finished.status_code, StatusCode::ConditionalRequestFailed);
         let after = manager.get_state("bob");
         assert_eq!(after.status, status);
         assert_eq!(after.expires_at, expiry);

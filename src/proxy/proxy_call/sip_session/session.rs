@@ -787,7 +787,12 @@ impl SipSession {
                             | crate::call::domain::LegState::EarlyMedia
                             | crate::call::domain::LegState::Ending
                     )
-                    && matches!(leg.leg_role(), "agent" | "consult" | "transfer")
+                    && (matches!(leg.leg_role(), "agent" | "consult" | "transfer")
+                        // A caller leg carrying CC attribution (dispatcher /
+                        // IVR root with an attributed seat) reports its own
+                        // teardown too — its raw role stays "caller" (prd
+                        // S17 A10), but the leg-scoped hangup still names it.
+                        || (leg.id.as_str() == "caller" && leg.agent_id.is_some()))
             })
             .map(|(id, leg)| (id.0.clone(), leg.leg_role().to_string()))
             .collect()

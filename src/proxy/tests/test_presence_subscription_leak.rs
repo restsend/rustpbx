@@ -21,7 +21,7 @@ use crate::proxy::presence::{
     MwiSubscriber, PresenceManager, PresenceModule, PresenceState, PresenceStatus, Subscriber,
 };
 use rsipstack::dialog::DialogId;
-use rsipstack::sip::{SipMessage, StatusCode, Uri};
+use rsipstack::sip::{StatusCode, Uri};
 use rsipstack::transaction::key::TransactionRole;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -369,14 +369,10 @@ async fn module_initial_subscribe_sends_ok_for_created_dialog() {
         .await
         .unwrap();
 
-    let finished = endpoint
-        .finished_transactions
-        .get(&key)
+    let response = tx
+        .last_response
+        .as_ref()
         .expect("initial SUBSCRIBE must finish with a response");
-    let response = match finished.as_ref() {
-        Some(SipMessage::Response(response)) => response,
-        other => panic!("expected final SUBSCRIBE response, got {other:?}"),
-    };
     assert_eq!(response.status_code, StatusCode::OK);
     let response_dialog = DialogId::try_from((response, TransactionRole::Server)).unwrap();
     let subscription = manager.get_subscribers("bob");
@@ -411,14 +407,10 @@ async fn module_subscribe_200_ok_echoes_granted_expires() {
         .await
         .unwrap();
 
-    let finished = endpoint
-        .finished_transactions
-        .get(&key)
+    let response = tx
+        .last_response
+        .as_ref()
         .expect("initial SUBSCRIBE must finish with a response");
-    let response = match finished.as_ref() {
-        Some(SipMessage::Response(response)) => response,
-        other => panic!("expected final SUBSCRIBE response, got {other:?}"),
-    };
     assert_eq!(response.status_code, StatusCode::OK);
     let echoed = response
         .headers
@@ -472,14 +464,10 @@ async fn module_subscribe_expires_capped_by_max_subscription_expires() {
         .await
         .unwrap();
 
-    let finished = endpoint
-        .finished_transactions
-        .get(&key)
+    let response = tx
+        .last_response
+        .as_ref()
         .expect("initial SUBSCRIBE must finish with a response");
-    let response = match finished.as_ref() {
-        Some(SipMessage::Response(response)) => response,
-        other => panic!("expected final SUBSCRIBE response, got {other:?}"),
-    };
     assert_eq!(response.status_code, StatusCode::OK);
     let echoed = response
         .headers
