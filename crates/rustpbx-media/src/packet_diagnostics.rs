@@ -1,6 +1,6 @@
 //! Application-owned snapshots from existing RTP observers and transport stats.
 //! Lower-level socket/decrypt/drop totals are not exposed by official rustrtc.
-//! No task, callback or history is installed here.
+//! Vendor RTP observer callbacks report correlated transport errors.
 use crate::leg::{Leg, LegInner};
 use rustrtc::stats::StatsProvider;
 use serde::Serialize;
@@ -98,6 +98,52 @@ impl LegPacketSnapshot {
     }
 }
 
+struct TransportErrorDiagnostics {
+    session_id: String,
+    leg_id: String,
+    interval: std::time::Duration,
+    last_log: parking_lot::Mutex<[Option<Instant>; 4]>,
+    dispatch: tracing::Dispatch,
+}
+
+impl TransportErrorDiagnostics {
+    fn log(&self, index: usize, stage: &'static str, direction: &'static str) {
+        let now = Instant::now();
+        {
+            let mut history = self.last_log.lock();
+            let last = &mut history[index];
+            if last.is_some_and(|previous| now.duration_since(previous) < self.interval) {
+                return;
+            }
+            *last = Some(now);
+        }
+        tracing::dispatcher::with_default(&self.dispatch, || {
+            tracing::info!(target: "rustpbx_media::packet_diagnostics", parent: None,
+                session_id = %self.session_id, leg_id = %self.leg_id,
+                direction, stage, "media.transport_error");
+        });
+    }
+}
+
+impl rustrtc::peer_connection::RtpObserver for TransportErrorDiagnostics {
+    fn on_ingress_parse_error(&self, _source: std::net::SocketAddr, protected: bool) {
+        let stage = if protected { "srtp_parse_failed" } else { "rtp_parse_failed" };
+        self.log(usize::from(protected), stage, "peer_to_local");
+    }
+
+    fn on_relay_send_result(
+        &self,
+        _ssrc: u32,
+        _payload_type: u8,
+        outcome: rustrtc::peer_connection::RtpRelaySendOutcome,
+    ) {
+        if let rustrtc::peer_connection::RtpRelaySendOutcome::NotDelivered { deferred } = outcome {
+            let stage = if deferred { "relay_deferred_send_failed" } else { "relay_send_rejected" };
+            self.log(2 + usize::from(deferred), stage, "pbx_to_peer");
+        }
+    }
+}
+
 pub(crate) struct LegPacketDiagnostics {
     session_id: String,
     root_session_id: String,
@@ -133,6 +179,13 @@ impl LegInner {
             %session_id, %root_session_id, leg_id = %leg.id(),
             direction = "peer_to_pbx_and_pbx_to_peer", event = "initial",
             transport = ?cfg.transport, "media.packet_stages");
+        leg.pc().add_observer(std::sync::Arc::new(TransportErrorDiagnostics {
+            session_id: session_id.clone(),
+            leg_id: leg.id().to_string(),
+            interval: std::time::Duration::from_millis(cfg.quality_stats.log_interval_ms),
+            last_log: parking_lot::Mutex::new([None; 4]),
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+        }));
         *leg.packet_diagnostics.lock() = Some(LegPacketDiagnostics {
             session_id,
             root_session_id,

@@ -199,7 +199,6 @@ impl RtpTrackBuilder {
         // (the rustrtc default) matches build_rtc_config in leg.rs and
         // cuts per-leg reserved memory (~150MB across 1600 legs).
         config.rtp_buffer_capacity = 100;
-        config.runtime_handle = tokio::runtime::Handle::try_current().ok();
 
         if self.video_capabilities.is_empty() {
             RtcTrack::new(self.track_id, config, self.rtp_map)

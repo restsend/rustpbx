@@ -122,6 +122,10 @@ pub struct OriginatingAgentSnapshot(pub crate::call::app::agent_registry::AgentR
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NormalizedHangupBy(pub String);
 
+/// The peer's control ID that owns the shared CC reservation.
+#[derive(Clone)]
+pub(crate) struct PeerDispatchSessionId(pub String);
+
 /// Active parent verified from the authenticated agent's occupied call.
 #[derive(Clone)]
 pub struct VerifiedConsultationParent {

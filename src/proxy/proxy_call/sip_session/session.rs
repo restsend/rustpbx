@@ -970,15 +970,14 @@ impl SipSession {
     /// Recording capture is attached to the caller peer so a call can
     /// start recording on demand at any later stage (IVR node, agent
     /// connect, API command) even when no recording policy enabled it.
-    /// Without an installed recorder the task simply discards the tapped
-    /// packets, so the idle cost is a single lightweight task per session.
+    /// Until a backend is requested, the tap skips recording queue work.
     fn setup_recording_capture(
         &mut self,
     ) -> Result<Option<crate::media::media_recorder::RecorderSender>> {
         let _media_runtime_guard = crate::utils::media_enter();
         // Match the recorder's target so enabling its logs also enables call context.
         let sender = tracing::info_span!(target: "rustpbx_media::recorder", "recording", session_id = %self.id)
-            .in_scope(|| self.media.recording.setup_recorder_task())?;
+            .in_scope(|| self.media.recording.setup_recorder_task_for_session(&self.id.to_string()))?;
         Ok(Some(sender))
     }
 
@@ -1339,6 +1338,24 @@ impl SipSession {
             .root_session_id
             .clone()
             .unwrap_or_else(|| self.context.session_id.clone())
+    }
+
+    fn routing_session_id(
+        context: &CallContext,
+        peer_dispatch_id: Option<&str>,
+        root_id: Option<&str>,
+    ) -> Option<String> {
+        if context
+            .dialplan
+            .extensions
+            .get::<crate::proxy::call::TrunkReentryCorrelation>()
+            .is_some()
+        {
+            return Some(context.session_id.clone());
+        }
+        peer_dispatch_id
+            .filter(|dispatch| root_id.is_some_and(|root| root != *dispatch))
+            .map(str::to_owned)
     }
 
     fn recording_root_dir(&self) -> String {
@@ -1709,6 +1726,7 @@ impl SipSession {
         // junk, so the UUI fallback only seeds root linkage from UUID-like
         // data when a leg intent is declared (legacy peer correlation without
         // `leg=` stays raw for mixed-version clusters).
+        let mut peer_dispatch_id = None;
         let (mut root_session_id, child_leg_role, dial_leg_role) = match mode {
             ConstructMode::Uas { server_dialog } => {
                 let request = server_dialog.initial_request();
@@ -1789,6 +1807,21 @@ impl SipSession {
                     .map(str::to_string);
                 let child = if from_peer { declared.clone() } else { None };
                 let dial = if from_peer { None } else { declared };
+                let root = if child.is_some()
+                    && let Some(dispatch_id) = root.as_ref()
+                    && let Some(logical_root) = crate::call::session_id::extract_peer_reentry_root(&request)
+                {
+                    peer_dispatch_id = Some(dispatch_id.clone());
+                    Some(logical_root)
+                } else {
+                    root
+                };
+                let root = context
+                    .dialplan
+                    .extensions
+                    .get::<crate::proxy::call::TrunkReentryCorrelation>()
+                    .map(|correlation| correlation.0.clone())
+                    .or(root);
                 (root, child, dial)
             }
             ConstructMode::Uac => (None, None, None),
@@ -1827,6 +1860,14 @@ impl SipSession {
                 .and_then(|m| m.get("route_name").cloned()),
         };
         let session_extensions = crate::proxy::proxy_call::session_hooks::SessionExtensions::new();
+        let split_peer_delivery = peer_dispatch_id.is_some();
+        let routing_session_id =
+            Self::routing_session_id(&context, peer_dispatch_id.as_deref(), root_session_id.as_deref());
+        if let Some(dispatch_id) = peer_dispatch_id {
+            session_extensions
+                .write()
+                .insert(crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId(dispatch_id));
+        }
         if let Some(replaced) = context
             .dialplan
             .extensions
@@ -1882,6 +1923,7 @@ impl SipSession {
                         .clone()
                         .unwrap_or_else(|| session_id_str.clone()),
                 ),
+                routing_session_id,
                 caller: Some(original_caller.clone()),
                 callee: Some(original_callee.clone()),
                 caller_name: extract_sip_username(&original_caller),
@@ -1945,7 +1987,7 @@ impl SipSession {
         meta.consult_session_id = consult_session_id;
         meta.child_leg_role = child_leg_role;
         meta.dial_leg_role = dial_leg_role;
-        let owns_statistics = crate::proxy::proxy_call::session_hooks::owns_statistics_at_birth(
+        let owns_statistics = !split_peer_delivery && crate::proxy::proxy_call::session_hooks::owns_statistics_at_birth(
             meta.child_leg_role.is_some(),
             meta.child_leg_role.as_deref(),
             meta.root_session_id.as_deref(),
@@ -2167,9 +2209,7 @@ impl SipSession {
         initial_request: rsipstack::sip::Request,
         original_callee: &str,
     ) -> bool {
-        if session.context.dialplan.direction != DialDirection::Outbound
-            || !session.owns_originating_seat()
-        {
+        if !session.owns_originating_seat() {
             return false;
         }
         let (Some(registry), Some(gw)) = (&server.agent_registry, &server.rwi_gateway) else {
@@ -2199,6 +2239,10 @@ impl SipSession {
             return false;
         }
         let dest_user = extract_sip_username(original_callee).unwrap_or_default();
+        let dest_is_agent = !dest_user.is_empty() && registry.get_agent(&dest_user).await.is_some();
+        if session.context.dialplan.direction == DialDirection::Internal && !dest_is_agent {
+            return false;
+        }
 
         for cand in candidates {
             let Some(agent) = registry.get_agent(&cand).await else {
@@ -2217,8 +2261,6 @@ impl SipSession {
             // this repairs hotline-overridden-From dials that used to lose
             // busy marking / CDR agent. A2A dials (callee also a registered
             // agent) stay unpinned: the hook attributes them to the callee.
-            let dest_is_agent =
-                !dest_user.is_empty() && registry.get_agent(&dest_user).await.is_some();
             if !dest_is_agent {
                 session.extensions.set_agent_attribution(&cand);
                 // Keep the producing state, before downstream responses or queued events.
@@ -2230,7 +2272,7 @@ impl SipSession {
             debug!(
                 session_id = %session.context.session_id,
                 agent_id = %cand,
-                "outbound INVITE attributed to originating agent"
+                "INVITE attributed to originating agent"
             );
             return true;
         }
@@ -3962,6 +4004,14 @@ impl SipSession {
                         .clone()
                         .unwrap_or_else(|| session_id.clone()),
                 ),
+                routing_session_id: Self::routing_session_id(
+                    &self.context,
+                    self.extensions
+                        .read()
+                        .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+                        .map(|dispatch| dispatch.0.as_str()),
+                    self.meta.root_session_id.as_deref(),
+                ),
                 consult_parent_session_id: self.meta.consult_parent_session_id.clone(),
                 consult_session_id: self.meta.consult_session_id.clone(),
                 caller: Some(self.context.original_caller.clone()),
@@ -4842,7 +4892,7 @@ impl SipSession {
         let response = self
             .send_mid_dialog_request_to_side(
                 target_side,
-                method,
+                method.to_owned(),
                 headers,
                 Some(offer_body.as_bytes().to_vec()),
             )
@@ -5637,7 +5687,20 @@ impl SipSession {
         // Resolve the wire form of the session id up front: a native short id
         // is appended to `headers` as a raw Session-ID header (rsipstack's
         // InviteOption.session_id validation only accepts 32 hex chars).
-        let outgoing_session_id = self.session_id_for_outgoing_leg();
+        let peer_reentry = self.extensions.read()
+            .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+            .is_some();
+        let outgoing_session_id = if peer_reentry {
+            self.meta.root_session_id.as_deref()
+                .and_then(crate::call::session_id::normalize_inherited)
+        } else {
+            self.session_id_for_outgoing_leg()
+        };
+        if peer_reentry || outgoing_session_id.is_some() {
+            // The peer's Session-ID can be a dispatch ID. Emit only the
+            // resolved session ID on the new dialog.
+            headers.retain(|header| !header.name().eq_ignore_ascii_case("Session-ID"));
+        }
         let dial_session_id =
             crate::call::session_id::build_wire_header(outgoing_session_id.as_deref());
         if let Some(header) = dial_session_id.1.clone() {
@@ -5766,9 +5829,10 @@ impl SipSession {
     /// A local 3-way merge is a pure client-side conference (the server does
     /// not know about it) — the transferor UA announces merge edges to the
     /// consulted party via a body-less in-dialog UPDATE carrying this header.
+    /// An explicit scope on the same header identifies a client-local merge.
     fn consult_state_marker_from_headers(
         headers: &rsipstack::sip::Headers,
-    ) -> Option<String> {
+    ) -> Option<(&'static str, bool)> {
         for header in headers.iter() {
             let value = match header {
                 rsipstack::sip::Header::UserToUser(value) => {
@@ -5784,24 +5848,22 @@ impl SipSession {
                 }
                 _ => continue,
             };
-            for part in value.split(';') {
-                let part = part.trim();
-                if let Some(state) = part.strip_prefix("consult-state=") {
-                    if matches!(state, "merged" | "talk") {
-                        return Some(state.to_string());
-                    }
-                }
+            let mut parts = value.split(';').map(str::trim);
+            if let Some(phase) = parts.find_map(|part| match part {
+                "consult-state=merged" => Some("merged"),
+                "consult-state=talk" => Some("talk"),
+                _ => None,
+            }) {
+                let local = value.split(';').any(|part| part.trim() == "conference-scope=local");
+                return Some((phase, local));
             }
         }
         None
     }
 
-    /// Client-side local 3-way merge (`consult-state=merged` marker at the
-    /// terminal hop): the conference exists only inside the transferor's UA —
-    /// the server never creates a room or mixes audio — so the
-    /// `conference_created` + per-leg `conference_member_joined` events are
-    /// synthesized here, latched on the session (re-sent markers and later
-    /// `talk` edges are no-ops). Members are the legs live at the merge edge
+    /// Client-side local 3-way merge (explicit local marker at device ingress).
+    /// The room is latched here to suppress repeated merge notifications.
+    /// Members are the legs live at the merge edge
     /// with their role snapshot; teardowns emit `conference_member_left` (see
     /// `emit_rwi_leg_hangup` / the session-teardown sweep).
     fn note_local_three_way_merged(&mut self) {
@@ -6026,7 +6088,7 @@ impl SipSession {
             .any(|header| header.name().eq_ignore_ascii_case(ATTENDED_COMMIT_HEADER));
         if peer_commit {
             if side != DialogSide::Caller || leg_id.as_str() != "caller"
-                || phase.as_deref() != Some("talk")
+                || phase.map(|(phase, _)| phase) != Some("talk")
                 || request.method != rsipstack::sip::Method::Update || !request.body.is_empty()
                 || !self.accept_attended_commit(&request.headers)
             {
@@ -6037,7 +6099,22 @@ impl SipSession {
             // Delivery of the softphone's presentation marker is separate.
             tx_handle.reply(StatusCode::OK).await?;
         }
-        if let Some(phase) = phase {
+        if let Some((phase, client_local)) = phase {
+            // The device-facing PBX owns local conference reporting. Relaying
+            // the presentation marker alone keeps old devices compatible and
+            // does not depend on the next PBX supporting conference reporting.
+            if !peer_commit
+                && request.method == rsipstack::sip::Method::Update
+                && request.body.is_empty()
+                && !Self::from_cluster_peer(&self.server, &self.context.cookie)
+            {
+                match phase {
+                    "merged" if client_local => self.note_local_three_way_merged(),
+                    "talk" => self.end_local_three_way(),
+                    _ => {}
+                }
+            }
+
             let target_side = match side {
                 DialogSide::Caller => DialogSide::Callee,
                 _ => DialogSide::Caller,
@@ -6057,15 +6134,6 @@ impl SipSession {
             // swallowed the marker and the agent stayed on the pre-merge
             // label although the P2P consult path relays fine).
             use crate::call::domain::LegState;
-            // Legs the marker is relayed to — needed by the terminal-hop
-            // gate below: a relay target that is itself a home-proxy mirror
-            // leg (`remote_registered`) means this session is an intermediate
-            // hop and the peer node's session will process the same marker
-            // again (cluster daisy chain).
-            let mut relay_targets: Vec<crate::call::domain::LegId> = match target_side {
-                DialogSide::Callee => vec![LegId::from("callee")],
-                DialogSide::Caller => vec![LegId::from("caller")],
-            };
             let response: Option<rsipstack::sip::Response> = match self
                 .send_mid_dialog_request_to_side(
                     target_side,
@@ -6090,7 +6158,6 @@ impl SipSession {
                     if targets.is_empty() {
                         return Err(side_err);
                     }
-                    relay_targets = targets.clone();
                     info!(session_id = %self.id, legs = ?targets,
                         "consult_state UPDATE — no classic opposite side, relaying to dynamic legs");
                     let mut delivered: Option<rsipstack::sip::Response> = None;
@@ -6124,16 +6191,6 @@ impl SipSession {
             let response =
                 response.ok_or_else(|| anyhow!("consult_state UPDATE relay timed out"))?;
 
-            let terminal_hop = relay_targets
-                .iter()
-                .any(|target| !self.legs.get(target).is_some_and(|leg| leg.remote_registered));
-            if terminal_hop && !peer_commit {
-                if phase == "merged" {
-                    self.note_local_three_way_merged();
-                } else {
-                    self.end_local_three_way();
-                }
-            }
             if !peer_commit {
                 tx_handle.respond(response.status_code, None, None).await.ok();
             }
@@ -6598,7 +6655,10 @@ impl SipSession {
                             self.meta.hangup_by_side = Some("local".to_string());
                             // On direct outbound UAS calls the remote UAC is
                             // the originating seat when the caller leg owns that role.
-                            if self.context.dialplan.direction == DialDirection::Outbound
+                            let originating_agent_call = self.context.dialplan.direction == DialDirection::Outbound
+                                || (self.context.dialplan.direction == DialDirection::Internal
+                                    && self.leg_remote_is_agent(&LegId::from("callee")));
+                            if originating_agent_call
                                 && !self.primary_leg_uac
                                 && self.legs.get(&LegId::from("caller"))
                                     .is_some_and(|leg| leg.leg_role() == "agent")
@@ -12241,7 +12301,16 @@ impl SipSession {
             )
         {
             let consultation = self
-                .meta
+                .context
+                .dialplan
+                .extensions
+                .get::<crate::proxy::call::TrunkReentryCorrelation>()
+                .is_none()
+                && self.extensions
+                    .read()
+                    .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+                    .is_none()
+                && self.meta
                 .root_session_id
                 .as_deref()
                 .is_some_and(|root| root != self.context.session_id)
@@ -14030,10 +14099,15 @@ impl SipSession {
         // (`owns_statistics`, stamped at birth). The one exception inherits
         // the id — a REFER-Replaces successor — yet carries the record of the
         // transferred call once the replaced session is suppressed, so it
-        // keeps writing. Every other adopted leg leaves the row to its
-        // minter and only updates it later with its own fragments.
+        // keeps writing. A split delivery mints a distinct CDR call ID even
+        // though the dispatcher still owns its CC statistics.
+        let split_delivery = self
+            .extensions
+            .read()
+            .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+            .is_some();
         extensions.insert(crate::callrecord::CdrRowOwner(
-            self.owns_statistics || transferred_identity.is_some(),
+            self.owns_statistics || transferred_identity.is_some() || split_delivery,
         ));
         // Per-leg media counters, captured once: they feed both the CDR
         // `media_quality` metadata and the answered-but-silent-leg detection
@@ -14398,6 +14472,12 @@ impl SipSession {
 }
 
 impl SipSession {
+    async fn register_caller_dialog_owner(&mut self) {
+        if let Some(dialog) = &self.caller_dialog {
+            self.register_dialog_owner(&dialog.id().call_id).await;
+        }
+    }
+
     /// Publish the same dialog identity used by local CTI lookup before sending INVITE.
     async fn register_dialog_owner(&mut self, call_id: &str) {
         if call_id == self.id.0.as_str() || self.dialog_registry_guards.contains_key(call_id) {
@@ -14458,6 +14538,15 @@ impl SipSession {
         if self.session_registry_guard.is_some() {
             return;
         }
+        let claimed = self.context.dialplan.extensions
+            .get::<Arc<crate::proxy::call::TrunkPrimaryRegistration>>()
+            .filter(|registration| registration.call_id == self.id.0)
+            .and_then(|registration| registration.owner.lock().take());
+        if let Some((_local, guard)) = claimed {
+            self.session_registry_guard = Some(guard);
+            self.register_caller_dialog_owner().await;
+            return;
+        }
         let node_id = self
             .server
             .cluster_self_addr
@@ -14506,10 +14595,7 @@ impl SipSession {
         match result {
             Ok(guard) => {
                 self.session_registry_guard = Some(guard);
-                if self.caller_dialog.is_some() {
-                    let call_id = self.caller_dialog_id().call_id;
-                    self.register_dialog_owner(&call_id).await;
-                }
+                self.register_caller_dialog_owner().await;
             }
             Err(e) => {
                 crate::db_report::report_db_write_failure(
@@ -15201,6 +15287,13 @@ impl SipSession {
                     let mut seq = self.recording_seq;
                     let path = if config.path.trim().is_empty() {
                         let mut file_session_id = self.root_session_id_str();
+                        if self.context.dialplan.extensions
+                            .get::<crate::proxy::call::TrunkReentryCorrelation>()
+                            .is_some()
+                        {
+                            file_session_id.push('_');
+                            file_session_id.push_str(&self.context.session_id);
+                        }
                         // Separate nodes cannot detect each other's files; supplied
                         // recording identities must also distinguish their artifacts.
                         if let Some(id) =
@@ -15370,17 +15463,18 @@ impl SipSession {
                 };
                 let cancel = self.cancel_token.clone();
                 let session_id = self.context.session_id.clone();
+                let root_session_id = self.root_session_id_str();
                 // Trace failures back into this session's CDR timeline: the
                 // loop is not serviceable from the spawned task, so route the
                 // event through the command channel instead.
                 let cmd_tx = self.cmd_tx.clone();
                 // SIP response processing needs this loop; never await the peer here.
-                tokio::spawn(async move {
+                crate::utils::spawn(async move {
                     tokio::select! {
                         _ = cancel.cancelled() => {}
                         result = Self::request_recording_segment_stop(&dialog, &label, &unique_id) => {
                             if let Err(error) = result {
-                                warn!(%session_id, %unique_id, %error,
+                                warn!(%session_id, %root_session_id, leg_id = "caller", direction = "upstream", %unique_id, %error,
                                     "Upstream recording segment stop failed");
                                 if let Some(tx) = cmd_tx {
                                     let _ = tx.try_send(CallCommand::Trace {
@@ -16217,7 +16311,7 @@ impl SipSession {
                         self.update_media_path().await;
                     } else {
                         let recipient = dial_source.unwrap_or_else(|| self.resolve_transfer_leg());
-                        if let Some(peer) = self.media_leg(&recipient) {
+                        if let Some(peer) = self.bridge().and_then(|mb| mb.leg_for_id(&recipient)).or_else(|| self.media_leg(&recipient)) {
                             let configured = self
                                 .context
                                 .dialplan
@@ -16232,10 +16326,15 @@ impl SipSession {
                                 .await
                                 {
                                     Ok(source) => {
-                                        if let Err(error) =
+                                        let playback = if let Some((mb, side)) = self.bridge_mut().and_then(|mb| {
+                                            mb.side_for_leg(&recipient).map(|side| (mb, side))
+                                        }) {
+                                            mb.play_side_only(side, Box::new(source), true).await
+                                        } else {
                                             peer.play_media(Box::new(source), true).await
-                                        {
-                                            warn!(%recipient, %error, "Could not play dial ringback");
+                                        };
+                                        if let Err(error) = playback {
+                                            warn!(session_id = %self.id, leg = %recipient, %error, "Could not play dial ringback");
                                         }
                                     }
                                     Err(error) => {
@@ -18614,19 +18713,37 @@ impl SipSession {
                 | Some(crate::call::domain::LegPurpose::Consult)
         );
         let mut headers = location.headers.clone().unwrap_or_default();
+        let reentry = self
+            .context
+            .dialplan
+            .extensions
+            .get::<crate::proxy::call::TrunkReentryCorrelation>();
+        let split_peer_dispatch = is_agent_facing && route_via_home_proxy && (reentry.is_some()
+            || self.context.dialplan.extensions
+                .get::<Arc<crate::proxy::call::TrunkPrimaryRegistration>>()
+                .is_some());
+        headers.retain(|header| {
+            !header.name().eq_ignore_ascii_case(crate::call::session_id::PEER_REENTRY_ROOT_HEADER)
+                && !(split_peer_dispatch && header.name().eq_ignore_ascii_case("Session-ID"))
+        });
+        // Keep the dispatch ID in CC UUI. Legacy peer relays may pass through
+        // an inbound Session-ID before appending the business root.
+        let wire_session_id = (!split_peer_dispatch)
+            .then(|| self.session_id_for_outgoing_leg()).flatten();
         // Wire form of the session id for the INVITE below: native short ids
         // are appended here as a raw Session-ID header (rsipstack's
         // InviteOption.session_id validation only accepts 32 hex chars).
-        let leg_session_id = crate::call::session_id::build_wire_header(
-            self.session_id_for_outgoing_leg().as_deref(),
-        );
+        let leg_session_id = crate::call::session_id::build_wire_header(wire_session_id.as_deref());
         if let Some(header) = leg_session_id.1.clone() {
             headers.push(header);
         }
         let bleg_call_id = if is_agent_facing {
-            let base = self
-                .session_id_for_outgoing_leg()
-                .unwrap_or_else(|| self.id.0.clone());
+            let base = if reentry.is_some() {
+                self.context.session_id.clone()
+            } else {
+                self.session_id_for_outgoing_leg()
+                    .unwrap_or_else(|| self.id.0.clone())
+            };
             let seq = self.meta.agent_leg_seq;
             self.meta.agent_leg_seq = seq.saturating_add(1);
             // Declare the dial intent on the wire (RFC 7433 UUI `leg=`): a
@@ -18634,21 +18751,53 @@ impl SipSession {
             // (the agent's home node) then knows it is a child leg of THIS
             // logical call — not a new call — and suppresses the duplicate
             // call_created / call_answered lifecycle there while stamping
-            // `leg_role` on its remaining leg events. Old peers ignore the
-            // unknown UUI param (mixed-version safe); peers only trust the
-            // marker from each other.
+            // `leg_role` on its remaining leg events. Only trusted cluster
+            // peers can declare this role.
             let role = match purpose {
                 Some(crate::call::domain::LegPurpose::Agent) => "agent",
                 _ => "consult",
             };
-            // Preserve logical correlation without changing SIP dialog IDs.
-            headers.push(crate::call::uui::build_uui_header(
-                self.meta.root_session_id.as_deref().unwrap_or(&base),
-                None,
-                None,
-                None,
-                Some(role),
-            ));
+            // Older peers use the dispatch ID as their CC binding. New peers
+            // also preserve the logical root and choose a distinct control ID.
+            let uui = if split_peer_dispatch {
+                crate::call::session_id::set_correlation_header(
+                    &mut headers,
+                    crate::call::session_id::PEER_REENTRY_ROOT_HEADER,
+                    &self.root_session_id_str(),
+                );
+                let mut existing = None;
+                headers.retain(|header| {
+                    if !header.name().eq_ignore_ascii_case(crate::call::uui::UUI_HEADER_NAME) {
+                        return true;
+                    }
+                    let value = header.value();
+                    if crate::call::uui::parse_uui(&value).is_none() {
+                        return true;
+                    }
+                    if existing.is_none() {
+                        existing = Some(value.to_string());
+                    }
+                    false
+                });
+                let dispatch = self.context.session_id.as_str();
+                if let Some(existing) = existing {
+                    let mut value = format!("{dispatch};leg={role}");
+                    for param in existing.split(';').skip(1) {
+                        let key = param.split('=').next().unwrap_or_default().trim();
+                        if !key.eq_ignore_ascii_case("leg") {
+                            value.push(';');
+                            value.push_str(param);
+                        }
+                    }
+                    rsipstack::sip::Header::Other(crate::call::uui::UUI_HEADER_NAME.into(), value)
+                } else {
+                    crate::call::uui::build_uui_header(dispatch, None, None, None, Some(role))
+                }
+            } else {
+                let root = self.meta.root_session_id.as_deref().unwrap_or(&base);
+                crate::call::uui::build_uui_header(root, None, None, None, Some(role))
+            };
+            headers.push(uui);
             Self::agent_leg_call_id(&base, seq)
         } else {
             uuid::Uuid::new_v4().to_string()
@@ -18675,7 +18824,9 @@ impl SipSession {
         let invite_option = rsipstack::dialog::invitation::InviteOption {
             callee: callee_uri.clone(),
             caller: caller.clone(),
-            caller_params: join.into_iter().collect(),
+            caller_params: join.into_iter().chain(split_peer_dispatch.then(|| {
+                rsipstack::sip::Param::Other(crate::call::session_id::PEER_REENTRY_FROM_PARAM.into(), None)
+            })).collect(),
             contact: contact.clone(),
             content_type: Some("application/sdp".to_string()),
             offer: Some(sdp_offer.into_bytes()),
@@ -20417,8 +20568,8 @@ mod consult_state_marker_tests {
         .into();
         let phase = SipSession::consult_state_marker_from_headers(&headers);
         assert_eq!(
-            phase.as_deref(),
-            Some("merged"),
+            phase,
+            Some(("merged", false)),
             "typed UserToUser header must yield the marker phase"
         );
 
@@ -20428,6 +20579,6 @@ mod consult_state_marker_tests {
         )]
         .into();
         let phase = SipSession::consult_state_marker_from_headers(&headers);
-        assert_eq!(phase.as_deref(), Some("talk"), "Other-form header also matches");
+        assert_eq!(phase, Some(("talk", false)), "Other-form header also matches");
     }
 }

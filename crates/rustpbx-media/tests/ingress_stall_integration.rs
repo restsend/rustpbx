@@ -51,8 +51,6 @@ fn init_trace() {
 fn leg_cfg(warn_secs: u64) -> LegConfig {
     let mut cfg = LegConfig::rtp_pcmu();
     cfg.ingress_stall_warn_secs = warn_secs;
-    // Production enables quality stats; the tap's last-packet evidence
-    // (`last_seq` / `last_peer` in the stall event) rides on it.
     cfg.quality_stats.enabled = true;
     cfg
 }
@@ -98,8 +96,8 @@ async fn stall_edge_fires_once_then_resume_when_media_returns() {
     }
 
     // Phone drops off the wire: caller ingress freezes → the watcher's 1s
-    // window completes → exactly one `stalled` edge, with healthy-pipeline
-    // evidence (tap count == accepted count) and the last packet's anchor.
+    // window completes → exactly one `stalled` edge with healthy-pipeline
+    // evidence (tap count == accepted count).
     phone.stop();
     let stalled = tokio::time::timeout(Duration::from_secs(6), rx.recv())
         .await
@@ -110,8 +108,8 @@ async fn stall_edge_fires_once_then_resume_when_media_returns() {
     assert!(stalled.silent_secs >= 1, "silent for {:?}", Duration::from_secs(stalled.silent_secs));
     assert!(stalled.lifetime_accepted >= 20);
     assert_eq!(stalled.tap_ingress, stalled.lifetime_accepted, "no internal drops");
-    assert!(stalled.last_seq.is_some(), "last-packet anchor present");
-    assert!(stalled.last_peer.is_some());
+    assert!(stalled.last_seq.is_none());
+    assert!(stalled.last_peer.is_none());
     assert_eq!(stalled.episode, 1);
 
     // Held silence produces no further edges (single edge per episode).

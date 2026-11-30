@@ -185,10 +185,12 @@ pub struct LegInner {
     ingress_volume_config: std::sync::OnceLock<(crate::quality_stats::QualityStatsConfig, String)>,
     /// Whether the current egress source is [`EgressSource::RewriteRelay`].
     /// Tracked so the Leg knows when to tear down/rebuild the PC's rewrite
-    /// bridge on mode switches (EgressSource is not Clone). Shared with the
-    /// outbound clock sync observer so rewrite packets update the paced
-    /// sender's RTCP/seq state while relay owns the wire.
-    was_relay: Arc<AtomicBool>,
+    /// bridge on mode switches (EgressSource is not Clone).
+    was_relay: AtomicBool,
+    /// The peer's ingress relay checks this gate before forwarding audio to
+    /// our sender. Each installation uses a fresh gate so a retired route
+    /// cannot resume writing when the destination returns to live audio.
+    incoming_audio_relay: Mutex<Option<Arc<AtomicBool>>>,
     negotiated: Mutex<Option<NegotiatedLegProfile>>,
     /// Audio address this leg advertised in its local SDP (session/media `c=`
     /// + audio m-line port), captured when the local description commits —
@@ -245,7 +247,7 @@ pub struct LegInner {
     /// Handles of the per-leg RTCP listener tasks, aborted on `stop` / `Drop`.
     rtcp_listener_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Outbound DTMF (RFC 2833) send state: the RTP payload type used for
-    /// telephone-events and the next sequence number / timestamp. Only valid
+    /// telephone-events and the next event timestamp. Only valid
     /// after a profile is negotiated (`dtmf_pt` set); until then `send_dtmf`
     /// is a no-op.
     dtmf_send: parking_lot::Mutex<DtmfSendState>,
@@ -270,11 +272,8 @@ struct DtmfSendState {
     /// clock rate, e.g. 48000 for opus, 8000 for PCMU/G722). Defaults to
     /// 8000 when no profile is applied yet.
     dtmf_clock_rate: u32,
-    /// Next sequence number for outbound telephone-event packets.
-    sequence: u16,
-    /// Timestamp base. Advanced by the event duration for each digit so
-    /// successive digits do not collide.
-    timestamp: u32,
+    /// End of the last injected event, in the negotiated event clock.
+    next_timestamp: Option<u32>,
 }
 
 /// Shared RTP inactivity timeout state. The monitor task only polls while a
@@ -362,9 +361,9 @@ impl LegInner {
             .push(sr_times.clone());
         let rtcp_stats = LegRtcpStats::new();
 
+        let worker = crate::runtime::bind_peer(&mut rtc_config);
+        let _media_context = worker.as_ref().map(|handle| handle.enter());
         let pc = {
-            let handle = tokio::runtime::Handle::try_current();
-            let _guard = handle.as_ref().ok().map(|h| h.enter());
             let span = tracing::info_span!("media_leg", session_id = rtc_config.label.as_deref(), leg_id = %label);
             span.in_scope(|| PeerConnection::new(rtc_config))
         };
@@ -385,7 +384,7 @@ impl LegInner {
             clock_rate: first_codec.clock_rate,
             channels: first_codec.channels as u8,
         };
-        let _ = pc.add_track(track, params);
+        let audio_sender = pc.add_track(track, params)?;
 
         // Egress video track: add ONE video sender when the config advertises
         // video capabilities. Its presence makes rustrtc emit `a=ssrc` on the
@@ -444,6 +443,7 @@ impl LegInner {
             None,
             Some(gated.clone()),
             Some(label.clone().into()),
+            Some(audio_sender),
         );
 
         // Subscribe audio (and video, when present) senders' RTCP broadcast for
@@ -465,26 +465,14 @@ impl LegInner {
             }
         }
 
-        let was_relay = Arc::new(AtomicBool::new(false));
-        // Keep paced-sender RTCP SR / next-seq coherent while rewrite owns the
-        // shared outbound SSRC. Hold the audio sender as a WEAK ref so
-        // this observer cannot keep the PeerConnection or RtpTransport alive in
-        // a cycle: the observer is attached to the transport, and a strong
-        // sender would hold that same transport (transport -> observer ->
-        // sender -> transport), which reference counting never frees.
-        let audio_sender = audio_rtp_sender(&pc).map(|s| Arc::downgrade(&s));
-        pc.add_observer(Arc::new(OutboundClockSync {
-            sender: audio_sender,
-            relay_active: was_relay.clone(),
-        }));
-
         Ok(Arc::new(LegInner {
             id: LegId::from(label),
             pc,
             tap,
             egress,
             ingress_volume_config: std::sync::OnceLock::new(),
-            was_relay,
+            was_relay: AtomicBool::new(false),
+            incoming_audio_relay: Mutex::new(None),
             negotiated: Mutex::new(None),
             advertised_addr: Mutex::new(None),
             peer_advertised_addr: Mutex::new(None),
@@ -555,9 +543,6 @@ impl LegInner {
             cfg.relay_ready_timeout,
             recorder_sender,
         )?;
-        if cfg.quality_stats.enabled {
-            leg.tap.enable_audio_packet_samples();
-        }
         if cfg.volume_stats.enabled && let Some(session) = &cfg.call_id {
             leg.ingress_volume_config
                 .get_or_init(|| (cfg.quality_stats.clone(), session.clone()));
@@ -927,13 +912,13 @@ impl LegInner {
     /// the PC's rewrite bridge (transport-level, ICE exclusively owned); all
     /// other sources go to the always-alive [`EgressPipeline`].
     pub async fn set_egress_source(&self, source: EgressSource) -> Result<()> {
-        self.set_egress_source_with_ingress(source, None).await
+        self.set_bridge_source(source, None).await
     }
 
-    pub(crate) async fn set_egress_source_with_ingress(
+    pub(crate) async fn set_bridge_source(
         &self,
         source: EgressSource,
-        input_leg: Option<&LegInner>,
+        peer_leg: Option<&LegInner>,
     ) -> Result<()> {
         let kind = match &source {
             EgressSource::RewriteRelay { .. } => "relay",
@@ -947,7 +932,12 @@ impl LegInner {
             leg = %self.id, source = kind, "leg egress source switch"
         );
         let is_relay = matches!(&source, EgressSource::RewriteRelay { .. });
-        if let Some(previous) = self.relay_arm_task.lock().take() {
+        let local_output = matches!(&source, EgressSource::Media { .. } | EgressSource::Silence | EgressSource::Inject { .. });
+        let keep_reverse_relay = local_output && self.incoming_audio_relay.lock().as_ref().is_some_and(|gate| {
+            gate.store(false, Ordering::Release);
+            true
+        });
+        if !keep_reverse_relay && let Some(previous) = self.relay_arm_task.lock().take() {
             previous.abort();
         }
         let prev_was_relay = self.was_relay.swap(is_relay, Ordering::SeqCst);
@@ -974,6 +964,13 @@ impl LegInner {
                 // defer the arming to a background task and return
                 // immediately. RTP-mode transports are created during SDP
                 // application and are ready synchronously.
+                let audio_enabled = peer_leg.map(|destination| {
+                    let gate = Arc::new(AtomicBool::new(true));
+                    if let Some(old) = destination.incoming_audio_relay.lock().replace(gate.clone()) {
+                        old.store(false, Ordering::Release);
+                    }
+                    gate
+                });
                 let has_webrtc_peer = MediaTransport::from_rtc_config(&self.pc.config()) == MediaTransport::WebRtc
                     || MediaTransport::from_rtc_config(&peer_pc.config()) == MediaTransport::WebRtc;
                 let ready_timeout = self
@@ -987,7 +984,7 @@ impl LegInner {
                     let video_payload_types = video_payload_types.clone();
                     let on_arm_failed = on_arm_failed.clone();
                     let leg_id = self.id.clone();
-                    let handle = tokio::spawn(async move {
+                    let handle = crate::runtime::peer_worker(&pc).spawn(async move {
                         if let Err(error) = wait_and_arm_rewrite_relay(
                             &leg_id,
                             ready_timeout,
@@ -996,6 +993,7 @@ impl LegInner {
                             options,
                             &rules,
                             &video_payload_types,
+                            audio_enabled,
                         )
                         .await
                         {
@@ -1018,6 +1016,7 @@ impl LegInner {
                         *options,
                         rules,
                         video_payload_types,
+                        audio_enabled,
                     )
                     .await?;
                 }
@@ -1025,27 +1024,8 @@ impl LegInner {
             // Switching FROM RewriteRelay: tear the rewrite bridge down so the
             // paced output continues after the sender's last relay packet.
             _ if prev_was_relay => {
-                self.pc.clear_rtp_rewrite_bridge();
-                if let Some(sender) = audio_rtp_sender(&self.pc)
-                    && let Some(wire_timestamp_high_water) = sender.rtp_timestamp_high_water()
-                {
-                    // Adopt both the timestamp AND the sequence space: the
-                    // receiver has already consumed the relay's numbers on
-                    // this SSRC, and a sequence restart makes the paced
-                    // output look like stale retransmissions (dropped by
-                    // jitter buffers -> choppy/absent audio after hold).
-                    tracing::debug!(
-                        leg = %self.id,
-                        wire_ts = wire_timestamp_high_water,
-                        next_seq = sender.next_sequence_number(),
-                        "relay -> paced egress: adopting wire timeline"
-                    );
-                    self.egress
-                        .adopt_wire_timeline(
-                            wire_timestamp_high_water,
-                            sender.next_sequence_number(),
-                        )
-                        .await?;
+                if !keep_reverse_relay {
+                    self.pc.clear_rtp_rewrite_bridge();
                 }
             }
             _ => {}
@@ -1053,13 +1033,24 @@ impl LegInner {
 
         // Forward to the pipeline. For RewriteRelay the pacing loop parks
         // (tick skipped); for everything else it produces frames.
-        let ingress = input_leg.and_then(|leg| {
+        let ingress = peer_leg.filter(|_| matches!(&source, EgressSource::TranscodePeer { .. })).and_then(|leg| {
             let (config, session) = leg.ingress_volume_config.get()?;
             Some(crate::volume_stats::VolumeSampler::ingress(
                 config.clone(), (session.clone(), leg.id.to_string()),
             ))
         });
         self.egress.set_source_with_ingress(source, ingress).await
+    }
+
+    /// Explicitly detach the route, including a deferred WebRTC installation.
+    pub(crate) fn clear_relay_route(&self) {
+        if let Some(gate) = self.incoming_audio_relay.lock().take() {
+            gate.store(false, Ordering::Release);
+        }
+        if let Some(task) = self.relay_arm_task.lock().take() {
+            task.abort();
+        }
+        self.pc.clear_rtp_rewrite_bridge();
     }
 
     /// Subscribe to decoded ingress audio without depending on bridge slots.
@@ -1167,15 +1158,15 @@ impl LegInner {
     /// audio codec PT) and use the leg's audio sender SSRC so the remote maps
     /// them onto the correct stream.
     ///
-    /// The send state (sequence / timestamp) is per-leg and advances per digit,
-    /// so consecutive `send_dtmf` calls produce coherent RTP. Digits that are
+    /// Sequence numbers share the destination audio stream. Each digit's start
+    /// and end carry one sampling timestamp. Digits that are
     /// not valid DTMF characters are skipped. A no-op (Ok) before the leg has
     /// negotiated a telephone-event codec.
     pub async fn send_dtmf(&self, digits: &str) -> Result<()> {
-        let ssrc = sender_ssrc(&self.pc);
-        if ssrc == 0 {
-            return Err(anyhow!("leg {} has no audio sender SSRC yet", self.id));
-        }
+        let sender = audio_rtp_sender(&self.pc)
+            .filter(|sender| sender.ssrc() != 0)
+            .ok_or_else(|| anyhow!("leg {} has no audio sender SSRC yet", self.id))?;
+        let timeline = sender.timeline();
         let Some(dtmf_pt) = self.dtmf_send.lock().dtmf_pt else {
             return Ok(()); // no negotiated telephone-event codec
         };
@@ -1185,31 +1176,38 @@ impl LegInner {
             let Some(code) = crate::telephone_event::dtmf_char_to_code(c) else {
                 continue;
             };
-            let (seq, ts, duration) = {
-                let mut st = self.dtmf_send.lock();
-                let (seq, ts) = (st.sequence, st.timestamp);
-                st.sequence = st.sequence.wrapping_add(2);
-                let duration = dtmf_event_duration_for_clock(st.dtmf_clock_rate);
-                st.timestamp = st.timestamp.wrapping_add(duration as u32);
-                (seq, ts, duration)
+            let (ts, duration) = {
+                let mut state = self.dtmf_send.lock();
+                let media = timeline.timestamp();
+                let ts = state
+                    .next_timestamp
+                    .filter(|event| event.wrapping_sub(media) < 0x8000_0000)
+                    .unwrap_or(media);
+                let duration = dtmf_event_duration_for_clock(state.dtmf_clock_rate);
+                state.next_timestamp = Some(ts.wrapping_add(u32::from(duration)));
+                (ts, duration)
             };
 
             // Start packet: E=0, duration=0.
             let start = RtpPacket::new(
-                RtpHeader::new(dtmf_pt, seq, ts, ssrc),
+                RtpHeader::new(dtmf_pt, 0, ts, sender.ssrc()),
                 crate::telephone_event::telephone_event_payload(code, false, 0),
             );
-            self.pc.send_raw_rtp(start).await?;
+            crate::egress::send_control_packet(&sender, start).await?;
             // End packet: E=1, duration = total event length (20 ms in the
             // negotiated telephone-event clock units).
             let end = RtpPacket::new(
-                RtpHeader::new(dtmf_pt, seq.wrapping_add(1), ts, ssrc),
+                RtpHeader::new(dtmf_pt, 0, ts, sender.ssrc()),
                 crate::telephone_event::telephone_event_payload(code, true, duration),
             );
-            self.pc.send_raw_rtp(end).await?;
+            crate::egress::send_control_packet(&sender, end).await?;
             digits_sent += 1;
         }
-        debug!(leg = %self.id, digits_sent, "send_dtmf: RFC 2833 telephone-events sent");
+        debug!(
+            session_id = %self.pc.config().label.as_deref().unwrap_or_default(),
+            leg = %self.id, direction = "pbx_to_peer",
+            digits_sent, "send_dtmf: RFC 2833 telephone-events sent"
+        );
         Ok(())
     }
 
@@ -1309,9 +1307,7 @@ impl LegInner {
     pub fn stop(&self) {
         let observation = self.audio_transport_observation();
         self.terminal_audio_observation.lock().get_or_insert(observation);
-        if let Some(owner) = self.quality_sampler.lock().as_mut() {
-            owner.finish(self);
-        }
+        crate::media_bridge::LegQualitySampler::finish(self);
         if let Some(state) = self.packet_diagnostics.lock().as_mut() {
             state.finish(self);
         }
@@ -1324,19 +1320,11 @@ impl LegInner {
         if let Some(handle) = self.observer_task.lock().take() {
             handle.abort();
         }
-        if let Some(handle) = self.relay_arm_task.lock().take() {
-            handle.abort();
-        }
         for handle in self.rtcp_listener_tasks.lock().drain(..) {
             handle.abort();
         }
-        // Break the cross-leg RTP rewrite-bridge cycle BEFORE closing: in the
-        // relay fastpath, leg A's transport holds a RewriteBridge whose
-        // `target` is leg B's RtpTransport (and vice versa). rustrtc's
-        // `PeerConnection::close` does not clear the bridge, so without this
-        // the two `Arc<RtpTransport>`s keep each other alive forever and both
-        // PeerConnections leak (~16KB per call in the mediaproxy=all path).
-        self.pc.clear_rtp_rewrite_bridge();
+        // Stop forwarding before closing this leg's peer connection.
+        self.clear_relay_route();
         self.pc.close();
     }
 }
@@ -1367,62 +1355,16 @@ fn audio_rtp_sender(pc: &PeerConnection) -> Option<Arc<rustrtc::peer_connection:
         .and_then(|transceiver| transceiver.sender())
 }
 
-/// When rewrite stamps the destination paced-sender SSRC, seed seq/ts
-/// from that sender so IVR → relay stays one continuous outbound timeline.
-fn seed_rewrite_options_from_destination(
-    destination_pc: &PeerConnection,
-    rules: &[rustrtc::RtpRewriteRule],
-    mut options: rustrtc::RtpRewriteBridgeOptions,
-) -> rustrtc::RtpRewriteBridgeOptions {
-    let Some(sender) = audio_rtp_sender(destination_pc) else {
-        return options;
-    };
-    let sender_ssrc = sender.ssrc();
-    let stamps_sender = rules
-        .iter()
-        .any(|rule| rule.fixed_out_ssrc == Some(sender_ssrc));
-    if !stamps_sender {
-        return options;
-    }
-
-    if options.initial_sequence_number.is_none() {
-        options.initial_sequence_number = Some(sender.next_sequence_number());
-    }
-    if options.initial_output_timestamp.is_none()
-        && let Some(wire_timestamp_high_water) = sender.rtp_timestamp_high_water()
-    {
-        let clock_rate = sender.params().clock_rate.max(1);
-        let step = ((clock_rate as u64 * 20) / 1000) as u32;
-        options.initial_output_timestamp =
-            Some(wire_timestamp_high_water.wrapping_add(step.max(1)));
-    }
-    options
-}
-
-/// While rewrite owns the shared playback SSRC, feed each outbound packet into
-/// the paced sender so RTCP SR and the next IVR sequence stay coherent.
-struct OutboundClockSync {
-    sender: Option<std::sync::Weak<rustrtc::peer_connection::RtpSender>>,
-    relay_active: Arc<AtomicBool>,
-}
-
-impl rustrtc::peer_connection::RtpObserver for OutboundClockSync {
-    fn on_egress(&self, packet: &rustrtc::rtp::RtpPacket, _dst_addr: std::net::SocketAddr) {
-        if !self.relay_active.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(sender) = self.sender.as_ref().and_then(|w| w.upgrade()) else {
-            return;
-        };
-        if packet.header.ssrc != sender.ssrc() {
-            return;
-        }
-        sender.note_external_packet(
-            packet.header.sequence_number,
-            packet.header.timestamp,
-            packet.payload.len() as u32,
-        );
-    }
+fn rtp_sender_timelines(
+    pc: &PeerConnection,
+    kind: rustrtc::MediaKind,
+) -> Vec<Arc<rustrtc::rtp_timeline::OutboundTimeline>> {
+    pc.get_transceivers()
+        .into_iter()
+        .filter(|transceiver| transceiver.kind() == kind)
+        .filter_map(|transceiver| transceiver.sender())
+        .map(|sender| sender.timeline())
+        .collect()
 }
 
 /// Default max wait for a WebRTC peer's ICE+DTLS before degrading the fast-path
@@ -1464,6 +1406,7 @@ async fn wait_and_arm_rewrite_relay(
     options: rustrtc::RtpRewriteBridgeOptions,
     rules: &[rustrtc::RtpRewriteRule],
     video_payload_types: &[u8],
+    audio_enabled: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     let arm_started = std::time::Instant::now();
     let webrtc_pc = if MediaTransport::from_rtc_config(&source_pc.config()) == MediaTransport::WebRtc {
@@ -1496,76 +1439,42 @@ async fn wait_and_arm_rewrite_relay(
     let audio_target =
         wait_rtp_transport(destination_pc, rustrtc::MediaKind::Audio, "destination").await?;
 
-    if video_payload_types.is_empty() {
-        // Audio-only relay: remove any stale routes from an earlier
-        // negotiation, then install the single audio route.
-        source_pc.clear_rtp_rewrite_bridge();
-        let options = seed_rewrite_options_from_destination(destination_pc, rules, options);
-        audio_source.bridge_rewrite_rules_to(audio_target, options, rules.to_vec());
-        debug!(
-            session_id = %source_pc.config().label.as_deref().unwrap_or_default(),
-            leg = %leg,
-            video = false,
-            arm_ms = arm_started.elapsed().as_millis() as u64,
-            "fast-path relay armed"
-        );
-        return Ok(());
-    }
-
-    // Resolve both video transports before clearing the old routes. A missing
-    // late WebRTC video transport must not tear down working audio.
-    let video_source = wait_rtp_transport(source_pc, rustrtc::MediaKind::Video, "source").await?;
-    let video_target =
-        wait_rtp_transport(destination_pc, rustrtc::MediaKind::Video, "destination").await?;
-
+    // Resolve both video transports before clearing any live routes.
+    let video = if video_payload_types.is_empty() {
+        None
+    } else {
+        Some((
+            wait_rtp_transport(source_pc, rustrtc::MediaKind::Video, "source").await?,
+            wait_rtp_transport(destination_pc, rustrtc::MediaKind::Video, "destination").await?,
+        ))
+    };
+    let audio_timelines = rtp_sender_timelines(destination_pc, rustrtc::MediaKind::Audio);
+    let video_timelines = rtp_sender_timelines(destination_pc, rustrtc::MediaKind::Video);
+    let (video_rules, audio_rules): (Vec<_>, Vec<_>) = rules.iter().cloned().partition(|rule| {
+        video.is_some()
+            && video_timelines.iter().any(|timeline| timeline.ssrc() == rule.out_ssrc)
+    });
     source_pc.clear_rtp_rewrite_bridge();
-    let options = seed_rewrite_options_from_destination(destination_pc, rules, options);
-
-    if Arc::ptr_eq(&audio_source, &video_source) {
-        // BUNDLE source: one receive loop handles both media kinds. Only a
-        // non-BUNDLE destination needs the optional video dispatch target.
-        let destination_is_non_bundle = !Arc::ptr_eq(&audio_target, &video_target);
-        debug!(
-            session_id = %source_pc.config().label.as_deref().unwrap_or_default(),
-            leg = %leg,
-            source_bundle = true,
-            destination_bundle = !destination_is_non_bundle,
-            video_payload_types = ?video_payload_types,
-            "arming bundled RTP rewrite bridge"
-        );
-        let separate_video_target = destination_is_non_bundle.then_some(video_target);
-        audio_source.bridge_rewrite_rules_to_with_video(
-            audio_target,
-            separate_video_target,
-            video_payload_types.iter().copied().collect(),
-            options,
-            rules.to_vec(),
+    if let Some(gate) = audio_enabled {
+        audio_source.bridge_media_rewrite_rules_with_gate(
+            rustrtc::MediaKind::Audio, audio_target, options, audio_rules, audio_timelines, gate,
         );
     } else {
-        // Non-BUNDLE source: audio and video have independent receive loops,
-        // so install one ordinary one-target bridge on each source transport.
-        let (video_rules, audio_rules): (Vec<_>, Vec<_>) =
-            rules.iter().cloned().partition(|rule| {
-                rule.match_payload_type
-                    .is_some_and(|pt| video_payload_types.contains(&pt))
-            });
-        debug!(
-            session_id = %source_pc.config().label.as_deref().unwrap_or_default(),
-            leg = %leg,
-            source_bundle = false,
-            destination_bundle = Arc::ptr_eq(&audio_target, &video_target),
-            audio_rules = audio_rules.len(),
-            video_rules = video_rules.len(),
-            "arming separate audio/video RTP rewrite bridges"
+        audio_source.bridge_media_rewrite_rules(
+            rustrtc::MediaKind::Audio, audio_target, options, audio_rules, audio_timelines,
         );
-        audio_source.bridge_rewrite_rules_to(audio_target, options, audio_rules);
-        video_source.bridge_rewrite_rules_to(video_target, options, video_rules);
+    }
+    let has_video = video.is_some();
+    if let Some((video_source, video_target)) = video {
+        video_source.bridge_media_rewrite_rules(
+            rustrtc::MediaKind::Video, video_target, options, video_rules, video_timelines,
+        );
     }
 
     debug!(
         session_id = %source_pc.config().label.as_deref().unwrap_or_default(),
         leg = %leg,
-        video = true,
+        video = has_video,
         arm_ms = arm_started.elapsed().as_millis() as u64,
         "fast-path relay armed"
     );
@@ -1621,8 +1530,6 @@ fn build_rtc_config(cfg: &LegConfig) -> RtcConfiguration {
     config.rtp_buffer_capacity = 100;
     // Correlate rustrtc media/ICE logs with the call (see LegConfig::call_id).
     config.label = cfg.call_id.clone();
-    config.media_error_log_interval = Duration::from_millis(cfg.quality_stats.log_interval_ms);
-    config.runtime_handle = tokio::runtime::Handle::try_current().ok();
     config.media_capabilities = Some(rustrtc::config::MediaCapabilities {
         audio: cfg.codecs.iter().map(audio_capability_from_codec).collect(),
         video: cfg.video_codecs.clone(),
@@ -1745,11 +1652,6 @@ pub fn ensure_video_sender_for_pc(
     let (_, video_track, _) = sample_track(MediaKind::Video, 8);
     pc.add_track(video_track, params)?;
     Ok(())
-}
-
-/// The audio sender SSRC of a PC.
-fn sender_ssrc(pc: &PeerConnection) -> u32 {
-    sender_ssrc_for_kind(pc, rustrtc::MediaKind::Audio)
 }
 
 #[cfg(test)]
@@ -1923,6 +1825,7 @@ mod tests {
             Default::default(),
             &[],
             &[96],
+            None,
         )
         .await;
         assert!(missing_video.is_err(), "video transports must be required");
@@ -1938,6 +1841,7 @@ mod tests {
             Default::default(),
             &[],
             &[96],
+            None,
         )
         .await;
         assert!(
@@ -1956,6 +1860,7 @@ mod tests {
             Default::default(),
             &[],
             &[96],
+            None,
         )
         .await
         .expect("relay should arm once all transports are ready");
@@ -2666,8 +2571,7 @@ mod p24_uac_test {
         // profile (RFC 4733 telephone-event on PT 101).
         let send_state = leg.dtmf_send.lock();
         assert_eq!(send_state.dtmf_pt, Some(101));
-        assert_eq!(send_state.sequence, 0);
-        assert_eq!(send_state.timestamp, 0);
+        assert_eq!(send_state.next_timestamp, None);
     }
 
     /// Field-report repro fingerprint: recording-anchored MediaBridge builds

@@ -137,6 +137,7 @@ impl E2eTestServer {
             proxy_config,
             E2eTestServerInject::default(),
             "E2E test server started",
+            false,
         )
         .await
     }
@@ -190,6 +191,7 @@ impl E2eTestServer {
             proxy_config,
             E2eTestServerInject::default(),
             "E2E test server started with custom config",
+            false,
         )
         .await
     }
@@ -204,6 +206,20 @@ impl E2eTestServer {
             proxy_config,
             inject,
             "E2E test server started with custom config",
+            false,
+        )
+        .await
+    }
+
+    pub async fn start_with_acl_and_inject(
+        proxy_config: ProxyConfig,
+        inject: E2eTestServerInject,
+    ) -> Result<Self> {
+        Self::start_with_config_and_inject(
+            proxy_config,
+            inject,
+            "E2E test server started with trunk ACL",
+            true,
         )
         .await
     }
@@ -212,6 +228,7 @@ impl E2eTestServer {
         proxy_config: ProxyConfig,
         inject: E2eTestServerInject,
         label: &str,
+        with_acl: bool,
     ) -> Result<Self> {
         // portpicker probes a port and RELEASES it before returning, so a
         // concurrently starting test server can snipe it in between — the
@@ -233,6 +250,9 @@ impl E2eTestServer {
             config.ws_port = base.ws_port;
             config.useragent = base.useragent;
             config.modules = base.modules;
+            if with_acl {
+                config.modules.get_or_insert_with(Vec::new).insert(0, "acl".into());
+            }
             config.ensure_user = Some(false);
             // Latching: keep the caller's value (ProxyConfig::default() is
             // enabled; constructors that need it off set it explicitly
@@ -241,6 +261,11 @@ impl E2eTestServer {
             let mode = config.media_proxy;
             let (builder, cdr_capture, cancel_token) = Self::base_builder(config, &inject).await?;
             let builder = test_helpers::register_standard_modules(builder);
+            let builder = if with_acl {
+                builder.register_module("acl", rustpbx::proxy::acl::AclModule::create)
+            } else {
+                builder
+            };
             #[allow(unused_mut)]
             let mut builder = match &inject.agent_registry {
                 Some(registry) => builder.with_agent_registry(registry.clone()),

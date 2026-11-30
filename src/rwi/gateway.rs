@@ -961,6 +961,14 @@ impl RwiGateway {
             if flat.event_type == "call_transferred" {
                 Self::snapshot_transfer_source(&mut payload, &meta);
             }
+            // Preserve the IVR execution ID while carrying the trusted business root.
+            if flat.event_type == "ivr_step_trace"
+                && meta.routing_session_id.as_ref() == Some(call_id)
+                && let Some(root) = ctx_root.as_ref().filter(|root| *root != call_id)
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("root_session_id".into(), serde_json::Value::String(root.clone()));
+            }
             let ctx = crate::rwi::proto::EventCallContext::from(meta);
             merge_event_context(&mut payload, Some(&ctx));
             payload

@@ -489,6 +489,19 @@ pub struct CallModule {
     pub(crate) inner: Arc<CallModuleInner>,
 }
 
+/// Logical trunk identity for an inbound leg whose live root is already owned.
+#[derive(Clone)]
+pub(crate) struct TrunkReentryCorrelation(pub String);
+
+pub(crate) struct TrunkPrimaryRegistration {
+    pub(crate) call_id: String,
+    pub(crate) record_id: String,
+    pub(crate) owner: parking_lot::Mutex<Option<(
+        crate::proxy::active_call_registry::PendingCallId,
+        crate::call::runtime::SessionGuard,
+    )>>,
+}
+
 impl CallModule {
     pub fn create(server: SipServerRef, config: Arc<ProxyConfig>) -> Result<Box<dyn ProxyModule>> {
         let module = CallModule::new(config, server);
@@ -564,60 +577,115 @@ impl CallModule {
     /// else keeps the legacy derivation: reuse the Call-ID when it is
     /// id-shaped (unless `session_id_inherit_callid` is disabled), else a
     /// fresh id; plain P2P internal calls keep the raw Call-ID verbatim.
-    pub(crate) fn resolve_inbound_session_id(
+    pub(crate) async fn resolve_inbound_session_id(
         server: &SipServerRef,
         cookie: &TransactionCookie,
         original: &rsipstack::sip::Request,
         dialog_id: &str,
         session_id_enabled: bool,
-    ) -> String {
+    ) -> (String, Option<TrunkReentryCorrelation>) {
         if let Some(root) = Self::inherited_child_session_id(server, cookie, original) {
-            return root;
+            return (root, None);
         }
-        if session_id_enabled {
-            // Custom correlation header — the TOP-priority adopt channel for
-            // trunk-sourced INVITEs (after cluster child-leg inheritance):
-            // trunk-level `session_id_header` wins over the global default,
-            // and both outrank the standard `Session-ID` header / Call-ID
-            // reuse. Registered clients and anonymous peers (no
-            // `TrunkContext`) cannot merge calls by planting the header.
-            if let Some(trunk) = cookie.get_extension::<TrunkContext>() {
-                let header_name = server.data_context.session_id_header_for(Some(&trunk.name));
-                if let Some(name) = header_name.as_deref() {
-                    if let Some(id) =
-                        crate::call::session_id::extract_from_source_header(original, name)
-                    {
-                        if server.active_call_registry.get(&id).is_none() {
-                            return id;
-                        }
-                        // LIVE on this node: either the same logical call
-                        // re-entering (the G↔R multi-hop chain — the far side
-                        // re-dials BEFORE releasing its bridge, so the
-                        // overlap is structural, not a teardown race) or a
-                        // foreign reuse of the correlation value. Adopt by
-                        // default: concurrent same-id sessions ride the
-                        // registry's latest-wins upsert and instance-guarded
-                        // teardown (the REFER-Replaces precedent);
-                        // `session_id_live_reentry_adopt = false` restores
-                        // the unique-id back-off.
-                        if server.proxy_config.load().session_id_live_reentry_adopt {
-                            info!(
-                                root = %id,
-                                "trunk correlation id live on this node; adopting as the same logical call re-entering"
-                            );
-                            return id;
-                        }
-                        warn!(
-                            root = %id,
-                            "trunk correlation id already live on this node; keeping a unique session id (session_id_live_reentry_adopt = false)"
-                        );
-                    }
-                }
+        if !session_id_enabled {
+            return (dialog_id.to_string(), None);
+        }
+
+        if let Some(root) = Self::trunk_correlation(server, cookie, original) {
+            let live_on_node = server.active_call_registry.get(&root).is_some();
+            let root_available = !live_on_node
+                && matches!(server.session_registry.lookup_owner_checked(&root).await, Ok(None));
+            if root_available {
+                return (root, None);
             }
-            crate::call::session_id::derive_from_call_id(dialog_id)
-        } else {
-            dialog_id.to_string()
+            return Self::split_trunk_id(server, root, dialog_id, live_on_node);
         }
+        (crate::call::session_id::derive_from_call_id(dialog_id), None)
+    }
+
+    fn trunk_correlation(
+        server: &SipServerRef,
+        cookie: &TransactionCookie,
+        request: &rsipstack::sip::Request,
+    ) -> Option<String> {
+        let trunk = cookie.get_extension::<TrunkContext>()?;
+        let name = server.data_context.session_id_header_for(Some(&trunk.name))?;
+        crate::call::session_id::extract_from_source_header(request, &name)
+    }
+
+    fn split_trunk_id(
+        server: &SipServerRef,
+        root: String,
+        dialog_id: &str,
+        live_on_node: bool,
+    ) -> (String, Option<TrunkReentryCorrelation>) {
+        let adopt = server.proxy_config.load().session_id_live_reentry_adopt;
+        let call_id = if adopt {
+            crate::call::session_id::generate()
+        } else {
+            let derived = crate::call::session_id::derive_from_call_id(dialog_id);
+            if derived == root {
+                crate::call::session_id::generate()
+            } else {
+                derived
+            }
+        };
+        if adopt {
+            let message = if live_on_node {
+                "trunk correlation id live on this node; adopting as the same logical call re-entering"
+            } else {
+                "trunk correlation id could not be claimed; retaining it as the logical session ID"
+            };
+            info!(%call_id, session_id = %root, "{message}");
+            (call_id, Some(TrunkReentryCorrelation(root)))
+        } else {
+            let message = if live_on_node {
+                "trunk correlation id already live on this node; keeping a unique session id (session_id_live_reentry_adopt = false)"
+            } else {
+                "trunk correlation id could not be claimed; keeping a unique session id (session_id_live_reentry_adopt = false)"
+            };
+            warn!(%call_id, session_id = %call_id, correlation_id = %root, "{message}");
+            (call_id, None)
+        }
+    }
+
+    async fn claim_trunk_primary(
+        server: &SipServerRef,
+        call_id: &str,
+        caller: String,
+        callee: String,
+        direction: DialDirection,
+    ) -> Option<Arc<TrunkPrimaryRegistration>> {
+        let local = server.active_call_registry.claim_pending_id(call_id)?;
+        let info = crate::call::runtime::SessionInfo {
+            call_id: call_id.to_owned(),
+            node_id: server
+                .cluster_self_addr
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "local".to_string()),
+            caller,
+            callee,
+            direction: direction.to_string(),
+            target_session_id: None,
+            started_at: chrono::Utc::now(),
+        };
+        let owner = match crate::call::runtime::SessionGuard::claim(
+            server.session_registry.clone(), info,
+        )
+        .await
+        {
+            Ok(owner) => owner?,
+            Err(error) => {
+                warn!(%call_id, session_id = %call_id, %error, "Could not claim inbound trunk session ID");
+                return None;
+            }
+        };
+        Some(Arc::new(TrunkPrimaryRegistration {
+            call_id: call_id.to_owned(),
+            record_id: format!("cdr-{}", uuid::Uuid::new_v4().simple()),
+            owner: parking_lot::Mutex::new(Some((local, owner))),
+        }))
     }
 
     /// Root id a CLUSTER PEER declares for a child leg of an existing logical
@@ -662,6 +730,9 @@ impl CallModule {
             // `session_id_header`) — the bounded charset keeps it wire-safe.
             // The standard `Session-ID` header channel stays hex-gated.
             .or_else(|| crate::call::session_id::normalize_custom(&cc_uui.session_id))?;
+        if crate::call::session_id::extract_peer_reentry_root(original).is_some() {
+            return Some(crate::call::session_id::generate());
+        }
         if server.active_call_registry.get(&root).is_some() {
             debug!(
                 root = %root,
@@ -1236,13 +1307,33 @@ impl CallModule {
             && pending_app.is_none()
             && pending_queue.is_none()
             && routed_forward.is_none());
-        let session_id = Self::resolve_inbound_session_id(
+        let (mut session_id, mut correlation) = Self::resolve_inbound_session_id(
             &self.inner.server,
             cookie,
             original,
             &dialog_id,
             session_id_enabled,
-        );
+        )
+        .await;
+        let mut primary_registration = None;
+        if session_id_enabled
+            && correlation.is_none()
+            && Self::trunk_correlation(&self.inner.server, cookie, original).as_deref()
+                == Some(session_id.as_str())
+        {
+            primary_registration = Self::claim_trunk_primary(
+                &self.inner.server,
+                &session_id,
+                caller_uri.to_string(),
+                callee_uri.to_string(),
+                direction,
+            )
+            .await;
+            if primary_registration.is_none() {
+                (session_id, correlation) =
+                    Self::split_trunk_id(&self.inner.server, session_id, &dialog_id, false);
+            }
+        }
         let mut dialplan = Dialplan::new(session_id.clone(), original.clone(), direction)
             .with_session_id_enabled(session_id_enabled)
             .with_caller(
@@ -1255,6 +1346,12 @@ impl CallModule {
             .with_recording(recording)
             .with_route_invite(route_invite)
             .with_passthrough_failure(self.inner.server.proxy_config.load().passthrough_failure);
+        if let Some(correlation) = correlation {
+            dialplan.extensions.insert(correlation);
+        }
+        if let Some(registration) = primary_registration {
+            dialplan.extensions.insert(registration);
+        }
 
         // Resolve the original-header passthrough rule for the (direct) callee
         // target(s) before moving `targets` into the dialplan. Internal
@@ -1405,7 +1502,9 @@ impl CallModule {
             if let Some(busy_wait) = hints.busy_wait.take() {
                 dialplan.busy_wait = Some(busy_wait.to_plan());
             }
-            dialplan.extensions = std::mem::take(&mut hints.extensions);
+            dialplan
+                .extensions
+                .extend(std::mem::take(&mut hints.extensions));
             *dialplan.concurrency_holds.lock() = std::mem::take(&mut hints.concurrency_holds);
             dialplan.concurrent_call_lease = hints.concurrent_call_lease;
         } else {
@@ -1720,8 +1819,15 @@ impl CallModule {
         if sanitized.is_empty() {
             return None;
         }
-        path.push(sanitized);
-        path.set_extension("wav");
+        if let Some(registration) = dialplan
+            .extensions
+            .get::<Arc<TrunkPrimaryRegistration>>()
+        {
+            path.push(format!("{sanitized}_{}.wav", registration.record_id));
+        } else {
+            path.push(sanitized);
+            path.set_extension("wav");
+        }
 
         let option = RecorderOption {
             recorder_file: path.to_string_lossy().into_owned(),
@@ -5890,7 +5996,9 @@ mod tests {
         let request = child_leg_invite(&call_id, root);
         let resolved = CallModule::resolve_inbound_session_id(
             &server, &cookie, &request, &call_id, true,
-        );
+        )
+        .await
+        .0;
         assert_eq!(
             resolved, root,
             "a cluster child leg must adopt the root session id, not a fresh per-leg id"
@@ -5909,7 +6017,9 @@ mod tests {
         let request = child_leg_invite(&call_id, root);
         let resolved = CallModule::resolve_inbound_session_id(
             &server, &cookie, &request, &call_id, false,
-        );
+        )
+        .await
+        .0;
         assert_eq!(
             resolved, root,
             "raw-Call-ID fallback must not leak the -r2 suffix into the session id"
@@ -5929,7 +6039,9 @@ mod tests {
         let request = child_leg_invite(&call_id, root);
         let resolved = CallModule::resolve_inbound_session_id(
             &server, &cookie, &request, &call_id, true,
-        );
+        )
+        .await
+        .0;
         assert_eq!(resolved, root);
     }
 
@@ -5947,7 +6059,9 @@ mod tests {
         let request = child_leg_invite(&call_id, root);
         let resolved = CallModule::resolve_inbound_session_id(
             &server, &cookie, &request, &call_id, true,
-        );
+        )
+        .await
+        .0;
         assert_ne!(resolved, root);
         assert_eq!(
             resolved.len(),
@@ -5998,7 +6112,9 @@ mod tests {
         let request = child_leg_invite(&call_id, root);
         let resolved = CallModule::resolve_inbound_session_id(
             &server, &cookie, &request, &call_id, true,
-        );
+        )
+        .await
+        .0;
         assert_ne!(
             resolved, root,
             "a live local session with the root id must block adoption"
@@ -6103,7 +6219,9 @@ mod tests {
             &request,
             "aabbccddeeff00112233445566778899",
             true,
-        );
+        )
+        .await
+        .0;
         assert_eq!(
             resolved, "call-2026-00042",
             "the configured source header must win over Call-ID reuse; settings at failure: {:?}",
@@ -6132,7 +6250,9 @@ mod tests {
             &request,
             "aabbccddeeff00112233445566778899",
             true,
-        );
+        )
+        .await
+        .0;
         assert_eq!(
             resolved, "aabbccddeeff00112233445566778899",
             "a non-trunk source must not adopt the planted header"
@@ -6165,7 +6285,9 @@ mod tests {
             &request,
             "aabbccddeeff00112233445566778899",
             true,
-        );
+        )
+        .await
+        .0;
         assert_eq!(
             resolved, "call-2026-00042",
             "the trunk's custom header must outrank the standard Session-ID header"
@@ -6207,7 +6329,9 @@ mod tests {
             &request,
             "aabbccddeeff00112233445566778899",
             true,
-        );
+        )
+        .await
+        .0;
         assert_eq!(
             resolved, "customer-value-42",
             "the trunk-level header must win over the global default header"
@@ -6233,7 +6357,9 @@ mod tests {
             &request,
             "0b9e6c1e1b404e8f9c212f5a8d3e7b61",
             true,
-        );
+        )
+        .await
+        .0;
         assert_eq!(resolved, "0b9e6c1e1b404e8f9c212f5a8d3e7b61");
     }
 
@@ -6257,7 +6383,9 @@ mod tests {
             &request,
             "raw-p2p-call-id",
             false,
-        );
+        )
+        .await
+        .0;
         assert_eq!(
             resolved, "raw-p2p-call-id",
             "legacy P2P behaviour must survive configured source headers"
@@ -6285,7 +6413,9 @@ mod tests {
         ));
         let resolved = CallModule::resolve_inbound_session_id(
             &server, &cookie, &request, &call_id, true,
-        );
+        )
+        .await
+        .0;
         assert_eq!(
             resolved, root,
             "cluster child-leg adoption must outrank a configured source header"
@@ -6325,7 +6455,9 @@ mod tests {
         };
         let resolved = CallModule::resolve_inbound_session_id(
             &server, &cookie, &request, root, true,
-        );
+        )
+        .await
+        .0;
         assert_eq!(
             resolved, root,
             "a cluster child leg must adopt a non-hex custom root from the peer UUI"
@@ -6386,7 +6518,9 @@ mod tests {
             &request,
             "aabbccddeeff00112233445566778899",
             true,
-        );
+        )
+        .await
+        .0;
         assert_ne!(
             resolved, live_id,
             "a live local session with the correlation id must block adoption"
@@ -6397,20 +6531,9 @@ mod tests {
         );
     }
 
-    /// PRODUCTION REGRESSION CONTRACT — CDR #373296, the G↔R multi-hop
-    /// transfer chain ("呼入R→人工 → 转G出租车IVR → G人工 → 转回R IVR/人工 → 再次转回R").
-    ///
-    /// The G side re-enters R with `X-RustPBX-SessionID: a859f71f1a805afa`
-    /// while R's PREVIOUS leg of the same logical call is still live — the
-    /// overlap is STRUCTURAL: the far side re-dials before releasing its
-    /// bridge, so the old session always occupies the id at INVITE time.
-    /// `session_id_live_reentry_adopt` (default ON) treats the re-entry as
-    /// the same logical call and keeps the root id verbatim — the pre-b91d04ffd
-    /// divergence minted 9e32d85099fae249 here (concurrent-reuse back-off,
-    /// production 2026-11-24). Once the previous leg finishes tearing down,
-    /// the identical INVITE adopts the same value: one id either way.
+    /// A trusted trunk keeps its logical root while the first leg owns it.
     #[tokio::test]
-    async fn multi_hop_trunk_reentry_adopts_live_root_by_default() {
+    async fn multi_hop_trunk_reentry_keeps_live_root_as_correlation_by_default() {
         use crate::proxy::active_call_registry::{ActiveProxyCallEntry, ActiveProxyCallStatus};
         use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
 
@@ -6461,26 +6584,23 @@ mod tests {
             },
             handle,
         );
-        // Settings window wraps ONLY the synchronous resolutions — the
-        // generator settings are process-global and sibling tests read them
-        // without the lock.
         let (resolved, adopted_after_teardown) = {
             let _settings = SourceHeaderSettings::install_length(16, Some(CORRELATION_HEADER));
-            let resolved = CallModule::resolve_inbound_session_id(
+            let (resolved, correlation) = CallModule::resolve_inbound_session_id(
                 &server, &cookie, &request, SBC_CALL_ID, true,
-            );
-            // Invariant: once the prior leg finishes tearing down, the
-            // identical INVITE still resolves to the same root id — the
-            // resolution result is independent of the overlap window.
+            ).await;
+            assert_eq!(correlation.as_ref().map(|value| value.0.as_str()), Some(ROOT));
             server.active_call_registry.remove(ROOT);
             let adopted_after_teardown = CallModule::resolve_inbound_session_id(
                 &server, &cookie, &request, SBC_CALL_ID, true,
-            );
+            )
+            .await
+            .0;
             (resolved, adopted_after_teardown)
         };
-        assert_eq!(
+        assert_ne!(
             resolved, ROOT,
-            "a re-entering leg of a live logical call must keep the root session id"
+            "a re-entering leg must not replace the live root's control ID"
         );
         assert_eq!(
             adopted_after_teardown, ROOT,
@@ -6544,7 +6664,9 @@ mod tests {
             let _settings = SourceHeaderSettings::install_length(16, Some(CORRELATION_HEADER));
             let resolved = CallModule::resolve_inbound_session_id(
                 &server, &cookie, &request, SBC_CALL_ID, true,
-            );
+            )
+            .await
+            .0;
             let id_shaped = crate::call::session_id::is_session_id_like(&resolved);
             (resolved, id_shaped)
         };

@@ -29,6 +29,9 @@ pub struct RootCallInfo {
 pub struct EventCallContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Control session that owns the IVR/queue visit of a split trunk reentry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consult_parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +103,8 @@ pub struct CallMeta {
     /// (inbound root Call-ID, generated root for originates, inherited by
     /// transfer/consult children). See `call::uui`.
     pub session_id: Option<String>,
+    /// Present only for a trusted split trunk reentry or its peer dispatch.
+    pub routing_session_id: Option<String>,
     /// Verified original call, separate from the physical consultation ID.
     pub consult_parent_session_id: Option<String>,
     /// Originator's consultation ID on events emitted from the target node.
@@ -136,6 +141,7 @@ impl From<CallMeta> for EventCallContext {
     fn from(m: CallMeta) -> Self {
         EventCallContext {
             session_id: m.session_id,
+            routing_session_id: m.routing_session_id,
             consult_parent_session_id: m.consult_parent_session_id,
             consult_session_id: m.consult_session_id,
             caller: m.caller,

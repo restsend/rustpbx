@@ -40,6 +40,18 @@ use std::sync::RwLock;
 
 use rsipstack::sip::{Header, HeadersExt, Param, Request, ToTypedHeader};
 
+/// Logical root sent by a peer dispatching an independently controlled trunk leg.
+pub(crate) const PEER_REENTRY_ROOT_HEADER: &str = "X-RustPBX-Reentry-Root";
+pub(crate) const PEER_REENTRY_FROM_PARAM: &str = "rustpbx-reentry-v1";
+
+/// Only a dispatcher that generated the From marker can supply the root.
+/// Location headers can carry arbitrary contact metadata on older nodes.
+pub(crate) fn extract_peer_reentry_root(request: &Request) -> Option<String> {
+    generated_from_marker(request, PEER_REENTRY_FROM_PARAM)
+        .then(|| extract_from_source_header(request, PEER_REENTRY_ROOT_HEADER))
+        .flatten()
+}
+
 pub(crate) const CONSULT_PARENT_HEADER: &str = "X-CC-Consult-Parent";
 pub(crate) const CONSULT_SESSION_HEADER: &str = "X-CC-Consult-Session";
 pub(crate) const CONSULT_DATA_JOIN_PARAM: &str = "cc-consult-data-join-v1";
@@ -48,6 +60,10 @@ pub(crate) const CONSULT_DATA_JOIN_PARAM: &str = "cc-consult-data-join-v1";
 /// also be copied from a registration by older dispatchers, which cannot
 /// produce the matching outcome.
 pub(crate) fn peer_consultation_uses_data_join(request: &Request) -> bool {
+    generated_from_marker(request, CONSULT_DATA_JOIN_PARAM)
+}
+
+fn generated_from_marker(request: &Request, marker: &str) -> bool {
     let mut from_headers = request.headers.iter().filter(|header| {
         header.name().eq_ignore_ascii_case("From") || header.name().eq_ignore_ascii_case("f")
     });
@@ -61,7 +77,7 @@ pub(crate) fn peer_consultation_uses_data_join(request: &Request) -> bool {
         return false;
     };
     let mut markers = from.params.iter().filter(|param| {
-        matches!(param, Param::Other(name, _) if name.value().eq_ignore_ascii_case(CONSULT_DATA_JOIN_PARAM))
+        matches!(param, Param::Other(name, _) if name.value().eq_ignore_ascii_case(marker))
     });
     matches!(markers.next(), Some(Param::Other(_, None))) && markers.next().is_none()
 }

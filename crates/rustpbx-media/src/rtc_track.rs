@@ -27,12 +27,12 @@ impl RtcTrack {
 
     pub fn new_with_video(
         track_id: String,
-        config: RtcConfiguration,
+        mut config: RtcConfiguration,
         rtp_map: Vec<negotiate::CodecInfo>,
         video_capabilities: Vec<rustrtc::config::VideoCapability>,
     ) -> Self {
-        let _handle = tokio::runtime::Handle::try_current();
-        let _guard = _handle.as_ref().ok().map(|h| h.enter());
+        let worker = crate::runtime::bind_peer(&mut config);
+        let _guard = worker.as_ref().map(|h| h.enter());
         let pc = PeerConnection::new(config);
 
         let (tx, audio_track, _) =

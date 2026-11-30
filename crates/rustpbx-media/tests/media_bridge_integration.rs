@@ -1588,8 +1588,12 @@ async fn relay_timeline_survives_hold_playback_and_source_switches() {
                 }
             }).await.unwrap_or_else(|_| panic!("{codec:?} source={source} hold_music={play_hold_music}: relay must resume"));
             assert_eq!(after.1.sequence_number, before.1.sequence_number.wrapping_add(1), "{codec:?}: sequence reset on resume");
-            assert_eq!(after.1.timestamp.wrapping_sub(before.1.timestamp), 160,
-                "{codec:?}: resume must continue one packet after the sender's last timestamp");
+            // The vendor timeline re-anchors with elapsed RTP clock ticks
+            // and a one-ptime minimum, including hold without local output.
+            let advance = after.1.timestamp.wrapping_sub(before.1.timestamp);
+            let elapsed_ticks = after.0.duration_since(before.0).as_millis() as u32 * 8;
+            assert!((160..=elapsed_ticks.max(160) + 320).contains(&advance),
+                "{codec:?}: resumed clock diverged from the previous packet (advance={advance}, elapsed={elapsed_ticks})");
             tokio::time::sleep(Duration::from_millis(100)).await;
             let packets = capture.0.lock().unwrap();
             let resumed: Vec<_> = packets.iter().filter(|(time, h)| *time >= after.0 && h.ssrc == relay_ssrc).collect();

@@ -9,9 +9,8 @@
 //!
 //! The recorder hot path is lock-free: an immutable sender performs one
 //! non-blocking channel enqueue. Stats and steady-state SSRC/PT tracking use
-//! atomics, and DTMF payload matching uses a lock-free bitmask. Only the
-//! stateful DTMF detector has a `parking_lot::Mutex`, acquired for the rare
-//! telephone-event packets rather than normal audio.
+//! atomics, and DTMF payload matching uses a lock-free bitmask. The stateful
+//! DTMF detector uses a mutex for telephone-event packets.
 //!
 //! This replaces the old `RecorderTap` (which implemented the post-bridge
 //! `RtpReceiverInterceptor` and missed relay packets). For NACK / RTCP
@@ -22,8 +21,6 @@
 //! allowing DTMF tones to be synthesized into WAV recordings. Video and unknown
 //! RTP payload types are excluded.
 
-use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
@@ -87,38 +84,6 @@ pub(crate) struct TapStats {
     pub ingress_packets: u64,
     pub egress_packets: u64,
     pub recording_queue_drops: u64,
-    pub audio_packet_samples: Option<AudioPacketSamples>,
-}
-
-const AUDIO_PACKET_SAMPLES: usize = 4;
-
-/// Plaintext packet evidence, without retaining audio bytes.
-/// Payload hashes are comparable only within the same process/build.
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct AudioPacketSample {
-    pub(crate) ssrc: u32,
-    pub(crate) payload_type: u8,
-    pub(crate) sequence: u16,
-    pub(crate) timestamp: u32,
-    pub(crate) payload_bytes: usize,
-    pub(crate) payload_hash: String,
-    pub(crate) peer_addr: std::net::SocketAddr,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct AudioPacketSamples {
-    ingress: VecDeque<AudioPacketSample>,
-    // The transport observer runs before SRTP protection and socket sending.
-    // These samples cannot establish wire delivery, even when hashes match.
-    egress_attempts: VecDeque<AudioPacketSample>,
-}
-
-impl AudioPacketSamples {
-    /// Most recent inbound packet seen by this observer (diagnostics anchor
-    /// for stall watchers: "last evidence before the wire went quiet").
-    pub(crate) fn last_ingress(&self) -> Option<&AudioPacketSample> {
-        self.ingress.back()
-    }
 }
 
 /// Plaintext observer for one leg: stats + DTMF detection + recording.
@@ -130,8 +95,6 @@ pub struct IngressTap {
     // ── stats (lock-free) ────────────────────────────────────────────────
     ingress_packets: AtomicU64,
     egress_packets: AtomicU64,
-    audio_packet_samples_enabled: AtomicBool,
-    audio_packet_samples: Mutex<Option<AudioPacketSamples>>,
     /// Whether to keep populating `ingress_ssrc_pts` on the hot path. The map
     /// exists only to let the RTCP relay rewrite a WebRTC receiver's PLI/NACK
     /// back onto the peer's real sender SSRC; for plain RTP↔RTP bridges (no
@@ -144,6 +107,7 @@ pub struct IngressTap {
     /// (ssrc, pt) pair this cache lets `process` skip the DashMap lookup/insert
     /// (previously a per-packet shard lock + SipHash + HashSet insert).
     last_ingress_ssrc_pt: AtomicU64,
+    last_audio_ssrc_pt: AtomicU64,
     /// Ingress SSRC → payload types seen (post-SRTP-unprotect, pre-rewrite).
     /// Lets the RTCP relay map a receiver's PLI/NACK (targeting the relayed
     /// SSRC) back onto the peer's real sender SSRC so the peer browser's
@@ -205,10 +169,9 @@ impl IngressTap {
         let tap = Arc::new(Self {
             ingress_packets: AtomicU64::new(0),
             egress_packets: AtomicU64::new(0),
-            audio_packet_samples_enabled: AtomicBool::new(false),
-            audio_packet_samples: Mutex::new(None),
             track_ingress_ssrc_pts: AtomicBool::new(true),
             last_ingress_ssrc_pt: AtomicU64::new(u64::MAX),
+            last_audio_ssrc_pt: AtomicU64::new(u64::MAX),
             ingress_ssrc_pts: DashMap::new(),
             dtmf_pt_mask: PtMask::new(),
             dtmf_detector: Mutex::new(DtmfDetector::default()),
@@ -221,15 +184,6 @@ impl IngressTap {
         });
         tap.set_audio_payload_types(audio_payload_types);
         tap
-    }
-
-    pub(crate) fn enable_audio_packet_samples(&self) {
-        *self.audio_packet_samples.lock() = Some(AudioPacketSamples {
-            ingress: VecDeque::with_capacity(AUDIO_PACKET_SAMPLES),
-            egress_attempts: VecDeque::with_capacity(AUDIO_PACKET_SAMPLES),
-        });
-        self.audio_packet_samples_enabled
-            .store(true, Ordering::Release);
     }
 
     /// Enable/disable hot-path SSRC→PT tracking (see `track_ingress_ssrc_pts`).
@@ -313,7 +267,6 @@ impl IngressTap {
                 .as_ref()
                 .map(|sender| sender.dropped_packets())
                 .unwrap_or(0),
-            audio_packet_samples: self.audio_packet_samples.lock().clone(),
         }
     }
 
@@ -335,6 +288,12 @@ impl IngressTap {
             .max()
     }
 
+    /// Select the latest accepted speech source for the vendor's SSRC-keyed stats.
+    pub(crate) fn latest_audio_source(&self) -> Option<(u32, u8)> {
+        let source = self.last_audio_ssrc_pt.load(Ordering::Relaxed);
+        (source != u64::MAX).then_some(((source >> 8) as u32, source as u8))
+    }
+
     /// Shared processing for both directions: stats + DTMF + record.
     #[inline]
     fn process(
@@ -343,6 +302,8 @@ impl IngressTap {
         packet: &RtpPacket,
         peer_addr: std::net::SocketAddr,
     ) {
+        let pt = packet.header.payload_type;
+        let is_audio = self.is_audio_payload_type(pt);
         match direction {
             PacketDirection::Ingress => {
                 self.ingress_packets.fetch_add(1, Ordering::Relaxed);
@@ -352,9 +313,11 @@ impl IngressTap {
                 // cache lets us skip the DashMap entirely for the (overwhelming)
                 // steady-state packets; the map is only touched when a new
                 // (ssrc,pt) pair first appears.
+                let key = (u64::from(packet.header.ssrc) << 8) | u64::from(pt);
+                if is_audio && self.last_audio_ssrc_pt.load(Ordering::Relaxed) != key {
+                    self.last_audio_ssrc_pt.store(key, Ordering::Relaxed);
+                }
                 if self.track_ingress_ssrc_pts.load(Ordering::Relaxed) {
-                    let key =
-                        ((packet.header.ssrc as u64) << 8) | packet.header.payload_type as u64;
                     if self.last_ingress_ssrc_pt.load(Ordering::Relaxed) != key {
                         self.last_ingress_ssrc_pt.store(key, Ordering::Relaxed);
                         self.ingress_ssrc_pts
@@ -373,34 +336,6 @@ impl IngressTap {
         // Decoding egress too would see the same bridged digit a second time on
         // the destination leg and could poison this tap's deduplication state.
         // Raw telephone-event RTP in both directions still reaches the recorder.
-        let pt = packet.header.payload_type;
-        if self.audio_packet_samples_enabled.load(Ordering::Acquire)
-            && self.is_audio_payload_type(pt)
-        {
-            // Compare payloads across this instance's ingress/egress boundaries;
-            // RTP headers legitimately change during relay. No decode or raw audio log.
-            let mut hash = DefaultHasher::new();
-            hash.write(&packet.payload);
-            let sample = AudioPacketSample {
-                ssrc: packet.header.ssrc,
-                payload_type: pt,
-                sequence: packet.header.sequence_number,
-                timestamp: packet.header.timestamp,
-                payload_bytes: packet.payload.len(),
-                payload_hash: format!("{:016x}", hash.finish()),
-                peer_addr,
-            };
-            if let Some(samples) = self.audio_packet_samples.lock().as_mut() {
-                let samples = match direction {
-                    PacketDirection::Ingress => &mut samples.ingress,
-                    PacketDirection::Egress => &mut samples.egress_attempts,
-                };
-                if samples.len() == AUDIO_PACKET_SAMPLES {
-                    samples.pop_front();
-                }
-                samples.push_back(sample);
-            }
-        }
         if direction == PacketDirection::Ingress && self.is_dtmf_payload_type(pt) {
             let payload_len = packet.payload.len();
             trace!(pt, len = payload_len, "tap: telephone-event packet");
@@ -419,7 +354,7 @@ impl IngressTap {
         // updates and terminal repeats suppressed by the digit event detector.
         // The leg's capture route (see `set_capture_route`) decides whether --
         // and into which channel -- each direction is recorded.
-        if (self.is_audio_payload_type(pt) || self.is_dtmf_payload_type(pt))
+        if (is_audio || self.is_dtmf_payload_type(pt))
             && let Some(sender) = self.recorder_sender.as_ref()
         {
             let code = match direction {
@@ -431,7 +366,7 @@ impl IngressTap {
                     channel,
                     packet,
                     Some(peer_addr),
-                    self.recording_profile.read().clone(),
+                    || self.recording_profile.read().clone(),
                 );
             }
         }
@@ -483,7 +418,7 @@ mod tests {
     /// guards that lookup: audio and video SSRCs are tracked per payload type.
     #[test]
     fn ingress_ssrc_for_pts_resolves_peer_sender_ssrc() {
-        let tap = IngressTap::new(8, Vec::new(), None);
+        let tap = IngressTap::new(8, vec![111], None);
         // Bob's browser sends audio on SSRC 1001 (PT 111) and video on
         // SSRC 2002 (PT 96). Both ingress.
         tap.on_ingress(&make_packet(111, 1, 160, 1001, vec![1u8; 160]), test_addr());
@@ -500,6 +435,13 @@ mod tests {
         assert_ne!(tap.ingress_ssrc_for_pts(&[96]), Some(9999));
         // Unknown PT → None.
         assert_eq!(tap.ingress_ssrc_for_pts(&[110]), None);
+
+        // Quality sampling follows the most recent negotiated audio source,
+        // even when it has a smaller SSRC and video arrives afterwards.
+        assert_eq!(tap.latest_audio_source(), Some((1001, 111)));
+        tap.on_ingress(&make_packet(111, 2, 320, 501, vec![1; 160]), test_addr());
+        tap.on_ingress(&make_packet(96, 2, 6000, 2002, vec![1; 200]), test_addr());
+        assert_eq!(tap.latest_audio_source(), Some((501, 111)));
     }
 
     #[test]
@@ -540,7 +482,7 @@ mod tests {
     #[test]
     fn recorder_receives_audio_and_dtmf_payload_types() {
         let (tx, mut captured) = tokio::sync::mpsc::channel(16);
-        let sender = RecorderSender::new(tx);
+        let sender = RecorderSender::new(tx, Arc::new(1usize.into()));
         let tap = IngressTap::new(8, vec![0, 8], Some(sender));
         tap.set_dtmf_payload_types(vec![101]);
 
@@ -582,7 +524,7 @@ mod tests {
     #[test]
     fn capture_route_switches_channels_and_disables_directions() {
         let (tx, mut captured) = tokio::sync::mpsc::channel(16);
-        let sender = RecorderSender::new(tx);
+        let sender = RecorderSender::new(tx, Arc::new(1usize.into()));
         let tap = IngressTap::new(8, vec![0], Some(sender));
 
         // Default (caller layout): ingress->Caller, egress->Callee.

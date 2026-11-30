@@ -397,8 +397,8 @@ fn main() -> Result<()> {
     let rwi_webhook_workers = config.proxy.rwi_webhook_worker_threads.max(1);
 
     println!(
-        "SIP workers={} Media workers={} RWI webhook workers={}",
-        sip_workers, media_workers, rwi_webhook_workers
+        "SIP workers={} Media workers={} Recorder workers={} RWI webhook workers={}",
+        sip_workers, media_workers, media_workers, rwi_webhook_workers
     );
 
     let media_runtime = tokio::runtime::Builder::new_multi_thread()
@@ -409,9 +409,8 @@ fn main() -> Result<()> {
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to build media runtime: {}", e))?;
     rustpbx::utils::set_media_runtime(media_runtime.handle().clone());
-    // Recorder tasks wake per captured RTP packet; keep them off the small
-    // SIP runtime so high-concurrency recording cannot starve SIP timers.
-    rustpbx::media::media_recorder::set_recorder_runtime(media_runtime.handle().clone());
+    let recorder_runtime = rustpbx::media::media_recorder::RecorderRuntime::start(media_workers)
+        .map_err(|e| anyhow::anyhow!("Failed to build recorder runtime: {}", e))?;
 
     let rwi_webhook_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(rwi_webhook_workers)
@@ -879,6 +878,9 @@ fn main() -> Result<()> {
 
     eprintln!("Shutting down media runtime ...");
     media_runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+    if !recorder_runtime.shutdown(std::time::Duration::from_secs(10)) {
+        eprintln!("Timed out draining recording tasks during shutdown");
+    }
 
     Ok(())
 }

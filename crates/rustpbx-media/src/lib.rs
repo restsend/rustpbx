@@ -24,6 +24,7 @@ pub mod packet_diagnostics;
 pub mod recorder;
 pub mod rtc_track;
 pub mod rtp_track_builder;
+pub mod runtime;
 pub mod telemetry;
 pub mod telephone_event;
 pub mod volume_stats;

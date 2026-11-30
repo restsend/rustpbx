@@ -10,7 +10,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     callrecord::{
-        CallRecord, CallRecordHook, format_sipflow_media_key, sipflow::SipFlowSlot,
+        CallRecord, CallRecordHook, sipflow_media_key_for, sipflow::SipFlowSlot,
     },
     config::SipFlowUploadConfig,
     sipflow::SipFlowBackend,
@@ -170,7 +170,7 @@ impl CallRecordHook for SipFlowUploadHook {
             let end = Local.from_utc_datetime(&record.end_time.naive_utc());
             let duration_secs = (record.end_time - record.start_time).num_seconds() as i32;
 
-            let media_key = format_sipflow_media_key(record);
+            let media_key = sipflow_media_key_for(record.stored_call_id(), record.start_time);
 
             // When the call used file media (local/http/s3), WAV artifacts are in
             // `record.recorder` and RecordingUploadHook owns media upload. Skip
@@ -186,7 +186,6 @@ impl CallRecordHook for SipFlowUploadHook {
                 self.backend.as_ref(),
                 &self.sipflow,
                 &upload_config,
-                self.db.as_ref(),
                 storage.as_ref(),
                 signaling_storage.as_ref(),
                 call_id,
@@ -203,6 +202,15 @@ impl CallRecordHook for SipFlowUploadHook {
             .await;
 
             if let Some(url) = outcome.media_url {
+                if let (Some(db), Some(stored_call_id)) =
+                    (self.db.as_ref(), record.database_writeback_id())
+                    && let Err(error) = crate::models::call_record::update_recording_url(
+                        db, stored_call_id, &url, duration_secs,
+                    )
+                    .await
+                {
+                    warn!(%call_id, session_id = ?record.session_id, %error, "SipFlowUploadHook: failed to update recording_url");
+                }
                 record.details.recording_url = Some(url);
                 record.details.recording_duration_secs = Some(duration_secs.max(0));
                 record
@@ -248,8 +256,10 @@ pub async fn stash_sipflow_jsonl(
         .or_insert_with(|| serde_json::json!({})).as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("Invalid signaling fragment index"))?;
     fragments.insert(fragment.clone(), serde_json::Value::String(url.into()));
-    if !already_stored && let Some(db) = db {
-        crate::models::call_record::update_sipflow_fragment(db, &record.call_id, &fragment, url).await?;
+    if !already_stored && let Some(db) = db
+        && let Some(stored_call_id) = record.database_writeback_id()
+    {
+        crate::models::call_record::update_sipflow_fragment(db, stored_call_id, &fragment, url).await?;
     }
     Ok(())
 }
@@ -271,7 +281,6 @@ async fn do_upload(
     backend: &dyn SipFlowBackend,
     sipflow: &crate::callrecord::sipflow::SipFlowSlot,
     upload_config: &SipFlowUploadConfig,
-    db: Option<&DatabaseConnection>,
     storage: Option<&Storage>,
     signaling_storage: Option<&Storage>,
     call_id: &str,
@@ -317,7 +326,7 @@ async fn do_upload(
             start,
             end,
             &full_media_key,
-            db,
+            None,
             duration_secs,
             storage,
         )

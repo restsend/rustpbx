@@ -322,23 +322,7 @@ where
 // calls should go through media_spawn() so they land on the media runtime
 // instead of the SIP runtime, preventing RTP load from starving SIP timers.
 // ---------------------------------------------------------------------------
-static MEDIA_RUNTIME: OnceLock<Handle> = OnceLock::new();
-/// Atomically set the global media runtime handle.  Must be called exactly
-/// once at startup, before any media task is spawned.
-pub fn set_media_runtime(handle: Handle) {
-    MEDIA_RUNTIME
-        .set(handle)
-        .expect("set_media_runtime called more than once");
-}
-
-/// Return the configured media runtime handle, used by rustrtc
-/// `RtcConfiguration` so that all internal spawns land on the media runtime.
-pub fn media_runtime_handle() -> Option<Handle> {
-    MEDIA_RUNTIME
-        .get()
-        .cloned()
-        .or_else(|| Handle::try_current().ok())
-}
+pub use rustpbx_media::runtime::{media_runtime_handle, set_media_runtime};
 
 /// Spawn a future onto the dedicated media runtime.  Falls back to the
 /// ambient tokio runtime if the media runtime has not been initialised
@@ -352,7 +336,7 @@ where
     let location = std::panic::Location::caller();
     let loc = format!("{}:{}", location.file(), location.line());
     let _guard = TaskGuard::new(loc);
-    if let Some(handle) = MEDIA_RUNTIME.get() {
+    if let Some(handle) = rustpbx_media::runtime::configured() {
         handle.spawn(async move {
             let _guard = _guard;
             future.await
@@ -374,9 +358,7 @@ where
 /// multi-thread runtime (the guard would be lost after task resumption on
 /// another thread).  For spawns after an await use `media_spawn` instead.
 pub fn media_enter() -> Option<tokio::runtime::EnterGuard<'static>> {
-    // SAFETY: OnceLock::get() returns &Handle with the lifetime of the
-    // OnceLock, which is 'static because MEDIA_RUNTIME is a static.
-    MEDIA_RUNTIME.get().map(|h| h.enter())
+    rustpbx_media::runtime::configured().map(|h| h.enter())
 }
 
 // ---------------------------------------------------------------------------
@@ -456,7 +438,7 @@ pub fn tokio_runtime_metrics() -> serde_json::Value {
     }
 
     // Media runtime (if configured separately)
-    if let Some(handle) = MEDIA_RUNTIME.get() {
+    if let Some(handle) = rustpbx_media::runtime::configured() {
         collect_metrics("media", &handle.metrics());
     }
 

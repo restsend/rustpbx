@@ -93,7 +93,7 @@ impl LegPcmStream {
             active: observer_active.clone(),
         }));
 
-        tokio::spawn(decode_task(
+        crate::runtime::peer_worker(pc).spawn(decode_task(
             pkt_rx,
             frame_tx,
             leg_id,

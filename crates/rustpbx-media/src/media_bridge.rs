@@ -84,16 +84,8 @@ pub struct MediaBridge {
     /// Live count of RTCP-relay forwarder tasks (observability / leak
     /// regression tests). Incremented on spawn, decremented on task exit.
     rtcp_forwarder_count: Arc<AtomicUsize>,
-    /// Codecs of the last successful bridge activation. Used to make
-    /// `bridge()` idempotent: re-bridging the same codec pair on an already
-    /// active route is a no-op (avoids rebuilding decoders/relay). The third
-    /// element captures the relayed video codec identity (name + PT per leg),
-    /// so a mid-call video codec change re-arms the relay rules.
-    last_bridged: Option<(
-        audio_codec::CodecType,
-        audio_codec::CodecType,
-        Option<(String, u8, String, u8)>,
-    )>,
+    /// Profiles used for the active route, including negotiated payload types.
+    last_bridged: Option<(NegotiatedLegProfile, NegotiatedLegProfile)>,
     /// Snapshot of the current legs, readable from the background 5s stats
     /// task without borrowing `&mut self`. Kept in sync by `replace_leg` /
     /// `teardown`.
@@ -469,24 +461,12 @@ impl MediaBridge {
         let has_webrtc_leg = a_transport == MediaTransport::WebRtc
             || b_transport == MediaTransport::WebRtc;
 
-        // Idempotent re-bridge: same codec pair on an already-active route is
-        // a no-op (avoid rebuilding decoders / re-arming the relay).
-        let bridged_key = (
-            ca.codec,
-            cb.codec,
-            video_match.as_ref().map(|(va, vb)| {
-                (
-                    va.name.clone(),
-                    va.payload_type,
-                    vb.name.clone(),
-                    vb.payload_type,
-                )
-            }),
-        );
-        if self.route_active && self.last_bridged.as_ref() == Some(&bridged_key) {
+        if self.route_active
+            && self.last_bridged.as_ref().is_some_and(|(a, b)| a == &pa && b == &pb)
+        {
             return Ok(());
         }
-        self.last_bridged = Some(bridged_key);
+        self.last_bridged = None;
 
         if video_mismatch {
             warn!(
@@ -518,10 +498,11 @@ impl MediaBridge {
             let a_video_mid = sdes_mid_for_kind(&la, rustrtc::MediaKind::Video);
             let b_video_mid = sdes_mid_for_kind(&lb, rustrtc::MediaKind::Video);
 
-            // RFC 4733 DTMF payload-type remap (only when the two legs
-            // negotiated different telephone-event payload types).
+            // When audio is remapped, even identical event PTs need a specific
+            // rule to keep telephone-event packets out of the audio catch-all.
             let dtmf_a_to_b = match (pa.dtmf.as_ref(), pb.dtmf.as_ref()) {
-                (Some(a), Some(b)) if a.payload_type != b.payload_type => {
+                (Some(a), Some(b))
+                    if a.payload_type != b.payload_type || ca.payload_type != cb.payload_type => {
                     Some((a.payload_type, b.payload_type))
                 }
                 _ => None,
@@ -616,21 +597,21 @@ impl MediaBridge {
                 "media route selected"
             );
 
-            la.set_egress_source(EgressSource::RewriteRelay {
+            la.set_bridge_source(EgressSource::RewriteRelay {
                 peer_pc: lb.pc().clone(),
                 options: options_a_to_b,
                 rules: rules_a_to_b,
                 video_payload_types: video_payload_types_a,
                 on_arm_failed: Some(self.arm_failed_callback()),
-            })
+            }, Some(&lb))
             .await?;
-            lb.set_egress_source(EgressSource::RewriteRelay {
+            lb.set_bridge_source(EgressSource::RewriteRelay {
                 peer_pc: la.pc().clone(),
                 options: options_b_to_a,
                 rules: rules_b_to_a,
                 video_payload_types: video_payload_types_b,
                 on_arm_failed: Some(self.arm_failed_callback()),
-            })
+            }, Some(&la))
             .await?;
             // Video receivers depend on RTCP PLI/FIR/NACK to recover lost video
             // keyframes; the RTP relay forwards only RTP, so relay the feedback
@@ -661,6 +642,8 @@ impl MediaBridge {
             );
         } else {
             // ── transcoding: decode peer codec → re-encode own codec ──
+            la.clear_relay_route();
+            lb.clear_relay_route();
             let b_recv = get_audio_recv_track(lb.pc())
                 .ok_or_else(|| anyhow!("no audio receiver track on leg B"))?;
             let a_recv = get_audio_recv_track(la.pc())
@@ -672,7 +655,7 @@ impl MediaBridge {
             let a_decoder = create_decoder(ca.codec);
             let b_src_rate = b_decoder.sample_rate();
             let a_src_rate = a_decoder.sample_rate();
-            la.set_egress_source_with_ingress(EgressSource::TranscodePeer {
+            la.set_bridge_source(EgressSource::TranscodePeer {
                 peer: b_recv,
                 decoder: b_decoder,
                 src_sample_rate: b_src_rate,
@@ -680,7 +663,7 @@ impl MediaBridge {
                 primed: false,
             }, Some(&lb))
             .await?;
-            lb.set_egress_source_with_ingress(EgressSource::TranscodePeer {
+            lb.set_bridge_source(EgressSource::TranscodePeer {
                 peer: a_recv,
                 decoder: a_decoder,
                 src_sample_rate: a_src_rate,
@@ -702,6 +685,7 @@ impl MediaBridge {
             lb.ingress_tap().set_track_ingress_ssrc_pts(false);
         }
 
+        self.last_bridged = Some((pa, pb));
         self.route_active = true;
         self.detached_for_playback = false;
         *self.health.route_activated_at.lock() = Some(std::time::Instant::now());
@@ -734,9 +718,11 @@ impl MediaBridge {
         }
         info!(session = %self.session_id, "media bridge route detached (unbridge)");
         if let Some(la) = self.leg_a.as_ref() {
+            la.clear_relay_route();
             la.set_egress_source(EgressSource::Silence).await?;
         }
         if let Some(lb) = self.leg_b.as_ref() {
+            lb.clear_relay_route();
             lb.set_egress_source(EgressSource::Silence).await?;
         }
         Ok(())
@@ -749,10 +735,8 @@ impl MediaBridge {
     /// bookkeeping: the fast-path relay is armed on the transports and must be
     /// cleared even when the route flag has drifted (production incident
     /// 2026-09-24: play on a fast-path call left the armed relay untouched and
-    /// the prompt never reached the wire). Both teardown mechanisms are applied
-    /// — the explicit transport clear and the egress-source switch (which also
-    /// re-anchors the egress timeline via `was_relay`) — so exactly one of them
-    /// is effective regardless of the bookkeeping state.
+    /// the prompt never reached the wire). Clear transport routes directly
+    /// and switch the egress source so playback uses the shared RTP timeline.
     pub async fn detach_route(&mut self) -> Result<()> {
         self.route_active = false;
         self.last_bridged = None;
@@ -765,7 +749,7 @@ impl MediaBridge {
         for leg in [self.leg_a.as_ref(), self.leg_b.as_ref()].into_iter().flatten() {
             // Belt and braces: clear the transport-level relay directly in case
             // the leg's `was_relay` flag no longer reflects the armed state.
-            leg.pc().clear_rtp_rewrite_bridge();
+            leg.clear_relay_route();
             leg.set_egress_source(EgressSource::Silence).await?;
         }
         Ok(())
@@ -819,8 +803,7 @@ impl MediaBridge {
     /// so the opposite leg keeps whatever it was playing (e.g. looping hold
     /// music during an `ivr.exec` flow).
     ///
-    /// Should only be used when the route is already inactive (e.g. after a
-    /// `hold()`).  If the route is active, use [`Self::play`] instead.
+    /// On an active relay the selected listener receives only the local audio.
     pub async fn play_side_only(
         &mut self,
         side: LegSide,
@@ -830,6 +813,7 @@ impl MediaBridge {
         let leg = self
             .leg(side)
             .ok_or_else(|| anyhow!("no leg on {side:?}"))?;
+        self.invalidate_route_cache();
         self.play_peer(leg, audio, loop_playback).await
     }
 
@@ -1250,8 +1234,6 @@ struct LegQualityWindow {
     counter_resets: usize,
     egress_report: crate::quality_stats::ReportSummary,
     ingress_report: Option<IngressQualityWindow>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    audio_packet_samples: Option<crate::ingress_tap::AudioPacketSamples>,
 }
 
 #[derive(serde::Serialize)]
@@ -1274,7 +1256,6 @@ struct IngressSample {
 /// One leg's transport/tap/RTCP counters at a single sample point.
 #[derive(Debug, Clone, Default)]
 struct LegSample {
-    audio_packet_samples: Option<crate::ingress_tap::AudioPacketSamples>,
     ingress: u64,
     egress: u64,
     transport_rx: u64,
@@ -1294,10 +1275,9 @@ fn sample_leg_counters(leg: &crate::leg::LegInner) -> LegSample {
     let tap = leg.stats();
     let rtcp = leg.rtcp_stats().snapshot();
     // Wire-level outbound RTP: sum the audio senders' counters (includes
-    // rewrite-relay pushes via note_external_packet).
+    // rewrite-relay pushes accounted for by the transport).
     let transport_tx = leg.audio_transport_observation().0;
     LegSample {
-        audio_packet_samples: tap.audio_packet_samples,
         ingress_quality: None,
         ingress_recovery: None,
         ingress: tap.ingress_packets,
@@ -1315,50 +1295,59 @@ fn sample_leg_counters(leg: &crate::leg::LegInner) -> LegSample {
 }
 
 async fn sample_leg(leg: &crate::leg::LegInner, quality: bool) -> LegSample {
-    let mut ingress_quality = None;
-    if quality {
-        let has_audio_receiver = leg
-            .pc()
-            .get_transceivers()
-            .into_iter()
-            .any(|transceiver| transceiver.kind() == MediaKind::Audio && transceiver.receiver().is_some());
-        if has_audio_receiver
-            && let Some(codec) = leg.negotiated().and_then(|profile| profile.audio)
-        {
-            if codec.clock_rate != 0 {
-                match leg.pc().get_stats().await {
-                    Ok(report) => {
-                        ingress_quality = report
-                            .entries
-                            .iter()
-                            // InboundRtp reports the remote sender SSRC.
-                            .find(|entry| entry.kind == rustrtc::stats::StatsKind::InboundRtp)
-                            .and_then(|entry| {
-                                let received = entry.values.get("packetsReceived")?.as_u64()?;
-                                Some(IngressSample {
-                                    ssrc: entry.values.get("ssrc")?.as_u64()? as u32,
-                                    clock_rate: codec.clock_rate,
-                                    received,
-                                    lost: entry.values.get("packetsLost")?.as_i64()?,
-                                    jitter_ms: (received > 1).then_some(
-                                        entry.values.get("jitter")?.as_f64()? * 1000.0
-                                            / codec.clock_rate as f64,
-                                    ),
-                                })
-                            });
-                    }
-                    Err(error) => {
-                        warn!(session_id = leg.pc().config().label.as_deref(), leg_id = %leg.id(),
-                        direction = "peer_to_pbx", %error, "failed to sample inbound media quality")
-                    }
-                }
-            }
-        }
-    }
+    let ingress_quality = if quality {
+        sample_ingress_quality(leg).await
+    } else {
+        None
+    };
     LegSample {
         ingress_quality,
         ..sample_leg_counters(leg)
     }
+}
+
+async fn sample_ingress_quality(leg: &crate::leg::LegInner) -> Option<IngressSample> {
+    let profile = leg.negotiated()?;
+    let audio = profile.audio?;
+    if audio.clock_rate == 0 {
+        return None;
+    }
+    let ssrc = if profile.video.iter().any(|video| video.payload_type == audio.payload_type) {
+        // Non-BUNDLE m-lines can reuse a PT. In that case use the audio
+        // receiver's SSRC, since the plaintext observer sees both transports.
+        leg.pc().get_transceivers().into_iter()
+            .find(|transceiver| transceiver.kind() == MediaKind::Audio)?
+            .receiver()
+            .map(|receiver| receiver.ssrc())
+            .filter(|&ssrc| ssrc != 0)?
+    } else {
+        let (ssrc, pt) = leg.ingress_tap().latest_audio_source()?;
+        if pt != audio.payload_type {
+            return None;
+        }
+        ssrc
+    };
+    let report = leg.pc().get_stats().await.ok()?;
+    let row = report.entries.iter().find(|entry| {
+        entry.kind == rustrtc::stats::StatsKind::InboundRtp
+            && entry.values.get("ssrc").and_then(serde_json::Value::as_u64) == Some(u64::from(ssrc))
+    })?;
+    let received = row.values.get("packetsReceived")?.as_u64()?;
+    let jitter_ms = if received > 1 {
+        row.values
+            .get("jitter")
+            .and_then(serde_json::Value::as_f64)
+            .map(|jitter| jitter * 1000.0 / f64::from(audio.clock_rate))
+    } else {
+        None
+    };
+    Some(IngressSample {
+        ssrc,
+        clock_rate: audio.clock_rate,
+        received,
+        lost: row.values.get("packetsLost")?.as_i64()?,
+        jitter_ms,
+    })
 }
 
 /// 5s window delta for one leg.
@@ -1436,7 +1425,60 @@ fn egress_mode(leg: &crate::leg::LegInner) -> &'static str {
     }
 }
 
-fn emit_quality_window(
+type QualityLog = Box<dyn FnOnce() + Send>;
+
+fn quality_log(write: impl FnOnce() + Send + 'static) -> QualityLog {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    Box::new(move || tracing::dispatcher::with_default(&dispatch, write))
+}
+
+/// A stopping leg may publish its queued line itself instead of waiting for
+/// another call's subscriber. The writer and stop serialize only this one line.
+struct PendingQualityLog(parking_lot::Mutex<Option<QualityLog>>);
+
+impl PendingQualityLog {
+    fn new(write: QualityLog) -> Arc<Self> {
+        Arc::new(Self(parking_lot::Mutex::new(Some(write))))
+    }
+
+    fn write(&self) {
+        let mut pending = self.0.lock();
+        if let Some(write) = pending.take() {
+            write();
+        }
+    }
+}
+
+/// One process-wide writer. A full queue leaves periodic observations in their
+/// fixed-size accumulators until a later tick can publish the complete window.
+fn quality_writer() -> &'static tokio::sync::mpsc::Sender<QualityLog> {
+    static WRITER: std::sync::OnceLock<tokio::sync::mpsc::Sender<QualityLog>> =
+        std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<QualityLog>(128);
+        let _ = std::thread::Builder::new()
+            .name("pbx-quality-log".into())
+            .spawn(move || {
+                while let Some(write) = rx.blocking_recv() {
+                    // An external subscriber must not terminate unrelated calls' writer.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+                }
+            });
+        tx
+    })
+}
+
+/// Inspect the queue before allocating or copying diagnostic context.
+pub(crate) fn try_log_diagnostic<F>(make: impl FnOnce() -> F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    let Ok(slot) = quality_writer().try_reserve() else { return false };
+    slot.send(quality_log(make()));
+    true
+}
+
+fn prepare_quality_log(
     session_id: &str,
     config: &crate::quality_stats::QualityStatsConfig,
     now: std::time::Instant,
@@ -1448,7 +1490,7 @@ fn emit_quality_window(
     standalone: bool,
     last_ingress_ranges: &mut [IngressRanges; 2],
     finishing: bool,
-) {
+) -> Option<QualityLog> {
     let legs: Vec<LegQualityWindow> = leg_windows
         .iter_mut()
         .enumerate()
@@ -1477,8 +1519,6 @@ fn emit_quality_window(
                 (jitter_ms, loss_percent) = last_ingress_ranges[side].clone();
             }
             Some(LegQualityWindow {
-                audio_packet_samples: current
-                    .and_then(|sample| sample.audio_packet_samples.clone()),
                 leg_id: id.clone(),
                 side: if standalone {
                     "unknown"
@@ -1533,37 +1573,38 @@ fn emit_quality_window(
             }),
         })
     });
-    let Some(summary) = summary else {
-        return;
-    };
     let stats = BridgeQualityWindow {
-        totals: summary,
+        totals: summary?,
         legs,
     };
-    let serialized = if standalone {
-        serde_json::to_value(&stats).and_then(|mut value| {
-            // The one measured egress report lives under legs[0].egress_report.
-            // The bridge's two role-indexed slots have no meaning for this owner.
-            if let Some(fields) = value.as_object_mut() {
-                fields.remove("reports");
-            }
-            serde_json::to_string(&value)
-        })
-    } else {
-        serde_json::to_string(&stats)
-    };
-    match serialized {
-        Ok(stats) if standalone => info!(session_id = %session_id,
-            leg_id = sampled_ids[0].as_deref(),
-            scope = "transport_counters_and_fresh_remote_reports",
-            egress_mode = modes[0], stats = %stats, "leg media quality window"),
-        Ok(stats) => info!(bridge_id = ?session_id,
-            scope = "transport_counters_and_fresh_remote_reports",
-            egress_a_mode = modes[0], egress_b_mode = modes[1],
-            stats = %stats, "bridge media quality window"),
-        Err(error) => warn!(session_id = %session_id, %error,
-            "failed to serialize media quality window"),
-    }
+    let session_id = session_id.to_owned();
+    let leg_id = sampled_ids[0].clone();
+    Some(quality_log(move || {
+        let serialized = if standalone {
+            serde_json::to_value(&stats).and_then(|mut value| {
+                // The one measured egress report lives under legs[0].egress_report.
+                // The bridge's two role-indexed slots have no meaning for this owner.
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove("reports");
+                }
+                serde_json::to_string(&value)
+            })
+        } else {
+            serde_json::to_string(&stats)
+        };
+        match serialized {
+            Ok(stats) if standalone => info!(session_id = %session_id,
+                leg_id = leg_id.as_deref(),
+                scope = "transport_counters_and_fresh_remote_reports",
+                egress_mode = modes[0], stats = %stats, "leg media quality window"),
+            Ok(stats) => info!(bridge_id = ?session_id,
+                scope = "transport_counters_and_fresh_remote_reports",
+                egress_a_mode = modes[0], egress_b_mode = modes[1],
+                stats = %stats, "bridge media quality window"),
+            Err(error) => warn!(session_id = %session_id, %error,
+                "failed to serialize media quality window"),
+        }
+    }))
 }
 
 /// Diagnostic windows have one fixed owner for a leg's entire lifetime.
@@ -1576,6 +1617,7 @@ struct QualitySampler {
     leg_windows: [crate::quality_stats::QualityWindow; 2],
     previous_sample: std::time::Instant,
     last_emit: std::time::Instant,
+    last_publication: Option<Arc<PendingQualityLog>>,
     sample_a: Option<LegSample>,
     sample_b: Option<LegSample>,
     last_known: [Option<LegSample>; 2],
@@ -1617,6 +1659,7 @@ impl QualitySampler {
             leg_windows,
             previous_sample,
             last_emit,
+            last_publication: None,
             sample_a,
             sample_b,
             last_known: Default::default(),
@@ -1647,9 +1690,6 @@ impl QualitySampler {
             lb.map(|leg| leg.id().to_string()),
         ];
         let membership_changed = ids != self.sampled_ids;
-        if membership_changed && (self.sample_a.is_some() || self.sample_b.is_some()) {
-            self.emit(now, finishing);
-        }
         let previous_ids = std::mem::replace(&mut self.sampled_ids, ids);
         self.sampled_modes = [la.map(egress_mode), lb.map(egress_mode)];
         // Teardown may clear legs or move counters backwards.
@@ -1833,7 +1873,7 @@ impl QualitySampler {
         self.sample_b = sb.clone();
     }
 
-    fn emit(&mut self, now: std::time::Instant, finishing: bool) {
+    fn take_log(&mut self, now: std::time::Instant, finishing: bool) -> Option<QualityLog> {
         let samples = [self.sample_a.as_ref(), self.sample_b.as_ref()];
         let samples = if finishing {
             [0, 1].map(|side| {
@@ -1845,7 +1885,8 @@ impl QualitySampler {
         } else {
             samples
         };
-        emit_quality_window(
+        self.last_emit = now;
+        prepare_quality_log(
             &self.session_id,
             &self.config,
             now,
@@ -1857,14 +1898,51 @@ impl QualitySampler {
             self.standalone,
             &mut self.last_ingress_ranges,
             finishing,
-        );
-        self.last_emit = now;
+        )
     }
 
-    fn emit_if_due(&mut self, now: std::time::Instant) {
+    fn submit(
+        &mut self,
+        slot: tokio::sync::mpsc::Permit<'_, QualityLog>,
+        now: std::time::Instant,
+        finishing: bool,
+    ) {
+        if let Some(write) = self.take_log(now, finishing) {
+            if self.standalone {
+                let pending = PendingQualityLog::new(write);
+                self.last_publication = Some(pending.clone());
+                slot.send(Box::new(move || pending.write()));
+            } else {
+                slot.send(write);
+            }
+        }
+    }
+
+    // Membership boundaries must publish under the old leg IDs even if all
+    // slots are busy. Only the bridge's diagnostic task awaits capacity.
+    async fn publish_boundary(&mut self, now: std::time::Instant, finishing: bool) {
+        // Legs with their own quality sampler leave no bridge window to flush.
+        let Some(write) = self.take_log(now, finishing) else { return };
+        if let Ok(slot) = quality_writer().reserve().await {
+            slot.send(write);
+        } else {
+            // Thread creation failed. Use the blocking pool for this rare boundary.
+            let _ = tokio::task::spawn_blocking(write).await;
+        }
+    }
+
+    fn emit_if_due(
+        &mut self,
+        now: std::time::Instant,
+        writer: &tokio::sync::mpsc::Sender<QualityLog>,
+    ) {
         if now.duration_since(self.last_emit) >= Duration::from_millis(self.config.log_interval_ms)
+            // A leg keeps at most one publication queued or writing. Accumulate
+            // the next interval until the writer has released its reference.
+            && !self.last_publication.as_ref().is_some_and(|job| Arc::strong_count(job) > 1)
+            && let Ok(slot) = writer.try_reserve()
         {
-            self.emit(now, false);
+            self.submit(slot, now, false);
         }
     }
 }
@@ -1874,7 +1952,7 @@ impl QualitySampler {
 pub(crate) struct LegQualitySampler {
     state: QualitySampler,
     task: Option<tokio::task::JoinHandle<()>>,
-    finished: bool,
+    final_log: Option<Arc<PendingQualityLog>>,
 }
 
 impl LegQualitySampler {
@@ -1905,28 +1983,38 @@ impl LegQualitySampler {
                 let Some(leg) = weak.upgrade() else { break };
                 let sample = sample_leg(&leg, true).await;
                 let mut owner = leg.quality_sampler.lock();
-                let Some(owner) = owner.as_mut().filter(|owner| !owner.finished) else {
+                let Some(owner) = owner.as_mut().filter(|owner| owner.final_log.is_none()) else {
                     break;
                 };
                 let now = std::time::Instant::now();
                 owner
                     .state
                     .observe(now, Some(&leg), None, Some(sample), None, true, false);
-                owner.state.emit_if_due(now);
+                owner.state.emit_if_due(now, quality_writer());
             }
         });
         Self {
             state,
             task: Some(task),
-            finished: false,
+            final_log: None,
         }
     }
 
-    pub(crate) fn finish(&mut self, leg: &crate::leg::LegInner) {
-        if self.finished {
-            return;
+    pub(crate) fn finish(leg: &crate::leg::LegInner) {
+        let final_log = leg
+            .quality_sampler
+            .lock()
+            .as_mut()
+            .map(|owner| owner.prepare_final(leg));
+        if let Some(pending) = final_log {
+            pending.write();
         }
-        self.finished = true;
+    }
+
+    fn prepare_final(&mut self, leg: &crate::leg::LegInner) -> Arc<PendingQualityLog> {
+        if let Some(pending) = &self.final_log {
+            return pending.clone();
+        }
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -1940,7 +2028,20 @@ impl LegQualitySampler {
         let now = std::time::Instant::now();
         self.state
             .observe(now, Some(leg), None, Some(sample), None, false, true);
-        self.state.emit(now, true);
+        let previous = self.state.last_publication.take();
+        let tail = self.state.take_log(now, true);
+        let final_log = PendingQualityLog::new(Box::new(move || {
+            // Flush only this leg's outstanding publication before its tail.
+            // stop() invokes this outside the sampler lock.
+            if let Some(previous) = previous {
+                previous.write();
+            }
+            if let Some(write) = tail {
+                write();
+            }
+        }));
+        self.final_log = Some(final_log.clone());
+        final_log
     }
 }
 
@@ -2012,6 +2113,13 @@ fn spawn_bridge_stats_task(
                     || config.sample_interval_ms <= 5000
                     || elapsed >= Duration::from_millis(config.sample_interval_ms))
             {
+                let ids = [quality_la.as_ref(), quality_lb.as_ref()]
+                    .map(|leg| leg.map(|leg| leg.id().as_str()));
+                if ids != quality.sampled_ids.each_ref().map(Option::as_deref)
+                    && (quality.sample_a.is_some() || quality.sample_b.is_some())
+                {
+                    quality.publish_boundary(now, finishing).await;
+                }
                 quality.observe(
                     now,
                     quality_la.as_deref(),
@@ -2024,9 +2132,9 @@ fn spawn_bridge_stats_task(
             }
             if config.enabled {
                 if finishing {
-                    quality.emit(now, true);
+                    quality.publish_boundary(now, true).await;
                 } else {
-                    quality.emit_if_due(now);
+                    quality.emit_if_due(now, quality_writer());
                 }
             }
             if finishing {
@@ -2093,25 +2201,6 @@ fn spawn_bridge_stats_task(
 
             let anomalous = !baseline_tick
                 && (rx_idrop_d > 0 || rx_loss_pct >= 1.0 || tx_loss_pct >= 1.0);
-            if anomalous && rx_packets_d + tx_packets_d > 0 {
-                info!(
-                    bridge_id = %session_id,
-                    relay = relay_mode,
-                    a_ingress = da.ingress, a_egress = da.egress, a_rx = da.transport_rx,
-                    a_jitter = fmt_ms(da.jitter_us), a_rtt = fmt_ms(da.rtt_us),
-                    a_flost = format!("{:.1}%", da.fraction_lost as f64 / 255.0 * 100.0),
-                    b_ingress = db.ingress, b_egress = db.egress, b_rx = db.transport_rx,
-                    b_jitter = fmt_ms(db.jitter_us), b_rtt = fmt_ms(db.rtt_us),
-                    b_flost = format!("{:.1}%", db.fraction_lost as f64 / 255.0 * 100.0),
-                    rx_packets = rx_packets_d,
-                    rx_loss = format!("{:.2}%", rx_loss_pct),
-                    rx_idrop = rx_idrop_d,
-                    tx_packets = tx_packets_d,
-                    tx_loss = format!("{:.2}%", tx_loss_pct),
-                    tx_idrop = 0u64,
-                    "bridge media quality anomaly [5s]"
-                );
-            }
 
             // ── media health snapshot (call-trace diagnostics) ──
             let stall_detect = *health.stall_detect.read();
@@ -2222,6 +2311,30 @@ fn spawn_bridge_stats_task(
 
             prev_a = sa;
             prev_b = sb;
+            // Health and teardown must keep advancing even when the diagnostic sink stalls.
+            if anomalous && rx_packets_d + tx_packets_d > 0
+                && let Ok(slot) = quality_writer().try_reserve()
+            {
+                let session_id = session_id.clone();
+                let write = quality_log(move || info!(
+                    bridge_id = %session_id,
+                    relay = relay_mode,
+                    a_ingress = da.ingress, a_egress = da.egress, a_rx = da.transport_rx,
+                    a_jitter = fmt_ms(da.jitter_us), a_rtt = fmt_ms(da.rtt_us),
+                    a_flost = format!("{:.1}%", da.fraction_lost as f64 / 255.0 * 100.0),
+                    b_ingress = db.ingress, b_egress = db.egress, b_rx = db.transport_rx,
+                    b_jitter = fmt_ms(db.jitter_us), b_rtt = fmt_ms(db.rtt_us),
+                    b_flost = format!("{:.1}%", db.fraction_lost as f64 / 255.0 * 100.0),
+                    rx_packets = rx_packets_d,
+                    rx_loss = format!("{:.2}%", rx_loss_pct),
+                    rx_idrop = rx_idrop_d,
+                    tx_packets = tx_packets_d,
+                    tx_loss = format!("{:.2}%", tx_loss_pct),
+                    tx_idrop = 0u64,
+                    "bridge media quality anomaly [5s]"
+                ));
+                slot.send(write);
+            }
         }
     });
 }
@@ -2251,8 +2364,8 @@ fn sdes_mid_for_kind(leg: &Leg, kind: rustrtc::MediaKind) -> Option<(u8, std::sy
 
 /// Rewrite rules for one direction of audio relay: the audio catch-all rule
 /// (rewrites every packet to the destination leg's outbound audio SSRC, remapping the
-/// payload type when the legs differ) plus, when the two legs negotiated
-/// different telephone-event payload types, a DTMF remap rule. Both stamp the
+/// payload type when the legs differ) plus an event-specific rule whenever
+/// audio or telephone-event requires payload-type translation. Both stamp the
 /// destination leg's audio MID for browser attribution.
 fn audio_relay_rules(
     out_ssrc: u32,
@@ -2266,8 +2379,8 @@ fn audio_relay_rules(
         .unwrap_or((None, None));
     let mut rules = vec![RtpRewriteRule {
         match_payload_type: None,
-        fixed_out_ssrc: Some(out_ssrc),
-        ssrc_offset: 0,
+        out_ssrc,
+        rtx: None,
         out_payload_type: out_pt,
         sdes_mid_extension_id: mid_id,
         sdes_mid: mid_val.clone(),
@@ -2275,8 +2388,8 @@ fn audio_relay_rules(
     if let Some((src_pt, dst_pt)) = dtmf_map {
         rules.push(RtpRewriteRule {
             match_payload_type: Some(src_pt),
-            fixed_out_ssrc: Some(out_ssrc),
-            ssrc_offset: 0,
+            out_ssrc,
+            rtx: None,
             out_payload_type: Some(dst_pt),
             sdes_mid_extension_id: mid_id,
             sdes_mid: mid_val,
@@ -2337,8 +2450,8 @@ fn video_relay_rules(
         if let Some(vb) = match_peer(va, b) {
             a_to_b.push(RtpRewriteRule {
                 match_payload_type: Some(va.payload_type),
-                fixed_out_ssrc: Some(b_video_ssrc),
-                ssrc_offset: 0,
+                out_ssrc: b_video_ssrc,
+                rtx: None,
                 out_payload_type: Some(vb.payload_type),
                 sdes_mid_extension_id: b_mid_id,
                 sdes_mid: b_mid.clone(),
@@ -2351,8 +2464,8 @@ fn video_relay_rules(
         if let Some(va) = match_peer(vb, a) {
             b_to_a.push(RtpRewriteRule {
                 match_payload_type: Some(vb.payload_type),
-                fixed_out_ssrc: Some(a_video_ssrc),
-                ssrc_offset: 0,
+                out_ssrc: a_video_ssrc,
+                rtx: None,
                 out_payload_type: Some(va.payload_type),
                 sdes_mid_extension_id: a_mid_id,
                 sdes_mid: a_mid.clone(),
@@ -2439,10 +2552,9 @@ fn wire_rtcp_relay(
     );
 }
 
-/// Spawn one RTCP-forwarding task: feedback (PLI/FIR/NACK) targeting a sender of
-/// `src_leg` is rewritten to the peer's real sender SSRC (looked up from
-/// `dst_leg`'s ingress tap for `dst_pts`) and pushed to the peer via
-/// `dst_leg`'s send transport.
+/// Forward a downstream sender's feedback to the source leg. PLI/FIR use
+/// the ingress tap to find the peer SSRC. NACKs use the RTP rewrite history
+/// for both the source SSRC and the missing packet numbers.
 ///
 /// The sender transports only exist after the DTLS/SRTP handshake completes
 /// (post-answer), so the task waits for them before subscribing/forwarding.
@@ -2466,9 +2578,10 @@ fn wire_rtcp_sender_forward(
         return;
     }
     let mut rx = sender.subscribe_rtcp();
+    let downstream_sender = Arc::downgrade(&sender);
     let dst_tap = dst_leg.ingress_tap().clone();
     forwarder_count.fetch_add(1, Ordering::SeqCst);
-    tokio::spawn(async move {
+    crate::runtime::peer_worker(src_leg.pc()).spawn(async move {
         // Decrement on EVERY exit path so the leak regression counter stays
         // accurate even when the task aborts early (cancelled / no transport).
         struct Guard(Arc<AtomicUsize>);
@@ -2508,6 +2621,46 @@ fn wire_rtcp_sender_forward(
                     };
 
                     let Ok(packet) = packet else { break };
+                    // The number space in a NACK belongs to the downstream
+                    // sender. Resolve each number through the RTP bridge that
+                    // produced it, including gaps within a stable audio source.
+                    if let RtcpPacket::GenericNack(nack) = &packet {
+                        if nack.media_ssrc == source_ssrc
+                            && let Some(downstream_sender) = downstream_sender.upgrade()
+                            && let Some(downstream) = downstream_sender.transport()
+                            && let Some(upstream) = leg_send_transport(&dst_leg, kind)
+                        {
+                            let sources = if kind == MediaKind::Audio {
+                                upstream.rewrite_nack_sources(
+                                    &downstream, source_ssrc, &nack.lost_packets,
+                                )
+                            } else {
+                                // The vendor timeline owns active-run video NACK mapping.
+                                let timeline = downstream_sender.timeline();
+                                timeline
+                                    .peer_source_ssrc()
+                                    .map(|ssrc| {
+                                        (ssrc, timeline.translate_nack(ssrc, &nack.lost_packets))
+                                    })
+                                    .into_iter()
+                                    .collect()
+                            };
+                            for (media_ssrc, lost_packets) in sources {
+                                if lost_packets.is_empty() {
+                                    continue;
+                                }
+                                let feedback = RtcpPacket::GenericNack(GenericNack {
+                                    sender_ssrc: nack.sender_ssrc,
+                                    media_ssrc,
+                                    lost_packets,
+                                });
+                                if upstream.send_rtcp(&[feedback]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     // The peer's real sender SSRC for this media type; skip
                     // until the peer has actually started sending it.
                     let Some(target) = dst_tap.ingress_ssrc_for_pts(&dst_pts) else {
@@ -2534,13 +2687,6 @@ fn wire_rtcp_sender_forward(
                                     ssrc: target,
                                     sequence_number: request.sequence_number,
                                 }],
-                            })
-                        }
-                        RtcpPacket::GenericNack(nack) => {
-                            RtcpPacket::GenericNack(GenericNack {
-                                sender_ssrc: nack.sender_ssrc,
-                                media_ssrc: target,
-                                lost_packets: nack.lost_packets,
                             })
                         }
                         _ => continue,
@@ -2595,7 +2741,6 @@ mod tests {
         // First tick: prev never captured → lifetime deltas → no anomaly
         // report, no telemetry. Second tick on: real windowed deltas flow.
         let sample = LegSample {
-            audio_packet_samples: None,
             ingress: 3787,
             egress: 7607,
             transport_rx: 3787,
@@ -2670,6 +2815,176 @@ mod tests {
         assert_eq!(snapshot.legs.len(), 1);
         assert_eq!(snapshot.legs[0].leg_id, "caller");
         bridge.close();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn saturated_anomaly_writer_allows_health_updates_and_hangup() {
+        // Reserve the process-wide writer exclusively, without starving parallel tests.
+        const CHILD: &str = "PBX_TEST_FULL_ANOMALY_WRITER";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("saturated_anomaly_writer_allows_health_updates_and_hangup")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let mut config = LegConfig::rtp_pcmu();
+        config.bind_ip = Some("127.0.0.1".into());
+        config.external_ip = Some("127.0.0.1".into());
+        config.comfort_noise = false;
+        config.call_id = Some("full-anomaly-writer".into());
+        config.quality_stats.enabled = true;
+        let mut bridge = MediaBridge::new_with_quality_stats("full-anomaly-writer", config.quality_stats.clone());
+        let caller = LegInner::new("caller", &config, None).unwrap();
+        let remote = LegInner::new("peer", &config, None).unwrap();
+        let offer = caller.create_offer().await.unwrap();
+        let answer = remote.apply_sdp(&offer, rustrtc::SdpType::Offer).await.unwrap();
+        caller.apply_sdp(&answer, rustrtc::SdpType::Answer).await.unwrap();
+        caller.accept();
+        let weak = Arc::downgrade(&caller);
+        bridge.replace_leg(LegSide::A, caller).await;
+        bridge.replace_leg(LegSide::B, LegInner::new("callee", &config, None).unwrap()).await;
+        let mut health = bridge.health_rx();
+        health.changed().await.unwrap();
+        let writer = quality_writer();
+        let _reserved = writer.try_reserve_many(writer.max_capacity()).unwrap();
+        let sender = remote.pc().get_transceivers()[0].sender().unwrap();
+        let transport = sender.transport().unwrap();
+        transport.send_rtp(rustrtc::rtp::RtpPacket::new(
+            rustrtc::rtp::RtpHeader::new(0, 100, 16000, sender.ssrc()), vec![0xff; 160],
+        )).await.unwrap();
+        transport.send_rtcp(&[rustrtc::rtp::RtcpPacket::SenderReport(rustrtc::rtp::SenderReport {
+            sender_ssrc: sender.ssrc(), ntp_most: 0, ntp_least: 0, rtp_timestamp: 16000,
+            packet_count: 50, octet_count: 8000, report_blocks: vec![],
+        })]).await.unwrap();
+        // The public sender also emits its own periodic SR after sending RTP.
+        // Observe the injected report immediately, before a later SR replaces it.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak.upgrade().unwrap().rtcp_stats().snapshot().sr_packet_count != 50 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the injected SR must be processed while the writer queue is full");
+        health.changed().await.unwrap();
+        assert!(health.borrow().as_ref().unwrap().legs[0].rx_delta > 0);
+        tokio::time::timeout(Duration::from_secs(6), health.changed()).await
+            .expect("saturated anomaly log blocked the next health tick").unwrap();
+        bridge.close();
+        drop(bridge);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak.upgrade().is_some() { tokio::task::yield_now().await; }
+        }).await.expect("sampler retained the closed caller while logs were full");
+    }
+
+    #[test]
+    fn full_quality_writer_keeps_sample_totals_until_publication() {
+        let mut sampler = QualitySampler::new("overloaded-session".into(), Default::default(), false);
+        let start = sampler.last_emit;
+        let period = Duration::from_millis(sampler.config.log_interval_ms);
+        let (writer, mut reader) = tokio::sync::mpsc::channel::<QualityLog>(1);
+        writer.try_send(Box::new(|| {})).unwrap();
+
+        for n in 1..=2 {
+            let now = start + period * n;
+            sampler.window.observe(now, period, [100, 50, 0]);
+            sampler.emit_if_due(now, &writer);
+            assert_eq!(sampler.last_emit, start);
+        }
+        let summary = sampler.window.summary(start + period * 2).unwrap();
+        assert_eq!(summary.observed_ms, period.as_millis() as u64 * 2);
+        assert_eq!(summary.rx_packets_per_second.unwrap().sample_count, 2);
+        reader.try_recv().unwrap()();
+        let now = start + period * 3;
+        sampler.window.observe(now, period, [1, 1, 0]);
+        sampler.emit_if_due(now, &writer);
+        reader.try_recv().expect("writer receives the next completed window")();
+        assert!(sampler.window.summary(now).is_none());
+    }
+
+    #[test]
+    fn slow_periodic_quality_subscriber_leaves_media_thread_and_sampler_lock_available() {
+        use std::io::Write;
+
+        #[derive(Clone)]
+        struct SlowSink(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::Mutex<Vec<String>>>);
+        impl Write for SlowSink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let line = String::from_utf8_lossy(bytes);
+                if line.contains("leg media quality window") {
+                    self.1.lock().unwrap().push(line.into_owned());
+                    if !self.0.swap(true, Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(350));
+                    }
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+
+        let writing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = SlowSink(writing.clone(), lines.clone());
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+            .with_writer(move || sink.clone()).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let mut config = LegConfig::rtp_pcmu();
+                config.call_id = Some("quality-slow-observer-session-full".into());
+                config.quality_stats = crate::quality_stats::QualityStatsConfig {
+                    enabled: true, sample_interval_ms: 25, window_ms: 100, log_interval_ms: 100,
+                };
+                let leg = LegInner::new("quality-test-caller", &config, None).unwrap();
+                let mut max_gap = Duration::ZERO;
+                let start = std::time::Instant::now();
+                let mut previous = start;
+                while !writing.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    max_gap = max_gap.max(previous.elapsed());
+                    previous = std::time::Instant::now();
+                }
+                assert!(writing.load(Ordering::SeqCst), "no periodic quality output");
+                assert!(max_gap < Duration::from_millis(180), "media worker stalled {max_gap:?}");
+                assert!(leg.quality_sampler.try_lock().is_some(), "subscriber holds the sampler lock");
+                eprintln!("350 ms blocked quality writer: max media wake gap {max_gap:?}");
+                // The shared writer is still in the first call's subscriber. A
+                // different call must be able to flush its own queued log and tail.
+                config.call_id = Some("quality-unrelated-session-full".into());
+                config.quality_stats.log_interval_ms = 25;
+                let other = LegInner::new("quality-other-leg", &config, None).unwrap();
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                let stop_started = std::time::Instant::now();
+                other.stop();
+                assert!(stop_started.elapsed() < Duration::from_millis(160),
+                    "unrelated call stop blocked behind the periodic writer: {:?}", stop_started.elapsed());
+                let also_stopping = leg.clone();
+                let dispatch = tracing::dispatcher::get_default(Clone::clone);
+                let stop = std::thread::spawn(move || tracing::dispatcher::with_default(&dispatch, || also_stopping.stop()));
+                tokio::time::timeout(Duration::from_millis(80), async {
+                    loop {
+                        if leg.quality_sampler.lock().as_ref().unwrap().final_log.is_some() { break; }
+                        tokio::task::yield_now().await;
+                    }
+                }).await.unwrap();
+                leg.stop();
+                let first_tail_visible = lines.lock().unwrap().iter()
+                    .filter(|s| s.contains("quality-slow-observer-session-full")).count() >= 2;
+                stop.join().unwrap();
+                assert!(first_tail_visible, "concurrent stop returned before its own pending final log");
+                let lines = lines.lock().unwrap();
+                for (session, leg_id) in [
+                    ("quality-slow-observer-session-full", "quality-test-caller"),
+                    ("quality-unrelated-session-full", "quality-other-leg"),
+                ] {
+                    assert!(lines.iter().filter(|s| s.contains(session) && s.contains(leg_id)).count() >= 2,
+                        "synchronous stop must publish this call's periodic log and final window");
+                }
+            });
+        });
     }
 
     #[test]
@@ -2801,7 +3116,7 @@ mod tests {
                 assert!(observed.iter().all(|(_, stats)| !stats["legs"].as_array().unwrap().is_empty()),
                     "an empty bridge must not publish fabricated zero-rate groups");
                 let final_leg = &caller_windows.last().unwrap().1["legs"][0];
-                assert_eq!(final_leg["audio_packet_samples"]["ingress"].as_array().unwrap().last().unwrap()["sequence"], 220);
+                assert!(final_leg.get("audio_packet_samples").is_none(), "quality logs should expose aggregate statistics only");
                 for (direction, expected) in [("rx_packets_per_second", expected_rx + 1), ("tx_packets_per_second", expected_tx)] {
                     let integrated: f64 = caller_windows.iter().map(|(_, stats)| {
                         let leg = &stats["legs"][0];
@@ -2892,8 +3207,8 @@ mod tests {
                     let mut pending = crate::quality_stats::QualityWindow::new(Duration::from_millis(250));
                     let mut pending_legs = [0, 1].map(|_| crate::quality_stats::QualityWindow::new(Duration::from_millis(250)));
                     pending_legs[0].report(now, 0, [Some(7.0), None, None], 1);
-                    emit_quality_window("enabled-initial", &crate::quality_stats::QualityStatsConfig { enabled: true, ..Default::default() }, now + Duration::from_millis(500),
-                        &mut pending, &mut pending_legs, &[Some("initial-leg".into()), None], [None, None], [None, None], false, &mut Default::default(), true);
+                    prepare_quality_log("enabled-initial", &crate::quality_stats::QualityStatsConfig { enabled: true, ..Default::default() }, now + Duration::from_millis(500),
+                        &mut pending, &mut pending_legs, &[Some("initial-leg".into()), None], [None, None], [None, None], false, &mut Default::default(), true).expect("initial log")();
                     let config = crate::quality_stats::QualityStatsConfig {
                         enabled: true,
                         sample_interval_ms: 250,
@@ -2934,22 +3249,18 @@ mod tests {
                             let remote_sender = remote.pc().get_transceivers()[0].sender().unwrap();
                             let mut rtcp = remote_sender.subscribe_rtcp();
                             leg.accept();
-                            // Keep paced peer audio gated: only the wire fixture below
-                            // should contribute to the ingress fingerprint samples.
+                            // Keep paced peer audio gated so ingress quality reflects the wire fixture.
                             let ingress_sender = remote_sender.clone();
                             let codec = remote_sender.params();
                             reports.push(tokio::spawn(async move {
                                 let transport = ingress_sender.transport().unwrap();
                                 for (delay, sequence) in [(0, 100), (1000, 102), (1250, 101)] {
                                     tokio::time::sleep(Duration::from_millis(delay)).await;
-                                    let mut payload = if codec.clock_rate == 8000 {
+                                    let payload = if codec.clock_rate == 8000 {
                                         vec![0xff; 160]
                                     } else {
                                         vec![0xf8, 0xff, 0xfe]
                                     };
-                                    if codec.clock_rate == 8000 && sequence == 101 {
-                                        payload[80] = 0x7f;
-                                    }
                                     transport.send_rtp(rustrtc::rtp::RtpPacket::new(
                                         rustrtc::rtp::RtpHeader::new(codec.payload_type, sequence,
                                             (sequence as u32 - 100) * codec.clock_rate / 50,
@@ -3059,7 +3370,6 @@ mod tests {
             assert_eq!(per_call.len(), 2, "each call must retain both windows");
             assert!(per_call[1].0.duration_since(per_call[0].0) < Duration::from_millis(1900),
                 "the last report must survive closing before the next periodic window");
-            let mut fingerprints = std::collections::BTreeMap::new();
             for (_, _, stats) in &per_call {
                 assert!(!stats.contains('\n'), "quality stats must stay on one line");
                 let stats: serde_json::Value = serde_json::from_str(stats)
@@ -3075,50 +3385,10 @@ mod tests {
                 assert_eq!(legs.len(), if id == "enabled-a" { 2 } else { 1 });
                 assert_eq!(legs[0]["leg_id"], id);
                 assert_eq!(legs[0]["side"], "caller");
-                let packets = &legs[0]["audio_packet_samples"];
-                let received = packets["ingress"]
-                    .as_array()
-                    .expect("enabled diagnostics must retain real ingress packet metadata");
-                assert!(!received.is_empty(), "the peer delivered audio over UDP");
-                assert!(received.len() <= 4, "packet evidence must remain bounded");
-                for packet in received {
-                    assert_eq!(
-                        packet["payload_type"],
-                        if id == "enabled-a" { 0 } else { 111 }
-                    );
-                    assert!(packet["payload_bytes"].as_u64().unwrap() > 0);
-                    assert!(packet["ssrc"].as_u64().unwrap() > 0);
-                    assert!(packet["sequence"].as_u64().is_some());
-                    assert!(packet["timestamp"].as_u64().is_some());
-                    let hash = packet["payload_hash"]
-                        .as_str()
-                        .expect("payload fingerprint");
-                    assert_eq!(hash.len(), 16);
-                    assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
-                    fingerprints.insert(packet["sequence"].as_u64().unwrap(), hash.to_owned());
-                    assert!(
-                        packet.get("payload").is_none(),
-                        "audio bytes must not enter logs"
-                    );
-                }
-                if id == "enabled-a" {
-                    let sent = packets["egress_attempts"]
-                        .as_array()
-                        .expect("plaintext output samples must be identified as pre-send attempts");
-                    assert!(
-                        !sent.is_empty(),
-                        "the tone reached the egress observation point"
-                    );
-                    assert!(
-                        packets.get("egress").is_none(),
-                        "samples are not wire delivery acknowledgements"
-                    );
-                    assert!(sent.len() <= 4, "packet evidence must remain bounded");
-                    assert!(
-                        sent.iter()
-                            .all(|packet| packet["payload_type"] == 0 && packet["payload_bytes"] == 160)
-                    );
-                }
+                assert!(
+                    legs.iter().all(|leg| leg.get("audio_packet_samples").is_none()),
+                    "quality logs should expose aggregate statistics only"
+                );
                 assert_eq!(legs[0]["egress_report"]["side"], "caller");
                 assert_eq!(legs[0]["egress_report"]["direction"], "egress");
                 let ingress = &legs[0]["ingress_report"];
@@ -3135,19 +3405,6 @@ mod tests {
                     assert!(legs[1]["egress_report"]["rtt_ms"].is_null());
                 }
                 assert!(stats["reports"][1]["rtt_ms"].is_null());
-            }
-            if id == "enabled-a" {
-                let same_payload_a = fingerprints.get(&100).expect("first wire fixture packet");
-                let same_payload_b = fingerprints.get(&102).expect("second wire fixture packet");
-                let changed_payload = fingerprints.get(&101).expect("changed wire fixture packet");
-                assert_eq!(
-                    same_payload_a, same_payload_b,
-                    "changing RTP sequence/timestamp must not change the payload fingerprint"
-                );
-                assert_ne!(
-                    same_payload_a, changed_payload,
-                    "changing a payload byte must change its diagnostic fingerprint"
-                );
             }
             let initial: serde_json::Value = serde_json::from_str(&per_call[0].2).unwrap();
             assert_eq!(initial["counter_resets"], 0,
@@ -4092,8 +4349,8 @@ mod tests {
                 .get(&va.payload_type)
                 .unwrap_or_else(|| panic!("no A→B relay rule for video PT {}", va.payload_type));
             assert_eq!(
-                rule.fixed_out_ssrc,
-                Some(0xB0B0B0B0),
+                rule.out_ssrc,
+                0xB0B0B0B0,
                 "A→B must use B's video SSRC"
             );
             assert_eq!(
@@ -4107,8 +4364,8 @@ mod tests {
                 .get(&vb.payload_type)
                 .unwrap_or_else(|| panic!("no B→A relay rule for video PT {}", vb.payload_type));
             assert_eq!(
-                rule.fixed_out_ssrc,
-                Some(0xA0A0A0A0),
+                rule.out_ssrc,
+                0xA0A0A0A0,
                 "B→A must use A's video SSRC"
             );
             assert_eq!(
@@ -4129,11 +4386,11 @@ mod tests {
         assert_eq!(a_to_b.len(), 1);
         assert_eq!(a_to_b[0].match_payload_type, Some(96));
         assert_eq!(a_to_b[0].out_payload_type, Some(110));
-        assert_eq!(a_to_b[0].fixed_out_ssrc, Some(0xB0B0B0B0));
+        assert_eq!(a_to_b[0].out_ssrc, 0xB0B0B0B0);
         assert_eq!(b_to_a.len(), 1);
         assert_eq!(b_to_a[0].match_payload_type, Some(110));
         assert_eq!(b_to_a[0].out_payload_type, Some(96));
-        assert_eq!(b_to_a[0].fixed_out_ssrc, Some(0xA0A0A0A0));
+        assert_eq!(b_to_a[0].out_ssrc, 0xA0A0A0A0);
     }
 
     #[test]
