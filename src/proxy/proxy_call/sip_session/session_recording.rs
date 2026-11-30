@@ -1273,16 +1273,22 @@ impl SipSession {
                 meta.insert("transferred".to_string(), serde_json::Value::Bool(true));
             }
             // Who hung up + the normalized hangup reason, so the CC call-history
-            // UI can display and filter by them.
+            // UI can display and filter by them. `hangup_by` goes through the
+            // same FIRST-BYE leg-role normalization as the RWI `call_hangup`
+            // and `cc_calls` surfaces — the raw `initiator()` mapping alone
+            // mislabels an outbound customer hangup as "agent".
             match self.meta.hangup_reason.as_ref() {
                 Some(reason) => {
                     meta.insert(
                         "hangup_reason".to_string(),
                         serde_json::Value::String(reason.to_string()),
                     );
+                    let hangup_by = self
+                        .session_hangup_by()
+                        .unwrap_or_else(|| "unknown".to_string());
                     meta.insert(
                         "hangup_by".to_string(),
-                        serde_json::Value::String(reason.initiator().to_string()),
+                        serde_json::Value::String(hangup_by),
                     );
                 }
                 None => {

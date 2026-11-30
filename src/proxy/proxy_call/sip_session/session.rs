@@ -716,6 +716,57 @@ impl SipSession {
             && stage.map_or(true, |s| recording.auto_start_at == s)
     }
 
+    /// Whether the party on the REMOTE end of `leg` is a CC agent: RAW leg
+    /// attribution (`agent_id`, or an explicit agent dial intent), independent
+    /// of [`Self::leg_role_of`] (which suppresses the role for
+    /// home-proxy-routed legs whose home node owns the role event).
+    ///
+    /// Single decision point for the first-BYE `hangup_by_side` stamps: the
+    /// SIP dialog position says nothing about whether the remote is the
+    /// agent (queue-dispatch agent leg) or the customer (direct softphone
+    /// outbound B leg).
+    pub(crate) fn leg_remote_is_agent(&self, leg_id: &LegId) -> bool {
+        self.legs.get(leg_id).is_some_and(|leg| {
+            leg.agent_id.is_some() || leg.purpose == Some(crate::call::domain::LegPurpose::Agent)
+        })
+    }
+
+    /// First-BYE `hangup_by_side` stamp for a REMOTE BYE on the caller/A
+    /// dialog. The remote is an agent for a direct softphone outbound (the
+    /// seat) or a queue-dispatched agent dialed as the caller leg; otherwise
+    /// it is the dialed customer.
+    pub(crate) fn caller_remote_bye_side(&self) -> &'static str {
+        if self.leg_remote_is_agent(&LegId::from("caller")) {
+            "caller_remote_agent"
+        } else {
+            "caller_remote_customer"
+        }
+    }
+
+    /// First-BYE `hangup_by_side` stamp for a REMOTE BYE on a callee dialog.
+    /// Agent-attributed callee legs (queue dispatch / agent bridge / transfer
+    /// target) keep `"agent"`; a plain customer callee leg normalizes to
+    /// `"callee"` instead of being mislabeled by SIP dialog position.
+    pub(crate) fn callee_remote_bye_side(&self, leg_id: Option<&LegId>) -> &'static str {
+        if leg_id.is_some_and(|id| self.leg_remote_is_agent(id)) {
+            "callee_remote_agent"
+        } else {
+            "callee_remote_customer"
+        }
+    }
+
+    /// FIRST terminal BYE from a callee dialog's remote party: stamp the
+    /// hangup reason AND the dialog's remote-role side marker in one place.
+    /// The side marker (not dialog position) decides whether a callee hangup
+    /// is the agent (`callee_remote_agent`) or the customer
+    /// (`callee_remote_customer`).
+    fn record_callee_remote_bye(&mut self, leg_id: Option<&LegId>) {
+        if self.meta.hangup_reason.is_none() {
+            self.meta.hangup_reason = Some(CallRecordHangupReason::ByCallee);
+            self.meta.hangup_by_side = Some(self.callee_remote_bye_side(leg_id).to_string());
+        }
+    }
+
     /// Core `call_ringing` RWI event (session-level when `leg_id` is None).
     /// Leg-level events carry the leg's own pinned agent attribution;
     /// session-level events leave it `None` (call-meta enrichment).
@@ -1646,13 +1697,9 @@ impl SipSession {
         initial_request: rsipstack::sip::Request,
         original_callee: &str,
     ) -> bool {
-        if session.context.dialplan.direction != crate::call::DialDirection::Outbound {
-            return false;
-        }
-        if matches!(
-            session.context.dialplan.flow,
-            crate::call::DialplanFlow::Application { .. }
-        ) {
+        if session.context.dialplan.direction != DialDirection::Outbound
+            || !session.owns_originating_seat()
+        {
             return false;
         }
         let (Some(registry), Some(gw)) = (&server.agent_registry, &server.rwi_gateway) else {
@@ -1709,9 +1756,7 @@ impl SipSession {
                     crate::proxy::proxy_call::session_hooks::OriginatingAgentSnapshot(agent),
                 );
             }
-            if let Some(caller) = session.legs.get_mut(&LegId::from("caller")) {
-                caller.agent_id = Some(cand.clone());
-            }
+            session.set_caller_agent_identity(cand.clone());
             debug!(
                 session_id = %session.context.session_id,
                 agent_id = %cand,
@@ -3067,6 +3112,22 @@ impl SipSession {
         self.extensions.agent_attribution()
     }
 
+    /// Normalized terminal initiator shared by every consumer surface: the
+    /// RWI `call_hangup` event, the CDR `metadata.hangup_by` and the CC
+    /// `cc_calls.hangup_by` row. `hangup_by_side` carries the FIRST-BYE
+    /// dialog's REMOTE role (agent vs customer), so business attribution no
+    /// longer follows the SIP dialog position alone (a direct softphone
+    /// outbound customer hangup is `"callee"`, not `"agent"`).
+    pub(crate) fn session_hangup_by(&self) -> Option<String> {
+        let reason = self.meta.hangup_reason.as_ref()?;
+        Some(normalize_call_hangup_by(
+            reason.initiator(),
+            self.meta.queue_name.as_deref(),
+            self.pinned_agent_id().is_some(),
+            self.meta.hangup_by_side.as_deref(),
+        ))
+    }
+
     /// Plant/update the pinned agent id in an extensions bag.
     /// Test seam (cc owner tests build a live SipSession to assert the
     /// served-agent attribution survives a customer-anchored transfer).
@@ -3639,10 +3700,28 @@ impl SipSession {
         (!user.is_empty()).then(|| user.to_string())
     }
 
-    /// Scenario ③ (agent-initiated calls): resolve and stamp the caller leg's
-    /// agent identity when the inbound INVITE originates from a registered CC
-    /// agent. Leg-scoped RWI events for the caller leg then carry
-    /// `leg_role: "agent"`. Idempotent; no-op for non-agent callers.
+    /// The caller slot represents the originating seat on a direct endpoint
+    /// dial. Root callers of app flows and peer delivery retain their role.
+    fn owns_originating_seat(&self) -> bool {
+        self.meta.child_leg_role.is_none()
+            && self.context.dialplan.direction != DialDirection::Inbound
+            && matches!(self.context.dialplan.flow, crate::call::DialplanFlow::Targets(_))
+            && self.context.cookie.get_extension::<TrunkContext>().is_none()
+            && !Self::from_cluster_peer(&self.server, &self.context.cookie)
+    }
+
+    fn set_caller_agent_identity(&mut self, agent_id: String) {
+        let owns_seat = self.owns_originating_seat();
+        if let Some(leg) = self.legs.get_mut(&LegId::from("caller")) {
+            leg.agent_id = Some(agent_id);
+            if owns_seat {
+                leg.purpose = Some(crate::call::domain::LegPurpose::Agent);
+            }
+        }
+    }
+
+    /// Resolve the caller's registered agent identity for direct calls that
+    /// did not already obtain an authenticated identity during setup.
     async fn stamp_caller_agent_identity(&mut self) {
         let caller_id = LegId::from("caller");
         if self
@@ -3658,10 +3737,8 @@ impl SipSession {
         let Some(registry) = self.server.agent_registry.as_ref() else {
             return;
         };
-        if registry.get_agent(&user).await.is_some()
-            && let Some(leg) = self.legs.get_mut(&caller_id)
-        {
-            leg.agent_id = Some(user);
+        if registry.get_agent(&user).await.is_some() {
+            self.set_caller_agent_identity(user);
         }
     }
 
@@ -3726,9 +3803,7 @@ impl SipSession {
         if callee_id == caller.agent_id {
             return;
         }
-        if let Some(leg) = self.legs.get_mut(&LegId::from("caller")) {
-            leg.agent_id = Some(caller.agent_id);
-        }
+        self.set_caller_agent_identity(caller.agent_id);
         Self::set_pinned_agent_id(&self.extensions, &callee_id);
         let root = self
             .server
@@ -5281,35 +5356,29 @@ if self
                         if self.meta.hangup_reason.is_none() {
                             self.meta.hangup_reason = Some(CallRecordHangupReason::ByCaller);
                             self.meta.hangup_by_side = Some("local".to_string());
+                            // On direct outbound UAS calls the remote UAC is
+                            // the originating seat when the caller leg owns that role.
+                            if self.context.dialplan.direction == DialDirection::Outbound
+                                && !self.primary_leg_uac
+                                && self
+                                    .legs
+                                    .get(&LegId::from("caller"))
+                                    .is_some_and(|leg| leg.leg_role() == "agent")
+                            {
+                                self.meta.hangup_by_side =
+                                    Some(self.caller_remote_bye_side().to_string());
+                            }
                         }
                         info!(session_id = %self.id, "Caller initiated hangup (UacBye)");
                     }
                     TerminatedReason::UasBye => {
                         if self.meta.hangup_reason.is_none() {
                             self.meta.hangup_reason = Some(CallRecordHangupReason::ByCallee);
-                            // Remote BYE on the caller/A dialog of an OUTBOUND
-                            // call. WHO the remote is decides the attribution:
-                            //   - queue-dispatch / consult legs pin an agent
-                            //     (`pinned_agent_id`), so the remote IS the
-                            //     agent hanging up → `callee_remote` keeps the
-                            //     CC-centric "agent" normalization intact;
-                            //   - a plain CTI click-to-dial leg has no pin —
-                            //     the remote is the dialed CUSTOMER →
-                            //     `caller_remote` corrects the normalization
-                            //     to "callee" (a customer hanging up is not an
-                            //     agent-side teardown).
-                            // (Inbound caller dialogs have the proxy as UAS —
-                            // a UasBye there is the callee-side cascade,
-                            // correctly attributed by the existing mapping; no
-                            // stamp.)
-                            if self.context.dialplan.direction
-                                == crate::call::DialDirection::Outbound
-                            {
-                                if self.pinned_agent_id().is_some() {
-                                    self.meta.hangup_by_side = Some("callee_remote".to_string());
-                                } else {
-                                    self.meta.hangup_by_side = Some("caller_remote".to_string());
-                                }
+                            // In an originate the remote UAS is the dialed
+                            // participant. The session pin can name the CTI agent.
+                            if self.primary_leg_uac {
+                                self.meta.hangup_by_side =
+                                    Some(self.caller_remote_bye_side().to_string());
                             }
                         }
                         info!(session_id = %self.id, "Callee initiated hangup (UasBye) on caller dialog");
@@ -6808,6 +6877,9 @@ if self
                     .as_ref()
                     .is_some_and(|pending| terminated_leg.as_ref() == Some(&pending.customer_leg))
                 {
+                    if matches!(reason, TerminatedReason::UasBye) {
+                        self.record_callee_remote_bye(terminated_leg.as_ref());
+                    }
                     self.pending_customer_transfer_release = None;
                     self.handle_hangup(&HangupCommand::all(
                         self.meta.hangup_reason.clone(),
@@ -6897,6 +6969,9 @@ if self
                 if application_peer_terminated {
                     // After the transferor leaves, this leg owns the running app;
                     // its BYE ends the session rather than leaving an orphan IVR.
+                    if matches!(reason, TerminatedReason::UasBye) {
+                        self.record_callee_remote_bye(terminated_leg.as_ref());
+                    }
                     self.handle_hangup(&HangupCommand::all(
                         Some(CallRecordHangupReason::ByCallee),
                         None,
@@ -6967,9 +7042,17 @@ if self
                     TerminatedReason::UasBye => {
                         if self.meta.hangup_reason.is_none() {
                             self.meta.hangup_reason = Some(CallRecordHangupReason::ByCallee);
-                            // Remote BYE on a callee/agent dialog: the agent
-                            // hung up — attribution context for `hangup_by`.
-                            self.meta.hangup_by_side = Some("callee_remote".to_string());
+                            // The remote on a callee dialog is the AGENT only
+                            // when this leg carries CC agent attribution
+                            // (queue/skill-group dispatch, agent bridge,
+                            // transfer target). A direct softphone outbound's
+                            // callee leg is the dialed CUSTOMER — position
+                            // alone must never label a customer hangup as
+                            // "agent".
+                            self.meta.hangup_by_side = Some(
+                                self.callee_remote_bye_side(terminated_leg.as_ref())
+                                    .to_string(),
+                            );
                         }
                         info!(session_id = %self.id, "Callee initiated hangup (UasBye)");
                     }
@@ -9196,7 +9279,16 @@ if self
         // queue 派发的 LegConnected 盖章点，离场冻结
         //（`freeze_served_agent_attribution`）按腿自身身份定归属，缺章则
         // 完成转接后归因漂到转接目标（A 0 行 / B 双行）。
-        if let Some(ref callee_uri) = callee
+        //
+        // OUTBOUND guard: on a direct softphone outbound the connected
+        // callee leg is the CUSTOMER. The session pin names the ORIGINATING
+        // agent (the A/caller leg), and `leg_agent_id`'s session fallback
+        // would stamp that agent onto the customer leg — making the customer's
+        // own BYE look like an agent hangup (`hangup_by=agent`) and emitting
+        // a bogus `leg_role:"agent"` teardown for it. Only inbound/A2A shapes
+        // have the served agent on the callee leg.
+        if self.context.dialplan.direction != DialDirection::Outbound
+            && let Some(ref callee_uri) = callee
             && let Some(dialog_id) = self.meta.connected_callee_dialog_id.as_ref()
             && let Some(leg_id) = self.leg_id_for_dialog(&dialog_id.to_string())
             && let Some(agent) = self.leg_agent_id(&leg_id, Some(callee_uri)).await
@@ -9972,6 +10064,19 @@ if self
             self.extensions.write().insert(identity);
         }
 
+        // Normalize the terminal initiator ONCE for every consumer surface
+        // (RWI `call_hangup`, CDR `metadata.hangup_by`, CC `cc_calls`). The
+        // FIRST-BYE side stamp is final by now; computing before the ended
+        // hooks also hands them a `NormalizedHangupBy` extension so the CC
+        // hook persists exactly this value instead of re-deriving the
+        // CC-centric `initiator()`.
+        let hangup_by = self.session_hangup_by();
+        if let Some(ref normalized) = hangup_by {
+            self.extensions.write().insert(
+                crate::proxy::proxy_call::session_hooks::NormalizedHangupBy(normalized.clone()),
+            );
+        }
+
         // CDR publication is gated on the suppression latch: a replaced
         // session that already handed its record to the successor must not
         // publish a second row here.
@@ -10015,28 +10120,6 @@ if self
 
         // Emit hangup webhook with Display (lowercase) reason and actual SIP status.
         let hangup_reason_str = self.meta.hangup_reason.clone().map(|r| r.to_string());
-        // `initiator()` maps any callee hangup to "agent" (contact-center
-        // centric). When no CC agent actually participated (no queue routing
-        // and no resolved_agent_id), report "callee" so non-CC calls are not
-        // mislabeled as agent-driven. On OUTBOUND calls whose FIRST terminal
-        // BYE came from the caller/A dialog's remote (the dialed customer,
-        // `hangup_by_side == "caller_remote"`), "agent" is corrected to
-        // "callee" — see `normalize_call_hangup_by`.
-        let has_resolved_agent = self.pinned_agent_id().is_some();
-        let queue_name = self.meta.queue_name.clone();
-        let hangup_by = self
-            .meta
-            .hangup_reason
-            .as_ref()
-            .map(|r| r.initiator().to_string())
-            .map(|h| {
-                normalize_call_hangup_by(
-                    &h,
-                    queue_name.as_deref(),
-                    has_resolved_agent,
-                    self.meta.hangup_by_side.as_deref(),
-                )
-            });
         let sip_status = self.meta.last_error.as_ref().map(|(sc, _)| sc.code());
 
         // Teardown-cascade leg events: attribution duplicates of the session

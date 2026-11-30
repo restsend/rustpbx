@@ -1763,6 +1763,57 @@ fn hangup_by_non_agent_unchanged() {
         normalize_call_hangup_by("unknown", None, false, None),
         "unknown"
     );
+    // A local BYE that was labeled ByCallee stays on the CC mapping.
+    assert_eq!(
+        normalize_call_hangup_by("agent", None, true, Some("local")),
+        "agent"
+    );
+}
+
+#[test]
+fn first_bye_remote_role_decides_business_initiator() {
+    // Direct softphone outbound, CUSTOMER (callee dialog remote) hangs up:
+    // the leg carries no agent attribution → "callee".
+    assert_eq!(
+        normalize_call_hangup_by("agent", None, true, Some("callee_remote_customer")),
+        "callee"
+    );
+    // Same shape with queue context: the side stamp still wins.
+    assert_eq!(
+        normalize_call_hangup_by(
+            "agent",
+            Some("support"),
+            true,
+            Some("callee_remote_customer")
+        ),
+        "callee"
+    );
+    // Direct softphone outbound, SEAT (caller dialog remote) hangs up:
+    // SIP reason is ByCaller, but the caller leg IS the agent.
+    assert_eq!(
+        normalize_call_hangup_by("caller", Some("support"), true, Some("caller_remote_agent")),
+        "agent"
+    );
+    // Queue/CTI shape where the caller dialog's remote is the agent.
+    assert_eq!(
+        normalize_call_hangup_by("agent", None, true, Some("caller_remote_agent")),
+        "agent"
+    );
+    // Agent bridge / inbound agent leg on the callee dialog.
+    assert_eq!(
+        normalize_call_hangup_by("agent", Some("support"), true, Some("callee_remote_agent")),
+        "agent"
+    );
+    // CTI click-to-dial, CUSTOMER on the caller/A dialog.
+    assert_eq!(
+        normalize_call_hangup_by(
+            "agent",
+            Some("support"),
+            true,
+            Some("caller_remote_customer")
+        ),
+        "callee"
+    );
 }
 
 // ---- helpers for codec / audio-content verification ----
@@ -4815,6 +4866,42 @@ async fn customer_blind_transfer_outbound_customer_bye_before_agent_reply() {
         fixture.session.legs.get(&fixture.target).unwrap().state,
         LegState::Ended
     );
+}
+
+#[tokio::test]
+async fn transferred_customer_bye_reports_callee_when_dial_pending_or_app_running() {
+    for application_peer in [false, true] {
+        let mut fixture = outbound_transfer_fixture().await;
+        let session = &mut fixture.session;
+        assert!(session.pending_customer_transfer_release.is_some());
+        if application_peer {
+            // An app handoff retains the customer leg as its media peer.
+            session.pending_customer_transfer_release.take();
+            *session.app_media_leg.write() = Some(LegId::from("callee"));
+        }
+        SipSession::set_pinned_agent_id(&session.extensions, "agent");
+        // NOTE: the fixture's test server has no RWI gateway, so only the
+        // CDR surface is asserted here; the RWI `call_hangup` +
+        // `NormalizedHangupBy` surfaces are covered by the teardown_session
+        // family above.
+
+        session
+            .handle_callee_state(DialogState::Terminated(
+                fixture.customer_dialog,
+                TerminatedReason::UasBye,
+            ))
+            .await
+            .unwrap();
+        assert!(session.cancel_token.is_cancelled());
+        // main's transfer fixture keeps the pending target as a dial target
+        // only — the target leg enters `session.legs` at answer time, so
+        // (unlike the 0.5.1 fixture) there is no target leg to inspect here.
+        let snapshot = session.record_snapshot();
+        assert_eq!(
+            snapshot.metadata["hangup_by"], "callee",
+            "application peer: {application_peer}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -13468,6 +13555,151 @@ async fn teardown_emits_leg_scoped_hangup_for_connected_cc_legs() {
     assert!(hangups[1].get("leg_id").is_none() && hangups[1].get("leg_role").is_none());
     assert_eq!(hangups[1]["hangup_by"], "callee");
     assert_eq!(hangups[1]["reason"], "callee");
+}
+
+/// Direct softphone outbound, CUSTOMER hangs up first: the seat is on the
+/// A/caller leg, the customer on the B/callee leg. The old unconditional
+/// `callee_remote` (assumed agent) mapping mislabeled this as
+/// `hangup_by=agent`; the first-BYE dialog's remote role now decides, and
+/// webhook / CDR metadata / `NormalizedHangupBy` (consumed by `cc_calls`)
+/// must agree on `callee`.
+#[tokio::test]
+async fn direct_outbound_customer_bye_reports_callee_on_every_surface() {
+    let mut caller_leg = crate::call::domain::Leg::new(LegId::from("caller"));
+    caller_leg.state = LegState::Connected;
+    caller_leg.agent_id = Some("agent-1".into());
+    let mut callee_leg = crate::call::domain::Leg::new(LegId::from("callee"));
+    callee_leg.state = LegState::Connected; // dialed customer — no agent attribution
+    let (mut session, mut events) = teardown_session(
+        "direct-outbound-customer-bye",
+        vec![caller_leg, callee_leg],
+        None,
+    )
+    .await;
+
+    // What the callee-dialog termination branch now stamps for a customer leg.
+    session.meta.hangup_reason = Some(CallRecordHangupReason::ByCallee);
+    session.meta.hangup_by_side = Some(
+        session
+            .callee_remote_bye_side(Some(&LegId::from("callee")))
+            .to_string(),
+    );
+    assert_eq!(
+        session.meta.hangup_by_side.as_deref(),
+        Some("callee_remote_customer"),
+        "non-agent callee leg must not be stamped as an agent BYE"
+    );
+    assert!(
+        !session.leg_remote_is_agent(&LegId::from("callee")),
+        "the dialed customer leg carries no agent attribution"
+    );
+    assert_eq!(
+        session.session_hangup_by().as_deref(),
+        Some("callee"),
+        "normalized initiator must be the customer"
+    );
+    assert_eq!(
+        session
+            .record_snapshot()
+            .metadata
+            .get("hangup_by")
+            .and_then(|v| v.as_str()),
+        Some("callee"),
+        "CDR metadata.hangup_by must use the same normalized value"
+    );
+
+    while events.try_recv().is_ok() {}
+    session.cleanup().await;
+    let hangups = drain_call_hangups(&mut events);
+    let session_event = hangups.last().expect("session-scoped call_hangup");
+    assert_eq!(
+        session_event["hangup_by"], "callee",
+        "RWI call_hangup must report the customer hangup: {session_event}"
+    );
+    // The ended hooks receive this exact value; the CC addon persists it into
+    // cc_calls.hangup_by.
+    let normalized = session
+        .extensions
+        .read()
+        .get::<crate::proxy::proxy_call::session_hooks::NormalizedHangupBy>()
+        .cloned();
+    assert_eq!(
+        normalized.map(|v| v.0).as_deref(),
+        Some("callee"),
+        "cc_calls must consume the core-normalized initiator"
+    );
+}
+
+/// Symmetric shape: the SEAT hangs up first on a direct outbound (UacBye;
+/// the SIP position is `caller`). Docs contract: an agent-initiated hangup
+/// is `agent`, never the positional `caller`.
+#[tokio::test]
+async fn direct_outbound_seat_bye_reports_agent_on_every_surface() {
+    let mut caller_leg = crate::call::domain::Leg::new(LegId::from("caller"));
+    caller_leg.state = LegState::Connected;
+    caller_leg.agent_id = Some("agent-1".into());
+    let (mut session, mut events) =
+        teardown_session("direct-outbound-seat-bye", vec![caller_leg], None).await;
+
+    session.meta.hangup_reason = Some(CallRecordHangupReason::ByCaller);
+    session.meta.hangup_by_side = Some(session.caller_remote_bye_side().to_string());
+    assert_eq!(
+        session.meta.hangup_by_side.as_deref(),
+        Some("caller_remote_agent"),
+        "direct-dial caller leg IS the seat"
+    );
+    assert_eq!(
+        session.session_hangup_by().as_deref(),
+        Some("agent"),
+        "seat hangup must normalize to agent, not the positional caller"
+    );
+    assert_eq!(
+        session
+            .record_snapshot()
+            .metadata
+            .get("hangup_by")
+            .and_then(|v| v.as_str()),
+        Some("agent")
+    );
+
+    while events.try_recv().is_ok() {}
+    session.cleanup().await;
+    let hangups = drain_call_hangups(&mut events);
+    assert_eq!(
+        hangups.last().expect("session call_hangup")["hangup_by"],
+        "agent"
+    );
+}
+
+/// Regression lock: a queue/agent bridge leg (`LegPurpose::Agent`) hangup
+/// must still report `agent`.
+#[tokio::test]
+async fn agent_callee_bye_stays_agent_on_every_surface() {
+    let mut caller_leg = crate::call::domain::Leg::new(LegId::from("caller"));
+    caller_leg.state = LegState::Connected;
+    let mut agent_leg = crate::call::domain::Leg::new(LegId::from("callee"));
+    agent_leg.state = LegState::Connected;
+    agent_leg.purpose = Some(crate::call::domain::LegPurpose::Agent);
+    let (mut session, mut events) =
+        teardown_session("agent-callee-bye", vec![caller_leg, agent_leg], None).await;
+
+    session.meta.hangup_reason = Some(CallRecordHangupReason::ByCallee);
+    session.meta.hangup_by_side = Some(
+        session
+            .callee_remote_bye_side(Some(&LegId::from("callee")))
+            .to_string(),
+    );
+    assert_eq!(
+        session.meta.hangup_by_side.as_deref(),
+        Some("callee_remote_agent")
+    );
+    assert_eq!(session.session_hangup_by().as_deref(), Some("agent"));
+
+    while events.try_recv().is_ok() {}
+    session.cleanup().await;
+    let hangups = drain_call_hangups(&mut events);
+    let session_event = hangups.last().expect("session call_hangup");
+    assert_eq!(session_event["hangup_by"], "agent");
 }
 
 /// 没有坐席/consult 腿的普通两腿呼叫（含纯中继外呼）：teardown 不新增 leg 级
