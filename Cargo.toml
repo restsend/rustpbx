@@ -125,8 +125,9 @@ chrono-tz = "0.10.4"
 # emitted as non-standard codes, adding audible quantization noise ("hiss")
 # on recordings when decoded by standard players/peers.
 audio-codec = "0.4.14"
-rsipstack = "0.8.5"
-rustrtc = "0.6.5"
+rsipstack = "0.8.9"
+# Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
+rustrtc = "0.6.12"
 reqwest = { version = "0.13.4", default-features = false, features = [
     "json",
     "stream",
@@ -241,9 +242,6 @@ name = "step_ivr_trace_e2e"
 
 [[test]]
 name = "rolling_handover"
-
-[[test]]
-name = "rolling_container"
 
 [dev-dependencies]
 portpicker = "0.1.1"

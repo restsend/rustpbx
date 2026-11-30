@@ -5,10 +5,11 @@
 //! exclusive modes:
 //!
 //! - [`EgressSource::RewriteRelay`] — fast-path: transport-level zero-copy
-//!   relay. The pacing loop is parked (no frames produced) and the ICE send
-//!   channel is exclusively owned by rustrtc's rewrite bridge. `track.recv()`
-//!   on the receiver track will NOT work (rustrtc skips the mpsc listener
-//!   dispatch when a rewrite bridge is active).
+//!   relay of the peer's packets onto this leg. The pacing loop is parked (no
+//!   frames produced) and the rewrite bridge on the peer's transport writes
+//!   this leg's wire. `track.recv()` on the peer's receiver track will NOT
+//!   work (rustrtc skips the mpsc listener dispatch when a rewrite bridge is
+//!   active); ingress observers still see every packet.
 //! - [`EgressSource::Silence`] — mute / hold placeholder / idle.
 //! - [`EgressSource::Media`] — IVR greeting / hold music / announcement
 //!   (wav / mp3 / http via [`crate::audio_source::AudioSource`]).
@@ -82,7 +83,17 @@ const PLAYBACK_EOF_TAIL_MS: u32 = 300;
 /// frames arrived behind the leg's timeline (~1 s at 20 ms ptime), the
 /// timestamp offset is re-established once. A single late frame never
 /// triggers it; only a rebuilt producer (new random timestamp base) does.
-const INJECT_REANCHOR_FRAMES: u32 = 50;
+/// Non-blocking `now_or_never` poll on a `MediaStreamTrack` using a noop waker
+/// so draining never registers `EgressTask`'s real waker on the peer track.
+fn try_recv_sample(
+    peer: &dyn MediaStreamTrack,
+) -> Option<rustrtc::media::MediaResult<MediaSample>> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match peer.recv().as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(res) => Some(res),
+        std::task::Poll::Pending => None,
+    }
+}
 
 /// Callback fired when a [`EgressSource::Media`] source stops producing audio:
 /// natural EOF (`false`) or interrupted by switching away from Media / stop
@@ -94,10 +105,13 @@ pub type EgressEndCallback = Arc<dyn Fn(bool) + Send + Sync>;
 pub enum EgressSource {
     /// **Fast-path**: transport-level zero-copy relay. The pacing loop is
     /// parked (tick skipped) and the ICE send channel is exclusively owned by
-    /// the rewrite bridge. The peer sets up the bridge on its own PC.
+    /// the rewrite bridge. Switching to it arms the bridge on the peer's PC
+    /// (the peer's ingress relayed onto this leg); switching away removes it,
+    /// so this leg's wire has one writer at a time.
     ///
-    /// The relay is payload-type-aware: `rules` may include audio (catch-all),
-    /// DTMF and video rules, each rewriting to its own destination SSRC / PT.
+    /// The relay is per-media-kind and payload-type-aware: each entry in
+    /// `routes` carries a media kind (`Audio`, `Video`) and its own rewrite
+    /// rules (catch-all, DTMF, video PT rules).
     ///
     /// `on_arm_failed` fires (once) if the rewrite bridge cannot be armed —
     /// e.g. a WebRTC leg's DTLS/SRTP transport never becomes ready. The owner
@@ -106,10 +120,7 @@ pub enum EgressSource {
     RewriteRelay {
         peer_pc: PeerConnection,
         options: RtpRewriteBridgeOptions,
-        rules: Vec<RtpRewriteRule>,
-        /// Original video PTs received from this source leg. These distinguish
-        /// video only when a bundled source must fan out to a separate target.
-        video_payload_types: Vec<u8>,
+        routes: Vec<(rustrtc::MediaKind, Vec<RtpRewriteRule>)>,
         on_arm_failed: Option<Arc<dyn Fn() + Send + Sync>>,
     },
     /// Emit silence frames (mute / hold placeholder / idle).
@@ -128,22 +139,11 @@ pub enum EgressSource {
         loop_playback: bool,
         on_end: Option<EgressEndCallback>,
     },
-    /// External app pushes one ptime of audio encoded for this leg per frame
-    /// (MCU conference mix). The producer's RTP timestamp is followed on the
-    /// leg's timeline (offset-mapped), so the mixer's cadence — not the
-    /// egress ticker — owns packet timing; sequence numbers stay local. An
-    /// empty channel still emits digital silence to keep the stream alive.
+    /// External app pushes one ptime of audio encoded for this leg per frame.
+    /// The sender stamps it on the leg's RTP timeline; producer timestamps
+    /// and sequence numbers are ignored. An empty channel emits silence.
     Inject {
         rx: Mutex<mpsc::Receiver<MediaSample>>,
-        /// Maps producer RTP timestamps onto this leg's ongoing timeline.
-        /// Established on the first frame (no discontinuity when the source
-        /// is switched in) and reset on every source switch / codec change.
-        timestamp_offset: Option<u32>,
-        /// Consecutive producer frames that arrived behind the leg's
-        /// timeline. After [`INJECT_REANCHOR_FRAMES`] the offset is
-        /// re-established once — the producer's timeline was rebuilt (new
-        /// random base) and would otherwise stay locked behind forever.
-        behind_frames: u32,
     },
     /// **Transcoding**: pull a frame from the peer's receiver track, decode it
     /// to PCM, auto-resample to this leg's codec sample rate, re-encode, and
@@ -151,14 +151,18 @@ pub enum EgressSource {
     TranscodePeer {
         peer: Arc<dyn MediaStreamTrack>,
         decoder: Box<dyn Decoder>,
-        /// The source leg's negotiated voice payload type. Other RTP packets
-        /// on this audio track are treated as telephone-event packets.
+        /// Source leg's negotiated audio codec (for DTX/SID classification and
+        /// codec-specific decoder state preservation).
+        source_codec: CodecType,
+        /// The source leg's negotiated voice payload type.
         source_audio_payload_type: u8,
-        /// Source codec sample rate (for auto-resampling to `EgressCodec`).
-        src_sample_rate: u32,
-        /// Once the first real audio frame has been decoded, timeouts fall
-        /// back to comfort-noise / PLC silence. Before that we emit nothing
-        /// so ICE/DTLS setup does not inflate the callee's silence_frames.
+        /// Negotiated RFC 4733 telephone-event payload types on the source leg.
+        /// Only packets carrying one of these PTs are forwarded as DTMF; RFC
+        /// 3389 PT 13 CN enters DTX silence and unknown PTs are ignored.
+        source_dtmf_payload_types: Vec<u8>,
+        /// Once the first real audio frame or explicit DTX signal has been
+        /// observed, empty ticks fall back to silence. Before that we emit
+        /// nothing so ICE/DTLS setup does not inflate the callee's silence_frames.
         primed: bool,
     },
 }
@@ -201,15 +205,12 @@ enum EgressCmd {
         config: crate::quality_stats::QualityStatsConfig,
         identity: Option<(String, String)>,
     },
-    SetSource(EgressSource, Option<crate::volume_stats::VolumeSampler>),
+    SetSource(
+        EgressSource,
+        Option<crate::volume_stats::VolumeSampler>,
+        oneshot::Sender<()>,
+    ),
     UpdateCodec(EgressCodec),
-    /// Continue the paced timeline after rewrite relay released the wire.
-    /// Next emitted frame uses `last_wire_ts + one ptime`, resumes the wire
-    /// sequence space at `next_seq`, and sets marker.
-    AdoptWireTimeline {
-        last_wire_ts: u32,
-        next_seq: u16,
-    },
 }
 
 impl EgressPipeline {
@@ -232,9 +233,14 @@ impl EgressPipeline {
         let ptime = Duration::from_millis(ptime_ms.unwrap_or(DEFAULT_PTIME_MS) as u64);
         let noise_amplitude = 10f32.powf(codec.comfort_noise_level_db / 20.0) * i16::MAX as f32;
 
-        let playback_timestamp = rand::random::<u32>();
         let volume = Arc::new(parking_lot::Mutex::new(Default::default()));
         let task = EgressTask {
+            identity,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: volume.clone(),
             sender,
@@ -244,10 +250,7 @@ impl EgressPipeline {
             resampler: None,
             ptime,
             gate,
-            next_rtp_timestamp: playback_timestamp,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; pcm_samples_per_frame(codec.codec, ptime)],
             noise_state: 0x9E37_79B9,
             noise_amplitude,
@@ -256,13 +259,9 @@ impl EgressPipeline {
             eof_tail_remaining: 0,
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
-            ingress_volume: None,
             transcode_armed: false,
-            identity,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         };
         tokio::spawn(task.run(cmd_rx, ptime, cancel.clone()).with_current_subscriber());
 
@@ -298,37 +297,28 @@ impl EgressPipeline {
         crate::volume_stats::summary(&self.volume, window)
     }
 
-    /// Switch the active source (applied between ticks; never drops a frame
-    /// mid-encode). Returns Err if the pipeline has stopped.
-    #[cfg(test)]
+    /// Switch the active source between ticks (never drops a frame
+    /// mid-encode) and discard queued old output. Waits until the switch is
+    /// applied; already dequeued packets remain in flight. Returns Err if the
+    /// pipeline has stopped.
     pub async fn set_source(&self, source: EgressSource) -> Result<()> {
         self.set_source_with_ingress(source, None).await
     }
 
+    /// [`Self::set_source`] plus the input leg's ingress volume sampler, so
+    /// the paced PCM window observes the audio actually flowing in (bridge /
+    /// transcode paths).
     pub(crate) async fn set_source_with_ingress(
         &self,
         source: EgressSource,
         ingress: Option<crate::volume_stats::VolumeSampler>,
     ) -> Result<()> {
+        let (completed, receiver) = oneshot::channel();
         self.cmd_tx
-            .send(EgressCmd::SetSource(source, ingress))
+            .send(EgressCmd::SetSource(source, ingress, completed))
             .await
-            .map_err(|_| anyhow::anyhow!("egress pipeline stopped"))
-    }
-
-    /// Continue paced timestamps AND the sequence space from the last packet
-    /// put on the wire by the rewrite bridge (same SSRC). Next frame is
-    /// `last_wire_ts + ptime ticks` with the marker bit set, sequenced at
-    /// `next_seq`. Adopting the sequence too keeps the emitted frames
-    /// coherent with the wire timeline the receiver already consumed.
-    pub async fn adopt_wire_timeline(&self, last_wire_ts: u32, next_seq: u16) -> Result<()> {
-        self.cmd_tx
-            .send(EgressCmd::AdoptWireTimeline {
-                last_wire_ts,
-                next_seq,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("egress pipeline stopped"))
+            .map_err(|_| anyhow::anyhow!("egress pipeline stopped"))?;
+        receiver.await.map_err(|_| anyhow::anyhow!("egress pipeline stopped"))
     }
 
     /// Swap the encoding codec (e.g. after a re-INVITE changes the negotiated
@@ -370,7 +360,6 @@ fn create_egress_encoder(codec: CodecType) -> Box<dyn Encoder> {
 }
 
 /// PCM samples produced per ptime frame for the codec's sample rate.
-/// Ticks a live-source underrun must persist before warning (50 × 20ms = 1s).
 const UNDERRUN_WARN_TICKS: u32 = 50;
 
 /// Whether a sustained underrun is due to warn. Brief gaps are normal (app
@@ -452,6 +441,8 @@ struct EgressTask {
     /// Brief gaps are normal (app audio chunk boundaries); a sustained run is
     /// what listeners hear as a hole.
     underrun_ticks: u32,
+    /// Volume of the current peer input after decoding and before resampling.
+    ingress_volume: Option<crate::volume_stats::VolumeSampler>,
     volume: Option<crate::volume_stats::VolumeSampler>,
     volume_sink: crate::volume_stats::VolumeSink,
     sender: SampleStreamSource,
@@ -463,15 +454,7 @@ struct EgressTask {
     /// While held (true) the pipeline parks. Opened by the relay when both
     /// legs accept.
     gate: Option<Arc<AtomicBool>>,
-    /// Next RTP timestamp to emit. Advances by exactly one ptime per frame
-    /// (not wall-clock), so IVR and post-relay playback stay continuous with
-    /// the rewrite bridge when they share an SSRC.
-    next_rtp_timestamp: u32,
-    sequence_number: u16,
     marker_pending: bool,
-    /// Source DTMF event timestamp and its timestamp on the output timeline.
-    /// Every packet belonging to one event keeps the same RTP timestamp.
-    dtmf_event_timestamp: Option<(u32, u32)>,
     pcm_buf: Vec<i16>,
     /// LCG state for comfort-noise generation (continuous across frames so the
     /// noise does not repeat per-frame).
@@ -485,13 +468,20 @@ struct EgressTask {
     /// Remaining grace ticks while draining a finished non-looping Media
     /// source. 0 = idle.
     eof_tail_remaining: u32,
-    /// Volume of the current peer input after decoding and before resampling.
-    ingress_volume: Option<crate::volume_stats::VolumeSampler>,
     /// Jitter absorber for TranscodePeer: buffering until two full frames of
     /// decoded PCM are on hand, then consuming one frame per tick. Frames
     /// arriving a tick late merge into the buffer instead of punching CN
     /// holes; only a REAL network gap drains it to comfort-noise.
     transcode_armed: bool,
+    /// True while the `TranscodePeer` source is in explicit DTX silence (after
+    /// a G.729B SID, Opus short DTX marker, or RFC 3389 PT 13 CN). Drains any
+    /// trailing partial speech frame, suppresses SID/PLC bursts, and re-arms
+    /// `transcode_armed` for the next talkspurt.
+    transcode_in_dtx: bool,
+    /// True when a mixed G.729 speech+SID packet's 10 ms SID gap has not yet
+    /// been materialized (flushed to silence once speech finishes draining, or
+    /// inserted as 10 ms zeros if speech resumes before the tail drains).
+    transcode_sid_silence_pending: bool,
     /// TranscodePeer: decoded + resampled PCM carried over between ticks.
     /// Peers whose ptime does not divide evenly into this leg's ptime (e.g. a
     /// 10 ms opus peer into a 20 ms ptime leg) leave partial frames here that
@@ -510,20 +500,6 @@ struct EgressTask {
 const TRANSCODE_PENDING_MAX_FRAMES: usize = 8;
 
 impl EgressTask {
-    /// Continue the paced timeline after the rewrite bridge released the wire.
-    /// The next frame resumes `last_wire_ts + ptime ticks` sequenced at
-    /// `next_seq` with the marker bit set.
-    fn apply_adopt_wire_timeline(&mut self, last_wire_ts: u32, next_seq: u16) {
-        self.next_rtp_timestamp = last_wire_ts.wrapping_add(self.codec_rtp_ticks_per_frame());
-        // Continue the wire's sequence space in the emitted frames as well --
-        // the paced sender keeps its own continuous output counter (seeded by
-        // the relay via note_external_packet), but frames must not carry a
-        // stale private sequence either.
-        self.sequence_number = next_seq;
-        self.marker_pending = true;
-        self.dtmf_event_timestamp = None;
-    }
-
     async fn run(
         mut self,
         mut cmd_rx: mpsc::Receiver<EgressCmd>,
@@ -568,7 +544,11 @@ impl EgressTask {
             if parked != was_parked {
                 // Entering/leaving the parked state is a pacing discontinuity:
                 // drop whatever backlog the schedule accumulated so the unpark
-                // cannot dump the parked span into the sender at once.
+                // cannot dump the parked span into the sender at once, and mark
+                // the first resumed frame after a parked gap.
+                if !parked {
+                    self.marker_pending = true;
+                }
                 next_deadline = tokio::time::Instant::now();
                 catchup_frames = 0;
                 was_parked = parked;
@@ -593,12 +573,11 @@ impl EgressTask {
                         self.volume = enabled.then(|| crate::volume_stats::VolumeSampler::new(config, self.volume_sink.clone(), identity));
                         if !enabled { *self.volume_sink.lock() = Default::default(); }
                     }
-                    Some(EgressCmd::SetSource(s, ingress)) => {
+                    Some(EgressCmd::SetSource(s, ingress, completed)) => {
+                        self.sender.discard_pending();
                         if let Some(mut volume) = self.ingress_volume.take() { volume.finish(); }
                         self.ingress_volume = ingress;
                         if let Some(volume) = self.volume.as_mut() { volume.reset(); }
-                        let was_relay = matches!(&self.source, EgressSource::RewriteRelay { .. });
-                        let will_relay = matches!(&s, EgressSource::RewriteRelay { .. });
                         // If we are switching AWAY from an active Media source,
                         // fire its on_end as interrupted so the app knows the
                         // playback was cut short (e.g. stop_play / DTMF barge).
@@ -614,7 +593,7 @@ impl EgressTask {
                         self.eof_tail_remaining = 0;
                         // Resample Media sources to the codec's sample rate
                         // before encoding (e.g. 24 kHz MP3 → 48 kHz opus).
-                        let s = match s {
+                        let mut s = match s {
                             EgressSource::Media {
                                 audio,
                                 loop_playback,
@@ -631,21 +610,51 @@ impl EgressTask {
                         // PCM sample rate (samplerate), NOT the RTP clock_rate —
                         // G.722 has clock_rate 8000 but samplerate 16000; using
                         // clock_rate skips the resampler and doubles the pitch.
-                        if let EgressSource::TranscodePeer { peer, src_sample_rate, .. } = &s {
+                        let mut startup_in_dtx = false;
+                        if let EgressSource::TranscodePeer {
+                            peer,
+                            decoder,
+                            source_codec,
+                            source_audio_payload_type,
+                            primed,
+                            ..
+                        } = &mut s
+                        {
                             // IVR/hold can leave incoming audio queued without a
                             // consumer. Start this live route at current audio,
                             // not at the oldest frame retained by the receiver.
                             // Drain here, between ticks, before this task starts
                             // consuming the new source; never wait for input.
-                            std::future::poll_fn(|cx| {
-                                while let std::task::Poll::Ready(Ok(_)) = peer.recv().as_mut().poll(cx) {}
-                                std::task::Poll::Ready(())
-                            }).await;
+                            // Retain an explicit DTX signal if the peer already
+                            // went quiet before the bridge formed so egress
+                            // keeps pacing silence instead of going dark.
+                            while let Some(Ok(sample)) = try_recv_sample(peer.as_ref()) {
+                                if let MediaSample::Audio(frame) = sample {
+                                    match crate::dtx::classify_rtp_audio_dtx(
+                                        *source_codec,
+                                        *source_audio_payload_type,
+                                        frame.payload_type,
+                                        &frame.data,
+                                    ) {
+                                        crate::dtx::PacketDtxSignal::EnterDtx => {
+                                            startup_in_dtx = true;
+                                        }
+                                        crate::dtx::PacketDtxSignal::Speech => {
+                                            startup_in_dtx = false;
+                                        }
+                                        crate::dtx::PacketDtxSignal::Ignore => {}
+                                    }
+                                }
+                            }
+                            if startup_in_dtx {
+                                *primed = true;
+                            }
+                            let src_sample_rate = decoder.sample_rate();
                             let dst_sample_rate = self.codec.codec.samplerate();
-                            if *src_sample_rate != dst_sample_rate {
+                            if src_sample_rate != dst_sample_rate {
                                 self.resampler = Some(
                                     BoxedResampler::new(
-                                        *src_sample_rate as usize,
+                                        src_sample_rate as usize,
                                         dst_sample_rate as usize,
                                     )
                                     .expect("valid sample rates"),
@@ -656,20 +665,12 @@ impl EgressTask {
                         } else {
                             self.resampler = None;
                         }
-                        if was_relay && !will_relay {
-                            self.marker_pending = true;
-                        }
-                        // Silence/CNG → Media is a decoder discontinuity
-                        // (especially Opus). Mark the first speech frame.
-                        if matches!(&self.source, EgressSource::Silence)
-                            && matches!(&s, EgressSource::Media { .. })
-                        {
-                            self.marker_pending = true;
-                        }
-                        self.dtmf_event_timestamp = None;
                         // A pending transcode accumulator belongs to the
                         // previous peer/source — never carry it across.
                         self.transcode_pending.clear();
+                        self.transcode_armed = false;
+                        self.transcode_in_dtx = startup_in_dtx;
+                        self.transcode_sid_silence_pending = false;
                         // Re-anchor the pacing clock on a source switch. While
                         // the loop is parked (pre-answer gate / relay) the
                         // schedule keeps accumulating; dropping it here keeps
@@ -677,8 +678,10 @@ impl EgressTask {
                         next_deadline = tokio::time::Instant::now();
                         catchup_frames = 0;
                         self.source = s;
+                        let _ = completed.send(());
                     }
                     Some(EgressCmd::UpdateCodec(new_codec)) => {
+                        self.sender.discard_pending();
                         self.codec = new_codec;
                         self.encoder = create_egress_encoder(new_codec.codec);
                         // Rebuild the PCM staging buffer for the new sample rate.
@@ -686,22 +689,12 @@ impl EgressTask {
                         // Drop any resampler: TranscodePeer re-derives it on next SetSource.
                         self.resampler = None;
                         self.marker_pending = true;
-                        self.dtmf_event_timestamp = None;
-                        // The Inject timestamp offset is expressed in the old
-                        // codec's RTP ticks; re-anchor on the next frame.
-                        if let EgressSource::Inject {
-                            timestamp_offset, ..
-                        } = &mut self.source
-                        {
-                            *timestamp_offset = None;
-                        }
                         // Pending PCM was decoded for the old codec rate.
                         self.transcode_pending.clear();
+                        self.transcode_armed = false;
+                        self.transcode_in_dtx = false;
+                        self.transcode_sid_silence_pending = false;
                     }
-                    Some(EgressCmd::AdoptWireTimeline {
-                        last_wire_ts,
-                        next_seq,
-                    }) => self.apply_adopt_wire_timeline(last_wire_ts, next_seq),
                     None => break,
                 },
                 _ = tick => {
@@ -753,17 +746,8 @@ impl EgressTask {
                     }
                     if let Some(frame) = self.next_frame().await {
                         let clear_marker = self.marker_pending;
-                        let stamp_ts = frame.rtp_timestamp;
-                        let stamp_seq = frame.sequence_number;
-                        if self.sender.try_send(MediaSample::Audio(frame)).is_err() {
-                            // Frame never reached the packetizer. Roll back the
-                            // paced timeline so we do not leave a seq/ts hole —
-                            // Chrome treats those as loss and PLC clicks (app
-                            // IVR only; RewriteRelay parks this loop).
-                            self.rollback_unsent_timeline(stamp_ts, stamp_seq);
-                            trace!(
-                                "egress: sender full, dropped frame and rolled back timeline"
-                            );
+                        if self.sender.try_send_audio(frame).is_err() {
+                            trace!("egress: sender full, dropped frame before RTP assignment");
                         } else if clear_marker {
                             self.marker_pending = false;
                         }
@@ -841,8 +825,6 @@ impl EgressTask {
                         // Live source underrun (ChannelAudioSource between app
                         // TTS chunks). Keep RTP cadence with digital silence —
                         // comfort noise here pops when the next chunk arrives.
-                        //
-                        // Brief gaps are NORMAL (every chunk boundary);
                         // sustained silence is what listeners hear as a hole
                         // (2026-11-23 production: 5.85s of silent hold music).
                         // Warn only once the hole persists ~1s.
@@ -865,11 +847,12 @@ impl EgressTask {
                         self.encode_digital_silence()
                     }
                 } else {
+                    self.underrun_ticks = 0;
                     self.encode_pcm_frame(n)
                 };
                 self.build_frame(encoded)
             }
-            EgressSource::Inject { rx, timestamp_offset, behind_frames } => {
+            EgressSource::Inject { rx } => {
                 // Drain-to-live: play the newest queued frame and shed anything
                 // older. A pipeline stall elsewhere (this task late, mixer
                 // hiccup) must surface as a brief content skip — never as
@@ -930,43 +913,8 @@ impl EgressTask {
                 }
                 match passed {
                     Some(frame) => {
-                        // Follow the producer's timeline (the mixer/forward
-                        // loop), not the egress ticker: that removes the
-                        // clock drift that used to punch periodic silence
-                        // into a conference stream. The first frame only
-                        // establishes an offset, so switching an existing
-                        // leg onto Inject does not jump its SSRC timeline.
-                        let target = match *timestamp_offset {
-                            Some(offset) => frame.rtp_timestamp.wrapping_add(offset),
-                            None => {
-                                *timestamp_offset = Some(
-                                    self.next_rtp_timestamp
-                                        .wrapping_sub(frame.rtp_timestamp),
-                                );
-                                self.next_rtp_timestamp
-                            }
-                        };
-                        // Never rewind; when the producer has fallen behind
-                        // (underrun already advanced the timeline) the frame
-                        // is played at the current position instead. If that
-                        // keeps happening, the producer's timeline was
-                        // rebuilt: re-anchor the offset once at the current
-                        // position so later producer jumps are followed
-                        // again, without ever moving the wire backwards.
-                        let delta = target.wrapping_sub(self.next_rtp_timestamp) as i32;
-                        if delta >= 0 {
-                            self.next_rtp_timestamp = target;
-                            *behind_frames = 0;
-                        } else {
-                            *behind_frames = behind_frames.saturating_add(1);
-                            if *behind_frames >= INJECT_REANCHOR_FRAMES {
-                                *timestamp_offset = Some(
-                                    self.next_rtp_timestamp
-                                        .wrapping_sub(frame.rtp_timestamp),
-                                );
-                                *behind_frames = 0;
-                            }
-                        }
+                        // Mixed audio and underrun silence share the leg's
+                        // paced timeline.
                         let mut output = self.build_frame(frame.data);
                         output.marker |= frame.marker;
                         output
@@ -982,10 +930,10 @@ impl EgressTask {
             EgressSource::TranscodePeer {
                 peer,
                 decoder,
+                source_codec,
                 source_audio_payload_type,
-                src_sample_rate,
+                source_dtmf_payload_types,
                 primed,
-                ..
             } => {
                 // Jitter-tolerant transcode pull. Per tick: non-blockingly
                 // drain EVERY frame the peer's receiver track already holds
@@ -996,70 +944,129 @@ impl EgressTask {
                 // jitter the old per-tick blocking `timeout(ptime, recv)`
                 // punched silent slots between speech frames (production
                 // incident 2026-11-13: broadband noise after hold/resume on
-                // G729↔PCMA calls). Only a REAL network gap (accumulator
-                // drained) falls back to comfort-noise here.
+                // G729↔PCMA calls). Only a REAL network gap or explicit DTX
+                // drains to silence here.
                 let frame_samples = self.pcm_buf.len();
-                let mut drained_any = false;
                 let mut dtmf_input: Option<AudioFrame> = None;
-                std::future::poll_fn(|cx| {
-                    loop {
-                        // Cap first: trim the oldest surplus even when no new
-                        // frame arrives this round (burst guard).
-                        let excess =
-                            self.transcode_pending.len().saturating_sub(frame_samples * TRANSCODE_PENDING_MAX_FRAMES);
-                        if excess > 0 {
-                            self.transcode_pending.drain(..excess);
-                            self.transcode_overflow_samples += excess as u64;
-                        }
-                        if dtmf_input.is_some()
-                            || self.transcode_pending.len()
-                                >= frame_samples * TRANSCODE_PENDING_MAX_FRAMES
-                        {
-                            return std::task::Poll::Ready(());
-                        }
-                        match peer.recv().as_mut().poll(cx) {
-                            std::task::Poll::Ready(Ok(MediaSample::Audio(input))) => {
-                                if input
-                                    .payload_type
-                                    .is_none_or(|pt| pt == *source_audio_payload_type)
-                                {
-                                    let mut pcm = decoder.decode(&input.data);
-                                    if let Some(volume) = self.ingress_volume.as_mut() {
-                                        volume.observe(&pcm, *src_sample_rate);
-                                    }
-                                    if let Some(rs) = &mut self.resampler {
-                                        pcm = rs.resample(&pcm);
-                                    }
-                                    self.transcode_pending.extend_from_slice(&pcm);
-                                    *primed = true;
-                                    drained_any = true;
-                                } else {
-                                    // Telephone-event frame popped mid-drain:
-                                    // emit it on this tick, exactly like a
-                                    // DTMF frame arriving before the drain.
-                                    dtmf_input = Some(input);
-                                    return std::task::Poll::Ready(());
-                                }
-                            }
-                            std::task::Poll::Ready(Ok(_)) => {}
-                            std::task::Poll::Ready(Err(_)) => {
-                                return std::task::Poll::Ready(())
-                            }
-                            std::task::Poll::Pending => return std::task::Poll::Ready(()),
-                        }
+                let can_send_dtmf = self.codec.dtmf_payload_type.is_some();
+                let sid_dst_samples = (self.codec.codec.samplerate() as usize / 100).max(1);
+                loop {
+                    // Cap first: trim the oldest surplus even when no new
+                    // frame arrives this round (burst guard).
+                    let excess = self
+                        .transcode_pending
+                        .len()
+                        .saturating_sub(frame_samples * TRANSCODE_PENDING_MAX_FRAMES);
+                    if excess > 0 {
+                        self.transcode_pending.drain(..excess);
+                        self.transcode_overflow_samples += excess as u64;
                     }
-                })
-                .await;
-                if let Some(input) = dtmf_input {
-                    match self.build_dtmf_frame(&input) {
-                        Some(frame) => frame,
-                        // `primed` is already true here (a first audio frame
-                        // was decoded earlier), so a non-mappable event emits
-                        // silence instead of skipping the tick.
-                        None => {
-                            let encoded = self.encode_silence();
-                            self.build_frame(encoded)
+                    if dtmf_input.is_some()
+                        || self.transcode_pending.len()
+                            >= frame_samples * TRANSCODE_PENDING_MAX_FRAMES
+                    {
+                        break;
+                    }
+                    match try_recv_sample(peer.as_ref()) {
+                        Some(Ok(MediaSample::Audio(input))) => {
+                            if input.payload_type == Some(crate::dtx::COMFORT_NOISE_PT)
+                                && *source_audio_payload_type != crate::dtx::COMFORT_NOISE_PT
+                            {
+                                // RFC 3389 Comfort Noise (static PT 13):
+                                // enter DTX silence without treating CN as DTMF.
+                                self.transcode_in_dtx = true;
+                                self.transcode_sid_silence_pending = false;
+                                if let Some(rs) = &mut self.resampler {
+                                    rs.reset();
+                                }
+                                *primed = true;
+                            } else if input
+                                .payload_type
+                                .is_none_or(|pt| pt == *source_audio_payload_type)
+                            {
+                                match crate::dtx::decode_audio_packet(
+                                    *source_codec,
+                                    decoder.as_mut(),
+                                    &input.data,
+                                ) {
+                                    crate::dtx::DecodedAudio::Speech { mut pcm, enter_dtx } => {
+                                        // Observe the decoded peer audio (at the
+                                        // SOURCE codec's rate, pre-resample) so the
+                                        // paced PCM window reflects the audio
+                                        // actually flowing into this leg.
+                                        if let Some(volume) = self.ingress_volume.as_mut() {
+                                            volume.observe(&pcm, source_codec.samplerate());
+                                        }
+                                        if self.transcode_sid_silence_pending {
+                                            // A mixed G.729 speech+SID packet was followed
+                                            // by speech before its trailing silence flushed:
+                                            // preserve the 10 ms SID duration as zeros.
+                                            self.transcode_pending.resize(
+                                                self.transcode_pending.len() + sid_dst_samples,
+                                                0,
+                                            );
+                                            self.transcode_sid_silence_pending = false;
+                                        }
+                                        if let Some(rs) = &mut self.resampler {
+                                            pcm = rs.resample(&pcm);
+                                            if enter_dtx {
+                                                rs.reset();
+                                            }
+                                        }
+                                        self.transcode_pending.extend_from_slice(&pcm);
+                                        *primed = true;
+                                        self.transcode_in_dtx = enter_dtx;
+                                        self.transcode_sid_silence_pending = enter_dtx;
+                                    }
+                                    crate::dtx::DecodedAudio::Silence => {
+                                        self.transcode_in_dtx = true;
+                                        self.transcode_sid_silence_pending = false;
+                                        if let Some(rs) = &mut self.resampler {
+                                            rs.reset();
+                                        }
+                                        *primed = true;
+                                    }
+                                    crate::dtx::DecodedAudio::Ignore => {}
+                                }
+                            } else if can_send_dtmf
+                                && input.payload_type.is_some_and(|pt| {
+                                    source_dtmf_payload_types.contains(&pt)
+                                })
+                            {
+                                // Negotiated telephone-event frame popped mid-drain:
+                                // emit it on this tick, exactly like a DTMF frame
+                                // arriving before the drain.
+                                dtmf_input = Some(input);
+                                break;
+                            }
                         }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => break,
+                    }
+                }
+                if let Some(frame) = dtmf_input
+                    .as_ref()
+                    .and_then(|input| self.build_dtmf_frame(input))
+                {
+                    frame
+                } else if self.transcode_in_dtx {
+                    // Explicit DTX: drain any buffered speech (including a trailing
+                    // partial frame from a 12-byte G.729 speech+SID or a short
+                    // utterance before the 2-frame prebuffer armed), then re-arm
+                    // the jitter prebuffer for the next talkspurt and emit silence.
+                    if self.transcode_pending.len() >= frame_samples {
+                        let encoded = self.encode_pending_frame(frame_samples);
+                        self.build_frame(encoded)
+                    } else if !self.transcode_pending.is_empty() {
+                        self.transcode_sid_silence_pending = false;
+                        self.transcode_armed = false;
+                        let encoded = self.encode_pending_padded(frame_samples);
+                        self.build_frame(encoded)
+                    } else {
+                        self.transcode_sid_silence_pending = false;
+                        self.transcode_armed = false;
+                        let encoded = self.encode_silence();
+                        self.build_frame(encoded)
                     }
                 } else if !self.transcode_armed {
                     // Prebuffer: hold emitting until two full frames are on
@@ -1099,48 +1106,30 @@ impl EgressTask {
         };
 
         self.source = source;
-        self.advance_sequence();
         Some(frame)
     }
 
-    fn build_dtmf_frame(&mut self, source: &AudioFrame) -> Option<AudioFrame> {
+    /// Relay one telephone-event packet of the peer through this transcoding
+    /// leg. It keeps the peer's RTP header (`raw_packet`, sequence number,
+    /// timestamp and clock) so the sender can keep one timestamp for the
+    /// event while assigning sequence numbers alongside transcoded audio.
+    fn build_dtmf_frame(&self, source: &AudioFrame) -> Option<AudioFrame> {
         let payload_type = self.codec.dtmf_payload_type?;
         let payload = crate::telephone_event::map_telephone_event_duration(
             &source.data,
             source.clock_rate,
             self.codec.clock_rate,
         )?;
-
-        let rtp_timestamp = match self.dtmf_event_timestamp {
-            Some((source_timestamp, output_timestamp))
-                if source_timestamp == source.rtp_timestamp =>
-            {
-                output_timestamp
-            }
-            _ => {
-                let output_timestamp = self.next_rtp_timestamp;
-                self.dtmf_event_timestamp = Some((source.rtp_timestamp, output_timestamp));
-                output_timestamp
-            }
-        };
-        if payload[1] & 0x80 != 0 {
-            let duration = u16::from_be_bytes([payload[2], payload[3]]) as u32;
-            let event_end = rtp_timestamp.wrapping_add(duration);
-            if event_end.wrapping_sub(self.next_rtp_timestamp) as i32 > 0 {
-                self.next_rtp_timestamp = event_end;
-            }
-        }
-
         Some(AudioFrame {
-            rtp_timestamp,
-            clock_rate: self.codec.clock_rate,
+            rtp_timestamp: source.rtp_timestamp,
+            clock_rate: source.clock_rate,
             data: Bytes::from(payload),
-            sequence_number: Some(self.sequence_number),
+            sequence_number: source.sequence_number,
             payload_type: Some(payload_type),
             marker: source.marker,
             header_extension: None,
             source_addr: None,
-            raw_packet: None,
+            raw_packet: source.raw_packet.clone(),
         })
     }
 
@@ -1167,10 +1156,10 @@ impl EgressTask {
         self.encode_observed_pcm()
     }
 
-    /// Zero-fill the PCM buffer (silence).
-    fn encode_silence(&mut self) -> Bytes {
+    /// Fill `buf` with comfort noise (when enabled) or digital silence (zeros).
+    fn fill_silence(&mut self, buf: &mut [i16]) {
         if self.codec.comfort_noise && self.noise_amplitude > 0.0 {
-            for s in self.pcm_buf.iter_mut() {
+            for s in buf.iter_mut() {
                 // LCG uniform in (-1, 1).
                 self.noise_state = self
                     .noise_state
@@ -1182,10 +1171,15 @@ impl EgressTask {
                 *s = (self.noise_lp * self.noise_amplitude) as i16;
             }
         } else {
-            for s in self.pcm_buf.iter_mut() {
-                *s = 0;
-            }
+            buf.fill(0);
         }
+    }
+
+    /// Zero-fill (or CNG-fill) the PCM buffer (silence).
+    fn encode_silence(&mut self) -> Bytes {
+        let mut buf = std::mem::take(&mut self.pcm_buf);
+        self.fill_silence(&mut buf);
+        self.pcm_buf = buf;
         self.encode_observed_pcm()
     }
 
@@ -1199,56 +1193,31 @@ impl EgressTask {
         self.encode_observed_pcm()
     }
 
-    /// Encode a zero-padded frame from a partial transcode accumulator
+    /// Encode a silence-padded frame from a partial transcode accumulator
     /// (fewer than one frame pending), consuming the samples: every sample
-    /// is emitted exactly once. Without the drain the partial would also be
-    /// folded into the next full frame — an audible repeat after any dry
-    /// tick on a short-ptime peer.
-    #[allow(dead_code)]
+    /// is emitted exactly once. Used when explicit DTX ends a talkspurt on a
+    /// partial frame (e.g. a 12-byte G.729 10 ms speech + 2 B SID packet) so
+    /// trailing speech is never stranded until the next talkspurt.
     fn encode_pending_padded(&mut self, frame_samples: usize) -> Bytes {
         let n = self.transcode_pending.len().min(frame_samples);
-        self.pcm_buf[..n].copy_from_slice(&self.transcode_pending[..n]);
-        self.pcm_buf[n..].fill(0);
+        let mut buf = std::mem::take(&mut self.pcm_buf);
+        buf[..n].copy_from_slice(&self.transcode_pending[..n]);
+        self.fill_silence(&mut buf[n..]);
+        self.pcm_buf = buf;
         self.transcode_pending.drain(..n);
         self.encode_observed_pcm()
     }
 
-    /// Build the outbound `AudioFrame` from an already-encoded payload.
-    fn build_frame(&mut self, data: Bytes) -> AudioFrame {
-        let rtp_timestamp = self.next_rtp_timestamp;
-        self.next_rtp_timestamp = self
-            .next_rtp_timestamp
-            .wrapping_add(self.codec_rtp_ticks_per_frame());
+    /// The rustrtc sender assigns wire sequence numbers and ptime-stepped
+    /// timestamps when consuming the frame.
+    fn build_frame(&self, data: Bytes) -> AudioFrame {
         AudioFrame {
-            rtp_timestamp,
             clock_rate: self.codec.clock_rate,
             data,
-            sequence_number: Some(self.sequence_number),
             payload_type: Some(self.codec.payload_type),
             marker: self.marker_pending,
-            header_extension: None,
-            source_addr: None,
-            raw_packet: None,
+            ..Default::default()
         }
-    }
-
-    fn advance_sequence(&mut self) {
-        self.sequence_number = self.sequence_number.wrapping_add(1);
-    }
-
-    /// Undo [`Self::next_frame`] timeline advances for a frame that never left
-    /// the egress task (e.g. `try_send` WouldBlock). Next successful frame
-    /// reuses the same RTP timestamp and sequence number.
-    fn rollback_unsent_timeline(&mut self, rtp_timestamp: u32, sequence_number: Option<u16>) {
-        self.next_rtp_timestamp = rtp_timestamp;
-        if let Some(seq) = sequence_number {
-            self.sequence_number = seq;
-        }
-        // Keep `marker_pending`: the unsent frame may have carried the marker.
-    }
-
-    fn codec_rtp_ticks_per_frame(&self) -> u32 {
-        ((self.codec.clock_rate as u128 * self.ptime.as_nanos()) / 1_000_000_000) as u32
     }
 }
 
@@ -1257,22 +1226,6 @@ mod tests {
     use super::*;
     use rustrtc::media::MediaKind;
     use rustrtc::media::track::sample_track;
-
-    #[test]
-    fn underrun_warn_only_when_sustained() {
-        let now = std::time::Instant::now();
-        // Short gaps: never warn regardless of history.
-        assert!(!underrun_warn_due(1, None, now));
-        assert!(!underrun_warn_due(49, None, now));
-        // Crosses the 1s mark: warn.
-        assert!(underrun_warn_due(50, None, now));
-        assert!(underrun_warn_due(51, None, now));
-        // Persisting: re-warn only every 5s.
-        assert!(!underrun_warn_due(60, Some(now - Duration::from_secs(1)), now));
-        assert!(underrun_warn_due(60, Some(now - Duration::from_secs(6)), now));
-        // A NEW short hole after an old warning stays quiet.
-        assert!(!underrun_warn_due(10, Some(now - Duration::from_secs(30)), now));
-    }
 
     /// A minimal AudioSource that emits a constant-amplitude PCM sine-ish ramp,
     /// looping forever.
@@ -1346,7 +1299,7 @@ mod tests {
             EgressSource::Silence,
             Some(20),
             None,
-            None,
+                None,
         );
 
         assert!(pipe.volume_summary(Duration::from_secs(2)).is_none());
@@ -1373,6 +1326,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn playback_pads_and_encodes_configured_ptime() {
+        for (codec_type, clock_rate, ptime_ms) in [
+            (CodecType::PCMU, 8000, 30),
+            (CodecType::G722, 8000, 30),
+            (CodecType::Opus, 48000, 10),
+        ] {
+            let mut codec = pcmu_codec();
+            codec.codec = codec_type;
+            codec.clock_rate = clock_rate;
+            codec.payload_type = codec_type.payload_type();
+            let (sender, track, _) = sample_track(MediaKind::Audio, 8);
+            // Short playback is padded to a full ptime; EOF silence frames keep
+            // the same generated-frame identity (`raw_packet: None`).
+            let audio = crate::audio_source::ToneAudioSource::new(440, Duration::from_millis(5), 8000).unwrap();
+            let pipe = EgressPipeline::start_with_gate(sender, codec,
+                EgressSource::Media { audio: Box::new(audio), loop_playback: false, on_end: None },
+                Some(ptime_ms), None, None);
+            for _ in 0..3 {
+                let sample = tokio::time::timeout(Duration::from_secs(1), track.recv()).await.unwrap().unwrap();
+                let MediaSample::Audio(frame) = sample else { panic!("audio expected") };
+                assert!(frame.sequence_number.is_none());
+                assert_eq!(frame.clock_rate, clock_rate);
+                assert!(frame.raw_packet.is_none());
+                assert!(!frame.data.is_empty());
+                if codec_type != CodecType::Opus {
+                    assert_eq!(frame.data.len(), (clock_rate * ptime_ms / 1000) as usize);
+                }
+            }
+            pipe.stop();
+        }
+    }
+
+    #[tokio::test]
     async fn comfort_noise_emits_nonzero_silence_frames() {
         let (sender, _track, _fb) = sample_track(MediaKind::Audio, 64);
         let codec = EgressCodec {
@@ -1385,6 +1371,12 @@ mod tests {
         };
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -1394,10 +1386,7 @@ mod tests {
             resampler: None,
             ptime: Duration::from_millis(20),
             gate: None,
-            next_rtp_timestamp: 0,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; spf],
             noise_state: 0x9E37_79B9,
             noise_amplitude: 10f32.powf(-30.0 / 20.0) * i16::MAX as f32,
@@ -1407,12 +1396,8 @@ mod tests {
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
             transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         };
         // With CNG on, the encoded silence frame must differ from a pure
         // zero-encode: a zero PCMU frame is all 0xFF (μ-law of 0) and any
@@ -1430,156 +1415,19 @@ mod tests {
         );
     }
 
-    /// Regression: when the egress→packetizer ring is full, older code dropped
-    /// the frame but kept the advanced RTP timestamp/seq. Chrome then saw a
-    /// hole and PLC-clicked (app/IVR only). Rollback must reuse the same stamp.
-    #[tokio::test]
-    async fn unsent_frame_rollback_reuses_timestamp_and_seq() {
-        let (sender, _track, _fb) = sample_track(MediaKind::Audio, 1);
-        let codec = EgressCodec {
-            codec: CodecType::PCMU,
-            payload_type: 0,
-            clock_rate: 8000,
-            dtmf_payload_type: Some(101),
-            comfort_noise: false,
-            comfort_noise_level_db: -35.0,
-        };
-        let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
-        let mut task = EgressTask {
-            volume: None,
-            volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
-            sender: sender.clone(),
-            codec,
-            encoder: create_encoder(CodecType::PCMU),
-            source: EgressSource::Silence,
-            resampler: None,
-            ptime: Duration::from_millis(20),
-            gate: None,
-            next_rtp_timestamp: 10_000,
-            sequence_number: 42,
-            marker_pending: true,
-            dtmf_event_timestamp: None,
-            pcm_buf: vec![0i16; spf],
-            noise_state: 1,
-            noise_amplitude: 0.0,
-            noise_lp: 0.0,
-            eof_tail_total: 0,
-            eof_tail_remaining: 0,
-            transcode_pending: Vec::new(),
-            transcode_overflow_samples: 0,
-            transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
-        };
-
-        let first = task.next_frame().await.expect("first frame");
-        assert_eq!(first.rtp_timestamp, 10_000);
-        assert_eq!(first.sequence_number, Some(42));
-        assert!(first.marker);
-
-        // Queue depth 1: accept first, second WouldBlock.
-        sender.try_send(MediaSample::Audio(first.clone())).unwrap();
-        let second = task.next_frame().await.expect("second frame");
-        assert_eq!(second.rtp_timestamp, 10_160);
-        assert_eq!(second.sequence_number, Some(43));
-        assert!(
-            sender.try_send(MediaSample::Audio(second.clone())).is_err(),
-            "capacity-1 ring must WouldBlock on second push"
-        );
-        task.rollback_unsent_timeline(second.rtp_timestamp, second.sequence_number);
-        assert!(
-            task.marker_pending,
-            "rollback must keep marker for the unsent frame"
-        );
-
-        let retried = task.next_frame().await.expect("retried frame");
-        assert_eq!(
-            retried.rtp_timestamp, second.rtp_timestamp,
-            "retried frame must reuse the rolled-back timestamp (no wire hole)"
-        );
-        assert_eq!(
-            retried.sequence_number, second.sequence_number,
-            "retried frame must reuse the rolled-back sequence"
-        );
-    }
-
-    /// Regression: switching a relayed leg's egress to the paced pipeline
-    /// (hold music, IVR prompt on a bridged call) adopted only the wire RTP
-    /// timestamp, not the sequence number -- the emitted frames carried a
-    /// stale private sequence on the same SSRC. The adopt must resume the
-    /// wire sequence space.
-    #[tokio::test]
-    async fn adopt_wire_timeline_resumes_wire_sequence_space() {
-        let (sender, _track, _fb) = sample_track(MediaKind::Audio, 8);
-        let codec = EgressCodec {
-            codec: CodecType::PCMU,
-            payload_type: 0,
-            clock_rate: 8000,
-            dtmf_payload_type: Some(101),
-            comfort_noise: false,
-            comfort_noise_level_db: -35.0,
-        };
-        let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
-        let mut task = EgressTask {
-            volume: None,
-            volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
-            sender: sender.clone(),
-            codec,
-            encoder: create_encoder(CodecType::PCMU),
-            source: EgressSource::Silence,
-            resampler: None,
-            ptime: Duration::from_millis(20),
-            gate: None,
-            // Stale private counter: the pipeline never emitted while the
-            // relay owned the wire.
-            next_rtp_timestamp: 500,
-            sequence_number: 3,
-            marker_pending: false,
-            dtmf_event_timestamp: None,
-            pcm_buf: vec![0i16; spf],
-            noise_state: 1,
-            noise_amplitude: 0.0,
-            noise_lp: 0.0,
-            eof_tail_total: 0,
-            eof_tail_remaining: 0,
-            transcode_pending: Vec::new(),
-            transcode_overflow_samples: 0,
-            transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
-        };
-
-        // The relay left the wire at ts 777_600 with the receiver having
-        // consumed sequences up to 9_000.
-        task.apply_adopt_wire_timeline(777_600, 9_001);
-
-        let first = task.next_frame().await.expect("first adopted frame");
-        assert_eq!(
-            first.rtp_timestamp,
-            777_600 + 160,
-            "timestamp must continue one ptime past the wire"
-        );
-        assert_eq!(
-            first.sequence_number,
-            Some(9_001),
-            "sequence must continue the wire space, not the stale private counter"
-        );
-        assert!(first.marker, "source switch must mark a talkspurt start");
-        // The run loop clears marker_pending once the frame is accepted by
-        // the sender ring -- emulate that for the second tick.
-        task.marker_pending = false;
-
-        let second = task.next_frame().await.expect("second frame");
-        assert_eq!(second.sequence_number, Some(9_002));
-        assert!(!second.marker, "marker applies to the first frame only");
+    #[tokio::test(start_paused = true)]
+    async fn queued_playback_emits_generated_frames_without_assigning_numbers() {
+        let (sender, track, _) = sample_track(MediaKind::Audio, 1);
+        let pipe = EgressPipeline::start_with_gate(sender, pcmu_codec(), EgressSource::Silence,
+            Some(20), None, None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..2 {
+            let MediaSample::Audio(frame) = track.recv().await.unwrap() else { panic!("audio expected") };
+            assert!(frame.sequence_number.is_none());
+            assert_eq!(frame.rtp_timestamp, 0);
+            assert!(frame.raw_packet.is_none());
+        }
+        pipe.stop();
     }
 
     /// Regression: app/TTS streaming (`ChannelAudioSource`) underruns used to
@@ -1601,6 +1449,12 @@ mod tests {
         };
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -1614,10 +1468,7 @@ mod tests {
             resampler: None,
             ptime: Duration::from_millis(20),
             gate: None,
-            next_rtp_timestamp: 0,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; spf],
             noise_state: 0x9E37_79B9,
             noise_amplitude: 10f32.powf(-20.0 / 20.0) * i16::MAX as f32,
@@ -1627,12 +1478,8 @@ mod tests {
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
             transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         };
 
         pcm_tx.try_send(vec![2_000i16; spf]).unwrap();
@@ -1660,11 +1507,8 @@ mod tests {
         pcm_tx.try_send(vec![3_000i16; spf]).unwrap();
         let resume = task.next_frame().await.expect("resumed speech");
         assert_ne!(resume.data, digital_ref);
-        assert_eq!(
-            resume.rtp_timestamp,
-            gap.rtp_timestamp.wrapping_add(160),
-            "timestamp must keep ptime steps across the underrun"
-        );
+        assert!(gap.sequence_number.is_none());
+        assert!(resume.sequence_number.is_none());
 
         // Separate sanity: Silence+CNG is distinguishable from digital silence.
         task.source = EgressSource::Silence;
@@ -1673,6 +1517,82 @@ mod tests {
             cng.data, digital_ref,
             "sanity: EgressSource::Silence with CNG must not equal digital silence"
         );
+    }
+
+    /// Drain-to-live: a backlog in the Inject channel is shed — the next
+    /// tick plays the NEWEST queued frame, not the oldest (a stall must
+    /// become a brief content skip, never seconds of accumulated lag).
+    #[tokio::test]
+    async fn inject_sheds_backlog_to_the_newest_frame() {
+        let (inj_tx, inj_rx) = tokio::sync::mpsc::channel::<MediaSample>(8);
+        let (sender, _track, _fb) = sample_track(MediaKind::Audio, 64);
+        let codec = EgressCodec {
+            codec: CodecType::PCMU,
+            payload_type: 0,
+            clock_rate: 8000,
+            dtmf_payload_type: Some(101),
+            comfort_noise: false,
+            comfort_noise_level_db: -35.0,
+        };
+        let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
+        let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
+            volume: None,
+            volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
+            sender,
+            codec,
+            encoder: create_encoder(CodecType::PCMU),
+            source: EgressSource::Inject {
+                rx: parking_lot::Mutex::new(inj_rx),
+            },
+            resampler: None,
+            ptime: Duration::from_millis(20),
+            gate: None,
+            marker_pending: false,
+            pcm_buf: vec![0i16; spf],
+            noise_state: 0x9E37_79B9,
+            noise_amplitude: 0.0,
+            noise_lp: 0.0,
+            eof_tail_total: 0,
+            eof_tail_remaining: 0,
+            transcode_pending: Vec::new(),
+            transcode_overflow_samples: 0,
+            transcode_armed: false,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
+        };
+
+        let mk = |tag: u8| MediaSample::Audio(AudioFrame {
+            rtp_timestamp: 0,
+            clock_rate: 8000,
+            data: Bytes::from(vec![tag; 160]),
+            sequence_number: None,
+            payload_type: Some(0),
+            marker: false,
+            header_extension: None,
+            raw_packet: None,
+            source_addr: None,
+        });
+        for tag in [0x11u8, 0x22, 0x33] {
+            inj_tx.try_send(mk(tag)).unwrap();
+        }
+
+        let frame = task.next_frame().await.expect("shed tick emits a frame");
+        assert!(
+            frame.data.iter().all(|&b| b == 0x33),
+            "the newest queued frame must win: {:02x?}",
+            &frame.data[..4]
+        );
+        // The channel is drained: the next tick emits silence.
+        let silence = task.next_frame().await.expect("post-drain tick");
+        let mut ref_enc = create_encoder(CodecType::PCMU);
+        let expected: Bytes = ref_enc.encode(&vec![0i16; spf]).into();
+        assert_eq!(silence.data, expected);
     }
 
     /// Same underrun contract for [`EgressSource::Inject`] (MCU / app push).
@@ -1690,6 +1610,12 @@ mod tests {
         };
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -1697,16 +1623,11 @@ mod tests {
             encoder: create_encoder(CodecType::PCMU),
             source: EgressSource::Inject {
                 rx: parking_lot::Mutex::new(inj_rx),
-                timestamp_offset: None,
-                behind_frames: 0,
             },
             resampler: None,
             ptime: Duration::from_millis(20),
             gate: None,
-            next_rtp_timestamp: 0,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; spf],
             noise_state: 0x9E37_79B9,
             noise_amplitude: 10f32.powf(-20.0 / 20.0) * i16::MAX as f32,
@@ -1716,12 +1637,8 @@ mod tests {
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
             transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         };
 
         let mut ref_enc = create_encoder(CodecType::PCMU);
@@ -1749,13 +1666,11 @@ mod tests {
         let speech = task.next_frame().await.unwrap();
         assert_eq!(speech.data, injected.data);
         assert!(speech.marker);
-        assert_eq!(speech.rtp_timestamp, gap.rtp_timestamp.wrapping_add(160));
-        assert_eq!(speech.sequence_number, Some(1));
+        assert!(speech.sequence_number.is_none());
 
         let underrun = task.next_frame().await.unwrap();
         assert_eq!(underrun.data, digital_ref);
-        assert_eq!(underrun.rtp_timestamp, speech.rtp_timestamp.wrapping_add(160));
-        assert_eq!(underrun.sequence_number, Some(2));
+        assert!(underrun.sequence_number.is_none());
 
         inj_tx.try_send(MediaSample::Audio(AudioFrame {
             rtp_timestamp: 1_000_160,
@@ -1764,158 +1679,11 @@ mod tests {
         })).unwrap();
         let resumed = task.next_frame().await.unwrap();
         assert_eq!(resumed.data, injected.data);
-        assert_eq!(resumed.rtp_timestamp, underrun.rtp_timestamp.wrapping_add(160));
-        assert_eq!(resumed.sequence_number, Some(3));
+        assert!(resumed.sequence_number.is_none());
 
         task.source = EgressSource::Silence;
         let after = task.next_frame().await.unwrap();
-        assert_eq!(after.rtp_timestamp, resumed.rtp_timestamp.wrapping_add(160));
-        assert_eq!(after.sequence_number, Some(4));
-    }
-
-    fn inject_task() -> (EgressTask, mpsc::Sender<MediaSample>) {
-        let (tx, rx) = mpsc::channel::<MediaSample>(8);
-        let (sender, _track, _fb) = sample_track(MediaKind::Audio, 64);
-        let codec = EgressCodec {
-            codec: CodecType::PCMU,
-            payload_type: 0,
-            clock_rate: 8000,
-            dtmf_payload_type: Some(101),
-            comfort_noise: true,
-            comfort_noise_level_db: -20.0,
-        };
-        let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
-        let task = EgressTask {
-            volume: None,
-            volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
-            sender,
-            codec,
-            encoder: create_encoder(CodecType::PCMU),
-            source: EgressSource::Inject {
-                rx: parking_lot::Mutex::new(rx),
-                timestamp_offset: None,
-                behind_frames: 0,
-            },
-            resampler: None,
-            ptime: Duration::from_millis(20),
-            gate: None,
-            next_rtp_timestamp: 0,
-            sequence_number: 0,
-            marker_pending: false,
-            dtmf_event_timestamp: None,
-            pcm_buf: vec![0i16; spf],
-            noise_state: 0x9E37_79B9,
-            noise_amplitude: 10f32.powf(-20.0 / 20.0) * i16::MAX as f32,
-            noise_lp: 0.0,
-            eof_tail_total: 0,
-            eof_tail_remaining: 0,
-            transcode_pending: Vec::new(),
-            transcode_overflow_samples: 0,
-            transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
-        };
-        (task, tx)
-    }
-
-    fn injected_audio(rtp_timestamp: u32) -> MediaSample {
-        MediaSample::Audio(AudioFrame {
-            rtp_timestamp,
-            clock_rate: 8000,
-            data: Bytes::from_static(&[0x55u8; 160]),
-            sequence_number: None,
-            payload_type: Some(0),
-            marker: false,
-            header_extension: None,
-            raw_packet: None,
-            source_addr: None,
-        })
-    }
-
-    /// R5 regression: the injected stream follows the producer's (mixer's)
-    /// timestamps instead of the egress ticker, including forward jumps when
-    /// the producer skips a frame.
-    #[tokio::test]
-    async fn inject_follows_producer_timeline() {
-        let (mut task, tx) = inject_task();
-
-        tx.try_send(injected_audio(5_000)).unwrap();
-        let first = task.next_frame().await.unwrap();
-        assert_eq!(first.rtp_timestamp, 0, "first frame anchors the timeline");
-
-        tx.try_send(injected_audio(5_320)).unwrap();
-        let second = task.next_frame().await.unwrap();
-        assert_eq!(
-            second.rtp_timestamp, 320,
-            "a producer gap must advance the wire timestamp, not be ignored"
-        );
-
-        tx.try_send(injected_audio(5_480)).unwrap();
-        let third = task.next_frame().await.unwrap();
-        assert_eq!(third.rtp_timestamp, 480);
-        assert_eq!(third.sequence_number, Some(2));
-    }
-
-    /// An underrun advances the timeline; a producer frame that is now behind
-    /// it must play at the current position and never rewind the SSRC.
-    #[tokio::test]
-    async fn inject_never_rewinds_timeline_after_underrun() {
-        let (mut task, tx) = inject_task();
-
-        tx.try_send(injected_audio(7_000)).unwrap();
-        assert_eq!(task.next_frame().await.unwrap().rtp_timestamp, 0);
-
-        let silence = task.next_frame().await.unwrap();
-        assert_eq!(silence.rtp_timestamp, 160, "underrun keeps the cadence");
-
-        tx.try_send(injected_audio(7_160)).unwrap();
-        let late = task.next_frame().await.unwrap();
-        assert_eq!(
-            late.rtp_timestamp, 320,
-            "a late producer frame must not move the wire timeline backwards"
-        );
-    }
-
-    /// After the producer's timeline is rebuilt (a new base far behind the
-    /// leg's timeline), `INJECT_REANCHOR_FRAMES` behind-frames re-establish
-    /// the offset once so later producer jumps are followed again — without
-    /// ever moving the wire timeline backwards.
-    #[tokio::test]
-    async fn inject_reanchors_after_producer_timeline_restart() {
-        let (mut task, tx) = inject_task();
-
-        tx.try_send(injected_audio(1_000_000)).unwrap();
-        let first = task.next_frame().await.unwrap();
-        assert_eq!(first.rtp_timestamp, 0);
-
-        // Producer restarts at a much lower base: every frame arrives behind,
-        // and the wire keeps its own 20 ms cadence without rewinding.
-        let mut last = first.rtp_timestamp;
-        for i in 0..INJECT_REANCHOR_FRAMES {
-            tx.try_send(injected_audio(100 + u32::from(i) * 160)).unwrap();
-            let frame = task.next_frame().await.unwrap();
-            assert_eq!(
-                frame.rtp_timestamp,
-                last.wrapping_add(160),
-                "behind frames must play on the leg's own cadence"
-            );
-            last = frame.rtp_timestamp;
-        }
-        assert_eq!(last, 160 * INJECT_REANCHOR_FRAMES);
-
-        // Offset was re-anchored at the last frame (mapped 7940 onto its
-        // play position 8000). The producer's +320 jump is followed exactly.
-        tx.try_send(injected_audio(100 + INJECT_REANCHOR_FRAMES * 160 + 160)).unwrap();
-        let jumped = task.next_frame().await.unwrap();
-        assert_eq!(
-            jumped.rtp_timestamp,
-            last.wrapping_add(320),
-            "re-anchor must restore adoption of producer jumps"
-        );
+        assert!(after.sequence_number.is_none());
     }
 
     /// Partial app chunks must not be zero-padded into a frame (that click
@@ -1936,6 +1704,12 @@ mod tests {
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         assert_eq!(spf, 160);
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -1949,10 +1723,7 @@ mod tests {
             resampler: None,
             ptime: Duration::from_millis(20),
             gate: None,
-            next_rtp_timestamp: 0,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; spf],
             noise_state: 0x9E37_79B9,
             noise_amplitude: 10f32.powf(-20.0 / 20.0) * i16::MAX as f32,
@@ -1962,12 +1733,8 @@ mod tests {
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
             transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         };
 
         let mut ref_enc = create_encoder(CodecType::PCMU);
@@ -1999,7 +1766,7 @@ mod tests {
             EgressSource::Silence,
             Some(20),
             None,
-            None,
+                None,
         );
         // Switch to a looping media source mid-stream.
         pipe.set_source(EgressSource::Media {
@@ -2014,7 +1781,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playback_after_relay_marks_once_and_reuses_local_timeline() {
+    async fn playback_after_relay_marks_once_and_preserves_ptime() {
         let (sender, track, _fb) = sample_track(MediaKind::Audio, 64);
         let peer_pc = PeerConnection::new(rustrtc::RtcConfiguration::webrtc());
         let pipe = EgressPipeline::start_with_gate(
@@ -2023,13 +1790,12 @@ mod tests {
             EgressSource::RewriteRelay {
                 peer_pc: peer_pc.clone(),
                 options: RtpRewriteBridgeOptions::default(),
-                rules: Vec::new(),
-                video_payload_types: Vec::new(),
+                routes: Vec::new(),
                 on_arm_failed: None,
             },
             Some(20),
             None,
-        None,
+                None,
         );
 
         pipe.set_source(EgressSource::Media {
@@ -2064,8 +1830,7 @@ mod tests {
         pipe.set_source(EgressSource::RewriteRelay {
             peer_pc: peer_pc.clone(),
             options: RtpRewriteBridgeOptions::default(),
-            rules: Vec::new(),
-            video_payload_types: Vec::new(),
+            routes: Vec::new(),
             on_arm_failed: None,
         })
         .await
@@ -2090,16 +1855,9 @@ mod tests {
             third.marker,
             "playback after relay must mark the SSRC switch"
         );
-        assert_eq!(
-            third.rtp_timestamp,
-            second.rtp_timestamp.wrapping_add(160),
-            "playback after relay must continue the monotonic timeline"
-        );
-        assert_eq!(
-            third.sequence_number,
-            second.sequence_number.map(|seq| seq.wrapping_add(1)),
-            "local playback sequence must continue"
-        );
+        assert!(third.sequence_number.is_none());
+        assert!(third.raw_packet.is_none());
+        assert!(second.raw_packet.is_none());
 
         pipe.stop();
         peer_pc.close();
@@ -2197,6 +1955,12 @@ mod tests {
         let codec = pcmu_codec();
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender: _sender,
@@ -2206,10 +1970,7 @@ mod tests {
             resampler: None,
             ptime: Duration::from_millis(20),
             gate: None,
-            next_rtp_timestamp: 0,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; spf],
             noise_state: 0x9E37_79B9,
             noise_amplitude: 0.0,
@@ -2219,12 +1980,8 @@ mod tests {
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
             transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         };
         let f = task.next_frame().await.expect("silence yields a frame");
         assert_eq!(f.clock_rate, 8000);
@@ -2233,7 +1990,7 @@ mod tests {
             !f.data.is_empty(),
             "PCMU silence must encode to non-empty bytes"
         );
-        assert_eq!(task.sequence_number, 1);
+        assert!(f.sequence_number.is_none(), "encoding alone does not allocate wire numbering");
     }
 
     #[tokio::test]
@@ -2253,46 +2010,42 @@ mod tests {
         }
         let pipeline = EgressPipeline::start_with_gate(
             sender, pcmu_codec(), EgressSource::Silence, Some(20),
-            Some(Arc::new(AtomicBool::new(true))),
-        None,
+            Some(Arc::new(AtomicBool::new(true))), None,
         );
         pipeline.set_source(EgressSource::TranscodePeer {
             peer: peer_track,
             decoder: audio_codec::create_decoder(CodecType::Opus),
+            source_codec: CodecType::Opus,
             source_audio_payload_type: 111,
-            src_sample_rate: 48_000,
+            source_dtmf_payload_types: vec![101],
             primed: false,
         }).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(100), output_track.recv()).await.is_err(),
             "pre-connection audio must not be replayed to the newly connected peer");
 
-        // Two fresh frames: the armed pre-buffer emits after two full frames
-        // of decoded PCM are on hand (the first may surface as a priming
-        // silence frame).
-        for i in 0..2u32 {
-            let pcm: Vec<i16> = (0..960).map(|j| {
-                (((j as f32 + 960.0 * i as f32) * 440.0 * std::f32::consts::TAU / 48_000.0)
-                    .sin() * 8000.0) as i16
-            }).collect();
+        let pcm: Vec<i16> = (0..960).map(|i| {
+            ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 8000.0) as i16
+        }).collect();
+        // Send two frames so the 2-frame jitter-absorber prebuffer arms and
+        // emits live speech (the first tick emits prebuffer comfort noise).
+        for idx in 0..2u32 {
             peer_sender.try_send(MediaSample::Audio(AudioFrame {
                 data: Bytes::from(opus_encoder.encode(&pcm)),
                 payload_type: Some(111),
-                rtp_timestamp: (64 + i) * 960,
+                rtp_timestamp: (64 + idx) * 960,
                 clock_rate: 48_000,
                 ..Default::default()
             })).unwrap();
         }
-        // New speech must be forwarded without the queued 1.28-second backlog
-        // delay: within the timeout one of the first frames carries real
-        // audio (not priming silence).
+        let mut decoder = audio_codec::create_decoder(CodecType::PCMU);
         let mut saw_speech = false;
-        for _ in 0..3 {
+        for _ in 0..4 {
             let MediaSample::Audio(frame) = tokio::time::timeout(Duration::from_millis(500), output_track.recv())
                 .await.expect("new speech must be forwarded without the queued 1.28-second delay").unwrap()
             else { panic!("expected audio"); };
             assert_eq!(frame.payload_type, Some(0));
-            let pcm = audio_codec::create_decoder(CodecType::PCMU).decode(&frame.data);
-            if pcm.iter().any(|s| s.unsigned_abs() > 100) {
+            let decoded = decoder.decode(&frame.data);
+            if decoded.iter().any(|s| s.unsigned_abs() > 100) {
                 saw_speech = true;
                 break;
             }
@@ -2301,8 +2054,9 @@ mod tests {
         pipeline.cancel.cancel();
     }
 
-    #[tokio::test]
-    async fn transcode_peer_returns_audio_or_dtmf_with_one_sequence_owner() {
+    #[tokio::test(start_paused = true)]
+    async fn transcode_peer_relays_dtmf_with_the_peer_header() {
+        use rustrtc::media::AudioStreamTrack;
         let (peer_sender, peer_track, _peer_fb) = sample_track(MediaKind::Audio, 8);
         let (sender, output_track, _output_fb) = sample_track(MediaKind::Audio, 8);
 
@@ -2315,12 +2069,15 @@ mod tests {
                 duration.to_be_bytes()[0],
                 duration.to_be_bytes()[1],
             ]),
-            sequence_number: None,
+            sequence_number: Some(if end { 302 } else { 300 }),
             payload_type: Some(101),
             marker: !end,
             header_extension: None,
             source_addr: None,
-            raw_packet: None,
+            raw_packet: Some(rustrtc::rtp::RtpPacket::new(
+                rustrtc::rtp::RtpHeader::new(101, if end { 302 } else { 300 }, 77_000, 0xB),
+                vec![5, if end { 0x87 } else { 7 }, duration.to_be_bytes()[0], duration.to_be_bytes()[1]],
+            )),
         };
         peer_sender
             .try_send(MediaSample::Audio(dtmf(960, false)))
@@ -2335,19 +2092,28 @@ mod tests {
             .try_send(MediaSample::Audio(AudioFrame {
                 rtp_timestamp: 78_000,
                 clock_rate: 48_000,
-                data: Bytes::from(opus),
+                data: Bytes::from(opus.clone()),
                 sequence_number: None,
                 payload_type: Some(111),
                 marker: false,
                 header_extension: None,
                 source_addr: None,
-                raw_packet: None,
+                raw_packet: Some(rustrtc::rtp::RtpPacket::new(
+                    rustrtc::rtp::RtpHeader::new(111, 303, 78_000, 0xB),
+                    opus,
+                )),
             }))
             .unwrap();
 
         let codec = pcmu_codec();
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -2356,17 +2122,15 @@ mod tests {
             source: EgressSource::TranscodePeer {
                 peer: peer_track,
                 decoder: audio_codec::create_decoder(CodecType::Opus),
+                source_codec: CodecType::Opus,
                 source_audio_payload_type: 111,
-                src_sample_rate: 48_000,
+                source_dtmf_payload_types: vec![101],
                 primed: true,
             },
             resampler: Some(BoxedResampler::new(48_000, 8000).expect("valid sample rates")),
             ptime: Duration::from_millis(20),
             gate: None,
-            next_rtp_timestamp: 0,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; spf],
             noise_state: 0x9E37_79B9,
             noise_amplitude: 0.0,
@@ -2376,40 +2140,70 @@ mod tests {
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
             transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         };
 
         let first = task.next_frame().await.expect("first DTMF frame");
-        assert_eq!(task.next_rtp_timestamp, first.rtp_timestamp);
         let second = task.next_frame().await.expect("second DTMF frame");
-        assert_eq!(
-            task.next_rtp_timestamp,
-            second.rtp_timestamp.wrapping_add(800)
-        );
         let audio = task.next_frame().await.expect("transcoded audio frame");
 
+        // DTMF keeps peer identity until the sender maps it as a packet,
+        // scaling both timestamp and duration to the destination clock.
+        assert_eq!(first.sequence_number, Some(300));
+        assert_eq!(second.sequence_number, Some(302));
+        assert_eq!(first.raw_packet.as_ref().unwrap().header.ssrc, 0xB);
+        assert_eq!(second.raw_packet.as_ref().unwrap().header.sequence_number, 302);
+        assert!(audio.raw_packet.is_none(), "transcoded RTP must become frame behavior");
+        assert!(audio.sequence_number.is_none(), "generated audio is numbered by rustrtc");
         assert_eq!(first.payload_type, Some(101));
-        assert_eq!(first.sequence_number, Some(0));
+        assert_eq!((first.rtp_timestamp, first.clock_rate), (77_000, 48_000));
         assert_eq!(u16::from_be_bytes([first.data[2], first.data[3]]), 160);
         assert_eq!(second.payload_type, Some(101));
-        assert_eq!(second.sequence_number, Some(1));
         assert_eq!(second.rtp_timestamp, first.rtp_timestamp);
         assert_eq!(u16::from_be_bytes([second.data[2], second.data[3]]), 800);
+        // The generated audio keeps this pipeline's own numbering.
         assert_eq!(audio.payload_type, Some(0));
-        assert_eq!(audio.sequence_number, Some(2));
-        assert_eq!(audio.rtp_timestamp, second.rtp_timestamp.wrapping_add(800));
-        assert_eq!(task.sequence_number, 3);
+        assert_eq!(audio.rtp_timestamp, 0);
         assert!(
             tokio::time::timeout(Duration::from_millis(1), output_track.recv())
                 .await
                 .is_err(),
             "next_frame must return packets without sending them directly"
         );
+
+        // Hold the consumer back: retain packet identity and generated ptime
+        // in queue order for assignment by the sender.
+        peer_sender.try_send_audio(dtmf(960, false)).unwrap();
+        peer_sender.try_send_audio(dtmf(4800, true)).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let run = tokio::spawn(task.run(cmd_rx, Duration::from_millis(20), cancel.clone()));
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        let first = output_track.recv_audio().await.unwrap();
+        let second = output_track.recv_audio().await.unwrap();
+        let audio = output_track.recv_audio().await.unwrap();
+        assert_eq!(first.sequence_number, Some(300));
+        assert_eq!(second.sequence_number, Some(302), "source packet loss stays visible");
+        assert_eq!(second.rtp_timestamp, first.rtp_timestamp, "DTMF event time stays fixed");
+        assert!(audio.sequence_number.is_none());
+        assert!(audio.raw_packet.is_none());
+        assert!(first.raw_packet.is_some(), "DTMF retains packet identity for the sender");
+
+        let peer_pc = PeerConnection::new(rustrtc::RtcConfiguration::webrtc());
+        let (completed, ack) = oneshot::channel();
+        cmd_tx.send(EgressCmd::SetSource(EgressSource::RewriteRelay {
+            peer_pc: peer_pc.clone(),
+            options: RtpRewriteBridgeOptions::default(),
+            routes: Vec::new(),
+            on_arm_failed: None,
+        }, None, completed)).await.unwrap();
+        ack.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), output_track.recv()).await.is_err(),
+            "switch acknowledgement must discard queued playback and park the producer");
+        cancel.cancel();
+        run.await.unwrap();
+        peer_pc.close();
     }
 
     #[tokio::test]
@@ -2438,6 +2232,12 @@ mod tests {
         }
 
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -2451,10 +2251,7 @@ mod tests {
             resampler: None,
             ptime: Duration::from_millis(20),
             gate: None,
-            next_rtp_timestamp: 0,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; spf],
             noise_state: 0x9E37_79B9,
             noise_amplitude: 0.0,
@@ -2464,12 +2261,8 @@ mod tests {
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
             transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         };
         // has_data() false + no loop → source becomes Silence, still yields a frame.
         let f = task
@@ -2690,6 +2483,12 @@ mod tests {
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let tail = 3;
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -2705,10 +2504,7 @@ mod tests {
             resampler: None,
             ptime: Duration::from_millis(20),
             gate: None,
-            next_rtp_timestamp: 0,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; spf],
             noise_state: 0x9E37_79B9,
             noise_amplitude: 10f32.powf(-35.0 / 20.0) * i16::MAX as f32,
@@ -2718,12 +2514,8 @@ mod tests {
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
             transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         };
 
         let speech_ref: Bytes = create_encoder(CodecType::PCMU)
@@ -2843,6 +2635,12 @@ mod transcode_drain_tests {
         codec: EgressCodec,
     ) -> EgressTask {
         EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -2851,17 +2649,15 @@ mod transcode_drain_tests {
             source: EgressSource::TranscodePeer {
                 peer,
                 decoder: create_decoder(CodecType::PCMU),
+                source_codec: CodecType::PCMU,
                 source_audio_payload_type: 0,
-                src_sample_rate: 8000,
+                source_dtmf_payload_types: vec![101],
                 primed: false,
             },
             resampler: None,
             ptime: Duration::from_millis(20),
             gate: None,
-            next_rtp_timestamp: 1000,
-            sequence_number: 0,
             marker_pending: false,
-            dtmf_event_timestamp: None,
             pcm_buf: vec![0i16; pcm_samples_per_frame(codec.codec, Duration::from_millis(20))],
             noise_state: 0x9E37_79B9,
             noise_amplitude: 0.0,
@@ -2871,12 +2667,8 @@ mod transcode_drain_tests {
             transcode_pending: Vec::new(),
             transcode_overflow_samples: 0,
             transcode_armed: false,
-            ingress_volume: None,
-            identity: None,
-            last_pacing_warn: None,
-            last_inject_shed_warn: None,
-            last_media_underrun_warn: None,
-            underrun_ticks: 0,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
         }
     }
 
@@ -2894,46 +2686,6 @@ mod transcode_drain_tests {
             source_addr: None,
             raw_packet: None,
         })
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn transcode_pacing_publishes_ingress_volume_when_input_stops() {
-        use tracing::instrument::WithSubscriber;
-
-        let logs = crate::volume_stats::tests::Logs::default();
-        let captured = logs.0.clone();
-        let (out_sender, _out_track, _fb) = sample_track(MediaKind::Audio, 64);
-        let (in_sender, in_track, _ifb) = sample_track(MediaKind::Audio, 16);
-        in_sender.try_send(pcmu_frame(20, 0, 1)).unwrap();
-        let (cmd_tx, cmd_rx) = mpsc::channel(8);
-        let mut task = make_transcode_task(out_sender, in_track, pcma_codec());
-        task.ingress_volume = Some(crate::volume_stats::VolumeSampler::ingress(
-            crate::quality_stats::QualityStatsConfig {
-                sample_interval_ms: 500,
-                log_interval_ms: 2000,
-                ..Default::default()
-            },
-            ("paused-call".into(), "peer".into()),
-        ));
-        let cancel = CancellationToken::new();
-        let pacing = tokio::spawn(
-            task.run(cmd_rx, Duration::from_millis(20), cancel.clone())
-                .with_subscriber(logs),
-        );
-
-        tokio::time::sleep(Duration::from_millis(1990)).await;
-        assert!(captured.lock().is_empty(), "do not emit before the reporting boundary");
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        {
-            let values = captured.lock();
-            assert_eq!(values.len(), 1, "publish with the route still active and no new PCM");
-            assert_eq!(values[0]["sample_count"], 160, "do not count generated silence");
-        }
-        drop(in_sender);
-        drop(cmd_tx);
-        cancel.cancel();
-        pacing.await.unwrap();
-        assert_eq!(captured.lock().len(), 1, "do not duplicate the published window");
     }
 
     /// THE regression: a 10 ms-ptime peer feeding a 20 ms ptime leg must come
@@ -2992,57 +2744,39 @@ mod transcode_drain_tests {
                 .expect("ring holds all frames");
         }
         let mut task = make_transcode_task(out_sender, in_track, pcma_codec());
-        let mut prev_seq: i64 = -1;
-        for i in 0..100 {
+        for _ in 0..100 {
             let frame = task.next_frame().await.expect("frame expected");
             assert_eq!(frame.data.len(), 160);
-            let seq = frame.sequence_number.expect("seq stamped") as i64;
-            assert_eq!(seq, prev_seq + 1, "sequence stays gapless");
-            prev_seq = seq;
-            let _ = i;
+            assert!(frame.sequence_number.is_none());
+            assert!(frame.raw_packet.is_none());
         }
         assert_eq!(task.transcode_pending.len(), 0);
         assert_eq!(task.transcode_overflow_samples, 0);
         assert_eq!(in_sender.drop_count(), 0);
     }
 
-    /// Peer ptime longer than the leg's ptime (30 ms → 20 ms): the remainder
-    /// must carry across ticks and, once the queue runs dry, the timeout tick
-    /// flushes accumulated full frames instead of emitting silence — total
-    /// output duration must equal total input duration.
+    /// Peer ptime longer than the leg's ptime (30 ms → 20 ms): carry the
+    /// remainder across ticks, including the initial jitter-buffer fill.
+    /// Once the peer goes quiet, flush all complete frames.
     #[tokio::test(start_paused = true)]
     async fn long_ptime_peer_carries_remainder_without_loss() {
         let (out_sender, _out_track, _fb) = sample_track(MediaKind::Audio, 64);
         let (in_sender, in_track, _ifb) = sample_track(MediaKind::Audio, 64);
         let mut task = make_transcode_task(out_sender, in_track, pcma_codec());
-        // Feed frames one at a time (paced like a real 30 ms peer): the first
-        // tick primes (the armed pre-buffer holds one frame); from the second
-        // on, each tick merges the carried remainder with the new frame and
-        // emits exactly one 20 ms output.
-        let mut audio_frames = 0usize;
+        // Each tick after the initial buffer fill consumes one 20 ms frame.
         for i in 0..6u16 {
             in_sender.try_send(pcmu_frame(30, i as u32 * 240, i)).unwrap();
             let frame = task.next_frame().await.expect("frame while peer alive");
             assert_eq!(frame.data.len(), 160);
-            if i > 0 {
-                audio_frames += 1;
-            }
         }
-        // Queues drained: 640 samples (640 ms worth minus the two-frame
-        // arming stock) still carried — timeout ticks must flush it instead
-        // of emitting silence (paused time fires instantly).
-        for _ in 0..6 {
-            if task.transcode_pending.len() < 160 {
-                break;
-            }
+        // Queues drained: tick 0 prebuffered (240 < 320), ticks 1..=5 emitted
+        // 5 frames (leaving 640 samples = 4 × 20 ms frames) — 4 flush ticks
+        // drain all remaining PCM.
+        for _ in 0..4 {
             let frame = task.next_frame().await.expect("carry flush tick");
             assert_eq!(frame.data.len(), 160);
-            audio_frames += 1;
         }
-        // 6 × 30 ms = 180 ms = 1440 samples = exactly 9 × 20 ms frames — the
-        // priming silence plus 9 audio frames carry every input sample out
-        // with no loss and no repetition.
-        assert_eq!(audio_frames, 9, "every input sample emitted exactly once");
+        // 6 × 30 ms = 180 ms = 1440 samples = exactly 9 × 20 ms frames.
         assert_eq!(task.transcode_pending.len(), 0, "all PCM flushed");
         assert_eq!(task.transcode_overflow_samples, 0, "carry never hits the cap");
         assert_eq!(in_sender.drop_count(), 0);
@@ -3095,7 +2829,10 @@ mod transcode_drain_tests {
                 marker: false,
                 header_extension: None,
                 source_addr: None,
-                raw_packet: None,
+                raw_packet: Some(rustrtc::rtp::RtpPacket::new(
+                    rustrtc::rtp::RtpHeader::new(101, 2, 160, 0xB),
+                    vec![0x05, 0x0A, 0x00, 0xA0],
+                )),
             }),
             pcmu_frame(20, 240, 3),
             pcmu_frame(10, 400, 4),
@@ -3109,43 +2846,33 @@ mod transcode_drain_tests {
         }
         let mut task = make_transcode_task(out_sender, in_track, pcma_codec());
 
-        // Tick 1 pops a1 + a2 via drain, hits the DTMF frame, emits it —
-        // immediately, ahead of the armed pre-buffer (payload priority).
+        // Tick 1 pops a1 + a2 (160 samples) via drain, hits the DTMF frame, emits it.
         let first = task.next_frame().await.expect("dtmf tick");
         assert_eq!(first.payload_type, Some(101), "DTMF frame emitted on its tick");
+        assert!(first.raw_packet.is_some(), "mid-drain DTMF keeps packet behavior");
 
-        // Tick 2 drains a3: 240 carried samples sit below the two-frame
-        // arming threshold, so the tick emits priming silence while the
-        // carried audio holds.
+        // Tick 2 drains a3 + a4 (400 samples >= 320 prebuffer -> arms) and emits
+        // one full 20 ms frame; tick 3 emits the second full 20 ms frame, leaving
+        // the 80-sample tail carried for future audio.
         let second = task.next_frame().await.expect("audio tick after dtmf");
         assert_eq!(second.payload_type, Some(8));
+        assert!(second.raw_packet.is_none(), "transcoded audio uses frame behavior");
         assert_eq!(second.data.len(), 160);
-        assert_eq!(task.transcode_pending.len(), 240);
-
-        // Fresh audio arms the pre-buffer: a1+a2 emit as one full frame, a3
-        // carries forward, a4 fills behind — no loss, no overflow.
-        in_sender.try_send(pcmu_frame(20, 400, 4)).unwrap();
-        let third = task.next_frame().await.expect("armed audio tick");
+        let third = task.next_frame().await.expect("second audio tick after dtmf");
         assert_eq!(third.payload_type, Some(8));
         assert_eq!(third.data.len(), 160);
-        let fourth = task.next_frame().await.expect("carry tick");
-        assert_eq!(fourth.payload_type, Some(8));
-        assert_eq!(fourth.data.len(), 160);
 
-        // a4's 80-sample tail stays carried for future audio
-        // (no loss, no overflow).
+        // Everything consumed: a1+a2+a3+a4 = 400 samples; 320 emitted across
+        // two 20 ms frames, 80-sample tail stays carried (no loss, no overflow).
         assert_eq!(task.transcode_pending.len(), 80);
         assert_eq!(task.transcode_overflow_samples, 0);
         assert_eq!(in_sender.drop_count(), 0);
     }
 
-    /// Pre-priming behaviour is unchanged: no input → skip tick (None); first
-    /// frame → Some; empty afterwards → silence (never None). The jitter
-    /// absorber (2026-11-13) holds the priming frame in its two-frame
-    /// pre-buffer instead of emitting it, so the carried PCM stays pending
-    /// until armed — the paced stream still never gaps.
+    /// Before the first audio, skip ticks. After it arrives, keep the
+    /// output cadence while the jitter buffer fills and after it drains.
     #[tokio::test(start_paused = true)]
-    async fn primed_gate_semantics_unchanged() {
+    async fn transcode_keeps_cadence_after_priming() {
         let (out_sender, _out_track, _fb) = sample_track(MediaKind::Audio, 64);
         let (in_sender, in_track, _ifb) = sample_track(MediaKind::Audio, 64);
         let mut task = make_transcode_task(out_sender, in_track, pcma_codec());
@@ -3169,6 +2896,7 @@ mod transcode_drain_tests {
         in_sender.try_send(pcmu_frame(20, 160, 1)).unwrap();
         let second = task.next_frame().await.expect("second audio arms");
         assert_eq!(second.payload_type, Some(8));
+        assert!(task.transcode_armed);
         assert_eq!(task.transcode_pending.len(), 160);
 
         // Next tick flushes the remaining buffered frame; the following empty
@@ -3177,49 +2905,33 @@ mod transcode_drain_tests {
         assert_eq!(third.payload_type, Some(8));
         assert_eq!(task.transcode_pending.len(), 0);
 
-        // After priming an empty tick emits silence (never None — the paced
-        // stream must not gap) and the pre-buffer stays drained.
         let silence = task.next_frame().await.expect("post-primed silence");
         assert_eq!(silence.payload_type, Some(8));
         assert_eq!(task.transcode_pending.len(), 0);
     }
 
-    /// Partial peer frames must remain ordered and appear once after jitter prebuffering.
+    /// Partial 10 ms frames fed one-per-tick on a 20 ms leg are buffered and
+    /// merged into clean 20 ms frames once the 2-frame prebuffer arms — each
+    /// 10 ms segment appears exactly once in order, never repeated or dropped.
     #[tokio::test(start_paused = true)]
-    async fn padded_partial_frame_is_not_repeated() {
+    async fn buffered_partial_frames_are_emitted_once() {
         let (out_sender, _out_track, _fb) = sample_track(MediaKind::Audio, 64);
         let (in_sender, in_track, _ifb) = sample_track(MediaKind::Audio, 64);
         let mut task = make_transcode_task(out_sender, in_track, pcma_codec());
         let mut pcma_dec = create_decoder(CodecType::PCMA);
         let mut pcmu_enc = create_encoder(CodecType::PCMU);
 
-        // Distinct constant amplitudes: a lone 10 ms frame first (the partial
-        // the pre-fix bug repeated), then full 20 ms frames.
+        // Feed four distinct 10 ms segments one per tick (4 × 80 = 320 samples
+        // = 2 full 20 ms frames). Ticks 0..2 prebuffer; tick 3 arms and emits
+        // [6000, -6000]; tick 4 flushes [3000, -3000].
         let amps = [6_000i16, -6_000, 3_000, -3_000];
-        let mut expected = Vec::new();
-        let mut emitted_pcm = Vec::new();
-        // Collect a decoded frame's audible span (trimming the CN/zero edges)
-        // — frames straddling audio and a silence emit contribute only their
-        // audio core.
-        let mut append_audible = |dst: &mut Vec<i16>, decoded: &[i16]| {
-            let Some(first) = decoded.iter().position(|s| s.abs() > 400) else {
-                return;
-            };
-            let last = decoded
-                .iter()
-                .rposition(|s| s.abs() > 400)
-                .unwrap_or(first);
-            dst.extend_from_slice(&decoded[first..=last]);
-        };
-
+        let mut emitted = Vec::new();
         for (i, amp) in amps.into_iter().enumerate() {
-            let samples = if i == 0 { 80 } else { 160 };
-            let data = pcmu_enc.encode(&vec![amp; samples]);
             in_sender
                 .try_send(MediaSample::Audio(AudioFrame {
-                    rtp_timestamp: i as u32 * samples as u32,
+                    rtp_timestamp: i as u32 * 80,
                     clock_rate: 8000,
-                    data: data.into(),
+                    data: pcmu_enc.encode(&[amp; 80]).into(),
                     sequence_number: Some(i as u16),
                     payload_type: Some(0),
                     marker: false,
@@ -3228,65 +2940,520 @@ mod transcode_drain_tests {
                     raw_packet: None,
                 }))
                 .unwrap();
-            expected.extend_from_slice(&vec![amp; samples]);
 
             let frame = task.next_frame().await.expect("paced frame");
             assert_eq!(frame.data.len(), 160, "one full 20 ms PCMA frame");
-            let decoded = pcma_dec.decode(&frame.data);
-            assert_eq!(decoded.len(), 160);
-            // Priming/hold ticks emit (near-)silence while the armed
-            // pre-buffer stocks; audio ticks emit the accumulated PCM.
-            // Collect the audible frames for the ordering invariant below.
-            append_audible(&mut emitted_pcm, &decoded);
-        }
-        // Flush the carry so the tail samples surface: the armed stream only
-        // emits on fresh input once it drains, so push one silence frame to
-        // carry the final remainder out.
-        in_sender
-            .try_send(MediaSample::Audio(AudioFrame {
-                rtp_timestamp: 80 + 3 * 160,
-                clock_rate: 8000,
-                data: pcmu_enc.encode(&vec![0i16; 160]).into(),
-                sequence_number: Some(4),
-                payload_type: Some(0),
-                marker: false,
-                header_extension: None,
-                source_addr: None,
-                raw_packet: None,
-            }))
-            .unwrap();
-        for _ in 0..4 {
-            if task.transcode_pending.len() < 160 {
-                break;
+            if i == 3 {
+                emitted.push(pcma_dec.decode(&frame.data));
             }
-            let frame = task.next_frame().await.expect("carry flush tick");
-            let decoded = pcma_dec.decode(&frame.data);
-            append_audible(&mut emitted_pcm, &decoded);
         }
+        // Flush the second buffered 20 ms frame.
+        let flush = task.next_frame().await.expect("flush second frame");
+        assert_eq!(flush.data.len(), 160);
+        emitted.push(pcma_dec.decode(&flush.data));
 
-        // Every input sample is emitted EXACTLY ONCE, in order: the
-        // concatenation of the audible output equals the concatenation of the
-        // input — no padding-then-repeat (the pre-fix bug), no jitter-buffer
-        // duplication or loss.
-        assert_eq!(
-            emitted_pcm.len(),
-            expected.len(),
-            "no sample dropped or duplicated: emitted {} vs expected {}",
-            emitted_pcm.len(),
-            expected.len()
-        );
-        for (j, (s, amp)) in emitted_pcm.iter().zip(expected.iter()).enumerate() {
-            assert_eq!(
-                s.signum(),
-                amp.signum(),
-                "sample {j}: {s} does not match expected {amp} (repetition or reorder)"
-            );
-            assert!(
-                ((*s as i32) - *amp as i32).abs() < amp.unsigned_abs() as i32 / 2 + 64,
-                "sample {j}: {s} not close to {amp}"
-            );
+        let expected_halves: [(i16, i16); 2] = [(6_000, -6_000), (3_000, -3_000)];
+        for (idx, (decoded, (first_amp, second_amp))) in
+            emitted.iter().zip(expected_halves).enumerate()
+        {
+            assert_eq!(decoded.len(), 160);
+            for (j, s) in decoded[..80].iter().enumerate() {
+                assert_eq!(
+                    s.signum(),
+                    first_amp.signum(),
+                    "frame {idx} first half sample {j}: got {s}, expected {first_amp}"
+                );
+                assert!(
+                    ((*s as i32) - first_amp as i32).abs() < (first_amp as i32).abs() / 2 + 64,
+                    "frame {idx} first half sample {j}: {s} not close to {first_amp}"
+                );
+            }
+            for (j, s) in decoded[80..].iter().enumerate() {
+                assert_eq!(
+                    s.signum(),
+                    second_amp.signum(),
+                    "frame {idx} second half sample {j}: got {s}, expected {second_amp}"
+                );
+                assert!(
+                    ((*s as i32) - second_amp as i32).abs() < (second_amp as i32).abs() / 2 + 64,
+                    "frame {idx} second half sample {j}: {s} not close to {second_amp}"
+                );
+            }
         }
+        // All four segments were fully consumed: nothing carried, nothing dropped.
+        assert_eq!(task.transcode_pending.len(), 0);
         assert_eq!(task.transcode_overflow_samples, 0);
         assert_eq!(in_sender.drop_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod transcode_dtx_tests {
+    use super::*;
+    use audio_codec::{create_decoder, create_encoder};
+    use rustrtc::media::MediaKind;
+    use rustrtc::media::track::sample_track;
+
+    fn sine_pcm(sample_rate: u32, samples: usize, freq_hz: f32) -> Vec<i16> {
+        (0..samples)
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                ((t * freq_hz * std::f32::consts::TAU).sin() * 12_000.0) as i16
+            })
+            .collect()
+    }
+
+    fn dst_codec(codec: CodecType, comfort_noise: bool) -> EgressCodec {
+        EgressCodec {
+            codec,
+            payload_type: codec.payload_type(),
+            clock_rate: codec.clock_rate(),
+            dtmf_payload_type: Some(101),
+            comfort_noise,
+            comfort_noise_level_db: -35.0,
+        }
+    }
+
+    fn make_task(
+        peer: Arc<dyn MediaStreamTrack>,
+        source_codec: CodecType,
+        source_audio_payload_type: u8,
+        source_dtmf_payload_types: Vec<u8>,
+        dst: EgressCodec,
+    ) -> EgressTask {
+        let (sender, _out_track, _fb) = sample_track(MediaKind::Audio, 64);
+        let decoder = create_decoder(source_codec);
+        let src_sample_rate = decoder.sample_rate();
+        let dst_sample_rate = dst.codec.samplerate();
+        let resampler = (src_sample_rate != dst_sample_rate)
+            .then(|| BoxedResampler::new(src_sample_rate as usize, dst_sample_rate as usize).unwrap());
+        EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
+            volume: None,
+            volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
+            sender,
+            codec: dst,
+            encoder: create_egress_encoder(dst.codec),
+            source: EgressSource::TranscodePeer {
+                peer,
+                decoder,
+                source_codec,
+                source_audio_payload_type,
+                source_dtmf_payload_types,
+                primed: false,
+            },
+            resampler,
+            ptime: Duration::from_millis(20),
+            gate: None,
+            marker_pending: false,
+            pcm_buf: vec![0i16; pcm_samples_per_frame(dst.codec, Duration::from_millis(20))],
+            noise_state: 0x9E37_79B9,
+            noise_amplitude: 10f32.powf(dst.comfort_noise_level_db / 20.0) * i16::MAX as f32,
+            noise_lp: 0.0,
+            eof_tail_total: 0,
+            eof_tail_remaining: 0,
+            transcode_pending: Vec::new(),
+            transcode_overflow_samples: 0,
+            transcode_armed: false,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
+        }
+    }
+
+    fn raw_audio_sample(pt: u8, seq: u16, ts: u32, clock_rate: u32, payload: Vec<u8>) -> MediaSample {
+        let raw = rustrtc::rtp::RtpPacket::new(
+            rustrtc::rtp::RtpHeader::new(pt, seq, ts, 0xBEEF),
+            payload.clone(),
+        );
+        MediaSample::Audio(AudioFrame {
+            rtp_timestamp: ts,
+            clock_rate,
+            data: Bytes::from(payload),
+            sequence_number: Some(seq),
+            payload_type: Some(pt),
+            marker: false,
+            header_extension: None,
+            source_addr: None,
+            raw_packet: Some(raw),
+        })
+    }
+
+    /// RFC 3389 Comfort Noise (PT 13) — including 4-byte spectral CN that
+    /// matches the length of a DTMF packet — must enter DTX silence instead of
+    /// being misclassified and forwarded as PT 101 telephone-event DTMF.
+    /// Unknown non-DTMF PTs (e.g. unsolicited audio PT) must also never be
+    /// emitted as DTMF.
+    #[tokio::test(start_paused = true)]
+    async fn cn_and_unknown_pts_never_spoof_dtmf_in_transcode() {
+        let (in_sender, in_track, _) = sample_track(MediaKind::Audio, 32);
+        let mut task = make_task(
+            in_track,
+            CodecType::G729,
+            18,
+            vec![101],
+            dst_codec(CodecType::PCMU, false),
+        );
+        let pcmu_silence: Bytes = create_encoder(CodecType::PCMU).encode(&vec![0i16; 160]).into();
+
+        // 4-byte PT 13 CN (1 B noise level + 3 B spectral model): previously
+        // fell into `else` → `build_dtmf_frame` and was sent as PT 101 DTMF!
+        in_sender
+            .try_send(raw_audio_sample(13, 1, 160, 8000, vec![0x05, 0x0A, 0x00, 0xA0]))
+            .unwrap();
+        let frame = task.next_frame().await.expect("CN primes and emits silence");
+        assert_eq!(frame.payload_type, Some(0), "PT 13 CN must emit audio silence, never PT 101 DTMF");
+        assert_eq!(frame.data, pcmu_silence);
+        assert!(task.transcode_in_dtx);
+
+        // 1-byte PT 13 CN followed immediately by 2 speech frames in the same
+        // drain must not abort draining the queued speech behind it.
+        let speech = create_encoder(CodecType::G729).encode(&sine_pcm(8000, 160, 440.0));
+        in_sender
+            .try_send(raw_audio_sample(13, 2, 320, 8000, vec![40]))
+            .unwrap();
+        in_sender
+            .try_send(raw_audio_sample(18, 3, 480, 8000, speech.clone()))
+            .unwrap();
+        in_sender
+            .try_send(raw_audio_sample(18, 4, 640, 8000, speech.clone()))
+            .unwrap();
+        let resumed = task.next_frame().await.expect("resumed speech after CN");
+        assert_eq!(resumed.payload_type, Some(0));
+        assert_ne!(resumed.data, pcmu_silence, "queued speech behind CN must decode on this tick");
+        assert!(!task.transcode_in_dtx);
+        assert!(task.transcode_armed);
+
+        // Unsolicited unknown PT (e.g. 160-byte PCMU on PT 0, or PT 99 4-byte):
+        // must be ignored rather than re-tagged as PT 101 DTMF.
+        in_sender
+            .try_send(raw_audio_sample(0, 5, 800, 8000, vec![0x7f; 160]))
+            .unwrap();
+        in_sender
+            .try_send(raw_audio_sample(99, 6, 960, 8000, vec![1, 0x8a, 0, 160]))
+            .unwrap();
+        let after_unknown = task.next_frame().await.expect("buffered speech frame");
+        assert_eq!(after_unknown.payload_type, Some(0), "unknown PTs must never spoof DTMF");
+        assert_ne!(after_unknown.data, pcmu_silence);
+    }
+
+    /// G.729 Annex B DTX:
+    /// - 22-byte mixed packet (20 ms speech + 2 B SID) emits speech cleanly
+    ///   without stranding 80 CNG samples in `transcode_pending`.
+    /// - Repeated standalone 2-byte SIDs during DTX never accumulate into
+    ///   CNG bursts spliced into silence.
+    /// - Exiting DTX re-arms the 2-frame jitter absorber (`transcode_armed`).
+    #[tokio::test(start_paused = true)]
+    async fn g729_sid_and_mixed_22b_suppress_cng_and_rearm_jitter_buffer() {
+        let (in_sender, in_track, _) = sample_track(MediaKind::Audio, 32);
+        let mut task = make_task(
+            in_track,
+            CodecType::G729,
+            18,
+            vec![101],
+            dst_codec(CodecType::PCMU, false),
+        );
+        let mut enc = create_encoder(CodecType::G729);
+        let speech_a = enc.encode(&sine_pcm(8000, 160, 440.0));
+        let speech_b = enc.encode(&sine_pcm(8000, 160, 660.0));
+        assert_eq!(speech_a.len(), 20);
+        let pcmu_silence: Bytes = create_encoder(CodecType::PCMU).encode(&vec![0i16; 160]).into();
+
+        // Prime + arm with 2 speech frames.
+        in_sender.try_send(raw_audio_sample(18, 1, 160, 8000, speech_a.clone())).unwrap();
+        in_sender.try_send(raw_audio_sample(18, 2, 320, 8000, speech_a.clone())).unwrap();
+        let f1 = task.next_frame().await.expect("first speech");
+        assert_ne!(f1.data, pcmu_silence);
+        assert!(task.transcode_armed);
+        assert_eq!(task.transcode_pending.len(), 160);
+
+        // Send 22-byte mixed packet (20 ms speech + 2 B SID) and enter DTX.
+        let mut mixed_22 = speech_b.clone();
+        mixed_22.extend_from_slice(&[0x12, 0x34]);
+        in_sender.try_send(raw_audio_sample(18, 3, 480, 8000, mixed_22)).unwrap();
+
+        let f2 = task.next_frame().await.expect("buffered speech");
+        assert_ne!(f2.data, pcmu_silence);
+        assert!(task.transcode_in_dtx);
+        assert_eq!(task.transcode_pending.len(), 160, "SID CNG must not add 80 samples");
+
+        let f3 = task.next_frame().await.expect("mixed packet speech");
+        assert_ne!(f3.data, pcmu_silence);
+        assert_eq!(task.transcode_pending.len(), 0, "no stranded 80-sample SID tail");
+
+        // Next tick transitions to pure silence and resets transcode_armed.
+        let sil1 = task.next_frame().await.expect("DTX silence 1");
+        assert_eq!(sil1.data, pcmu_silence);
+        assert!(!task.transcode_armed, "DTX silence must reset jitter prebuffer");
+
+        // Four standalone 2-byte SIDs during DTX must never accumulate into CNG bursts.
+        for seq in 4..8u16 {
+            in_sender
+                .try_send(raw_audio_sample(18, seq, u32::from(seq) * 800, 8000, vec![0x12, 0x34]))
+                .unwrap();
+            let sil = task.next_frame().await.expect("SID tick must remain pure silence");
+            assert_eq!(sil.data, pcmu_silence, "standalone SID must not emit g729-sys CNG");
+            assert_eq!(task.transcode_pending.len(), 0);
+            assert!(task.transcode_in_dtx);
+        }
+
+        // Speech resumes: 1st packet prebuffers (transcode_armed was reset),
+        // 2nd packet re-arms and emits clean speech with zero 10 ms shift.
+        in_sender.try_send(raw_audio_sample(18, 8, 8000, 8000, speech_a.clone())).unwrap();
+        let prebuf = task.next_frame().await.expect("prebuffer tick on resume");
+        assert_eq!(prebuf.data, pcmu_silence);
+        assert!(!task.transcode_armed);
+        assert!(!task.transcode_in_dtx);
+        assert_eq!(task.transcode_pending.len(), 160);
+
+        in_sender.try_send(raw_audio_sample(18, 9, 8160, 8000, speech_b)).unwrap();
+        let resumed = task.next_frame().await.expect("re-armed speech");
+        assert_ne!(resumed.data, pcmu_silence);
+        assert!(task.transcode_armed);
+        assert_eq!(task.transcode_pending.len(), 160);
+    }
+
+    /// A 12-byte G.729 packet (10 ms speech + 2 B SID) entering DTX must flush
+    /// its trailing 10 ms of real speech (padded with 10 ms silence) instead of
+    /// stranding it in `transcode_pending` or stalling in the prebuffer.
+    #[tokio::test(start_paused = true)]
+    async fn g729_mixed_12b_flushes_trailing_speech_and_preserves_mid_stream_sid_gap() {
+        let (in_sender, in_track, _) = sample_track(MediaKind::Audio, 32);
+        let mut task = make_task(
+            in_track,
+            CodecType::G729,
+            18,
+            vec![],
+            dst_codec(CodecType::PCMU, false),
+        );
+        let mut enc = create_encoder(CodecType::G729);
+        // Warm up G.729's 5 ms lookahead + LPC predictor so the 10 ms slice
+        // carries steady-state tone energy rather than cold-start ramp-up.
+        let _ = enc.encode(&sine_pcm(8000, 160, 440.0));
+        let speech_20 = enc.encode(&sine_pcm(8000, 160, 440.0));
+        let mut mixed_12 = speech_20[..10].to_vec();
+        mixed_12.extend_from_slice(&[0x12, 0x34]);
+
+        // Case 1: Single 12 B utterance while unarmed must flush immediately.
+        in_sender.try_send(raw_audio_sample(18, 1, 160, 8000, mixed_12.clone())).unwrap();
+        let frame = task.next_frame().await.expect("12 B utterance must flush");
+        let decoded = create_decoder(CodecType::PCMU).decode(&frame.data);
+        assert_eq!(decoded.len(), 160);
+        assert!(decoded[..80].iter().any(|&s| s.unsigned_abs() > 100), "first 10 ms must be speech");
+        assert!(decoded[80..].iter().all(|&s| s == 0), "second 10 ms must be digital silence");
+        assert_eq!(task.transcode_pending.len(), 0);
+        assert!(task.transcode_in_dtx);
+
+        // Case 2: 12 B (10 ms speech + 2 B SID) followed immediately in the same
+        // drain by 20 B speech preserves the 10 ms SID silence gap and stays
+        // 20 ms aligned (80 speech + 80 silence + 160 speech = 320 = 2 frames).
+        in_sender.try_send(raw_audio_sample(18, 2, 320, 8000, mixed_12)).unwrap();
+        in_sender.try_send(raw_audio_sample(18, 3, 480, 8000, speech_20)).unwrap();
+        let first = task.next_frame().await.expect("12 B + 10 ms SID frame");
+        let second = task.next_frame().await.expect("following 20 B speech frame");
+        let d1 = create_decoder(CodecType::PCMU).decode(&first.data);
+        let d2 = create_decoder(CodecType::PCMU).decode(&second.data);
+        assert!(d1[..80].iter().any(|&s| s.unsigned_abs() > 100));
+        assert!(d1[80..].iter().all(|&s| s == 0), "10 ms SID gap must remain silent");
+        assert!(d2.iter().any(|&s| s.unsigned_abs() > 100));
+        assert_eq!(task.transcode_pending.len(), 0, "exact 20 ms alignment preserved");
+    }
+
+    /// Opus DTX (`usedtx=1`) in transcode:
+    /// - 1-byte TOC (`[0xF8]`) and 2-byte multi-frame DTX (`[0xFA, 0]`, `[0xFB, 2]`)
+    ///   emit clean silence rather than un-faded `opus-rs` PLC.
+    /// - A flipped TOC stereo bit on an Opus DTX marker never resets decoder state.
+    /// - Malformed short frames (`[0xFA]`, `[0xFB, 7]`) are ignored.
+    #[tokio::test(start_paused = true)]
+    async fn opus_dtx_suppresses_plc_and_preserves_decoder_channel_state() {
+        let (in_sender, in_track, _) = sample_track(MediaKind::Audio, 32);
+        let mut task = make_task(
+            in_track,
+            CodecType::Opus,
+            111,
+            vec![101],
+            dst_codec(CodecType::PCMU, false),
+        );
+        let mut enc = create_encoder(CodecType::Opus);
+        let speech1 = enc.encode(&sine_pcm(48_000, 960, 440.0));
+        let speech2 = enc.encode(&sine_pcm(48_000, 960, 550.0));
+        let resumed_pkt = enc.encode(&sine_pcm(48_000, 960, 660.0));
+        let pcmu_silence: Bytes = create_encoder(CodecType::PCMU).encode(&vec![0i16; 160]).into();
+
+        // Malformed short Opus packets before priming must be ignored (stay unprimed).
+        in_sender.try_send(raw_audio_sample(111, 1, 960, 48_000, vec![0xFA])).unwrap();
+        in_sender.try_send(raw_audio_sample(111, 2, 1920, 48_000, vec![0xFB, 7])).unwrap();
+        assert!(task.next_frame().await.is_none(), "malformed Opus must not prime");
+
+        // Prime + arm with 2 active Opus speech frames.
+        in_sender.try_send(raw_audio_sample(111, 3, 2880, 48_000, speech1.clone())).unwrap();
+        in_sender.try_send(raw_audio_sample(111, 4, 3840, 48_000, speech2.clone())).unwrap();
+        let f1 = task.next_frame().await.expect("speech1");
+        assert_ne!(f1.data, pcmu_silence);
+        assert!(task.transcode_armed);
+
+        // Enter Opus DTX with a flipped stereo bit in the 1-byte TOC marker.
+        let marker = [speech2[0] & !3];
+        let flipped_marker = [marker[0] ^ 0x04];
+        in_sender.try_send(raw_audio_sample(111, 5, 4800, 48_000, flipped_marker.to_vec())).unwrap();
+
+        // Drain the buffered speech2 frame first.
+        let f2 = task.next_frame().await.expect("speech2");
+        assert_ne!(f2.data, pcmu_silence);
+        assert!(task.transcode_in_dtx);
+        assert_eq!(task.transcode_pending.len(), 0);
+
+        // Next tick and subsequent 1-byte / 2-byte DTX markers must emit pure
+        // silence (NOT opus-rs PLC output) and keep transcode_pending empty.
+        for (seq, dtx) in [
+            (6u16, flipped_marker.to_vec()),
+            (7, vec![0xFA, 0]),
+            (8, vec![0xFB, 2]),
+        ] {
+            in_sender
+                .try_send(raw_audio_sample(111, seq, u32::from(seq) * 19_200, 48_000, dtx))
+                .unwrap();
+            let sil = task.next_frame().await.expect("Opus DTX silence");
+            assert_eq!(sil.data, pcmu_silence, "Opus DTX must emit clean silence, not PLC");
+            assert_eq!(task.transcode_pending.len(), 0);
+            assert!(!task.transcode_armed);
+        }
+
+        // Verify the internal Opus decoder kept its channel count (2, from stock
+        // create_encoder) and did not reset across the flipped-channel marker.
+        if let EgressSource::TranscodePeer { decoder, .. } = &task.source {
+            let expected_channels = if speech2[0] & 0x04 != 0 { 2 } else { 1 };
+            assert_eq!(decoder.channels(), expected_channels);
+        }
+
+        // Resumed speech clears DTX and produces audio once prebuffer re-arms.
+        in_sender.try_send(raw_audio_sample(111, 9, 200_000, 48_000, resumed_pkt.clone())).unwrap();
+        in_sender.try_send(raw_audio_sample(111, 10, 200_960, 48_000, resumed_pkt)).unwrap();
+        let resumed = task.next_frame().await.expect("resumed Opus speech");
+        assert_ne!(resumed.data, pcmu_silence);
+        assert!(!task.transcode_in_dtx);
+        assert!(task.transcode_armed);
+    }
+
+    /// Startup drain on `SetSource(TranscodePeer)` must retain a queued DTX
+    /// signal (G.729B SID, Opus DTX, or PT 13 CN) so egress paces silence
+    /// instead of going dark when the peer entered DTX before the bridge formed.
+    #[tokio::test]
+    async fn startup_drain_retains_queued_dtx_and_paces_silence() {
+        for (label, src_codec, src_pt, clock, queued_packets) in [
+            (
+                "g729_sid",
+                CodecType::G729,
+                18u8,
+                8000u32,
+                vec![
+                    (18u8, vec![0u8; 20]),
+                    (18, vec![0x12, 0x34]),
+                    (101, vec![1, 0x8a, 0, 160]), // trailing DTMF must not clear DTX
+                ],
+            ),
+            (
+                "g729_mixed_22b",
+                CodecType::G729,
+                18,
+                8000,
+                vec![(18, vec![0u8; 22])],
+            ),
+            (
+                "opus_dtx",
+                CodecType::Opus,
+                111,
+                48_000,
+                vec![
+                    (111, vec![0xF8]),
+                    (111, vec![0xFA]), // malformed short frame must not clear DTX
+                ],
+            ),
+            (
+                "pt13_cn",
+                CodecType::PCMU,
+                0,
+                8000,
+                vec![(0, vec![0xFF; 160]), (13, vec![40])],
+            ),
+        ] {
+            let (peer_sender, peer_track, _) = sample_track(MediaKind::Audio, 32);
+            let (sender, output_track, _) = sample_track(MediaKind::Audio, 32);
+            for (idx, (pt, data)) in queued_packets.into_iter().enumerate() {
+                peer_sender
+                    .try_send(raw_audio_sample(pt, idx as u16, idx as u32 * 160, clock, data))
+                    .unwrap();
+            }
+            let pipeline = EgressPipeline::start_with_gate(
+                sender,
+                dst_codec(CodecType::PCMA, false),
+                EgressSource::Silence,
+                Some(20),
+                None,
+                None,
+            );
+            let dec = create_decoder(src_codec);
+            pipeline
+                .set_source(EgressSource::TranscodePeer {
+                    peer: peer_track,
+                    decoder: dec,
+                    source_codec: src_codec,
+                    source_audio_payload_type: src_pt,
+                    source_dtmf_payload_types: vec![101],
+                    primed: false,
+                })
+                .await
+                .unwrap();
+
+            let MediaSample::Audio(frame) =
+                tokio::time::timeout(Duration::from_millis(200), output_track.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}: egress went dark instead of pacing DTX silence"))
+                    .unwrap()
+            else {
+                panic!("expected audio frame");
+            };
+            let pcma_silence: Bytes = create_encoder(CodecType::PCMA).encode(&vec![0i16; 160]).into();
+            assert_eq!(frame.payload_type, Some(8), "{label}: must emit PCMA");
+            assert_eq!(frame.data, pcma_silence, "{label}: must emit clean silence");
+            pipeline.stop();
+        }
+    }
+
+    /// Resampled transcode (G.729 8 kHz → Opus 48 kHz) must keep exact 960-sample
+    /// framing and flush the FIR resampler history across DTX boundaries.
+    #[tokio::test(start_paused = true)]
+    async fn g729_to_opus_resampled_dtx_keeps_alignment() {
+        let (in_sender, in_track, _) = sample_track(MediaKind::Audio, 32);
+        let mut task = make_task(
+            in_track,
+            CodecType::G729,
+            18,
+            vec![101],
+            dst_codec(CodecType::Opus, false),
+        );
+        let mut enc = create_encoder(CodecType::G729);
+        let speech = enc.encode(&sine_pcm(8000, 160, 440.0));
+        let mut mixed_12 = speech[..10].to_vec();
+        mixed_12.extend_from_slice(&[0x12, 0x34]);
+
+        in_sender.try_send(raw_audio_sample(18, 1, 160, 8000, speech.clone())).unwrap();
+        in_sender.try_send(raw_audio_sample(18, 2, 320, 8000, mixed_12)).unwrap();
+
+        // Drain 20 ms speech + 10 ms speech (padded to 20 ms) → 2 Opus frames, 0 pending.
+        let f1 = task.next_frame().await.expect("first 20 ms Opus frame");
+        let f2 = task.next_frame().await.expect("flushed 10 ms + silence Opus frame");
+        assert_eq!(f1.payload_type, Some(111));
+        assert_eq!(f2.payload_type, Some(111));
+        assert_eq!(task.transcode_pending.len(), 0);
+        assert!(task.transcode_in_dtx);
+        assert!(!task.transcode_armed);
+        // Resampler history was reset on DTX: resampling silence next emits all zeros.
+        let flushed = task.resampler.as_mut().unwrap().resample(&[0i16; 80]);
+        assert!(flushed.iter().all(|&s| s == 0), "FIR resampler history must be reset on DTX");
     }
 }

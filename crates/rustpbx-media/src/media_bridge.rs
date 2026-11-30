@@ -21,12 +21,14 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::negotiate::TransportMode;
 use anyhow::{Result, anyhow};
 use audio_codec::create_decoder;
+use rustrtc::rtx::RtxSenderConfig;
+use rustrtc::transports::rtp::RtpRtxRewrite;
 use rustrtc::{MediaKind, RtpRewriteBridgeOptions, RtpRewriteRule, media::MediaStreamTrack};
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -57,6 +59,11 @@ impl LegSide {
 
 pub use crate::leg::{PlaybackHandle, PlaybackResult};
 
+struct BridgedLeg {
+    profile: NegotiatedLegProfile,
+    video_rtx: Option<VideoRelayRtx>,
+}
+
 /// Per-session 2-party media bridge.
 pub struct MediaBridge {
     session_id: String,
@@ -84,16 +91,8 @@ pub struct MediaBridge {
     /// Live count of RTCP-relay forwarder tasks (observability / leak
     /// regression tests). Incremented on spawn, decremented on task exit.
     rtcp_forwarder_count: Arc<AtomicUsize>,
-    /// Codecs of the last successful bridge activation. Used to make
-    /// `bridge()` idempotent: re-bridging the same codec pair on an already
-    /// active route is a no-op (avoids rebuilding decoders/relay). The third
-    /// element captures the relayed video codec identity (name + PT per leg),
-    /// so a mid-call video codec change re-arms the relay rules.
-    last_bridged: Option<(
-        audio_codec::CodecType,
-        audio_codec::CodecType,
-        Option<(String, u8, String, u8)>,
-    )>,
+    /// Profiles and RTX streams used by the last successful bridge activation.
+    last_bridged: Option<[BridgedLeg; 2]>,
     /// Snapshot of the current legs, readable from the background 5s stats
     /// task without borrowing `&mut self`. Kept in sync by `replace_leg` /
     /// `teardown`.
@@ -438,55 +437,53 @@ impl MediaBridge {
         let (Some(ca), Some(cb)) = (pa.audio.as_ref(), pb.audio.as_ref()) else {
             return Ok(());
         };
+        let direct_audio = ca.can_relay_to(cb) && !self.force_transcode;
+        let pair_supports_rtx = direct_audio
+            && pa.video.iter().any(|codec| codec.rtx_payload_type.is_some())
+            && pb.video.iter().any(|codec| codec.rtx_payload_type.is_some());
+        let [a_rtx, b_rtx] = if pair_supports_rtx {
+            [VideoRelayRtx::from_leg(&la), VideoRelayRtx::from_leg(&lb)]
+        } else {
+            [None, None]
+        };
+        if self.route_active
+            && self
+                .last_bridged
+                .as_ref()
+                .is_some_and(|[last_a, last_b]| {
+                    last_a.profile == pa
+                        && last_b.profile == pb
+                        && last_a.video_rtx == a_rtx
+                        && last_b.video_rtx == b_rtx
+                })
+        {
+            return Ok(());
+        }
+        // The new setup can fail partway through re-arming. Let the next
+        // activation attempt rebuild both directions in that case.
+        self.last_bridged = None;
 
-        // Video relay match: a codec common to both legs (by case-insensitive
-        // name). Relayed at the transport level (no transcoding); `None` when
-        // the legs share no video codec → audio-only.
+        // Video relay match: a wire-compatible codec common to both legs.
+        // Relay at the transport level; incompatible video cannot be transcoded.
         let video_match =
             crate::negotiate::MediaNegotiator::find_common_video_codec(&pa.video, &pb.video);
 
-        // rustrtc's rewrite bridge forwards EVERY inbound packet — rules only
-        // rewrite headers, there is no drop action — so with no common video
-        // codec an unmatched video PT would fall through the audio catch-all
-        // rule and leak to the peer in a codec it never negotiated (the peer
-        // may even misroute it onto another track). When both legs negotiated
-        // video but share no codec, degrade to the transcoding path: audio
-        // still flows (decode → re-encode) and video stops entirely.
-        let video_mismatch = !pa.video.is_empty() && !pb.video.is_empty() && video_match.is_none();
+        let video_mismatch = (!pa.video.is_empty() || !pb.video.is_empty()) && video_match.is_none();
         let a_transport = TransportMode::of(la.pc().config());
         let b_transport = TransportMode::of(lb.pc().config());
         let has_webrtc_leg =
             a_transport == TransportMode::WebRtc || b_transport == TransportMode::WebRtc;
-
-        // Idempotent re-bridge: same codec pair on an already-active route is
-        // a no-op (avoid rebuilding decoders / re-arming the relay).
-        let bridged_key = (
-            ca.codec,
-            cb.codec,
-            video_match.as_ref().map(|(va, vb)| {
-                (
-                    va.name.clone(),
-                    va.payload_type,
-                    vb.name.clone(),
-                    vb.payload_type,
-                )
-            }),
-        );
-        if self.route_active && self.last_bridged.as_ref() == Some(&bridged_key) {
-            return Ok(());
-        }
-        self.last_bridged = Some(bridged_key);
 
         if video_mismatch {
             warn!(
                 session = %self.session_id,
                 a_video = ?pa.video.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
                 b_video = ?pb.video.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
-                "legs share no video codec — degrading to audio-only (transcoded)"
+                "legs share no video codec — degrading to audio-only"
             );
         }
 
-        if ca.codec == cb.codec && !video_mismatch && !self.force_transcode {
+        if direct_audio {
             // ── fast-path: transport-level zero-copy relay ──
             debug!(session = %self.session_id, codec = ?ca.codec, "MBRIDGE fast-path relay"); // Rewrite the forwarded packet's header to the destination leg's
             // negotiated SSRC / PT, and strip WebRTC extension headers when the
@@ -507,15 +504,12 @@ impl MediaBridge {
             let a_video_mid = sdes_mid_for_kind(&la, rustrtc::MediaKind::Video);
             let b_video_mid = sdes_mid_for_kind(&lb, rustrtc::MediaKind::Video);
 
-            // RFC 4733 DTMF payload-type remap (only when the two legs
-            // negotiated different telephone-event payload types).
-            let dtmf_a_to_b = match (pa.dtmf.as_ref(), pb.dtmf.as_ref()) {
-                (Some(a), Some(b)) if a.payload_type != b.payload_type => {
-                    Some((a.payload_type, b.payload_type))
-                }
-                _ => None,
-            };
-            let dtmf_b_to_a = dtmf_a_to_b.map(|(a, b)| (b, a));
+            // RFC 4733 DTMF payload-type remaps: map any source telephone-event
+            // PT that the destination leg did not negotiate onto the destination's
+            // preferred telephone-event PT (covers differing PTs as well as
+            // multi-PT WebRTC legs sending 8 kHz PT 126 to a SIP leg on PT 101).
+            let dtmf_a_to_b = dtmf_relay_maps(&pa, &pb, ca.payload_type);
+            let dtmf_b_to_a = dtmf_relay_maps(&pb, &pa, cb.payload_type);
 
             // DTMF agreement check: a shared telephone-event PT is forwarded
             // raw (no remap possible), so the two legs must agree on its clock
@@ -556,17 +550,17 @@ impl MediaBridge {
             // Build one logical rule table per direction. Leg arming installs
             // it once for a BUNDLE source, or partitions it across separate
             // audio/video source transports for non-BUNDLE.
-            let mut rules_a_to_b = audio_relay_rules(
+            let audio_a_to_b = audio_relay_rules(
                 b_out_ssrc,
-                (ca.payload_type != cb.payload_type).then_some(cb.payload_type),
-                dtmf_a_to_b,
+                (ca.payload_type, cb.payload_type),
+                &dtmf_a_to_b,
                 &b_audio_mid,
             );
             // ── B→A rules (mirror) ──
-            let mut rules_b_to_a = audio_relay_rules(
+            let audio_b_to_a = audio_relay_rules(
                 a_out_ssrc,
-                (ca.payload_type != cb.payload_type).then_some(ca.payload_type),
-                dtmf_b_to_a,
+                (cb.payload_type, ca.payload_type),
+                &dtmf_b_to_a,
                 &a_audio_mid,
             );
             let (video_a_to_b, video_b_to_a) = video_relay_rules(
@@ -576,17 +570,16 @@ impl MediaBridge {
                 b_video_ssrc,
                 a_video_mid,
                 b_video_mid,
+                [a_rtx.as_ref(), b_rtx.as_ref()],
             );
-            let video_payload_types_a: Vec<u8> = video_a_to_b
-                .iter()
-                .filter_map(|rule| rule.match_payload_type)
-                .collect();
-            let video_payload_types_b: Vec<u8> = video_b_to_a
-                .iter()
-                .filter_map(|rule| rule.match_payload_type)
-                .collect();
-            rules_a_to_b.extend(video_a_to_b);
-            rules_b_to_a.extend(video_b_to_a);
+            let mut routes_a_to_b = vec![(rustrtc::MediaKind::Audio, audio_a_to_b)];
+            if !video_a_to_b.is_empty() {
+                routes_a_to_b.push((rustrtc::MediaKind::Video, video_a_to_b));
+            }
+            let mut routes_b_to_a = vec![(rustrtc::MediaKind::Audio, audio_b_to_a)];
+            if !video_b_to_a.is_empty() {
+                routes_b_to_a.push((rustrtc::MediaKind::Video, video_b_to_a));
+            }
 
             let options_a_to_b = RtpRewriteBridgeOptions {
                 strip_extensions: strip_extensions_toward(&b_transport),
@@ -605,19 +598,19 @@ impl MediaBridge {
                 "media route selected"
             );
 
+            // Each leg's relay source arms the peer's packets onto its own
+            // wire: A hears B through the B→A rules, B hears A through A→B.
             la.set_egress_source(EgressSource::RewriteRelay {
                 peer_pc: lb.pc().clone(),
-                options: options_a_to_b,
-                rules: rules_a_to_b,
-                video_payload_types: video_payload_types_a,
+                options: options_b_to_a,
+                routes: routes_b_to_a,
                 on_arm_failed: Some(self.arm_failed_callback()),
             })
             .await?;
             lb.set_egress_source(EgressSource::RewriteRelay {
                 peer_pc: la.pc().clone(),
-                options: options_b_to_a,
-                rules: rules_b_to_a,
-                video_payload_types: video_payload_types_b,
+                options: options_a_to_b,
+                routes: routes_a_to_b,
                 on_arm_failed: Some(self.arm_failed_callback()),
             })
             .await?;
@@ -654,26 +647,28 @@ impl MediaBridge {
                 .ok_or_else(|| anyhow!("no audio receiver track on leg B"))?;
             let a_recv = get_audio_recv_track(la.pc())
                 .ok_or_else(|| anyhow!("no audio receiver track on leg A"))?;
-            // Use the DECODER's output sample rate (not the RTP clock rate) as
-            // the resampler source rate — e.g. G.722 clocks at 8 kHz in RTP but
-            // decodes to 16 kHz PCM. Wrong source rate ⇒ garbage resample.
+            // `EgressTask` derives the resampler source rate from
+            // `decoder.sample_rate()` (PCM rate, not RTP clock rate — e.g.
+            // G.722 clocks at 8 kHz in RTP but decodes to 16 kHz PCM).
             let b_decoder = create_decoder(cb.codec);
             let a_decoder = create_decoder(ca.codec);
-            let b_src_rate = b_decoder.sample_rate();
-            let a_src_rate = a_decoder.sample_rate();
+            let b_dtmf_pts: Vec<u8> = pb.dtmf_pts().into_iter().collect();
+            let a_dtmf_pts: Vec<u8> = pa.dtmf_pts().into_iter().collect();
             la.set_egress_source_with_ingress(EgressSource::TranscodePeer {
                 peer: b_recv,
                 decoder: b_decoder,
-                src_sample_rate: b_src_rate,
+                source_codec: cb.codec,
                 source_audio_payload_type: cb.payload_type,
+                source_dtmf_payload_types: b_dtmf_pts,
                 primed: false,
             }, Some(&lb))
             .await?;
             lb.set_egress_source_with_ingress(EgressSource::TranscodePeer {
                 peer: a_recv,
                 decoder: a_decoder,
-                src_sample_rate: a_src_rate,
+                source_codec: ca.codec,
                 source_audio_payload_type: ca.payload_type,
+                source_dtmf_payload_types: a_dtmf_pts,
                 primed: false,
             }, Some(&la))
             .await?;
@@ -692,6 +687,16 @@ impl MediaBridge {
         }
 
         self.route_active = true;
+        self.last_bridged = Some([
+            BridgedLeg {
+                profile: pa,
+                video_rtx: a_rtx,
+            },
+            BridgedLeg {
+                profile: pb,
+                video_rtx: b_rtx,
+            },
+        ]);
         self.detached_for_playback = false;
         *self.health.route_activated_at.lock() = Some(std::time::Instant::now());
         Ok(())
@@ -739,9 +744,9 @@ impl MediaBridge {
     /// cleared even when the route flag has drifted (production incident
     /// 2026-09-24: play on a fast-path call left the armed relay untouched and
     /// the prompt never reached the wire). Both teardown mechanisms are applied
-    /// — the explicit transport clear and the egress-source switch (which also
-    /// re-anchors the egress timeline via `was_relay`) — so exactly one of them
-    /// is effective regardless of the bookkeeping state.
+    /// — the explicit transport clear and the egress-source switch (which
+    /// removes the relay into each leg) — so exactly one of them is effective
+    /// regardless of the bookkeeping state.
     pub async fn detach_route(&mut self) -> Result<()> {
         self.route_active = false;
         self.last_bridged = None;
@@ -753,7 +758,7 @@ impl MediaBridge {
         info!(session = %self.session_id, "media route force-detached for playback");
         for leg in [self.leg_a.as_ref(), self.leg_b.as_ref()].into_iter().flatten() {
             // Belt and braces: clear the transport-level relay directly in case
-            // the leg's `was_relay` flag no longer reflects the armed state.
+            // the leg's relay tracking no longer reflects the armed state.
             leg.pc().clear_rtp_rewrite_bridge();
             leg.set_egress_source(EgressSource::Silence).await?;
         }
@@ -1308,9 +1313,16 @@ struct LegSample {
 fn sample_leg_counters(leg: &crate::leg::LegInner) -> LegSample {
     let tap = leg.stats();
     let rtcp = leg.rtcp_stats().snapshot();
-    // Wire-level outbound RTP: sum the audio senders' counters (includes
-    // rewrite-relay pushes via note_external_packet).
-    let transport_tx = leg.audio_transport_observation().0;
+    // Successful transport submissions on the audio senders' SSRCs,
+    // including paced output, relayed packets and DTMF events.
+    let transport_tx: u64 = leg
+        .pc()
+        .get_transceivers()
+        .iter()
+        .filter(|t| t.kind() == rustrtc::MediaKind::Audio)
+        .filter_map(|t| t.sender())
+        .map(|s| s.packets_sent() as u64)
+        .sum();
     LegSample {
         audio_packet_samples: tap.audio_packet_samples,
         ingress_quality: None,
@@ -2285,21 +2297,44 @@ fn sdes_mid_for_kind(leg: &Leg, kind: rustrtc::MediaKind) -> Option<(u8, std::sy
 /// Whether the relay strips RTP header extensions before forwarding to a leg
 /// of this transport. The extensions a WebRTC source sends (abs-send-time,
 /// audio-level, transport-cc, mid) use the ids it negotiated with us, which a
-/// SIP peer never agreed to, plain RTP or SDES-SRTP alike: only a WebRTC
-/// destination keeps them (and gets its own sdes:mid stamped).
+/// SIP peer never agreed to, plain RTP or SDES-SRTP alike. A negotiated
+/// destination SDES-MID must still be stamped after stripping those source
+/// extensions, including for bundled SIP peers such as Linphone.
 fn strip_extensions_toward(destination: &TransportMode) -> bool {
     *destination != TransportMode::WebRtc
 }
 
-/// Rewrite rules for one direction of audio relay: the audio catch-all rule
-/// (rewrites every packet to the destination leg's outbound audio SSRC, remapping the
-/// payload type when the legs differ) plus, when the two legs negotiated
-/// different telephone-event payload types, a DTMF remap rule. Both stamp the
-/// destination leg's audio MID for browser attribution.
+/// Build `(src_pt, dst_pt)` remaps for source telephone-event PTs that the
+/// destination leg did not negotiate directly.
+fn dtmf_relay_maps(
+    src: &NegotiatedLegProfile,
+    dst: &NegotiatedLegProfile,
+    src_audio_pt: u8,
+) -> Vec<(u8, u8)> {
+    let Some(dst_dtmf) = dst.dtmf.as_ref() else {
+        return Vec::new();
+    };
+    let dst_pts = dst.dtmf_pts();
+    let mut src_pts: Vec<u8> = src.dtmf_pts().into_iter().collect();
+    src_pts.sort_unstable();
+    src_pts
+        .into_iter()
+        .filter(|&pt| pt != src_audio_pt && !dst_pts.contains(&pt))
+        .map(|pt| (pt, dst_dtmf.payload_type))
+        .collect()
+}
+
+/// Rewrite rules for one direction of audio relay.
+///
+/// The catch-all rule (`match_payload_type: None`) rewrites SSRC and SDES-MID
+/// only — **never** payload type — so RFC 3389 PT 13 Comfort Noise, same-PT
+/// DTMF, or secondary negotiated PTs are never overwritten with the destination
+/// voice PT when the two legs use different voice payload types (e.g. Opus
+/// PT 111 ↔ PT 96). Voice and DTMF payload-type remaps use exact PT matches.
 fn audio_relay_rules(
     out_ssrc: u32,
-    out_pt: Option<u8>,
-    dtmf_map: Option<(u8, u8)>,
+    (src_audio_pt, dst_audio_pt): (u8, u8),
+    dtmf_maps: &[(u8, u8)],
     mid: &Option<(u8, std::sync::Arc<str>)>,
 ) -> Vec<RtpRewriteRule> {
     let (mid_id, mid_val) = mid
@@ -2308,23 +2343,69 @@ fn audio_relay_rules(
         .unwrap_or((None, None));
     let mut rules = vec![RtpRewriteRule {
         match_payload_type: None,
-        fixed_out_ssrc: Some(out_ssrc),
-        ssrc_offset: 0,
-        out_payload_type: out_pt,
+        out_ssrc,
+        out_payload_type: None,
         sdes_mid_extension_id: mid_id,
         sdes_mid: mid_val.clone(),
+        rtx: None,
     }];
-    if let Some((src_pt, dst_pt)) = dtmf_map {
+    if src_audio_pt != dst_audio_pt {
         rules.push(RtpRewriteRule {
-            match_payload_type: Some(src_pt),
-            fixed_out_ssrc: Some(out_ssrc),
-            ssrc_offset: 0,
-            out_payload_type: Some(dst_pt),
+            match_payload_type: Some(src_audio_pt),
+            out_ssrc,
+            out_payload_type: Some(dst_audio_pt),
             sdes_mid_extension_id: mid_id,
-            sdes_mid: mid_val,
+            sdes_mid: mid_val.clone(),
+            rtx: None,
         });
     }
+    for &(src_pt, dst_pt) in dtmf_maps {
+        if src_pt != dst_pt {
+            rules.push(RtpRewriteRule {
+                match_payload_type: Some(src_pt),
+                out_ssrc,
+                out_payload_type: Some(dst_pt),
+                sdes_mid_extension_id: mid_id,
+                sdes_mid: mid_val.clone(),
+                rtx: None,
+            });
+        }
+    }
     rules
+}
+
+struct VideoRelayRtx {
+    source_ssrcs: Option<(u32, u32)>,
+    sender: Option<(u32, Arc<AtomicU16>)>,
+}
+
+impl PartialEq for VideoRelayRtx {
+    fn eq(&self, other: &Self) -> bool {
+        self.source_ssrcs == other.source_ssrcs
+            && match (&self.sender, &other.sender) {
+                (Some((ssrc, counter)), Some((other_ssrc, other_counter))) => {
+                    ssrc == other_ssrc && Arc::ptr_eq(counter, other_counter)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl VideoRelayRtx {
+    fn from_leg(leg: &Leg) -> Option<Self> {
+        let transceiver = leg
+            .pc()
+            .get_transceivers()
+            .into_iter()
+            .find(|transceiver| transceiver.kind() == MediaKind::Video)?;
+        let source_ssrcs = transceiver.remote_fid_ssrcs();
+        let sender = transceiver
+            .sender_rtx_ssrc()
+            .filter(|&ssrc| ssrc != 0)
+            .zip(transceiver.sender().map(|sender| sender.rtx_sequence_counter()));
+        Some(Self { source_ssrcs, sender })
+    }
 }
 
 /// Build the video payload-type rewrite rules for the fast-path relay.
@@ -2332,16 +2413,15 @@ fn audio_relay_rules(
 /// The relay must match every supported video payload type a leg may actually send,
 /// not just the first common profile. Each WebRTC peer picks its own send
 /// profile (offerer vs answerer, hardware vs software encoder), so a leg may
-/// send any negotiated H264 variant. An unmatched
-/// video PT falls through to the audio catch-all rule and gets stamped with
-/// the audio SSRC, which the peer drops: a persistent one-way video failure
-/// (the peer sending on the covered PT still works, the other side is black).
+/// send any negotiated H264 variant. Each video rule is scoped to its source
+/// payload type so a packet uses the corresponding destination codec.
 ///
 /// For each video codec on leg A we add a rule matching that PT and rewriting
 /// it to the peer leg's PT for the same (name, fmtp) codec, stamped with the
 /// destination leg's video sender SSRC; the mirror covers B→A. BUNDLE payload
-/// collisions are prevented while constructing the bundled leg's SDP, so this
-/// function only maps the video codecs negotiated independently on each leg.
+/// collisions are prevented while constructing the bundled leg's SDP. An RTX
+/// repair is associated with the same primary rule so the repair can use the
+/// primary stream's sequence and timestamp mapping.
 fn video_relay_rules(
     a: &[NegotiatedVideoCodec],
     b: &[NegotiatedVideoCodec],
@@ -2349,22 +2429,8 @@ fn video_relay_rules(
     b_video_ssrc: u32,
     a_video_mid: Option<(u8, std::sync::Arc<str>)>,
     b_video_mid: Option<(u8, std::sync::Arc<str>)>,
+    [a_rtx, b_rtx]: [Option<&VideoRelayRtx>; 2],
 ) -> (Vec<RtpRewriteRule>, Vec<RtpRewriteRule>) {
-    fn match_peer<'x>(
-        codec: &NegotiatedVideoCodec,
-        peer: &'x [NegotiatedVideoCodec],
-    ) -> Option<&'x NegotiatedVideoCodec> {
-        // Prefer an exact (name, fmtp) match so H264 profiles map 1:1 (their
-        // PTs are preserved across legs by the codec builder); fall back to a
-        // name-only match when the fmtp differs between legs.
-        peer.iter()
-            .find(|c| c.name.eq_ignore_ascii_case(&codec.name) && c.fmtp == codec.fmtp)
-            .or_else(|| {
-                peer.iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(&codec.name))
-            })
-    }
-
     let mid_fields = |m: &Option<(u8, std::sync::Arc<str>)>| {
         m.as_ref()
             .map(|m| (m.0, m.1.to_string()))
@@ -2374,34 +2440,40 @@ fn video_relay_rules(
     let (b_mid_id, b_mid) = mid_fields(&b_video_mid);
     let (a_mid_id, a_mid) = mid_fields(&a_video_mid);
 
-    let mut a_to_b = Vec::new();
-    for va in a {
-        if let Some(vb) = match_peer(va, b) {
-            a_to_b.push(RtpRewriteRule {
-                match_payload_type: Some(va.payload_type),
-                fixed_out_ssrc: Some(b_video_ssrc),
-                ssrc_offset: 0,
-                out_payload_type: Some(vb.payload_type),
-                sdes_mid_extension_id: b_mid_id,
-                sdes_mid: b_mid.clone(),
-            });
-        }
-    }
-
-    let mut b_to_a = Vec::new();
-    for vb in b {
-        if let Some(va) = match_peer(vb, a) {
-            b_to_a.push(RtpRewriteRule {
-                match_payload_type: Some(vb.payload_type),
-                fixed_out_ssrc: Some(a_video_ssrc),
-                ssrc_offset: 0,
-                out_payload_type: Some(va.payload_type),
-                sdes_mid_extension_id: a_mid_id,
-                sdes_mid: a_mid.clone(),
-            });
-        }
-    }
-
+    let [a_to_b, b_to_a] = [
+        (a, b, b_video_ssrc, b_mid_id, b_mid, a_rtx, b_rtx),
+        (b, a, a_video_ssrc, a_mid_id, a_mid, b_rtx, a_rtx),
+    ]
+    .map(|(source, target, out_ssrc, mid_id, mid, source_rtx, target_rtx)| {
+        let target_sender = target_rtx.and_then(|rtx| rtx.sender.as_ref());
+        source
+            .iter()
+            .filter_map(|source_codec| {
+                let target_codec = source_codec.relay_peer(target, target_sender.is_some())?;
+                let rtx = source_codec
+                    .rtx_payload_type
+                    .zip(target_codec.rtx_payload_type)
+                    .zip(target_sender)
+                    .map(|((source_pt, target_pt), (ssrc, sequence))| RtpRtxRewrite {
+                        source_payload_type: source_pt,
+                        source_ssrcs: source_rtx.and_then(|rtx| rtx.source_ssrcs),
+                        destination: RtxSenderConfig {
+                            rtx_ssrc: *ssrc,
+                            rtx_payload_type: target_pt,
+                        },
+                        sequence: sequence.clone(),
+                    });
+                Some(RtpRewriteRule {
+                    match_payload_type: Some(source_codec.payload_type),
+                    out_ssrc,
+                    out_payload_type: Some(target_codec.payload_type),
+                    sdes_mid_extension_id: mid_id,
+                    sdes_mid: mid.clone(),
+                    rtx,
+                })
+            })
+            .collect()
+    });
     (a_to_b, b_to_a)
 }
 
@@ -2427,8 +2499,8 @@ fn leg_send_transport(
 /// single missed keyframe is unrecoverable and the video stays black in one
 /// direction. This subscribes to each leg's audio/video sender feedback and
 /// forwards PLI/NACK to the peer leg's transport, rewriting `media_ssrc` from
-/// the *relayed* SSRC back onto the peer browser's real sender SSRC (observed
-/// on the peer leg's ingress tap) so the peer's encoder responds.
+/// the relayed SSRC to the active source on the sender's outbound timeline.
+/// NACK packet numbers are reverse-mapped through that same timeline.
 fn wire_rtcp_relay(
     a: &Leg,
     b: &Leg,
@@ -2482,9 +2554,8 @@ fn wire_rtcp_relay(
 }
 
 /// Spawn one RTCP-forwarding task: feedback (PLI/FIR/NACK) targeting a sender of
-/// `src_leg` is rewritten to the peer's real sender SSRC (looked up from
-/// `dst_leg`'s ingress tap for `dst_pts`) and pushed to the peer via
-/// `dst_leg`'s send transport.
+/// `src_leg` is rewritten to the timeline's active source SSRC and pushed to
+/// the peer via `dst_leg`'s send transport after confirming the source is on that leg.
 ///
 /// The sender transports only exist after the DTLS/SRTP handshake completes
 /// (post-answer), so the task waits for them before subscribing/forwarding.
@@ -2504,6 +2575,7 @@ fn wire_rtcp_sender_forward(
         .and_then(|t| t.sender());
     let Some(sender) = sender else { return };
     let source_ssrc = sender.ssrc();
+    let timeline = sender.timeline();
     if dst_pts.is_empty() {
         return;
     }
@@ -2546,22 +2618,26 @@ fn wire_rtcp_sender_forward(
                 packet = rx.recv() => {
                     use rustrtc::rtp::{
                         FirRequest, FullIntraRequest, GenericNack, PictureLossIndication,
-                        RtcpPacket,
+                        ReceiverReport, RtcpPacket,
                     };
 
                     let Ok(packet) = packet else { break };
-                    // The peer's real sender SSRC for this media type; skip
-                    // until the peer has actually started sending it.
-                    let Some(target) = dst_tap.ingress_ssrc_for_pts(&dst_pts) else {
+                    // The timeline identifies the active source. The ingress tap
+                    // verifies that source belongs to this leg and media type.
+                    let Some(target) = timeline.peer_source_ssrc() else {
                         continue;
                     };
-                    let forwarded = match packet {
-                        RtcpPacket::PictureLossIndication(pli) => {
+                    if !dst_tap.has_ingress_ssrc_for_pts(target, &dst_pts) {
+                        continue;
+                    }
+                    let (sender_ssrc, forwarded) = match packet {
+                        RtcpPacket::PictureLossIndication(pli) => (
+                            pli.sender_ssrc,
                             RtcpPacket::PictureLossIndication(PictureLossIndication {
                                 sender_ssrc: pli.sender_ssrc,
                                 media_ssrc: target,
-                            })
-                        }
+                            }),
+                        ),
                         RtcpPacket::FullIntraRequest(fir) => {
                             let Some(request) = fir
                                 .requests
@@ -2570,24 +2646,39 @@ fn wire_rtcp_sender_forward(
                             else {
                                 continue;
                             };
-                            RtcpPacket::FullIntraRequest(FullIntraRequest {
-                                sender_ssrc: fir.sender_ssrc,
-                                requests: vec![FirRequest {
-                                    ssrc: target,
-                                    sequence_number: request.sequence_number,
-                                }],
-                            })
+                            (
+                                fir.sender_ssrc,
+                                RtcpPacket::FullIntraRequest(FullIntraRequest {
+                                    sender_ssrc: fir.sender_ssrc,
+                                    requests: vec![FirRequest {
+                                        ssrc: target,
+                                        sequence_number: request.sequence_number,
+                                    }],
+                                }),
+                            )
                         }
                         RtcpPacket::GenericNack(nack) => {
-                            RtcpPacket::GenericNack(GenericNack {
-                                sender_ssrc: nack.sender_ssrc,
-                                media_ssrc: target,
-                                lost_packets: nack.lost_packets,
-                            })
+                            let lost_packets = timeline.translate_nack(target, &nack.lost_packets);
+                            if lost_packets.is_empty() { continue; }
+                            (
+                                nack.sender_ssrc,
+                                RtcpPacket::GenericNack(GenericNack {
+                                    sender_ssrc: nack.sender_ssrc,
+                                    media_ssrc: target,
+                                    lost_packets,
+                                }),
+                            )
                         }
                         _ => continue,
                     };
-                    if dst_tx.send_rtcp(&[forwarded]).await.is_err() {
+                    // RFC 3550 §6.1: prepend an empty Receiver Report so the
+                    // forwarded feedback is a valid compound RTCP packet for
+                    // SIP peers that did not negotiate RFC 5506 `a=rtcp-rsize`.
+                    let rr = RtcpPacket::ReceiverReport(ReceiverReport {
+                        sender_ssrc,
+                        report_blocks: Vec::new(),
+                    });
+                    if dst_tx.send_rtcp(&[rr, forwarded]).await.is_err() {
                         break;
                     }
                 }
@@ -4207,7 +4298,7 @@ mod tests {
         let (a_to_b, b_to_a) = video_relay_rules(
             &a, &b, 0xA0A0A0A0, // a_video_ssrc
             0xB0B0B0B0, // b_video_ssrc
-            None, None,
+            None, None, [None, None],
         );
 
         let a_to_b_by_pt: std::collections::HashMap<u8, RtpRewriteRule> = a_to_b
@@ -4226,8 +4317,8 @@ mod tests {
                 .get(&va.payload_type)
                 .unwrap_or_else(|| panic!("no A→B relay rule for video PT {}", va.payload_type));
             assert_eq!(
-                rule.fixed_out_ssrc,
-                Some(0xB0B0B0B0),
+                rule.out_ssrc,
+                0xB0B0B0B0,
                 "A→B must use B's video SSRC"
             );
             assert_eq!(
@@ -4241,8 +4332,8 @@ mod tests {
                 .get(&vb.payload_type)
                 .unwrap_or_else(|| panic!("no B→A relay rule for video PT {}", vb.payload_type));
             assert_eq!(
-                rule.fixed_out_ssrc,
-                Some(0xA0A0A0A0),
+                rule.out_ssrc,
+                0xA0A0A0A0,
                 "B→A must use A's video SSRC"
             );
             assert_eq!(
@@ -4258,25 +4349,77 @@ mod tests {
         let a = vec![vcap("VP8", 96, None)];
         let b = vec![vcap("vp8", 110, None)];
 
-        let (a_to_b, b_to_a) = video_relay_rules(&a, &b, 0xA0A0A0A0, 0xB0B0B0B0, None, None);
+        let (a_to_b, b_to_a) =
+            video_relay_rules(&a, &b, 0xA0A0A0A0, 0xB0B0B0B0, None, None, [None, None]);
 
         assert_eq!(a_to_b.len(), 1);
         assert_eq!(a_to_b[0].match_payload_type, Some(96));
         assert_eq!(a_to_b[0].out_payload_type, Some(110));
-        assert_eq!(a_to_b[0].fixed_out_ssrc, Some(0xB0B0B0B0));
+        assert_eq!(a_to_b[0].out_ssrc, 0xB0B0B0B0);
         assert_eq!(b_to_a.len(), 1);
         assert_eq!(b_to_a[0].match_payload_type, Some(110));
         assert_eq!(b_to_a[0].out_payload_type, Some(96));
-        assert_eq!(b_to_a[0].fixed_out_ssrc, Some(0xA0A0A0A0));
+        assert_eq!(b_to_a[0].out_ssrc, 0xA0A0A0A0);
+    }
+
+    #[test]
+    fn video_relay_rules_prefer_rtx_for_an_identical_format() {
+        let fmtp = "profile-level-id=42e01f;packetization-mode=1";
+        let mut source = vcap("H264", 96, Some(fmtp));
+        source.rtx_payload_type = Some(97);
+        let mut other_level = vcap("H264", 110, Some("profile-level-id=42e015;packetization-mode=1"));
+        other_level.rtx_payload_type = Some(111);
+        let mut same_format = vcap("H264", 112, Some(fmtp));
+        same_format.rtx_payload_type = Some(113);
+        let a = [source];
+        let b = [vcap("H264", 96, Some(fmtp)), other_level, same_format];
+        let a_rtx = VideoRelayRtx {
+            source_ssrcs: Some((10, 11)),
+            sender: None,
+        };
+        let b_rtx = VideoRelayRtx {
+            source_ssrcs: None,
+            sender: Some((22, Arc::new(AtomicU16::new(500)))),
+        };
+        let rtx = [Some(&a_rtx), Some(&b_rtx)];
+        let (a_to_b, _) = video_relay_rules(&a, &b, 1, 2, None, None, rtx);
+        assert_eq!(a_to_b[0].out_payload_type, Some(112));
+        let repair = a_to_b[0].rtx.as_ref().expect("equivalent codec supports RTX");
+        assert_eq!(repair.source_payload_type, 97);
+        assert_eq!(repair.source_ssrcs, Some((10, 11)));
+        assert_eq!(repair.destination.rtx_payload_type, 113);
+        assert_eq!(repair.destination.rtx_ssrc, 22);
+
+        let (a_to_b, _) = video_relay_rules(&a, &b[..2], 1, 2, None, None, rtx);
+        assert_eq!(a_to_b[0].out_payload_type, Some(96));
+        assert!(a_to_b[0].rtx.is_none());
+
+        // Reordered equivalent fmtp parameters on the peer must still select
+        // the matching RTX-capable format rather than falling back to the
+        // non-RTX entry.
+        let mut reordered = vcap(
+            "H264",
+            114,
+            Some("packetization-mode=1; profile-level-id=42E01F"),
+        );
+        reordered.rtx_payload_type = Some(115);
+        let b_reordered = [vcap("H264", 110, Some("profile-level-id=42e015;packetization-mode=1")), reordered];
+        let (a_to_b, _) = video_relay_rules(&a, &b_reordered, 1, 2, None, None, rtx);
+        assert_eq!(a_to_b[0].out_payload_type, Some(114));
+        assert_eq!(a_to_b[0].rtx.as_ref().unwrap().destination.rtx_payload_type, 115);
     }
 
     #[test]
     fn video_relay_rules_map_reused_rtp_pt_to_bundled_pt() {
         let rtp_video = vec![vcap("H264", 96, Some("profile-level-id=42801F"))];
-        let webrtc_video = vec![vcap("H264", 97, Some("profile-level-id=42801F"))];
+        let webrtc_video = vec![
+            vcap("H264", 96, Some("profile-level-id=42801F;packetization-mode=1")),
+            vcap("H264", 97, Some("profile-level-id=42001f;packetization-mode=0")),
+            vcap("H264", 98, Some("profile-level-id=42e01f;packetization-mode=0")),
+        ];
 
         let (rtp_to_webrtc, webrtc_to_rtp) =
-            video_relay_rules(&rtp_video, &webrtc_video, 1, 2, None, None);
+            video_relay_rules(&rtp_video, &webrtc_video, 1, 2, None, None, [None, None]);
 
         assert_eq!(rtp_to_webrtc.len(), 1);
         assert_eq!(rtp_to_webrtc[0].match_payload_type, Some(96));
@@ -4284,5 +4427,62 @@ mod tests {
         assert_eq!(webrtc_to_rtp.len(), 1);
         assert_eq!(webrtc_to_rtp[0].match_payload_type, Some(97));
         assert_eq!(webrtc_to_rtp[0].out_payload_type, Some(96));
+    }
+
+    #[test]
+    fn audio_relay_rules_preserve_cn_and_same_pt_dtmf_when_voice_pts_differ() {
+        let rules = audio_relay_rules(0xBEEF, (111, 96), &[], &None);
+        // Catch-all must NEVER overwrite payload types (protects PT 13 CN and
+        // same-PT DTMF 101 from being rewritten into Opus PT 96).
+        let catch_all = rules
+            .iter()
+            .find(|r| r.match_payload_type.is_none())
+            .expect("catch-all rule");
+        assert_eq!(catch_all.out_ssrc, 0xBEEF);
+        assert_eq!(catch_all.out_payload_type, None);
+
+        // Voice PT rewrite is scoped strictly to the source voice PT (111 -> 96).
+        let voice = rules
+            .iter()
+            .find(|r| r.match_payload_type == Some(111))
+            .expect("exact voice PT rule");
+        assert_eq!(voice.out_payload_type, Some(96));
+        assert_eq!(rules.len(), 2);
+    }
+
+    #[test]
+    fn dtmf_relay_maps_remaps_unmatched_and_multi_pt_webrtc_dtmf() {
+        let mk_dtmf = |pt: u8, clock_rate: u32| crate::negotiate::NegotiatedCodec {
+            codec: audio_codec::CodecType::TelephoneEvent,
+            payload_type: pt,
+            clock_rate,
+            channels: 1,
+            fmtp: None,
+        };
+        let webrtc_src = NegotiatedLegProfile {
+            dtmf: Some(mk_dtmf(110, 48000)),
+            dtmf_pts: vec![110, 126],
+            ..Default::default()
+        };
+        let sip_dst = NegotiatedLegProfile {
+            dtmf: Some(mk_dtmf(101, 8000)),
+            dtmf_pts: vec![101],
+            ..Default::default()
+        };
+        assert_eq!(
+            dtmf_relay_maps(&webrtc_src, &sip_dst, 111),
+            vec![(110, 101), (126, 101)]
+        );
+
+        // Shared PT (126) on both WebRTC legs stays untouched; only 110 -> 101 remaps.
+        let webrtc_dst = NegotiatedLegProfile {
+            dtmf: Some(mk_dtmf(101, 48000)),
+            dtmf_pts: vec![101, 126],
+            ..Default::default()
+        };
+        assert_eq!(
+            dtmf_relay_maps(&webrtc_src, &webrtc_dst, 111),
+            vec![(110, 101)]
+        );
     }
 }
