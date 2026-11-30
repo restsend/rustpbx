@@ -1349,13 +1349,20 @@ async fn test_local_three_way_marker_synthesizes_conference_events() -> Result<(
         .expect("queue call must be active");
     let conf_id = format!("consult-{}", session_id);
 
+    // The legacy presentation marker is also sent by the server-room path.
+    alice.send_update_with_headers(&dialog, vec![
+        rsipstack::sip::Header::UserToUser("consult-state=merged".into()),
+    ]).await?;
+    assert!(wait_webhook_event(&capture, "conference_created", Duration::from_millis(400))
+        .await.is_none(), "the presentation marker alone cannot establish a local room");
+
     // The caller announces the local 3-way merge edge (bodyless in-dialog
     // UPDATE carrying the restsend marker).
     alice
         .send_update_with_headers(
             &dialog,
             vec![rsipstack::sip::Header::UserToUser(
-                "consult-state=merged".into(),
+                "consult-state=merged;conference-scope=local".into(),
             )],
         )
         .await?;
