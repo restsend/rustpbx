@@ -218,6 +218,20 @@ impl WavReader<BufReader<File>> {
     }
 }
 
+/// RIFF chunks are word-aligned: an odd-sized chunk is followed by a zero pad
+/// byte that its size does not count. Files written without it still parse, so
+/// the byte is only consumed when it is there.
+fn skip_chunk_padding<R: Read + Seek>(reader: &mut R, chunk_len: u32) -> Result<()> {
+    if chunk_len & 1 == 0 {
+        return Ok(());
+    }
+    let mut pad = [0u8; 1];
+    if reader.read(&mut pad)? == 1 && pad[0] != 0 {
+        reader.seek(SeekFrom::Current(-1))?;
+    }
+    Ok(())
+}
+
 impl<R: Read + Seek> WavReader<R> {
     pub fn new(mut reader: R) -> Result<Self> {
         let mut header_buf = [0u8; 12];
@@ -275,6 +289,7 @@ impl<R: Read + Seek> WavReader<R> {
                 if extra_bytes > 0 {
                     reader.seek(SeekFrom::Current(extra_bytes as i64))?;
                 }
+                skip_chunk_padding(&mut reader, chunk_len)?;
             } else if chunk_id == b"data" {
                 if !fmt_found {
                     return Err(anyhow!("data chunk found before fmt chunk"));
@@ -286,6 +301,7 @@ impl<R: Read + Seek> WavReader<R> {
                 if chunk_len > 0 {
                     reader.seek(SeekFrom::Current(chunk_len as i64))?;
                 }
+                skip_chunk_padding(&mut reader, chunk_len)?;
             }
         }
 
@@ -707,7 +723,8 @@ mod tests {
         sample_rate: u32,
         bits_per_sample: u16,
         data: Vec<u8>,
-        extra_chunks: Vec<(Vec<u8>, Vec<u8>)>,
+        /// (id, declared size, bytes)
+        extra_chunks: Vec<(Vec<u8>, u32, Vec<u8>)>,
         fmt_extra: Vec<u8>,
         no_data: bool,
         no_fmt: bool,
@@ -736,7 +753,17 @@ mod tests {
         }
 
         fn extra_chunk(mut self, id: &[u8], payload: &[u8]) -> Self {
-            self.extra_chunks.push((id.to_vec(), payload.to_vec()));
+            let len = payload.len() as u32;
+            self.extra_chunks.push((id.to_vec(), len, payload.to_vec()));
+            self
+        }
+
+        /// An odd-sized chunk followed by its RIFF pad byte.
+        fn padded_chunk(mut self, id: &[u8], payload: &[u8]) -> Self {
+            assert_eq!(payload.len() & 1, 1);
+            let len = payload.len() as u32;
+            self.extra_chunks
+                .push((id.to_vec(), len, [payload, &[0]].concat()));
             self
         }
 
@@ -791,10 +818,10 @@ mod tests {
             };
 
             let mut extra_buf = Vec::new();
-            for (id, payload) in &self.extra_chunks {
+            for (id, len, bytes) in &self.extra_chunks {
                 extra_buf.extend_from_slice(id);
-                extra_buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-                extra_buf.extend_from_slice(payload);
+                extra_buf.extend_from_slice(&len.to_le_bytes());
+                extra_buf.extend_from_slice(bytes);
             }
 
             let file_size =
@@ -1323,6 +1350,40 @@ mod tests {
         assert_eq!(read, samples);
     }
 
+    #[test]
+    fn test_odd_chunk_with_pad_byte_skipped() {
+        let samples: Vec<i16> = (0..10).collect();
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        // A 9-byte LIST and an 11-byte id3 chunk, each with its pad byte.
+        let wav = WavBuilder::new(FORMAT_PCM, 8000, 1, 16)
+            .data(&data)
+            .padded_chunk(b"LIST", b"INFO test")
+            .padded_chunk(b"id3 ", b"ID3 payload")
+            .build();
+
+        let mut reader = WavReader::new(Cursor::new(wav)).expect("open");
+        assert_eq!(reader.duration(), 10);
+        let read: Vec<i16> = reader.samples().map(|s| s.unwrap()).collect();
+        assert_eq!(read, samples);
+    }
+
+    #[test]
+    fn test_odd_fmt_chunk_with_pad_byte_skipped() {
+        let samples: Vec<i16> = (0..10).collect();
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        // 17-byte fmt chunk; the pad byte follows it.
+        let mut wav = WavBuilder::new(FORMAT_PCM, 8000, 1, 16)
+            .data(&data)
+            .fmt_extra(&[0u8])
+            .build();
+        wav.insert(12 + 8 + 17, 0);
+
+        let mut reader = WavReader::new(Cursor::new(wav)).expect("open");
+        let read: Vec<i16> = reader.samples().map(|s| s.unwrap()).collect();
+        assert_eq!(read, samples);
+    }
+
+    /// The odd LIST chunk here has no pad byte: not valid RIFF, but accepted.
     #[test]
     fn test_list_and_fact_chunks() {
         let samples: Vec<i16> = (0..10).collect();
