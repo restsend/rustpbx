@@ -148,8 +148,7 @@ rsipstack = "=0.8.9"
 # emitted as non-standard codes, adding audible quantization noise ("hiss")
 # on recordings when decoded by standard players/peers.
 audio-codec = "0.4.14"
-# Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
-rustrtc = { package = "fork-rustrtc", version = "=0.6.5-rc.2" }
+rustrtc = "=0.6.12"
 reqwest = { version = "0.13.4", default-features = false, features = [
     "json",
     "stream",

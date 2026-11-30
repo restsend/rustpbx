@@ -40,6 +40,13 @@ const MAX_EPISODES: u32 = 10;
 /// default threshold.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+// Decide when to publish the one-second watcher observation.
+fn log_tick_due(since_log: Option<Duration>, tick_gap: Duration, previous_delayed: bool) -> bool {
+    since_log.is_none_or(|elapsed| elapsed >= Duration::from_secs(10))
+        || tick_gap >= POLL_INTERVAL + Duration::from_millis(100)
+        || previous_delayed
+}
+
 /// One reported silence episode (or its recovery) on a leg that had media.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct IngressStallEvent {
@@ -53,8 +60,9 @@ pub struct IngressStallEvent {
     /// Tap-level ingress counter — equal to `lifetime_accepted` when the
     /// pipeline is healthy; a divergence would indicate internal drops.
     pub tap_ingress: u64,
-    /// Most recent ingress packet evidence (from the tap's sample ring).
+    /// Legacy last-packet sequence field. Aggregate diagnostics leave it unset.
     pub last_seq: Option<u16>,
+    /// Legacy last-packet peer field. Aggregate diagnostics leave it unset.
     pub last_peer: Option<String>,
     /// Age of the last RTCP report processed from the remote. Advancing
     /// while `silent_secs` grows means the peer is ALIVE and deliberately
@@ -218,6 +226,43 @@ fn read_kernel_udp() -> Option<KernelUdpSnapshot> {
     })
 }
 
+/// Edge order matters to CDR consumers. Keep file access and subscriber work
+/// off the executor that handles the socket while retaining per-leg ordering.
+async fn publish_stall_event(
+    sender: &broadcast::Sender<IngressStallEvent>,
+    session_id: Option<&str>,
+    event: IngressStallEvent,
+) {
+    let sender = sender.clone();
+    let session_id = session_id.map(str::to_owned);
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let _ = tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let event = {
+            let mut event = event;
+            if matches!(event.kind, IngressStallKind::Stalled) {
+                event.kernel_udp = read_kernel_udp();
+            }
+            event
+        };
+        if let Some(session_id) = session_id {
+            tracing::dispatcher::with_default(&dispatch, || match event.kind {
+                IngressStallKind::Stalled => warn!(
+                    %session_id, leg_id = %event.leg_id, direction = "peer_to_pbx",
+                    silent_secs = event.silent_secs, lifetime_accepted = event.lifetime_accepted,
+                    tap_ingress = event.tap_ingress, rtcp_age_secs = ?event.rtcp_age_secs,
+                    episode = event.episode, "leg ingress stalled: no new inbound RTP after receiving media"
+                ),
+                IngressStallKind::Resumed => info!(
+                    %session_id, leg_id = %event.leg_id, direction = "peer_to_pbx",
+                    silent_for_secs = event.silent_secs, "leg ingress resumed after stall"
+                ),
+            });
+        }
+        let _ = sender.send(event);
+    }).await;
+}
+
 /// Spawn the per-leg watcher. Holds only narrow handles (PC, tap, RTCP
 /// stats, timeout flags) — never the [`Leg`](crate::leg::Leg) itself, so
 /// leg teardown is never delayed by this task. Exits when `cancel` fires
@@ -238,6 +283,9 @@ pub(crate) fn spawn_ingress_watch(
 ) -> tokio::task::JoinHandle<()> {
     let watcher = async move {
         let mut state = IngressWatchState::new(warn_after);
+        let mut last_tick = None;
+        let mut last_debug = None;
+        let mut previous_delayed = false;
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -254,78 +302,57 @@ pub(crate) fn spawn_ingress_watch(
                     // timeout's own `active` flag is deliberately NOT part
                     // of this check — an un-armed timeout is the NORMAL
                     // call state, and must never suppress stall detection.
-                    let suppressed =
-                        quiet_expected.load(std::sync::atomic::Ordering::Relaxed)
-                            || rtp_timeout.app_paused.load(std::sync::atomic::Ordering::Relaxed);
+                    let expected = quiet_expected.load(std::sync::atomic::Ordering::Relaxed);
+                    let suppressed = expected || rtp_timeout.app_paused.load(std::sync::atomic::Ordering::Relaxed);
                     let accepted = pc.received_rtp_packets();
-                    debug!(
-                        session_id = %call_id.as_deref().unwrap_or("-"),
-                        leg_id = %leg_id,
-                        direction = "peer_to_pbx",
-                        suppressed,
-                        accepted,
-                        quiet_expected = quiet_expected.load(std::sync::atomic::Ordering::Relaxed),
-                        "ingress watch tick"
-                    );
+                    let (previous_at, previous_accepted) = last_tick.replace((now, accepted)).unwrap_or((now, accepted));
+                    let tick_gap = now.duration_since(previous_at);
+                    if let Some(session_id) = call_id.as_ref()
+                        && tracing::enabled!(tracing::Level::DEBUG)
+                        && log_tick_due(last_debug.map(|at| now.duration_since(at)), tick_gap, previous_delayed)
+                        && crate::media_bridge::try_log_diagnostic(|| {
+                            let session_id = session_id.clone();
+                            let leg_id = leg_id.clone();
+                            // Preserve observation time when the diagnostics writer is busy.
+                            let observed_unix_us = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
+                            move || debug!(
+                                %session_id, %leg_id, direction = "peer_to_pbx", suppressed,
+                                accepted, previous_accepted, observed_unix_us, tick_gap_us = tick_gap.as_micros() as u64,
+                                quiet_expected = expected, "ingress watch tick"
+                            )
+                        })
+                    {
+                        last_debug = Some(now);
+                    }
+                    previous_delayed = tick_gap >= POLL_INTERVAL + Duration::from_millis(100);
                     match state.observe(now, accepted, suppressed) {
                         IngressWatchDecision::Quiet => {}
                         IngressWatchDecision::Stalled { silent_for } => {
-                            let tap_stats = tap.stats();
                             let rtcp_age_secs = rtcp.last_report_age_secs();
-                            let (last_seq, last_peer) = tap_stats
-                                .audio_packet_samples
-                                .as_ref()
-                                .and_then(|s| s.last_ingress())
-                                .map(|p| (Some(p.sequence), Some(p.peer_addr.to_string())))
-                                .unwrap_or((None, None));
-                            #[cfg(target_os = "linux")]
-                            let kernel_udp = read_kernel_udp();
                             let episode = state.episodes();
                             let event = IngressStallEvent {
                                 leg_id: leg_id.clone(),
                                 kind: IngressStallKind::Stalled,
                                 silent_secs: silent_for.as_secs(),
                                 lifetime_accepted: accepted,
-                                tap_ingress: tap_stats.ingress_packets,
-                                last_seq,
-                                last_peer,
+                                tap_ingress: tap.ingress_packet_count(),
+                                last_seq: None,
+                                last_peer: None,
                                 rtcp_age_secs,
                                 #[cfg(target_os = "linux")]
-                                kernel_udp,
+                                kernel_udp: None,
                                 episode,
                             };
-                            warn!(
-                                session_id = %call_id.as_deref().unwrap_or("-"),
-                                leg_id = %leg_id,
-                                direction = "peer_to_pbx",
-                                silent_secs = event.silent_secs,
-                                lifetime_accepted = event.lifetime_accepted,
-                                tap_ingress = event.tap_ingress,
-                                last_seq = ?event.last_seq,
-                                last_peer = ?event.last_peer,
-                                rtcp_age_secs = ?event.rtcp_age_secs,
-                                episode = event.episode,
-                                "leg ingress stalled: no new inbound RTP after receiving media \
-                                 (lifetime_accepted == tap_ingress means the pipeline consumed \
-                                 every wire packet; advancing rtcp_age with frozen RTP = the \
-                                 peer is alive and suppressing media)"
-                            );
-                            let _ = event_tx.send(event);
+                            publish_stall_event(&event_tx, call_id.as_deref(), event).await;
                         }
                         IngressWatchDecision::Resumed { silent_for } => {
-                            info!(
-                                session_id = %call_id.as_deref().unwrap_or("-"),
-                                leg_id = %leg_id,
-                                direction = "peer_to_pbx",
-                                silent_for_secs = silent_for.as_secs(),
-                                "leg ingress resumed after stall"
-                            );
                             let event = IngressStallEvent {
                                 leg_id: leg_id.clone(),
                                 kind: IngressStallKind::Resumed,
                                 silent_secs: silent_for.as_secs(),
                                 lifetime_accepted: accepted,
-                                tap_ingress: tap.stats().ingress_packets,
+                                tap_ingress: tap.ingress_packet_count(),
                                 last_seq: None,
                                 last_peer: None,
                                 rtcp_age_secs: rtcp.last_report_age_secs(),
@@ -333,7 +360,7 @@ pub(crate) fn spawn_ingress_watch(
                                 kernel_udp: None,
                                 episode: state.episodes(),
                             };
-                            let _ = event_tx.send(event);
+                            publish_stall_event(&event_tx, call_id.as_deref(), event).await;
                         }
                     }
                 }
@@ -346,6 +373,17 @@ pub(crate) fn spawn_ingress_watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_tick_keeps_the_delayed_tick_and_recovery_but_decimates_healthy_ticks() {
+        let normal = Duration::from_secs(1);
+        let delayed = Duration::from_millis(1647);
+        assert!(log_tick_due(None, normal, false));
+        assert!(!log_tick_due(Some(normal), normal, false));
+        assert!(log_tick_due(Some(Duration::from_secs(10)), normal, false));
+        assert!(log_tick_due(Some(normal), delayed, false));
+        assert!(log_tick_due(Some(normal), normal, true));
+    }
 
     fn base() -> Instant {
         static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
