@@ -858,7 +858,7 @@ async fn assert_refer_replaces_record_ownership(outcome: RelayOutcome) {
     // replacement bridges in a normal session.
     let charlie_replacement = std::sync::Arc::new(tokio::sync::Mutex::new(None));
     let charlie_replacement_loop = charlie_replacement.clone();
-    let replacement = tokio::select! {
+    let _replacement = tokio::select! {
         r = alice.execute_referred(&referred, Some(sdp.clone())) => {
             r.expect("customer replacement call must establish")
         }

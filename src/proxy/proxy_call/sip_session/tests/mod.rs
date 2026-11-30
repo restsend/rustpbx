@@ -4621,7 +4621,6 @@ async fn transfer_verdict_freezes_served_agent_pin_and_skips_non_agent() {
     use crate::proxy::tests::common::{
         create_test_request, create_test_server_with_rwi_gateway, create_transaction,
     };
-    use crate::rwi::event::TransferSource;
     use crate::rwi::gateway::RwiGateway;
 
     let gateway = RwiGateway::new();

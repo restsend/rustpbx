@@ -123,7 +123,7 @@ pub async fn pending_reloads_handler(State(state): State<Arc<ConsoleState>>) -> 
 #[cfg(test)]
 pub mod test_helpers {
     use crate::{config::ConsoleConfig, console::ConsoleState, models::migration::Migrator};
-    use sea_orm::{ConnectOptions, Database};
+    use sea_orm::Database;
     use sea_orm_migration::MigratorTrait;
     use std::sync::Arc;
 

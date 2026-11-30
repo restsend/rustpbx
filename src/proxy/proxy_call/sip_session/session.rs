@@ -8287,7 +8287,7 @@ impl SipSession {
             "Callee dialog state"
         );
         match state {
-            DialogState::Confirmed(dialog_id, response) => {
+            DialogState::Confirmed(dialog_id, _response) => {
                 if let Some(handle) = self
                     .server
                     .active_call_registry
