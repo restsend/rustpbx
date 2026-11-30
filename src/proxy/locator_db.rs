@@ -886,6 +886,75 @@ impl Locator for DbLocator {
         Ok(Some(sort_locations_by_recency(locations)))
     }
 
+    async fn unregister_user_with_address_now(
+        &self,
+        username: &str,
+        addr: &SipAddr,
+    ) -> Result<Option<Vec<Location>>> {
+        use sea_orm::sea_query::{ExprTrait, Func, LikeExpr};
+
+        let user = username.trim().to_ascii_lowercase();
+        let host = addr.addr.to_string();
+        let transport = addr
+            .r#type
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "UDP".to_string());
+
+        let encoded_user = rsipstack::sip::Auth {
+            user: user.clone(),
+            password: None,
+        }
+        .to_string()
+        .to_ascii_lowercase();
+        let escaped = encoded_user
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let aor_pattern = LikeExpr::new(format!("%:{escaped}@%")).escape('\\');
+        let metadata_pattern =
+            LikeExpr::new(format!("%{REGISTERED_AOR_MARKER}%:{escaped}@%")).escape('\\');
+
+        let candidates = Entity::find()
+            .filter(Column::Destination.eq(&host))
+            .filter(Column::Transport.eq(&transport))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(Column::Username.eq(user.as_str()))
+                    .add(Func::lower(Expr::col(Column::Aor)).like(aor_pattern))
+                    .add(Func::lower(Expr::col(Column::UserAgent)).like(metadata_pattern)),
+            )
+            .all(&self.db)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("Database error on user-scoped strict unregister: {}", e)
+            })?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+
+        let mut locations = Vec::new();
+        for loc in candidates {
+            match Entity::delete_by_id(loc.id.clone()).exec(&self.db).await {
+                Ok(_) => match model_to_location(&loc, now_epoch_secs(), Instant::now()) {
+                    Ok(location) => locations.push(location),
+                    Err(e) => {
+                        warn!(error = %e, aor = %loc.aor, "skipping unparsable unregistered location row");
+                    }
+                },
+                Err(e) => {
+                    warn!(error = %e, aor = %loc.aor, "user-scoped strict unregister: row delete failed");
+                }
+            }
+        }
+        info!(
+            count = locations.len(),
+            %user,
+            %addr,
+            "strict-unregistered the user's locations (connection confirmed dead)"
+        );
+        Ok(Some(sort_locations_by_recency(locations)))
+    }
+
     async fn unregister(&self, username: &str, realm: Option<&str>) -> Result<()> {
         // Standard implementation for other cases
         let Some((username_key, realm_key)) = self.normalize_identity(username, realm).await else {

@@ -271,6 +271,21 @@ pub trait Locator: Send + Sync {
     async fn unregister_with_address_now(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>> {
         self.unregister_with_address(addr).await
     }
+    /// Strict removal of ONE user's bindings riding `addr` — the
+    /// connection-scoped offline-PUBLISH goodbye. Unlike
+    /// [`Self::unregister_with_address_now`] this keeps sibling identities
+    /// that share the same connection (a browser holding a seat and a plain
+    /// user, two extensions behind one NAT address): only bindings whose
+    /// identity (key prefix or AoR user part) matches `username` go.
+    /// Unsupported backends return an error; the caller falls back to the
+    /// offline watchdog's durable-loss reclaim.
+    async fn unregister_user_with_address_now(
+        &self,
+        _username: &str,
+        _addr: &SipAddr,
+    ) -> Result<Option<Vec<Location>>> {
+        anyhow::bail!("unregister_user_with_address_now not supported by this locator backend")
+    }
     /// The user's currently active (non-expired) bindings for one exact
     /// identity — the same scope [`Self::has_active_bindings`] answers for,
     /// but enumerated so callers can judge each binding's reachability.
@@ -1255,6 +1270,60 @@ impl Locator for MemoryLocator {
                 count = removed_locations.len(),
                 %addr,
                 "unregistered locations by address (connection confirmed dead)"
+            );
+            Ok(Some(removed_locations))
+        }
+    }
+
+    async fn unregister_user_with_address_now(
+        &self,
+        username: &str,
+        addr: &SipAddr,
+    ) -> Result<Option<Vec<Location>>> {
+        let user = username.trim().to_ascii_lowercase();
+        let key_prefix = format!("{user}@");
+        let mut removed_locations = Vec::new();
+
+        self.locations.retain(|identifier, map| {
+            let ident_match =
+                identifier.as_str() == user || identifier.starts_with(key_prefix.as_str());
+            let keys_to_remove: Vec<String> = map
+                .iter()
+                .filter_map(|(key, loc)| {
+                    let dest_match =
+                        loc.destination.as_ref().filter(|dest| *dest == addr).is_some();
+                    let identity_match = ident_match
+                        || uri_user_matches(&loc.aor, &user)
+                        || loc
+                            .registered_aor
+                            .as_ref()
+                            .is_some_and(|aor| uri_user_matches(aor, &user));
+                    (dest_match && identity_match).then(|| key.clone())
+                })
+                .collect();
+
+            for key in &keys_to_remove {
+                if let Some(loc) = map.remove(key) {
+                    debug!(
+                        aor = %loc.aor,
+                        %user,
+                        %addr,
+                        "removed the user's location on their confirmed-dead connection"
+                    );
+                    removed_locations.push(loc);
+                }
+            }
+            !map.is_empty()
+        });
+
+        if removed_locations.is_empty() {
+            Ok(None)
+        } else {
+            info!(
+                count = removed_locations.len(),
+                %user,
+                %addr,
+                "strict-unregistered the user's locations (connection confirmed dead)"
             );
             Ok(Some(removed_locations))
         }
