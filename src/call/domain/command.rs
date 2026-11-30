@@ -724,6 +724,14 @@ pub enum CallCommand {
     /// departs, the in-session bridged peer is the retired consult dialog and
     /// the real peer leg lives in the partner session. Hold/unhold for the
     /// room peer routes to the partner via its own proven propagate path.
+    ///
+    /// `execute_commit` says whether THIS session's room leg is the retained
+    /// (consult target) leg — decided by the sender, which knows which dialog
+    /// the transferor's REFER rode and which session is the consult session.
+    /// When false, the receiver only binds the cross-session hold path; the
+    /// commit duty runs in the session that holds the retained leg
+    /// (production 2026-11-26: the commit rode the binding and died on the
+    /// customer-side leg, so CCF never saw the handoff fact).
     #[serde(skip)]
     BindTransferPartner {
         cmd_tx: CallCommandTx,
@@ -733,6 +741,7 @@ pub enum CallCommand {
         transferor_agent: Option<String>,
         original_parties: Option<crate::rwi::RootCallInfo>,
         their_leg: LegId,
+        execute_commit: bool,
         completion: Option<oneshot::Sender<Result<(), String>>>,
     },
 

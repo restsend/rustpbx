@@ -4730,6 +4730,87 @@ impl SipSession {
         }
     }
 
+    /// Execute the retained-transfer commit duty on this session's room leg
+    /// (consult side: `run_transfer_room_fallback` calls this directly when
+    /// the REFER rode the consult dialog). Report the retained consultation
+    /// outcome — only when the commit can actually be armed — and deliver the
+    /// commit UPDATE toward the retained leg's registration node. The handset
+    /// presentation marker rides the same UPDATE regardless of arming.
+    pub(super) fn run_retained_commit(
+        &mut self,
+        leg: &LegId,
+        root_session_id: String,
+        direction: crate::call::DialDirection,
+        transferor_agent: Option<String>,
+        original_parties: Option<crate::rwi::RootCallInfo>,
+    ) {
+        use crate::call::session_id::{ATTENDED_COMMIT_HEADER, normalize_custom};
+        use rsipstack::sip::Header;
+
+        let direction = direction.to_string();
+        let mut headers = vec![Header::UserToUser("consult-state=talk".into())];
+        if self.legs.get(leg).is_some_and(|leg| leg.remote_registered) {
+            // Arm the cross-node commit FIRST: the retained outcome is a
+            // promise that the handoff fact (`call_transfer_retained`) will
+            // follow, so it must only be reported for a commit that actually
+            // went out armed (production 2026-11-26: the outcome fired while
+            // the commit header was silently omitted and CCF waited forever
+            // for the handoff fact). The dispatcher owns the room, but the
+            // registration node owns the agent leg and its lifecycle events.
+            if let (Some(root), Some(consult), Some(transferor)) = (
+                normalize_custom(&root_session_id),
+                normalize_custom(self.meta.consult_session_id.as_deref()
+                    .unwrap_or(&self.context.session_id)),
+                transferor_agent.as_deref().and_then(normalize_custom),
+            ) {
+                let mut commit = format!("{root};{consult};{direction};{transferor}");
+                if let Some(parties) = original_parties.as_ref() {
+                    commit.push(';');
+                    commit.push_str(&serde_json::json!(parties).to_string());
+                }
+                headers.push(Header::Other(ATTENDED_COMMIT_HEADER.into(), commit));
+                self.report_retained_consultation(
+                    leg, &root_session_id, &direction, transferor_agent.as_deref(),
+                    original_parties.as_ref(),
+                );
+            } else {
+                warn!(
+                    session_id = %self.id, %leg,
+                    "Retained transfer commit cannot be armed (root/consult/transferor normalization failed) — outcome suppressed, presentation marker only"
+                );
+            }
+        } else if let Some((agent, _)) = self.conference_leg_agent() {
+            self.commit_retained_transfer(leg.clone(), crate::rwi::proto::RetainedTransfer {
+                root_session_id,
+                direction,
+                agent_id: agent,
+                root: original_parties,
+            }, transferor_agent);
+        }
+        let update = self.send_mid_dialog_request_to_leg(
+            leg, rsipstack::sip::Method::Update, headers, None,
+        );
+        let session_id = self.id.clone();
+        let leg_id = leg.clone();
+        // The transaction owns its dialog and must leave this
+        // session free to handle hold and hangup commands.
+        crate::utils::spawn(async move {
+            match update.await {
+                Ok(Some(response)) if (200..300).contains(&response.status_code.code()) => {}
+                result => {
+                    warn!(
+                        %session_id,
+                        leg_id = %leg_id,
+                        direction = "pbx_to_peer",
+                        status = ?result.as_ref().ok().and_then(|r| r.as_ref()).map(|r| r.status_code.code()),
+                        error = ?result.err(),
+                        "Failed to deliver attended transfer commit to the retained participant"
+                    );
+                }
+            }
+        });
+    }
+
     fn set_root_session_id(&mut self, root: String) {
         self.meta.root_session_id = Some(root.clone());
         if let Some(gw) = &self.server.rwi_gateway {
@@ -15952,6 +16033,7 @@ impl SipSession {
                 transferor_agent,
                 original_parties,
                 their_leg,
+                execute_commit,
                 mut completion,
             } => {
                 info!(
@@ -15963,65 +16045,24 @@ impl SipSession {
                 self.bind_transfer_partner(cmd_tx, partner_session, their_leg);
                 self.set_root_session_id(root_session_id.clone());
                 if let Some(leg) = self.conference.as_ref().map(|room| room.leg_id.clone()) {
-                    use crate::call::session_id::{ATTENDED_COMMIT_HEADER, normalize_custom};
-                    use rsipstack::sip::Header;
-
-                    let direction = direction.to_string();
-                    let mut headers = vec![Header::UserToUser("consult-state=talk".into())];
-                    if self.legs.get(&leg).is_some_and(|leg| leg.remote_registered) {
-                        self.report_retained_consultation(
-                            &leg, &root_session_id, &direction, transferor_agent.as_deref(),
-                            original_parties.as_ref(),
+                    if execute_commit {
+                        // This session's room leg is the retained (consult
+                        // target) leg — the sender decided so from the
+                        // consult-session identity (see
+                        // run_transfer_room_fallback). The commit duty must
+                        // not ride a binding that landed on the
+                        // customer-side leg (production 2026-11-26).
+                        self.run_retained_commit(
+                            &leg, root_session_id, direction,
+                            transferor_agent, original_parties,
                         );
-                        // The dispatcher owns the room, but the registration
-                        // node owns the agent leg and its lifecycle events.
-                        if let (Some(root), Some(consult), Some(transferor)) = (
-                            normalize_custom(&root_session_id),
-                            normalize_custom(self.meta.consult_session_id.as_deref()
-                                .unwrap_or(&self.context.session_id)),
-                            transferor_agent.as_deref().and_then(normalize_custom),
-                        ) {
-                            let mut commit = format!("{root};{consult};{direction};{transferor}");
-                            if let Some(parties) = original_parties.as_ref() {
-                                commit.push(';');
-                                commit.push_str(&serde_json::json!(parties).to_string());
-                            }
-                            headers.push(Header::Other(ATTENDED_COMMIT_HEADER.into(), commit));
-                        }
-                    } else if let Some((agent, _)) = self.conference_leg_agent() {
-                        self.commit_retained_transfer(leg.clone(), crate::rwi::proto::RetainedTransfer {
-                            root_session_id,
-                            direction,
-                            agent_id: agent,
-                            root: original_parties,
-                        }, transferor_agent);
                     }
-                    // The local room binding completes REFER. Peer delivery
-                    // only propagates attribution and the handset marker.
+                    // The local room binding completes REFER regardless of
+                    // which side runs the commit duty. Peer delivery only
+                    // propagates attribution and the handset marker.
                     if let Some(reply) = completion.take() {
                         let _ = reply.send(Ok(()));
                     }
-                    let update = self.send_mid_dialog_request_to_leg(
-                        &leg, rsipstack::sip::Method::Update, headers, None,
-                    );
-                    let session_id = self.id.clone();
-                    // The transaction owns its dialog and must leave this
-                    // session free to handle hold and hangup commands.
-                    crate::utils::spawn(async move {
-                        match update.await {
-                            Ok(Some(response)) if (200..300).contains(&response.status_code.code()) => {}
-                            result => {
-                                warn!(
-                                    %session_id,
-                                    leg_id = %leg,
-                                    direction = "pbx_to_peer",
-                                    status = ?result.as_ref().ok().and_then(|r| r.as_ref()).map(|r| r.status_code.code()),
-                                    error = ?result.err(),
-                                    "Failed to deliver attended transfer commit to the retained participant"
-                                );
-                            }
-                        }
-                    });
                 }
                 if let Some(reply) = completion {
                     let _ = reply.send(Err("The retained participant is no longer attached".into()));

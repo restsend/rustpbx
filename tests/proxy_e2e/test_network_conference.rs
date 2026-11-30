@@ -706,3 +706,118 @@ async fn test_attended_refer_attachment_failure_rolls_back_atomically() {
         "every room (transfer + occupied) must be gone after full teardown");
     server.stop();
 }
+
+/// Attended REFER sent on the CONSULT dialog with Replaces naming the ORIGINAL
+/// dialog (RFC 5589-correct shape; production 2026-11-26 e95aaca…). The
+/// transfer room then binds the other way around: BindTransferPartner lands
+/// on the original-call session, whose room leg is the customer side. The
+/// commit duty must follow the retained participant's leg instead of riding
+/// whichever session received the binding — observable as the consult-state
+/// talk edge reaching the consult target's handset, and the customer's
+/// dialog never seeing a stray marker.
+#[tokio::test]
+async fn test_attended_refer_on_consult_dialog_targets_the_retained_participant() {
+    let _ = tracing_subscriber::fmt().try_init();
+    let port = portpicker::pick_unused_port().unwrap();
+    let mut config = crate::common::test_helpers::test_proxy_config(port);
+    config.media_proxy = MediaProxyMode::All;
+    let mut users = crate::common::test_helpers::standard_test_users();
+    for user in &mut users { user.is_support_webrtc = false; }
+    let gateway = rustpbx::rwi::gateway::RwiGateway::new();
+    let mut rwi_events = gateway.subscribe_events();
+    let server = Arc::new(E2eTestServer::start_with_inject(config, E2eTestServerInject {
+        users, rwi_gateway: Some(Arc::new(parking_lot::RwLock::new(gateway))), ..Default::default()
+    }).await.unwrap());
+    let alice = server.create_ua("alice").await.unwrap();
+    let bob = server.create_ua("bob").await.unwrap();
+    let charlie = server.create_ua("charlie").await.unwrap();
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 23456 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
+    let mut original = Vec::new();
+    // The consult INVITE carries the production restsend shape: the UUI
+    // declares `leg=consult`, so the consult session knows it is the consult
+    // side (`dial_leg_role = consult`) and owns the retained-commit duty.
+    let consult_headers = vec![(
+        "User-to-User".to_string(),
+        "self-dial;encoding=ascii;purpose=call-center;leg=consult;session-id=0199aaaa-bbbb-4ccc-8ddd-eeeeffff0000".to_string(),
+    )];
+    for (caller, callee, name, extra_headers) in [
+        (alice.clone(), bob.clone(), "bob", Vec::new()),
+        (bob.clone(), charlie.clone(), "charlie", consult_headers),
+    ] {
+        let dial = rustpbx::utils::spawn({ let caller = caller.clone(); let sdp = sdp.clone(); let extra_headers = extra_headers.clone(); async move {
+            caller.make_call_with_headers(name, Some(sdp), extra_headers).await.unwrap()
+        } });
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for event in callee.process_dialog_events().await.unwrap() {
+                    if let TestUaEvent::IncomingCall(id, _) = event {
+                        callee.answer_call(&id, Some(sdp.clone())).await.unwrap();
+                        return id;
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let sent = dial.await.unwrap();
+        caller.set_answer_sdp(&sent, &sdp).await;
+        callee.set_answer_sdp(&received, &sdp).await;
+        original.push((sent, received));
+    }
+    bob.send_reinvite(&original[0].1, Some(sdp.replace("sendrecv", "sendonly"))).await.unwrap();
+
+    // Replaces names the ORIGINAL dialog (bob's dialog of the alice↔bob
+    // call); the REFER itself rides the CONSULT dialog.
+    let replaced = &original[0].1;
+    let replaces = format!("{};to-tag={};from-tag={}",
+        replaced.call_id, replaced.remote_tag, replaced.local_tag);
+    let target = format!("sip:alice@{}?Replaces={}", server.proxy_addr, urlencoding::encode(&replaces));
+    assert_eq!(bob.send_refer(&original[1].0, &target).await.unwrap(), 202);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            for event in bob.process_dialog_events().await.unwrap() {
+                if let TestUaEvent::ReferNotify(_, body, state) = event {
+                    if state.starts_with("terminated") {
+                        assert!(body.contains("SIP/2.0 200"), "transfer must complete: {body}");
+                        return;
+                    }
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("attended REFER must complete");
+
+    // Sanity: the transfer itself is published exactly once.
+    let mut transfers = 0;
+    while let Ok(entry) = rwi_events.try_recv() {
+        if entry.event.event_type == "call_transferred" { transfers += 1; }
+    }
+    assert_eq!(transfers, 1, "one successful attended REFER emits one transfer event");
+
+    // The retained participant (charlie) must receive the talk edge on its
+    // own dialog — the commit/presentation duty follows the retained leg.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            for event in charlie.process_dialog_events().await.unwrap() {
+                if matches!(event, TestUaEvent::ConsultStateUpdated(_, ref phase) if phase == "talk") {
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("consult target must receive the consult-state talk edge");
+
+    // The customer's dialog must never see a stray marker (production
+    // e95aaca…: the commit-intended UPDATE landed on the transferor's
+    // endpoint instead of the retained participant's).
+    sleep(Duration::from_millis(300)).await;
+    for event in alice.process_dialog_events().await.unwrap() {
+        assert!(
+            !matches!(event, TestUaEvent::ConsultStateUpdated(..)),
+            "stray consult-state marker on the customer dialog: {event:?}"
+        );
+    }
+
+    bob.hangup(&original[0].1).await.unwrap();
+    bob.hangup(&original[1].0).await.unwrap();
+    server.stop();
+}

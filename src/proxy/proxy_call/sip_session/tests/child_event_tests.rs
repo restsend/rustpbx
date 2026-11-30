@@ -943,3 +943,72 @@ async fn local_three_way_merge_synthesizes_conference_event_trio() {
     assert_eq!(swept[0].payload["leg_id"], "caller");
     assert_eq!(swept[0].payload["leg_role"], "caller");
 }
+
+/// The merge edge rides a body-less in-dialog UPDATE; the synthesis belongs
+/// to the DEVICE-FACING session only. On the cluster relay hop (the session
+/// receiving the marker FROM a peer, i.e. `from_cluster_peer`) the same
+/// scoped marker must stay a pure relay — otherwise both hops would
+/// double-report the room (2026-11-26 69/70 cluster regression surface).
+#[tokio::test]
+async fn local_three_way_merge_update_is_ignored_on_the_cluster_relay_hop() {
+    use crate::call::CallerPeerContext;
+    use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+    use rsipstack::sip::{Header, Method};
+
+    let gateway = crate::rwi::gateway::RwiGateway::new();
+    let mut events = gateway.subscribe_events();
+    let (mut server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let peer_ip: std::net::IpAddr = "192.0.2.44".parse().unwrap();
+    Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec![peer_ip];
+
+    // Relay-hop session: its cookie names a cluster peer as the traffic
+    // source — the same classification the production home-node child has.
+    let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let dialplan = Dialplan::new("relay-hop".into(), request, DialDirection::Inbound);
+    let (mut relay_session, _handle, _commands) =
+        build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+    relay_session
+        .context
+        .cookie
+        .insert_extension(CallerPeerContext("192.0.2.44:5060".into()));
+    relay_session
+        .update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    relay_session
+        .legs
+        .insert(consult.clone(), crate::call::domain::Leg::new(consult.clone()));
+    relay_session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+
+    let dialog = relay_session.caller_dialog.as_ref().unwrap().id();
+    let mut update = create_test_request(Method::Update, "customer", None, "example.test", None);
+    update.headers.push(Header::UserToUser(
+        "consult-state=merged;conference-scope=local".into(),
+    ));
+    let (transaction, _responses) = TransactionHandle::new();
+    // The opposite side has no dialog in this fixture — the relay fails
+    // (warns) exactly like production when the marker outruns the far leg.
+    // The assertion is on synthesis, not on relay success.
+    let _ = relay_session
+        .handle_dialog_state(DialogState::Updated(
+            dialog.clone(),
+            update,
+            transaction,
+        ))
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let leaked = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|entry| entry.event.event_type.starts_with("conference_"))
+        .count();
+    assert_eq!(
+        leaked, 0,
+        "the relay hop must not synthesize conference events from a scoped merge marker"
+    );
+}

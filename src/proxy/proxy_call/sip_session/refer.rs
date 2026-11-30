@@ -753,15 +753,30 @@ impl SipSession {
             let local_participant = self.participant_leg(&local_leg);
             manager.bind_transfer_owner(&room, &local_participant, &remote_participant)?;
             room_committed = true;
+            // Which session's room leg is the retained (consult target) leg?
+            // The two rooms legs are `opposite(REFER dialog)` (ours) and
+            // `opposite(Replaces dialog)` (the owner's). When the REFER rode
+            // the consult dialog — this session IS the consult session
+            // (`dial_leg_role = consult`, stamped from the device's UUI
+            // `leg=consult`) — our room leg is the retained one and the
+            // commit duty runs HERE; the owner only binds the hold path.
+            // Otherwise (REFER on the original dialog, Replaces naming the
+            // consult dialog) the owner's room leg is the retained one and
+            // the owner keeps the duty (the established behavior).
+            // Production 2026-11-26: the duty rode the binding blindly and
+            // died on the customer-side leg, so CCF never saw the handoff
+            // fact and the consult target never received its talk edge.
+            let consult_side = self.meta.dial_leg_role.as_deref() == Some("consult");
             let (completion, bound) = tokio::sync::oneshot::channel();
             permit.send(crate::call::domain::CallCommand::BindTransferPartner {
                 cmd_tx,
                 partner_session: self.id.to_string(),
-                root_session_id,
+                root_session_id: root_session_id.clone(),
                 direction: self.context.dialplan.direction,
-                transferor_agent,
-                original_parties,
+                transferor_agent: transferor_agent.clone(),
+                original_parties: original_parties.clone(),
                 their_leg: local_leg.clone(),
+                execute_commit: !consult_side,
                 completion: Some(completion),
             });
             self.bind_transfer_partner(
@@ -769,6 +784,12 @@ impl SipSession {
                 owner.session_id().to_string(),
                 remote_leg.clone(),
             );
+            if consult_side {
+                self.run_retained_commit(
+                    &local_leg, root_session_id, self.context.dialplan.direction,
+                    transferor_agent, original_parties,
+                );
+            }
             match tokio::time::timeout_at(binding_deadline, bound).await {
                 Ok(result) => {
                     result?.map_err(|error| anyhow!(error))?;
