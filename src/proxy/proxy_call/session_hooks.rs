@@ -98,6 +98,22 @@ impl SessionExtensions {
             })
     }
 
+    /// Consume the park identity (read + clear). Used by the session when
+    /// emitting `park_exited` so the event fires exactly once: the identity
+    /// is set in `ParkApp::on_enter` and survives app exit, so a plain
+    /// [`Self::park_identity`] read would re-emit `park_exited` if the call is
+    /// later transferred to another app (whose `AppExited` would also see it).
+    /// Taking it makes the second `AppExited` a no-op.
+    pub fn take_park_identity(&self) -> Option<(String, String)> {
+        let mut ext = self.write();
+        let map = ext.get_mut::<std::collections::HashMap<String, String>>();
+        let taken = map.and_then(|m| {
+            m.remove(Self::PARK_CONTEXT_KEY)
+                .zip(m.remove(Self::PARK_KEY_KEY))
+        });
+        taken
+    }
+
     /// Publish the park context + correlation key (set by the park app).
     pub fn set_park_identity(&self, context: &str, key: &str) {
         let mut ext = self.write();

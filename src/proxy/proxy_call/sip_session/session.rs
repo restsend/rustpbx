@@ -12820,9 +12820,19 @@ impl SipSession {
             CallCommand::AppExited { app_execution_id } => {
                 // Park teardown event: the park app's registry entry is gone
                 // by now (on_exit removed it) — emit `park_exited` so the
-                // daemon reconciles its parked-call bookkeeping. Reason is
-                // derived from the hangup reason the session recorded.
-                if self.in_park_context() {
+                // daemon reconciles its parked-call bookkeeping.
+                //
+                // Gate on the persistent `park_identity` extension (set by the
+                // park app in on_enter, which survives app exit) — NOT on
+                // `in_park_context()`. The app-runtime clears its `running`
+                // slot BEFORE it sends AppExited, so `in_park_context()` is
+                // already false here and the old gate made this block
+                // unreachable (park_exited was never emitted).
+                //
+                // `take_park_identity` consumes it so the event fires exactly
+                // once: if the parked call is later transferred to another app,
+                // that app's AppExited must not re-emit park_exited.
+                if let Some((context, key)) = self.extensions.take_park_identity() {
                     let reason = match self.meta.hangup_reason {
                         Some(crate::callrecord::CallRecordHangupReason::ByCaller)
                         | Some(crate::callrecord::CallRecordHangupReason::Abandoned) => {
@@ -12837,13 +12847,6 @@ impl SipSession {
                         }
                         _ => "ended",
                     };
-                    // Real context/key published by the park app at entry (L1:
-                    // previously hardcoded "pocket" / empty key, which broke
-                    // daemon reconciliation for non-pocket contexts).
-                    let (context, key) = self
-                        .extensions
-                        .park_identity()
-                        .unwrap_or_else(|| ("pocket".to_string(), String::new()));
                     self.emit_typed_rwi_event(&crate::rwi::ParkExited {
                         call_id: self.context.session_id.clone(),
                         context,

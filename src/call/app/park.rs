@@ -1478,4 +1478,21 @@ mod tests {
             Some(("other".to_string(), "pk-7".to_string()))
         );
     }
+
+    // ── R2: take_park_identity gives exactly-once park_exited ─────────────
+
+    #[test]
+    fn take_park_identity_is_exactly_once() {
+        let ext = crate::proxy::proxy_call::session_hooks::SessionExtensions::new();
+        ext.set_park_identity("pocket", "kubeMedia_42");
+        // First take returns the identity (the park app's AppExited).
+        assert_eq!(
+            ext.take_park_identity(),
+            Some(("pocket".to_string(), "kubeMedia_42".to_string()))
+        );
+        // Second take is None — a later app's AppExited (e.g. after a transfer
+        // out of the park) must not re-emit park_exited.
+        assert!(ext.take_park_identity().is_none());
+        assert!(ext.park_identity().is_none());
+    }
 }

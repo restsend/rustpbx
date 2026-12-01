@@ -922,7 +922,10 @@ impl CallModule {
                     forced_pending_app = Some((
                         "park".to_string(),
                         Some(serde_json::json!({ "target": reference })),
-                        true,
+                        // auto_answer=false: park holds the caller with 183
+                        // early-media until call.unpark; answering (200 OK) first
+                        // would break the park contract.
+                        false,
                     ));
                 }
                 crate::call::TransferEndpoint::Realtime(preset) => {

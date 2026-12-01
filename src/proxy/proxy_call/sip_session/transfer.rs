@@ -3745,7 +3745,11 @@ impl SipSession {
     pub(crate) async fn start_park_app(&self, target: &str) -> Result<()> {
         info!(session_id = %self.id, target = %target, "Starting park application");
         let params = Some(serde_json::json!({ "target": target }));
-        self.ensure_app_running("park", params, &format!("park '{}'", target))
+        // auto_answer=false: the park app holds the caller with 183 early-media
+        // ringback until call.unpark — it must NOT be answered (200 OK) first.
+        // `ensure_app_running` defaults to true, which would answer the caller
+        // and break the park contract (only the HTTP entry path was correct).
+        self.ensure_app_running_with("park", params, false, &format!("park '{}'", target), None)
             .await
     }
 
