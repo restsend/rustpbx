@@ -9092,6 +9092,7 @@ if self
                     format!("<{}>;isfocus", focus.uri).into(),
                 ));
             }
+            let sdp_len = answer_sdp.len();
             if let Some(dialog) = self.caller_dialog.as_ref() {
                 if let Err(e) = dialog.accept(Some(headers), Some(answer_sdp.into_bytes())) {
                     if !self
@@ -9103,6 +9104,18 @@ if self
                     }
                 }
             }
+            info!(
+                session_id = %self.id,
+                sdp_len = sdp_len,
+                "caller leg answered: 200 OK sent"
+            );
+        } else {
+            // 静默失败的老坑：media 侧没给出 answer SDP 时，整段 200 发送会被跳过，
+            // 主叫一直停在 183，CCM/CCS 永远等不到 connected（2026-11-27 拨测）。
+            warn!(
+                session_id = %self.id,
+                "caller answer skipped: no answer SDP, 200 OK NOT sent (caller stays in 183)"
+            );
         }
 
         // A single-leg application does not arm the bridge RTP watchdog.

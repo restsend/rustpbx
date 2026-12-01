@@ -455,6 +455,19 @@ fn str_field(params: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Recording decision for the bridge stage, in precedence order: an explicit
+/// `call.unpark{record}` wins, then the `record_override` captured from the
+/// same unpark, then the park target's `record=` param, then the default
+/// (record on). Extracted as a pure function so the precedence is unit-testable
+/// without a live controller.
+fn resolve_record(
+    unpark_record: Option<bool>,
+    record_override: Option<bool>,
+    target_record: bool,
+) -> bool {
+    unpark_record.or(record_override).or(Some(target_record)).unwrap_or(true)
+}
+
 // ─── The park app ───────────────────────────────────────────────────────────
 
 /// Named timeout that guards the agent-leg dial (`ring_timeout_secs`).
@@ -463,6 +476,10 @@ const RING_TIMEOUT_ID: &str = "park_ring_timeout";
 pub struct ParkApp {
     params: ParkAppParams,
     key: Option<ParkKey>,
+    /// RustPBX global session id, captured in `on_enter` so `on_exit` /
+    /// `Drop` can clean the registry entry precisely (by session, not by key —
+    /// a key collision would otherwise delete a different call's entry).
+    session_id: String,
     called: String,
     caller: String,
     ringback: Option<String>,
@@ -481,6 +498,7 @@ impl ParkApp {
         Self {
             params,
             key: None,
+            session_id: String::new(),
             called: String::new(),
             caller: String::new(),
             ringback: None,
@@ -656,10 +674,20 @@ impl ParkApp {
         controller.answer().await?;
         controller
             .bridge(LegId::from("caller"), LegId::new(&agent_leg))?;
-        if record.or(self.record_override).unwrap_or(true) {
-            controller
-                .start_recording("", None, false)
-                .await?;
+        // Recording precedence: explicit `call.unpark{record}` → the park
+        // target's `record=` param → default on. (Previously the target param
+        // was parsed but never consulted, so `park:…?record=0` still recorded.)
+        if resolve_record(record, self.record_override, self.params.record) {
+            // Best-effort: the caller is already answered and bridged, so a
+            // recording failure (e.g. disk full) must not tear down a healthy
+            // call. Log and continue rather than propagating the error.
+            if let Err(e) = controller.start_recording("", None, false).await {
+                tracing::warn!(
+                    session_id = %context.call_info.session_id,
+                    error = %e,
+                    "park: failed to start recording — continuing without it"
+                );
+            }
         }
         self.state = ParkState::Bridged;
         park_registry().update_state(&context.call_info.session_id, ParkState::Bridged);
@@ -727,6 +755,7 @@ impl CallApp for ParkApp {
         context: &ApplicationContext,
     ) -> anyhow::Result<AppAction> {
         self.caller = context.call_info.caller.clone();
+        self.session_id = context.call_info.session_id.clone();
         // `called`: explicit `agent=` param → X-cid right segment → callee.
         self.called = self
             .params
@@ -924,12 +953,14 @@ impl CallApp for ParkApp {
                     leg_id = %leg_id,
                     "park: agent leg ready (media up, caller still on ringback)"
                 );
-                if self.pending_bridge {
-                    self.pending_bridge = false;
-                    self.bridge_stage(controller, context, None).await
-                } else {
-                    Ok(AppAction::Continue)
-                }
+                // 端腿 200（媒体就绪）＝坐席已经接了，这里就直接把主叫桥过来。
+                //
+                // 2026-11-27 定稿：pocket 端不再把 answer 上报 daemon，daemon 也就不会
+                // 再发 call.unpark{stage:"bridge"}；等 daemon 发 bridge 会让主叫一直挂在
+                // 第二段彩铃上（ccs 的 talking 又要等 bridge 才来，闭环死锁）。
+                // stage:"bridge" 仍保留兼容：那时 state 已是 Bridged，bridge_stage 会自行跳过。
+                self.pending_bridge = false;
+                self.bridge_stage(controller, context, None).await
             }
             "park_agent_failed" => {
                 let leg_id = data
@@ -1024,14 +1055,30 @@ impl CallApp for ParkApp {
     }
 
     async fn on_exit(&mut self, reason: ExitReason) -> anyhow::Result<()> {
-        if let Some(key) = &self.key {
-            // Registry cleanup keyed by the entry's session id is not
-            // available here (no context) — the entry was stored under this
-            // key; remove via key.
-            park_registry().remove_by_key(key);
+        // Clean the registry entry by session id, not by key: a key collision
+        // (same X-cid re-dialed by a different call) would otherwise delete a
+        // different call's entry. `remove_by_session` is a no-op when the
+        // entry is already gone (e.g. capacity-rejected before registration).
+        if !self.session_id.is_empty() {
+            park_registry().remove_by_session(&self.session_id);
         }
         tracing::info!(reason = %reason, "park: exiting");
         Ok(())
+    }
+}
+
+impl Drop for ParkApp {
+    /// Safety net for the registry entry. `on_exit` is the normal cleanup path,
+    /// but the app event loop returns early on `Err` from `on_enter` /
+    /// `on_external_event` without calling `on_exit` — without this, a park
+    /// entry registered before such a failure would leak in the process-wide
+    /// registry (and the daemon's `park.list` / `call.park.info` would keep
+    /// reporting a dead call). `remove_by_session` is idempotent, so this is a
+    /// no-op when `on_exit` already cleaned up.
+    fn drop(&mut self) {
+        if !self.session_id.is_empty() {
+            park_registry().remove_by_session(&self.session_id);
+        }
     }
 }
 
@@ -1230,5 +1277,113 @@ mod tests {
         assert_eq!(payload["stage"], "leg");
         assert_eq!(payload["destination"], "sip:980885001@rustpbx");
         assert_eq!(payload["cancel"], false);
+    }
+
+    // ── M1: recording precedence (target `record=` now honored) ─────────
+
+    #[test]
+    fn resolve_record_precedence() {
+        // No unpark record, no override → target param decides.
+        assert!(!resolve_record(None, None, false), "target record=0 must win when unpark is silent");
+        assert!(resolve_record(None, None, true), "target record=1 (default) records");
+        // Explicit unpark record overrides the target param.
+        assert!(resolve_record(Some(true), None, false), "unpark record=true overrides target record=0");
+        assert!(!resolve_record(Some(false), None, true), "unpark record=false overrides target record=1");
+        // record_override (captured from the same unpark) sits between unpark and target.
+        assert!(!resolve_record(None, Some(false), true), "override=false beats target record=1");
+        assert!(resolve_record(None, Some(true), false), "override=true beats target record=0");
+        // All absent → default on.
+        assert!(resolve_record(None, None, true));
+    }
+
+    // ── M2/M3: registry cleanup by session id (Drop safety net) ─────────
+
+    fn park_entry_for(session_id: &str, key: ParkKey) -> ParkEntry {
+        ParkEntry {
+            key,
+            call_id: session_id.into(),
+            context: "pocket".into(),
+            caller: "13800000000".into(),
+            called: "980885001".into(),
+            progress: None,
+            state: ParkState::Parked,
+            parked_at: 0,
+            agent_destination: None,
+        }
+    }
+
+    /// A `ParkApp` whose `session_id`/`key` are set directly (bypassing
+    /// `on_enter`, which needs a live `ApplicationContext`).
+    fn app_with(session_id: &str, key: ParkKey) -> ParkApp {
+        let mut app = ParkApp::new(ParkAppParams::default());
+        app.session_id = session_id.into();
+        app.key = Some(key);
+        app
+    }
+
+    #[test]
+    fn drop_removes_own_registry_entry() {
+        let registry = park_registry();
+        let key = ParkKey::Custom("m3-drop-key".into());
+        let session_id = "m3-drop-session";
+        registry.remove_by_session(session_id);
+        registry.register(park_entry_for(session_id, key.clone()), 100).unwrap();
+        assert!(registry.resolve(&ParkLookup::SessionId(session_id.into())).is_some());
+
+        // Dropping the app (the on_exit-skipped path) must clean its entry.
+        drop(app_with(session_id, key.clone()));
+        assert!(
+            registry.resolve(&ParkLookup::SessionId(session_id.into())).is_none(),
+            "Drop must remove the app's own registry entry"
+        );
+        registry.remove_by_key(&key);
+    }
+
+    #[test]
+    fn drop_does_not_remove_other_call_with_same_key() {
+        // M2 regression: two calls share a key (same X-cid re-dialed). Dropping
+        // one must NOT delete the other's entry (the old remove_by_key did).
+        let registry = park_registry();
+        let key = ParkKey::Custom("m2-collision-key".into());
+        let (a, b) = ("m2-session-a", "m2-session-b");
+        registry.remove_by_session(a);
+        registry.remove_by_session(b);
+        registry.register(park_entry_for(a, key.clone()), 100).unwrap();
+        // Same key, different call: latest-wins upsert.
+        registry.register(park_entry_for(b, key.clone()), 100).unwrap();
+        assert_eq!(
+            registry.resolve(&ParkLookup::Key(key.clone())).unwrap().call_id,
+            b
+        );
+
+        // Drop the app for session A.
+        drop(app_with(a, key.clone()));
+        // B's entry must survive (A's entry was already overwritten by B).
+        assert!(
+            registry.resolve(&ParkLookup::SessionId(b.into())).is_some(),
+            "dropping A must not remove B's entry"
+        );
+
+        // Drop the app for session B — now B's entry is gone.
+        drop(app_with(b, key.clone()));
+        assert!(registry.resolve(&ParkLookup::SessionId(b.into())).is_none());
+        registry.remove_by_key(&key);
+    }
+
+    #[tokio::test]
+    async fn drop_is_idempotent_after_on_exit_cleanup() {
+        // on_exit already removed the entry; Drop must be a harmless no-op.
+        let registry = park_registry();
+        let key = ParkKey::Custom("m3-idempotent-key".into());
+        let session_id = "m3-idempotent-session";
+        registry.remove_by_session(session_id);
+        registry.register(park_entry_for(session_id, key.clone()), 100).unwrap();
+
+        let mut app = app_with(session_id, key.clone());
+        app.on_exit(crate::call::app::ExitReason::Normal).await.unwrap();
+        assert!(registry.resolve(&ParkLookup::SessionId(session_id.into())).is_none());
+        drop(app); // second cleanup — must not panic or misbehave
+        assert!(registry.resolve(&ParkLookup::SessionId(session_id.into())).is_none());
+        registry.remove_by_key(&key);
     }
 }
