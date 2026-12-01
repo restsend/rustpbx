@@ -162,6 +162,23 @@ pub trait Locator: Send + Sync {
     }
     async fn unregister(&self, username: &str, realm: Option<&str>) -> Result<()>;
     async fn unregister_with_address(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>>;
+    /// Strict removal of ONE user's bindings riding `addr` — the
+    /// connection-scoped offline-PUBLISH goodbye. Unlike
+    /// [`Self::unregister_with_address`] this skips the reconnect-grace
+    /// window entirely (the transport close was confirmed, not suspected)
+    /// and keeps sibling identities that share the same connection (a
+    /// browser holding a seat and a plain user, two extensions behind one
+    /// NAT address): only bindings whose identity (key prefix or AoR user
+    /// part) matches `username` go.
+    /// Unsupported backends return an error; the caller falls back to the
+    /// offline watchdog's durable-loss reclaim.
+    async fn unregister_user_with_address_now(
+        &self,
+        _username: &str,
+        _addr: &SipAddr,
+    ) -> Result<Option<Vec<Location>>> {
+        anyhow::bail!("unregister_user_with_address_now not supported by this locator backend")
+    }
     async fn lookup(&self, uri: &rsipstack::sip::Uri) -> Result<Vec<Location>>;
     /// Read persisted registration leases without expiry cleanup or presence events.
     /// Unsupported backends must remain unknown instead of reporting a cached view.
@@ -921,6 +938,60 @@ impl Locator for MemoryLocator {
         }
     }
 
+    async fn unregister_user_with_address_now(
+        &self,
+        username: &str,
+        addr: &SipAddr,
+    ) -> Result<Option<Vec<Location>>> {
+        let user = username.trim().to_ascii_lowercase();
+        let key_prefix = format!("{user}@");
+        let mut removed_locations = Vec::new();
+
+        self.locations.retain(|identifier, map| {
+            let ident_match =
+                identifier.as_str() == user || identifier.starts_with(key_prefix.as_str());
+            let keys_to_remove: Vec<String> = map
+                .iter()
+                .filter_map(|(key, loc)| {
+                    let dest_match =
+                        loc.destination.as_ref().filter(|dest| *dest == addr).is_some();
+                    let identity_match = ident_match
+                        || uri_user_matches(&loc.aor, &user)
+                        || loc
+                            .registered_aor
+                            .as_ref()
+                            .is_some_and(|aor| uri_user_matches(aor, &user));
+                    (dest_match && identity_match).then(|| key.clone())
+                })
+                .collect();
+
+            for key in &keys_to_remove {
+                if let Some(loc) = map.remove(key) {
+                    debug!(
+                        aor = %loc.aor,
+                        %user,
+                        %addr,
+                        "removed the user's location on their confirmed-dead connection"
+                    );
+                    removed_locations.push(loc);
+                }
+            }
+            !map.is_empty()
+        });
+
+        if removed_locations.is_empty() {
+            Ok(None)
+        } else {
+            info!(
+                count = removed_locations.len(),
+                %user,
+                %addr,
+                "strict-unregistered the user's locations (connection confirmed dead)"
+            );
+            Ok(Some(removed_locations))
+        }
+    }
+
     async fn lookup(&self, uri: &rsipstack::sip::Uri) -> Result<Vec<Location>> {
         let uri_string = uri.to_string();
         let mut direct_hits = Vec::new();
@@ -1364,6 +1435,97 @@ mod tests {
         assert_eq!(locations.len(), 2);
         assert_eq!(locations[0].instance_id.as_deref(), Some("primary"));
         assert_eq!(locations[1].instance_id.as_deref(), Some("secondary"));
+    }
+
+    #[tokio::test]
+    async fn unregister_user_with_address_now_keeps_sibling_identities() {
+        let locator = MemoryLocator::new();
+
+        let addr: SipAddr = SipAddr {
+            r#type: Some(Transport::Udp),
+            addr: HostWithPort::try_from("127.0.0.1:5060").unwrap(),
+        };
+        // Two identities share ONE connection (a seat browser + a plain user
+        // behind the same NAT address). The seat's 1001 binding is
+        // distinguished by its instance_id (same AOR may register on several
+        // devices; binding_key = aor|instance=<id>).
+        locator
+            .register(
+                "1001",
+                Some("rustpbx.com"),
+                Location {
+                    aor: "sip:1001@rustpbx.com".try_into().unwrap(),
+                    expires: 3600,
+                    destination: Some(addr.clone()),
+                    instance_id: Some("seat".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        locator
+            .register(
+                "1002",
+                Some("rustpbx.com"),
+                Location {
+                    aor: "sip:1002@rustpbx.com".try_into().unwrap(),
+                    expires: 3600,
+                    destination: Some(addr.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // The same user also has a binding on a DIFFERENT connection (mobile).
+        let other_addr: SipAddr = SipAddr {
+            r#type: Some(Transport::Udp),
+            addr: HostWithPort::try_from("127.0.0.1:6060").unwrap(),
+        };
+        locator
+            .register(
+                "1001",
+                Some("rustpbx.com"),
+                Location {
+                    aor: "sip:1001@rustpbx.com".try_into().unwrap(),
+                    expires: 3600,
+                    destination: Some(other_addr),
+                    instance_id: Some("mobile".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Strict goodbye for 1001 on the confirmed-dead connection: exactly
+        // one binding goes — the seat's, not the sibling identity's, not the
+        // same user's other connection.
+        let removed = locator
+            .unregister_user_with_address_now("1001", &addr)
+            .await
+            .unwrap()
+            .expect("the seat binding should be removed");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].aor.user().unwrap_or(""), "1001");
+
+        // Sibling identity on the same connection survives.
+        let sibling = locator
+            .lookup(&"sip:1002@rustpbx.com".try_into().expect("invalid uri"))
+            .await
+            .unwrap();
+        assert_eq!(sibling.len(), 1);
+        // Same user on a different connection survives.
+        let mobile = locator
+            .lookup(&"sip:1001@rustpbx.com".try_into().expect("invalid uri"))
+            .await
+            .unwrap();
+        assert_eq!(mobile.len(), 1);
+
+        // Unknown user removes nothing.
+        let none = locator
+            .unregister_user_with_address_now("nobody", &addr)
+            .await
+            .unwrap();
+        assert!(none.is_none());
     }
 
     #[tokio::test]
