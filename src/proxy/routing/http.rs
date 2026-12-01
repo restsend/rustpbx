@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 pub struct HttpCallRouter {
     pub config: HttpRouterConfig,
@@ -166,13 +166,6 @@ struct HttpRequestPayload {
 #[serde(rename_all = "snake_case")]
 enum HttpRouteAction {
     Forward,
-    /// Route the call straight into a call application instead of dialing
-    /// targets: `app` names the builtin app (`park`, `ivr`, `voicemail`, …)
-    /// and `app_params` is handed verbatim to the app factory. This is the
-    /// only runtime path that can reach an app whose parameters (e.g. park's
-    /// correlation key) differ per call, so it must not depend on static
-    /// dialplan rules.
-    Application,
     Reject,
     Abort,
     NotHandled,
@@ -221,18 +214,6 @@ struct HttpRtpConfig {
 struct HttpResponsePayload {
     pub action: HttpRouteAction,
     pub targets: Option<Vec<HttpRouteTarget>>,
-    /// Builtin app to start when `action` is `application`; ignored otherwise.
-    /// Missing or empty is a hard error (the call fails with 500) rather than a
-    /// silent fall-through, so a broken router cannot park nothing and leave
-    /// the caller ringing into the void.
-    pub app: Option<String>,
-    /// Opaque params for the app factory, forwarded verbatim. For park the
-    /// shape is `{"target": "pocket?key=pk-…&agent=…"}`.
-    pub app_params: Option<serde_json::Value>,
-    /// Answer the caller leg before the app starts. Defaults to `false` so
-    /// apps that negotiate their own early media (park answers 183 and plays
-    /// ringback/hold) keep control of call setup.
-    pub auto_answer: Option<bool>,
     pub rtp_config: Option<HttpRtpConfig>,
     pub strategy: Option<HttpRouteStrategy>,
     pub status: Option<u16>,
@@ -269,6 +250,14 @@ struct HttpResponsePayload {
     /// authenticated caller is kept. An unparseable value fails the call
     /// immediately with 500 Server Internal Error.
     pub caller: Option<String>,
+    /// Network profile id to apply for this call. Applies to targets that
+    /// resolve no trunk (e.g. passive gateways returning pure-URI targets),
+    /// where it replaces the arrival trunk's profile; trunk targets keep
+    /// their own `trunk.profile`. An unknown id falls back to the default
+    /// profile at dial time, as an unknown trunk profile does. When any
+    /// trunk-less target is routed, the call dials sequentially (parallel
+    /// dialing carries no per-attempt hints).
+    pub network_profile_id: Option<String>,
 }
 
 #[async_trait]
@@ -432,10 +421,7 @@ impl CallRouter for HttpCallRouter {
                 }
                 .with_code(&crate::proxy::routing::http_error_catalog::NOT_HANDLED));
             }
-            // `application` shares the whole call-level assembly below (media,
-            // recording, headers, timeouts) and only skips targets, so the app
-            // inherits exactly the settings a forwarding route would.
-            HttpRouteAction::Forward | HttpRouteAction::Application => {
+            HttpRouteAction::Forward => {
                 let parse_error = |error: anyhow::Error| {
                     RouteError {
                         error,
@@ -443,33 +429,6 @@ impl CallRouter for HttpCallRouter {
                         extensions: None,
                     }
                     .with_code(&crate::proxy::routing::http_error_catalog::PARSE_FAILED)
-                };
-                let is_application = matches!(&result.action, HttpRouteAction::Application);
-                let application = if is_application {
-                    let app = result
-                        .app
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                        .ok_or_else(|| {
-                            parse_error(anyhow!(
-                                "HTTP router application action requires a non-empty 'app' field"
-                            ))
-                        })?;
-                    Some((
-                        app.to_string(),
-                        result.app_params.clone(),
-                        result.auto_answer.unwrap_or(false),
-                    ))
-                } else {
-                    if result.app.is_some() {
-                        warn!(
-                            %call_id,
-                            action = ?result.action,
-                            "HTTP router sent 'app' for a non-application action; ignoring it"
-                        );
-                    }
-                    None
                 };
                 let custom_headers = result.headers.map(|h| {
                     h.iter()
@@ -507,18 +466,19 @@ impl CallRouter for HttpCallRouter {
                 let arrival_trunk = source_trunk
                     .as_deref()
                     .and_then(|name| self.data_context.get_trunk(name));
+                // The response's network profile for trunk-less targets.
+                let response_profile = result
+                    .network_profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
                 let rtp_bind_ip = result.rtp_config.as_ref().and_then(|c| c.bind_ip).map(|ip| ip.to_string());
                 let rtp_external_ip =
                     result.rtp_config.as_ref().and_then(|c| c.external_ip).map(|ip| ip.to_string());
                 let mut attempts = Vec::new();
-                if is_application && result.targets.is_some() {
-                    warn!(
-                        %call_id,
-                        "HTTP router application action ignores 'targets'; the app owns the call"
-                    );
-                }
-                let targets = if is_application { None } else { result.targets };
-                if let Some(targets) = targets {
+                let mut uri_attempt_count = 0usize;
+                if let Some(targets) = result.targets {
                     for target in targets {
                         let (uri, retry_policy) = match target {
                             HttpRouteTarget::Uri(uri) => (uri, None),
@@ -555,12 +515,25 @@ impl CallRouter for HttpCallRouter {
                         let Ok(uri) = rsipstack::sip::Uri::try_from(uri) else {
                             continue;
                         };
-                        let hints = arrival_hints(arrival_trunk.as_ref()).map(Arc::new);
-                        let max_ring_time = hints.as_ref().and_then(|h| h.max_ring_time);
+                        // Trunk-less target: the response's profile replaces
+                        // the arrival trunk's — an explicit per-call choice.
+                        let mut hints = arrival_hints(arrival_trunk.as_ref());
+                        if let Some(profile_id) = response_profile.as_deref() {
+                            hints
+                                .get_or_insert_with(DialplanHints::default)
+                                .network_profile_id = Some(profile_id.to_string());
+                        }
+                        uri_attempt_count += 1;
+                        let hints = hints.map(Arc::new);
                         attempts.push(DialAttempt {
                             retry_policy,
                             hints,
-                            max_ring_time,
+                            // Trunk-less targets carry no per-attempt ring
+                            // timeout: arrival_hints excludes it (the arrival
+                            // trunk's ring time is call-wide, enforced by the
+                            // session), and the call-wide response field lands
+                            // in dialplan.max_ring_time below.
+                            max_ring_time: None,
                             ..Location {
                                 aor: uri,
                                 headers: custom_headers.clone(),
@@ -596,8 +569,14 @@ impl CallRouter for HttpCallRouter {
                         ..
                     }]
                 );
+                // A response profile reaches trunk-less targets only via
+                // per-attempt hints, which parallel dialing carries none of;
+                // dial such calls sequentially instead.
+                let profiled_uri_attempt = response_profile.is_some() && uri_attempt_count > 0;
                 let strategy = match result.strategy {
-                    Some(HttpRouteStrategy::Parallel) if !has_single_attempt_timeout => {
+                    Some(HttpRouteStrategy::Parallel)
+                        if !has_single_attempt_timeout && !profiled_uri_attempt =>
+                    {
                         DialStrategy::Parallel(
                             attempts.into_iter().map(|attempt| attempt.location).collect(),
                         )
@@ -628,21 +607,58 @@ impl CallRouter for HttpCallRouter {
                 if rtp_external_ip.is_some() {
                     dialplan.media.external_ip = rtp_external_ip;
                 }
-                dialplan.caller_media_network =
-                    crate::call::MediaNetworkConfig::from(&dialplan.media);
+                // Caller-leg network (toward the arrival carrier), mirroring
+                // the static matcher (call.rs): the arrival trunk's profile
+                // and explicit IPs override the global baseline, before the
+                // callee leg's hints / rtp_config above took effect.
+                dialplan.caller_media_network = {
+                    let mut caller_media = dialplan.media.clone();
+                    if let Some(trunk) = arrival_trunk.as_ref()
+                        && (trunk.profile.is_some()
+                            || trunk.external_ip.is_some()
+                            || trunk.bind_ip.is_some())
+                    {
+                        if let Some(id) = trunk.profile.as_deref() {
+                            // Same live view the dial-time profile resolution
+                            // uses; refreshed on every reload.
+                            if let Some((profiles, default_id, proxy)) =
+                                self.data_context.trunk_registrar().network_state()
+                                && let Some(profile) = profiles
+                                    .iter()
+                                    .find(|p| p.id == id)
+                                    .or_else(|| profiles.iter().find(|p| p.id == default_id))
+                                    .cloned()
+                            {
+                                let rtp_bind = self.rtp_config.load().bind_ip.clone();
+                                caller_media.external_ip = profile.external_ip.clone();
+                                caller_media.bind_ip = Some(
+                                    profile
+                                        .effective_bind_ip(&proxy.addr, rtp_bind.as_deref())
+                                        .to_string(),
+                                );
+                                if let Some(start) = profile.rtp_start_port {
+                                    caller_media.rtp_start_port = Some(start);
+                                }
+                                if let Some(end) = profile.rtp_end_port {
+                                    caller_media.rtp_end_port = Some(end);
+                                }
+                            }
+                        }
+                        if let Some(ip) = trunk.external_ip.clone() {
+                            caller_media.external_ip = Some(ip);
+                        }
+                        if let Some(ip) = trunk.bind_ip.clone() {
+                            caller_media.bind_ip = Some(ip);
+                        }
+                    }
+                    crate::call::MediaNetworkConfig::from(&caller_media)
+                };
 
                 if let Some(uri) = dialplan_caller {
                     dialplan = dialplan.with_caller(uri);
                 }
 
-                // The app owns the call; everything else in the dialplan
-                // (media, recording, headers, timers) still applies.
-                dialplan = match application {
-                    Some((app_name, app_params, auto_answer)) => {
-                        dialplan.with_application(app_name, app_params, auto_answer)
-                    }
-                    None => dialplan.with_targets(strategy),
-                };
+                dialplan = dialplan.with_targets(strategy);
 
                 if result.record.is_some() {
                     if let Some(record) = result.record {

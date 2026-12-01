@@ -1539,14 +1539,16 @@ async fn caller_dtmf_subscription_closes_when_peer_drops() {
 async fn relay_timeline_survives_hold_playback_and_source_switches() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use rustpbx_media::audio_source::ToneAudioSource;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use rustpbx_media::audio_source::{ChannelAudioSource, ToneAudioSource};
     use rustrtc::peer_connection::RtpObserver;
     use rustrtc::rtp::{RtpHeader, RtpPacket};
 
-    struct Capture(std::sync::Mutex<Vec<(Instant, RtpHeader)>>);
+    #[derive(Default)]
+    struct Capture(std::sync::Mutex<Vec<(Instant, RtpHeader, bytes::Bytes)>>);
     impl RtpObserver for Capture {
         fn on_ingress(&self, packet: &RtpPacket, _: std::net::SocketAddr) {
-            self.0.lock().unwrap().push((Instant::now(), packet.header.clone()));
+            self.0.lock().unwrap().push((Instant::now(), packet.header.clone(), packet.payload.clone()));
         }
     }
 
@@ -1557,10 +1559,14 @@ async fn relay_timeline_survives_hold_playback_and_source_switches() {
         cfg.codecs[0].payload_type = pt;
         let mut peers = Vec::new();
         let mut phones = Vec::new();
-        let capture = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::default());
+        let mut upstream = Vec::new();
         for id in ["a", "b", "c"] {
             let peer = LegInner::new(id, &cfg, None).unwrap();
             let phone = LegInner::new(format!("phone-{id}"), &cfg, None).unwrap();
+            let incoming = Arc::new(Capture::default());
+            peer.pc().add_observer(incoming.clone());
+            upstream.push(incoming);
             if id == "b" { phone.pc().add_observer(capture.clone()); }
             let offer = peer.create_offer().await.unwrap();
             let answer = phone.answer(&offer).await.unwrap();
@@ -1573,60 +1579,75 @@ async fn relay_timeline_survives_hold_playback_and_source_switches() {
         let mut bridge = MediaBridge::new("relay-timeline");
         bridge.select_pair(peers[0].clone(), peers[1].clone()).await.unwrap();
         bridge.bridge().await.unwrap();
-        for phone in [&phones[0], &phones[2]] {
-            phone.play_media(Box::new(ToneAudioSource::new(440, Duration::from_secs(10), codec.samplerate()).unwrap()), true).await.unwrap();
+        // Distinct, reproducible audio in every packet lets us match the wire
+        // payload before and after the relay rewrites its RTP header.
+        for source in [0, 2] {
+            let mut rng = StdRng::seed_from_u64(source as u64);
+            let rate = codec.samplerate();
+            let pcm = (0..10 * rate).map(|_| rng.random_range(-8000i16..8000)).collect();
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(pcm).await.unwrap();
+            phones[source].play_media(Box::new(ChannelAudioSource::new(rx, rate)), false).await.unwrap();
         }
         let relay_ssrc = peers[1].outbound_audio_ssrc();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let mut prev_source = 0;
+        let sources_playing = Instant::now();
         for (source, play_hold_music) in [(0, false), (0, true), (2, true), (0, false)] {
             bridge.unbridge().await.unwrap();
             if play_hold_music {
                 peers[1].play_media(Box::new(ToneAudioSource::new(660, Duration::from_secs(10), codec.samplerate()).unwrap()), true).await.unwrap();
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let before = capture.0.lock().unwrap().iter().rev()
-                .find(|(_, h)| h.ssrc == relay_ssrc).cloned().expect("initial relay packet");
             let resumed_at = Instant::now();
             bridge.select_pair(peers[source].clone(), peers[1].clone()).await.unwrap();
             bridge.bridge().await.unwrap();
-            let after = tokio::time::timeout(Duration::from_secs(2), async {
+            let first_relay = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    let packet = capture.0.lock().unwrap().iter()
-                        .find(|(time, h)| *time >= resumed_at && h.ssrc == relay_ssrc).cloned();
-                    if let Some(packet) = packet { break packet; }
+                    let index = {
+                        let input = upstream[source].0.lock().unwrap();
+                        capture.0.lock().unwrap().iter().position(|(at, h, payload)| {
+                            *at >= resumed_at && h.ssrc == relay_ssrc && input.iter().rev()
+                                .take_while(|p| p.0 >= sources_playing)
+                                .any(|p| p.2 == *payload)
+                        })
+                    };
+                    if let Some(index) = index { break index; }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }).await.unwrap_or_else(|_| panic!("{codec:?} source={source} hold_music={play_hold_music}: relay must resume"));
-            // Either way the resume advances by the real elapsed time (8 kHz
-            // RTP clock for PCMU and G722).
-            let advance = after.1.timestamp.wrapping_sub(before.1.timestamp) as i64;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let input = upstream[source].0.lock().unwrap();
+            let original = |payload: &bytes::Bytes| {
+                input.iter().rev().take_while(|p| p.0 >= sources_playing)
+                    .find(|p| p.2 == *payload).map(|p| &p.1)
+            };
+            let packets = capture.0.lock().unwrap();
+            let before = packets[..first_relay].iter().rev().find(|p| p.1.ssrc == relay_ssrc)
+                .expect("packet immediately preceding relay");
+            let after = &packets[first_relay];
+            let advance = after.1.timestamp.wrapping_sub(before.1.timestamp);
             let elapsed_ticks = after.0.duration_since(before.0).as_millis() as i64 * 8;
-            assert!(advance >= 160 && (advance - elapsed_ticks).abs() <= 8 * 60,
+            assert!(advance >= 160 && (i64::from(advance) - elapsed_ticks).abs() <= 8 * 60,
                 "{codec:?}: resume must advance by the elapsed time: advance={advance} elapsed_ticks={elapsed_ticks}");
             let seq_step = after.1.sequence_number.wrapping_sub(before.1.sequence_number);
-            if play_hold_music || source != prev_source {
-                // Packets in between (hold music) or another peer: anchored
-                // right after the newest packet.
-                assert_eq!(seq_step, 1, "{codec:?}: sequence reset on resume");
+            if let Some(previous_input) = original(&before.2) {
+                let next_input = original(&after.2).unwrap();
+                assert_eq!(seq_step, next_input.sequence_number.wrapping_sub(previous_input.sequence_number));
+                assert_eq!(advance, next_input.timestamp.wrapping_sub(previous_input.timestamp));
             } else {
-                // Nothing went out while unbridged (silence is not sent) and
-                // the same peer resumes: its mapping continues, and the
-                // packets not relayed meanwhile show as loss.
-                assert_eq!(i64::from(seq_step), advance / 160,
-                    "{codec:?} source={source}: the gap passes through as loss");
+                // A local silence/music packet or another peer preceded this
+                // relay. Its first packet re-anchors to the outbound clock.
+                assert_eq!(seq_step, 1, "{codec:?}: sequence reset on resume");
             }
-            prev_source = source;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let packets = capture.0.lock().unwrap();
-            let resumed: Vec<_> = packets.iter().filter(|(time, h)| *time >= after.0 && h.ssrc == relay_ssrc).collect();
+
+            let resumed: Vec<_> = packets[first_relay..].iter().filter(|p| p.1.ssrc == relay_ssrc).collect();
             assert!(resumed.len() >= 3, "continued audio after resume");
             for pair in resumed.windows(2) {
+                let first = original(&pair[0].2).expect("selected peer supplied the relayed audio");
+                let second = original(&pair[1].2).expect("selected peer continued after resume");
                 assert_eq!(pair[1].1.sequence_number, pair[0].1.sequence_number.wrapping_add(1));
-                if !pair[1].1.marker {
-                    assert_eq!(pair[1].1.timestamp.wrapping_sub(pair[0].1.timestamp), 160,
-                        "{codec:?} source={source} hold_music={play_hold_music}: relay must retain source timestamp deltas: {:?} -> {:?}", pair[0].1, pair[1].1);
-                }
+                assert_eq!(pair[1].1.timestamp.wrapping_sub(pair[0].1.timestamp), second.timestamp.wrapping_sub(first.timestamp),
+                    "{codec:?} source={source} hold_music={play_hold_music}: changed timestamp delta within the relayed stream");
             }
         }
         // Conference output shares the leg's wire timeline with the relay.
@@ -1653,7 +1674,7 @@ async fn relay_timeline_survives_hold_playback_and_source_switches() {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
         assert!(capture.0.lock().unwrap().iter()
-            .filter(|(time, h)| *time >= injected_at && h.ssrc == relay_ssrc && h.marker)
+            .filter(|(time, h, _)| *time >= injected_at && h.ssrc == relay_ssrc && h.marker)
             .count() >= 3, "{codec:?}: injected audio must reach the receiver");
         bridge.unbridge().await.unwrap();
         bridge.bridge().await.unwrap();
@@ -1663,7 +1684,7 @@ async fn relay_timeline_survives_hold_playback_and_source_switches() {
         assert!(!peers[1].egress_is_relay());
         {
             let packets = capture.0.lock().unwrap();
-            let output: Vec<_> = packets.iter().filter(|(_, h)| h.ssrc == relay_ssrc).collect();
+            let output: Vec<_> = packets.iter().filter(|(_, h, _)| h.ssrc == relay_ssrc).collect();
             for pair in output.windows(2) {
                 let seq_step = pair[1].1.sequence_number.wrapping_sub(pair[0].1.sequence_number);
                 let advance = pair[1].1.timestamp.wrapping_sub(pair[0].1.timestamp);
