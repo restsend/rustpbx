@@ -105,8 +105,11 @@ async fn upload_ringback(
         )
             .into_response();
     }
-    // SSRF guard: never fetch internal/private addresses.
-    if !crate::utils::is_url_ssrf_safe(&url) {
+    // SSRF guard: never fetch internal/private addresses. Use the ASYNC check
+    // (resolves DNS and rejects hostnames that point at private/loopback IPs)
+    // so a public-looking hostname that resolves to an internal address is
+    // caught — the sync check only rejects IP literals and a few suffixes.
+    if !crate::utils::is_url_ssrf_safe_async(&url).await {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "status": "error", "message": "URL points to a private or internal address" })),
@@ -140,10 +143,13 @@ async fn upload_ringback(
     };
 
     // Size-capped download (30s timeout, `max_audio_download_bytes` cap).
+    // Use the NO-REDIRECT client: a 302 to an internal address must not be
+    // followed, otherwise the pre-fetch SSRF check is bypassed via a redirect
+    // hop (the default client follows up to 10 redirects).
     let opts =
         crate::http_util::HttpFetchOptions::new().with_timeout(std::time::Duration::from_secs(30));
     match crate::http_util::fetch_audio_bytes(
-        state.http_client(),
+        state.http_client_no_redirect(),
         reqwest::Method::GET,
         &url,
         &opts,

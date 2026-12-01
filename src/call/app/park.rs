@@ -459,16 +459,16 @@ fn str_field(params: &serde_json::Value, key: &str) -> Option<String> {
 }
 
 /// Recording decision for the bridge stage, in precedence order: an explicit
-/// `call.unpark{record}` wins, then the `record_override` captured from the
-/// same unpark, then the park target's `record=` param, then the default
-/// (record on). Extracted as a pure function so the precedence is unit-testable
-/// without a live controller.
-fn resolve_record(
-    unpark_record: Option<bool>,
-    record_override: Option<bool>,
-    target_record: bool,
-) -> bool {
-    unpark_record.or(record_override).or(Some(target_record)).unwrap_or(true)
+/// `call.unpark{record}` wins, then the park target's `record=` param, then the
+/// default (record on). Extracted as a pure function so the precedence is
+/// unit-testable without a live controller.
+///
+/// Note: there is no separate "override" tier. The auto-bridge path (agent-leg
+/// 200) has no triggering unpark, so a per-unpark override captured from an
+/// earlier `stage:"leg"` dial would be a stale value deciding the recording
+/// outcome; the target param is the right fallback there.
+fn resolve_record(unpark_record: Option<bool>, target_record: bool) -> bool {
+    unpark_record.or(Some(target_record)).unwrap_or(true)
 }
 
 // ─── The park app ───────────────────────────────────────────────────────────
@@ -491,7 +491,6 @@ pub struct ParkApp {
     state: ParkState,
     agent_leg: Option<String>,
     ring_timeout: Option<Duration>,
-    record_override: Option<bool>,
 }
 
 impl ParkApp {
@@ -507,7 +506,6 @@ impl ParkApp {
             state: ParkState::Parked,
             agent_leg: None,
             ring_timeout: None,
-            record_override: None,
         }
     }
 
@@ -675,7 +673,7 @@ impl ParkApp {
         // Recording precedence: explicit `call.unpark{record}` → the park
         // target's `record=` param → default on. (Previously the target param
         // was parsed but never consulted, so `park:…?record=0` still recorded.)
-        if resolve_record(record, self.record_override, self.params.record) {
+        if resolve_record(record, self.params.record) {
             // Best-effort: the caller is already answered and bridged, so a
             // recording failure (e.g. disk full) must not tear down a healthy
             // call. Log and continue rather than propagating the error.
@@ -892,7 +890,6 @@ impl CallApp for ParkApp {
                 if let Some(secs) = data.get("ring_timeout_secs").and_then(|v| v.as_u64()) {
                     self.ring_timeout = Some(Duration::from_secs(secs));
                 }
-                self.record_override = record;
 
                 if cancel {
                     tracing::info!(
@@ -1310,17 +1307,14 @@ mod tests {
 
     #[test]
     fn resolve_record_precedence() {
-        // No unpark record, no override → target param decides.
-        assert!(!resolve_record(None, None, false), "target record=0 must win when unpark is silent");
-        assert!(resolve_record(None, None, true), "target record=1 (default) records");
+        // No unpark record → target param decides.
+        assert!(!resolve_record(None, false), "target record=0 must win when unpark is silent");
+        assert!(resolve_record(None, true), "target record=1 (default) records");
         // Explicit unpark record overrides the target param.
-        assert!(resolve_record(Some(true), None, false), "unpark record=true overrides target record=0");
-        assert!(!resolve_record(Some(false), None, true), "unpark record=false overrides target record=1");
-        // record_override (captured from the same unpark) sits between unpark and target.
-        assert!(!resolve_record(None, Some(false), true), "override=false beats target record=1");
-        assert!(resolve_record(None, Some(true), false), "override=true beats target record=0");
+        assert!(resolve_record(Some(true), false), "unpark record=true overrides target record=0");
+        assert!(!resolve_record(Some(false), true), "unpark record=false overrides target record=1");
         // All absent → default on.
-        assert!(resolve_record(None, None, true));
+        assert!(resolve_record(None, true));
     }
 
     // ── M2/M3: registry cleanup by session id (Drop safety net) ─────────

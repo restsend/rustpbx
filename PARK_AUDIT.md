@@ -103,11 +103,11 @@
 find → 对抗式 verify 工作流。high/critical 发现由 2 个独立验证者反驳，其余 1 个。以下为**已确认**发现
 （按修正后严重度排序）。注意：**R2 和 R3 是本轮新发现的高severity 问题，且 R2 说明我上一轮的 L1 修复是死代码**。
 
-### R1. high — park 彩铃上传 SSRF：仅同步守卫 + 跟随重定向的 HTTP 客户端
+### R1. ✅ 已修复 — park 彩铃上传 SSRF：仅同步守卫 + 跟随重定向的 HTTP 客户端
 - **位置**：`src/call/app/park_console.rs:109`（`is_url_ssrf_safe`）、`:145-151`（`fetch_audio_bytes` 用 `state.http_client()`）
 - **问题**：上传用同步、不解析 DNS 的 `is_url_ssrf_safe`（`utils.rs:174-202`，对 Domain 主机只判非空），随后用 `build_keepalive_client(None,None)` 构建的客户端抓取——reqwest 默认**跟随最多 10 次重定向**。代码库已有 `is_url_ssrf_safe_async`（`utils.rs:207`，解析 DNS 并拒绝内网 IP）并在 `ivr_exec_hook.rs:304` 使用，但 park 上传没用。
 - **触发**：已认证控制台用户 POST `/park/agents/1001/ringback`，`url` 指向公网域名但解析到内网 IP（DNS-rebinding），或公网首跳 302 到 `http://169.254.169.254/...`。守卫放行，PBX 向内网/云元数据主机发起出站请求（端口扫描/触发内网端点/读元数据）。`validate_audio_payload` 只决定 body 是否落盘，不影响请求已发出。
-- **修复**：抓取前用 `is_url_ssrf_safe_async(&url).await`，并用无重定向客户端（`build_keepalive_client_without_redirect`）或对重定向后的最终 URL 复检。参照 `ivr_exec_hook.rs`。
+- **修复**：(1) 守卫改用 `is_url_ssrf_safe_async(&url).await`（解析 DNS 并拒绝内网 IP）；(2) `ConsoleState` 新增 `http_client_no_redirect`（`build_keepalive_client_without_redirect`，`Policy::none()`）+ `http_client_no_redirect()` getter，上传抓取改用它，302 到内网不再被跟随。参照 `ivr_exec_hook.rs`。
 
 ### R2. ✅ 已修复 — `park_exited` 事件从不发出：`in_park_context()` 在 AppExited 处理时恒为 false（L1 修复是死代码）
 - **位置**：`src/proxy/proxy_call/sip_session/session.rs:12825`（gate）、`:12847`（唯一发射点）
@@ -128,11 +128,11 @@ find → 对抗式 verify 工作流。high/critical 发现由 2 个独立验证�
 - **说明**：这是 park 命令继承的**既有 RWI 鉴权模型**（适用于所有 RWI 命令），非本次新引入；但 park 命令放大了它（PII 枚举 + 在途通话控制）。
 - **修复**：在 processor 按 action 强制 `RwiIdentity.scopes`（call.unpark/park.list/call.park.info 映射到所需 scope，缺失则拒绝），或在 RWI 层统一修；或明确 RWI token 全权并移除误导性的 scopes 字段。
 
-### R5. medium — M1 的 `record_override` 与 unpark record 冗余，且在自动桥接路径上是陈旧值
+### R5. ✅ 已修复 — M1 的 `record_override` 与 unpark record 冗余，且在自动桥接路径上是陈旧值
 - **位置**：`src/call/app/park.rs:895`（`self.record_override = record`，在 stage 匹配前，对**每个** `park.unpark` 都执行）、`:678`（`resolve_record`）
 - **问题**：`record_override` 与 unpark `record` 同源（显式桥接路径里 `record == record_override`，`Option::or` 取前者，冗余）。更关键：它在 `stage:"leg"` 拨号时也被设置；端腿 200 自动桥接路径传 `record=None`，于是**来自先前 leg-dial unpark 的陈旧 `record_override`** 决定录音结果。
 - **触发**：`park:pocket?record=1`（录音开）。daemon 发 `call.unpark{stage:"leg", record:false}` → `record_override=Some(false)`。端腿接听 → 自动桥接 → `resolve_record(None, Some(false), true)=false` → 跳过录音，尽管 target 说 record=1 且从未发过 bridge unpark。
-- **修复**：删除 `record_override` 字段，用 `resolve_record(unpark_record, target_record)`（unpark record → target record= → 默认开）。若确需独立 override，只在触发桥接的 unpark 上设置，而非每个 `park.unpark`。
+- **修复**：删除 `record_override` 字段，`resolve_record` 简化为两层 `unpark_record.or(Some(target_record)).unwrap_or(true)`（unpark record → target record= → 默认开）。自动桥接路径（无触发 unpark）用 target 参数兜底，正是想要的。更新 `resolve_record_precedence` 单测为两层签名。
 
 ### R6. low — `on_timeout`（振铃超时）不恢复第一段彩铃，主叫停在 progress2
 - **位置**：`src/call/app/park.rs:1047-1082`（`on_timeout`）
@@ -157,6 +157,6 @@ find → 对抗式 verify 工作流。high/critical 发现由 2 个独立验证�
 ### 本轮建议处理顺序
 1. ~~**R2**（修 L1 死代码，恢复 `park_exited`）~~ ✅ 已修复。
 2. ~~**R3**（auto_answer=false）~~ ✅ 已修复。
-3. **R1**（SSRF async + 无重定向）— 安全，待修。
-4. **R5**（record_override 冗余/陈旧）— 录音结果错误，待修。
+3. ~~**R1**（SSRF async + 无重定向）~~ ✅ 已修复。
+4. ~~**R5**（record_override 冗余/陈旧）~~ ✅ 已修复。
 5. R4（RWI 鉴权，既有模型，可在 RWI 层统一处理）、R6/R7/R8（low）待修。
