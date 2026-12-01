@@ -1004,6 +1004,16 @@ impl SipServerBuilder {
                     WebSocketListenerConnection::new(local_addr.into(), external_addr, false)
                         .await
                         .map_err(|e| anyhow!("Failed to create WS connection: {}", e))?;
+                // Give the listener its own cancel token: the rolling handover
+                // cancels stream listeners via SipConnection::cancel_token()
+                // so the ws_port socket is released at handover (before this,
+                // the WS listener socket stayed held until process exit and
+                // the successor could not bind during the handover window).
+                ws_conn
+                    .inner
+                    .cancel_token
+                    .set(tokio_util::sync::CancellationToken::new())
+                    .ok();
                 info!("start proxy, ws port: {}", ws_conn.get_addr());
                 let conn: SipConnection = ws_conn.into();
                 if self.rolling.is_some() {
