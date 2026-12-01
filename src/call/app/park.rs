@@ -165,6 +165,11 @@ pub enum ParkRegisterError {
 /// the session-id settings static.
 pub struct ParkRegistry {
     entries: DashMap<ParkKey, ParkEntry>,
+    /// Serializes the capacity check + insert in [`Self::register`] so the
+    /// `max` cap is enforced atomically. A plain DashMap `len()` + `insert` is
+    /// a non-atomic check-then-act: two concurrent registrations could both
+    /// observe `len() < max` and both insert, exceeding the cap (TOCTOU).
+    register_lock: parking_lot::Mutex<()>,
 }
 
 static PARK_REGISTRY: LazyLock<ParkRegistry> = LazyLock::new(ParkRegistry::new);
@@ -184,12 +189,18 @@ impl ParkRegistry {
     pub fn new() -> Self {
         Self {
             entries: DashMap::new(),
+            register_lock: parking_lot::Mutex::new(()),
         }
     }
 
     /// Insert (latest-wins per key) a parked call. `max` caps the registry;
     /// [`ParkRegisterError::Full`] tells the app to reject the call busy.
+    ///
+    /// The capacity check and insert happen under `register_lock` so the cap
+    /// is enforced atomically (a concurrent registration can't slip in between
+    /// the `len()` check and the `insert` and push the registry over `max`).
     pub fn register(&self, entry: ParkEntry, max: usize) -> Result<(), ParkRegisterError> {
+        let _guard = self.register_lock.lock();
         if !self.entries.contains_key(&entry.key) && self.entries.len() >= max {
             return Err(ParkRegisterError::Full { max });
         }
@@ -551,12 +562,17 @@ impl ParkApp {
             return progress.clone();
         }
         let cfg = park_config(context);
-        if !self.called.is_empty() {
+        // Sanitize `called` before it reaches the filesystem: it can come from
+        // an untrusted `X-cid` header, so strip path separators / `..` to block
+        // traversal into `{sounds_dir}/agents/…`. (The registry/event `called`
+        // value is left untouched — only the path is guarded.)
+        let agent_ext = sanitize_agent_ext(&self.called);
+        if !agent_ext.is_empty() {
             let sounds_dir = cfg
                 .as_ref()
                 .map(|c| c.sounds_dir.clone())
                 .unwrap_or_else(|| "config/sounds".to_string());
-            let path = format!("{}/agents/{}/ringback.wav", sounds_dir.trim_end_matches('/'), self.called);
+            let path = format!("{}/agents/{}/ringback.wav", sounds_dir.trim_end_matches('/'), agent_ext);
             if std::path::Path::new(&path).exists() {
                 return path;
             }
@@ -744,6 +760,20 @@ fn is_usable_ringback_source(source: &str) -> bool {
         || source.starts_with("http://")
         || source.starts_with("https://")
         || std::path::Path::new(source).exists()
+}
+
+/// Sanitize the agent extension (`called`) before it is interpolated into a
+/// filesystem path (`{sounds_dir}/agents/{called}/ringback.wav`). `called` can
+/// come from an untrusted `X-cid` header, so strip any path separator or `..`
+/// to prevent path traversal (the console side already enforces digits-only
+/// via `valid_ext`; the app-side resolution must not rely on that). Returns an
+/// empty string when nothing safe remains, which makes the per-agent ringback
+/// lookup fall back to the default tone.
+fn sanitize_agent_ext(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_digit() || c.is_ascii_alphabetic() || *c == '_')
+        .collect()
 }
 
 #[async_trait]
@@ -1054,6 +1084,12 @@ impl CallApp for ParkApp {
             controller.remove_legs(&[leg], "park_ring_timeout");
         }
         self.state = ParkState::Parked;
+        // 振铃超时回到 Parked：把主叫的等待音切回第一段（与 park_agent_failed
+        // 一致）。否则若主叫在 Dialing 期间已被切到第二段 progress2，超时后会
+        // 一直停在第二段（"坐席正在振铃"）音，尽管没有坐席在振铃。
+        if let Some(ringback) = self.ringback.clone() {
+            let _ = controller.ring_with_early_media(&ringback);
+        }
         park_registry().update_state(&context.call_info.session_id, ParkState::Parked);
         emit_park_event(
             context,
@@ -1471,6 +1507,27 @@ mod tests {
             ext.park_identity(),
             Some(("other".to_string(), "pk-7".to_string()))
         );
+    }
+
+    // ── R8: agent-ext sanitization blocks path traversal ─────────────────
+
+    #[test]
+    fn sanitize_agent_ext_strips_path_separators() {
+        // Normal extension passes through.
+        assert_eq!(sanitize_agent_ext("980885001"), "980885001");
+        // Traversal sequences are stripped (no `/`, no `..`).
+        assert_eq!(sanitize_agent_ext("../../etc"), "etc");
+        assert_eq!(sanitize_agent_ext("1001/../2002"), "10012002");
+        assert_eq!(sanitize_agent_ext("a/b/c"), "abc");
+        // Nothing safe remains → empty (falls back to default tone).
+        assert_eq!(sanitize_agent_ext("../../.."), "");
+        assert_eq!(sanitize_agent_ext("/"), "");
+        // No `/` or `..` can survive.
+        for v in ["../../etc", "1001/../2002", "a/b/c", "../../..", "/"] {
+            let s = sanitize_agent_ext(v);
+            assert!(!s.contains('/'), "separator survived: {s:?}");
+            assert!(!s.contains(".."), "dotdot survived: {s:?}");
+        }
     }
 
     // ── R2: take_park_identity gives exactly-once park_exited ─────────────

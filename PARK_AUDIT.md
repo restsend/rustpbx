@@ -134,22 +134,23 @@ find → 对抗式 verify 工作流。high/critical 发现由 2 个独立验证�
 - **触发**：`park:pocket?record=1`（录音开）。daemon 发 `call.unpark{stage:"leg", record:false}` → `record_override=Some(false)`。端腿接听 → 自动桥接 → `resolve_record(None, Some(false), true)=false` → 跳过录音，尽管 target 说 record=1 且从未发过 bridge unpark。
 - **修复**：删除 `record_override` 字段，`resolve_record` 简化为两层 `unpark_record.or(Some(target_record)).unwrap_or(true)`（unpark record → target record= → 默认开）。自动桥接路径（无触发 unpark）用 target 参数兜底，正是想要的。更新 `resolve_record_precedence` 单测为两层签名。
 
-### R6. low — `on_timeout`（振铃超时）不恢复第一段彩铃，主叫停在 progress2
-- **位置**：`src/call/app/park.rs:1047-1082`（`on_timeout`）
-- **问题**：`on_timeout` 把状态置回 `Parked` 但（不像 `park_agent_failed` 处理 `:1011-1014` 会 `ring_with_early_media(&self.ringback)` 切回第一段）从不重置主叫彩铃。若主叫在 `Dialing` 期间已被切到第二段 `progress2`（`park_agent_ringing` `:933`），振铃超时后主叫无限期听到第二段（"坐席正在振铃"）音，尽管没有坐席在振铃。
-- **修复**：`on_timeout` 置 `Parked` 后镜像 `park_agent_failed`：`if let Some(ringback) = self.ringback.clone() { let _ = controller.ring_with_early_media(&ringback); }`。
+### R6. ✅ 已修复 — `on_timeout`（振铃超时）不恢复第一段彩铃，主叫停在 progress2
+- **位置**：`src/call/app/park.rs`（`on_timeout`）
+- **问题**：`on_timeout` 把状态置回 `Parked` 但（不像 `park_agent_failed` 处理会 `ring_with_early_media(&self.ringback)` 切回第一段）从不重置主叫彩铃。若主叫在 `Dialing` 期间已被切到第二段 `progress2`（`park_agent_ringing`），振铃超时后主叫无限期听到第二段（"坐席正在振铃"）音，尽管没有坐席在振铃。
+- **修复**：`on_timeout` 置 `Parked` 后镜像 `park_agent_failed`：`if let Some(ringback) = self.ringback.clone() { let _ = controller.ring_with_early_media(&ringback); }`，主叫回到第一段等待音。
 
-### R7. low — `ParkRegistry::register` 容量检查是非原子 check-then-act（TOCTOU）
-- **位置**：`src/call/app/park.rs:193`（`contains_key`+`len`）、`:206`（`insert`）
+### R7. ✅ 已修复 — `ParkRegistry::register` 容量检查是非原子 check-then-act（TOCTOU）
+- **位置**：`src/call/app/park.rs`（`ParkRegistry::register`）
 - **问题**：容量门用三次独立 DashMap 操作（`contains_key`、`len`、`insert`），各自独立加/放 shard 锁，Full 拒绝与 insert 非原子。并发注册时 `max` 上限不被强制。
-- **触发**：registry 有 max-1 条，两个不同 key 的通话同时 `on_enter` → 都看到 `len()==max-1 < max` 通过 → 都 insert → registry 达 max+1，本应 486 拒绝的通话被 admit。窗口小、上限软（默认 2000），影响是有界的过度 admit。
-- **修复**：让容量判定与 insert 原子（entry 预留 / 同一锁下复检 `len()<max` / 用 mutex 串行化 len+insert 对）。
+- **触发**：registry 有 max-1 条，两个不同 key 的通话同时 `on_enter` → 都看到 `len()==max-1 < max` 通过 → 都 insert → registry 达 max+1，本应 486 拒绝的通话被 admit。
+- **修复**：`ParkRegistry` 新增 `register_lock: parking_lot::Mutex<()>`，`register` 的容量检查 + insert 全程持锁，cap 原子强制。锁只覆盖 register（短临界区），不影响其他 registry 操作的并发。
 
-### R8. low — 经攻击者可控 X-cid 到 `resolve_ringback` 文件路径的路径遍历
-- **位置**：`src/call/app/park.rs:561`（`format!("{}/agents/{}/ringback.wav", sounds_dir, self.called)`）、`:97-102`（`x_cid_called` 无纯数字校验）
+### R8. ✅ 已修复 — 经攻击者可控 X-cid 到 `resolve_ringback` 文件路径的路径遍历
+- **位置**：`src/call/app/park.rs`（`resolve_ringback` 路径构造）
 - **问题**：`self.called` 依次来自 `agent=` 参数、`X-cid` 右段（`x_cid_called`，**无**纯数字校验）、被叫。`x_cid_called` 返回首个 `-` 后的子串，外部 INVITE 头可控。控制台侧对同一 per-agent 目录强制纯数字（`valid_ext`），但 app 侧解析没有，路径对 `../` 开放。
-- **触发**：无 `agent=` 参数、头 `X-cid: kubeMedia_1-../../some/dir` 的 INVITE → `resolve_ringback` 探测 `{sounds_dir}/agents/../../some/dir/ringback.wav`，若该处存在 ringback.wav 则被加载并作为主叫 early-media 彩铃播放。影响有界（路径须以 `/ringback.wav` 结尾且存在，结果是播放音频而非返回文件内容），属替代文件选择/有限文件系统探测，非任意文件读。
-- **修复**：在 `on_enter` 解析 `called` 处用与 `valid_ext` 相同的纯数字规则校验（或拒绝含路径分隔符/`..` 的值），使下游（彩铃路径、registry、事件）都安全。
+- **触发**：无 `agent=` 参数、头 `X-cid: kubeMedia_1-../../some/dir` 的 INVITE → `resolve_ringback` 探测 `{sounds_dir}/agents/../../some/dir/ringback.wav`，若该处存在 ringback.wav 则被加载并作为主叫 early-media 彩铃播放。
+- **修复**：新增 `sanitize_agent_ext()`（只保留字母数字/下划线，剥离 `/`、`..` 等），`resolve_ringback` 构造路径前对 `called` 消毒；无安全字符剩余则回退默认音。**只消毒文件路径**，registry/事件的 `called` 值保持不变（不影响 daemon 对账）。
+- **测试**：`sanitize_agent_ext_strips_path_separators`。
 
 ### 驳回（1）
 - **correctness 维度**：`bridge_stage` 把桥接转换上报为 `state:"leg_ready"` 而非 `"bridged"` —— 验证者判定事实观察准确（`park.rs:702` 在 `state=Bridged` 后发 `leg_ready`），但声称的失败场景（daemon 因此误判）不成立，`ParkAgentLeg.state` 词表本就是 `dialing|leg_ready|failed|ring_timeout`，桥接完成由 `park_exited{reason:"bridged"}` 表达。已驳回。
@@ -159,4 +160,5 @@ find → 对抗式 verify 工作流。high/critical 发现由 2 个独立验证�
 2. ~~**R3**（auto_answer=false）~~ ✅ 已修复。
 3. ~~**R1**（SSRF async + 无重定向）~~ ✅ 已修复。
 4. ~~**R5**（record_override 冗余/陈旧）~~ ✅ 已修复。
-5. R4（RWI 鉴权，既有模型，可在 RWI 层统一处理）、R6/R7/R8（low）待修。
+5. ~~**R6/R7/R8**（low）~~ ✅ 已修复。
+6. R4（RWI 鉴权，既有模型，可在 RWI 层统一处理）待修（todo #1）。
