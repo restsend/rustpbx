@@ -246,10 +246,13 @@ impl ParkRegistry {
                         .map(|e| e.value().clone())
                 })
             }
-            ParkLookup::CcCall { cc_call_id, .. } => self
+            ParkLookup::CcCall { cc_call_id, called } => self
                 .entries
                 .get(&ParkKey::CcCallId(*cc_call_id))
-                .map(|e| e.value().clone()),
+                .map(|e| e.value().clone())
+                // Honor the agent extension as a secondary filter (the lookup
+                // is "cc_call_id + called"); lenient when `called` is empty.
+                .filter(|entry| called.is_empty() || entry.called == *called),
         }
     }
 
@@ -487,8 +490,6 @@ pub struct ParkApp {
     ringback2: Option<String>,
     state: ParkState,
     agent_leg: Option<String>,
-    /// `stage:"bridge"` already satisfied by a one-shot unpark.
-    pending_bridge: bool,
     ring_timeout: Option<Duration>,
     record_override: Option<bool>,
 }
@@ -505,7 +506,6 @@ impl ParkApp {
             ringback2: None,
             state: ParkState::Parked,
             agent_leg: None,
-            pending_bridge: false,
             ring_timeout: None,
             record_override: None,
         }
@@ -581,7 +581,6 @@ impl ParkApp {
         controller: &mut super::CallController,
         context: &ApplicationContext,
         destination: Option<String>,
-        stage: Option<ParkStage>,
     ) -> anyhow::Result<AppAction> {
         let Some(destination) = destination.or_else(|| self.params.agent.clone().map(|ext| format!("sip:{}@local", ext))) else {
             tracing::error!(
@@ -611,7 +610,6 @@ impl ParkApp {
                 );
                 self.agent_leg = Some(leg_id.clone());
                 self.state = ParkState::Dialing;
-                self.pending_bridge = stage.is_none();
                 park_registry().update_state(
                     &context.call_info.session_id,
                     ParkState::Dialing,
@@ -739,6 +737,17 @@ fn lookup_header(headers: &std::collections::HashMap<String, String>, name: &str
         .map(|(_, v)| v.clone())
 }
 
+/// Whether a ringback source string is usable by the early-media player: a
+/// `tone://` spec, an http(s) URL (the media layer downloads it), or an
+/// existing local file. Mirrors what `progress` accepts so `progress2` is not
+/// silently narrower.
+fn is_usable_ringback_source(source: &str) -> bool {
+    source.starts_with("tone://")
+        || source.starts_with("http://")
+        || source.starts_with("https://")
+        || std::path::Path::new(source).exists()
+}
+
 #[async_trait]
 impl CallApp for ParkApp {
     fn app_type(&self) -> CallAppType {
@@ -783,11 +792,24 @@ impl CallApp for ParkApp {
         }
         self.key = Some(key.clone());
 
+        // Publish the resolved identity so the session can emit `park_exited`
+        // with the real context/key (not a hardcoded default) at teardown.
+        context
+            .session_extensions
+            .set_park_identity(&self.params.context, &key.display_key());
+
         // Capacity gate: at `max` reject busy instead of queueing (§6.3).
+        // `max=0` means "unlimited" (fall back to config / default), not
+        // "reject everything" — a zero cap would otherwise 486 every call.
         let max = self
             .params
             .max
-            .or_else(|| park_config(context).map(|c| c.max as usize))
+            .filter(|m| *m > 0)
+            .or_else(|| {
+                park_config(context)
+                    .map(|c| c.max as usize)
+                    .filter(|m| *m > 0)
+            })
             .unwrap_or(2000);
         let ringback = self.resolve_ringback(context);
         let entry = ParkEntry {
@@ -888,8 +910,7 @@ impl CallApp for ParkApp {
                         self.bridge_stage(controller, context, record).await
                     }
                     Some(ParkStage::Leg) | None => {
-                        self.dial_agent_leg(controller, context, destination, stage)
-                            .await
+                        self.dial_agent_leg(controller, context, destination).await
                     }
                 }
             }
@@ -902,17 +923,26 @@ impl CallApp for ParkApp {
                 // 端腿已振铃：主叫从第一段等待音切到第二段（progress2=），
                 // 只切放音，不重发 183（early media 已建立，见 send_early_media）。
                 if self.state == ParkState::Dialing {
-                    if let Some(ringback2) = self
-                        .ringback2
-                        .clone()
-                        .filter(|p| p.starts_with("tone://") || std::path::Path::new(p).exists())
-                    {
-                        tracing::info!(
-                            session_id = %context.call_info.session_id,
-                            progress2 = %ringback2,
-                            "park: switching caller to second-stage ringback"
-                        );
-                        controller.ring_with_early_media(&ringback2)?;
+                    match self.ringback2.clone() {
+                        Some(ringback2) if is_usable_ringback_source(&ringback2) => {
+                            tracing::info!(
+                                session_id = %context.call_info.session_id,
+                                progress2 = %ringback2,
+                                "park: switching caller to second-stage ringback"
+                            );
+                            controller.ring_with_early_media(&ringback2)?;
+                        }
+                        // A configured progress2 that is neither tone://, an
+                        // http(s) URL, nor an existing file is unusable — log it
+                        // instead of silently keeping the first-stage ringback.
+                        Some(ringback2) => {
+                            tracing::warn!(
+                                session_id = %context.call_info.session_id,
+                                progress2 = %ringback2,
+                                "park: progress2 not a usable source (tone://, http(s), or existing file) — keeping first-stage ringback"
+                            );
+                        }
+                        None => {}
                     }
                 }
                 Ok(AppAction::Continue)
@@ -959,7 +989,6 @@ impl CallApp for ParkApp {
                 // 再发 call.unpark{stage:"bridge"}；等 daemon 发 bridge 会让主叫一直挂在
                 // 第二段彩铃上（ccs 的 talking 又要等 bridge 才来，闭环死锁）。
                 // stage:"bridge" 仍保留兼容：那时 state 已是 Bridged，bridge_stage 会自行跳过。
-                self.pending_bridge = false;
                 self.bridge_stage(controller, context, None).await
             }
             "park_agent_failed" => {
@@ -978,7 +1007,6 @@ impl CallApp for ParkApp {
                 }
                 controller.cancel_timeout(RING_TIMEOUT_ID);
                 self.agent_leg = None;
-                self.pending_bridge = false;
                 self.state = ParkState::Parked;
                 // 端腿失败回到 Parked：把主叫的等待音切回第一段。
                 if let Some(ringback) = self.ringback.clone() {
@@ -1028,7 +1056,6 @@ impl CallApp for ParkApp {
         if let Some(leg) = self.agent_leg.take() {
             controller.remove_legs(&[leg], "park_ring_timeout");
         }
-        self.pending_bridge = false;
         self.state = ParkState::Parked;
         park_registry().update_state(&context.call_info.session_id, ParkState::Parked);
         emit_park_event(
@@ -1385,5 +1412,70 @@ mod tests {
         drop(app); // second cleanup — must not panic or misbehave
         assert!(registry.resolve(&ParkLookup::SessionId(session_id.into())).is_none());
         registry.remove_by_key(&key);
+    }
+
+    // ── L3: progress2 source validation (now accepts http(s) like progress) ─
+
+    #[test]
+    fn usable_ringback_source_kinds() {
+        assert!(is_usable_ringback_source("tone://450,1000"));
+        assert!(is_usable_ringback_source("http://example.com/ring.wav"));
+        assert!(is_usable_ringback_source("https://example.com/ring.mp3"));
+        // A non-existent local file is not usable.
+        assert!(!is_usable_ringback_source("config/sounds/agents/999999/ringback.wav"));
+        // Garbage is not usable.
+        assert!(!is_usable_ringback_source("ftp://example.com/ring.wav"));
+        assert!(!is_usable_ringback_source(""));
+    }
+
+    // ── L5: CcCall lookup honors `called` as a secondary filter ─────────
+
+    #[test]
+    fn cc_call_lookup_filters_by_called() {
+        let registry = ParkRegistry::new();
+        // Two entries sharing the same cc_call_id but different agent exts.
+        let mut a = park_entry_for("cc-a", ParkKey::CcCallId(555));
+        a.called = "1001".into();
+        let mut b = park_entry_for("cc-b", ParkKey::CcCallId(555));
+        b.called = "2002".into();
+        // Same key (CcCallId(555)) — latest-wins, so register b then a.
+        registry.register(b, 100).unwrap();
+        registry.register(a, 100).unwrap();
+
+        // Empty `called` is lenient: returns the stored entry.
+        assert!(registry
+            .resolve(&ParkLookup::CcCall { cc_call_id: 555, called: String::new() })
+            .is_some());
+        // A `called` that matches the stored entry resolves.
+        assert_eq!(
+            registry
+                .resolve(&ParkLookup::CcCall { cc_call_id: 555, called: "1001".into() })
+                .unwrap()
+                .call_id,
+            "cc-a"
+        );
+        // A `called` that does NOT match the stored entry is filtered out.
+        assert!(registry
+            .resolve(&ParkLookup::CcCall { cc_call_id: 555, called: "9999".into() })
+            .is_none());
+    }
+
+    // ── L1: park identity published on the shared extensions bag ─────────
+
+    #[test]
+    fn park_identity_roundtrip() {
+        let ext = crate::proxy::proxy_call::session_hooks::SessionExtensions::new();
+        assert!(ext.park_identity().is_none());
+        ext.set_park_identity("pocket", "kubeMedia_42");
+        assert_eq!(
+            ext.park_identity(),
+            Some(("pocket".to_string(), "kubeMedia_42".to_string()))
+        );
+        // Re-publish updates both fields.
+        ext.set_park_identity("other", "pk-7");
+        assert_eq!(
+            ext.park_identity(),
+            Some(("other".to_string(), "pk-7".to_string()))
+        );
     }
 }

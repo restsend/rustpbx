@@ -12837,10 +12837,17 @@ impl SipSession {
                         }
                         _ => "ended",
                     };
+                    // Real context/key published by the park app at entry (L1:
+                    // previously hardcoded "pocket" / empty key, which broke
+                    // daemon reconciliation for non-pocket contexts).
+                    let (context, key) = self
+                        .extensions
+                        .park_identity()
+                        .unwrap_or_else(|| ("pocket".to_string(), String::new()));
                     self.emit_typed_rwi_event(&crate::rwi::ParkExited {
                         call_id: self.context.session_id.clone(),
-                        context: "pocket".to_string(),
-                        key: String::new(),
+                        context,
+                        key,
                         reason: reason.to_string(),
                     });
                 }

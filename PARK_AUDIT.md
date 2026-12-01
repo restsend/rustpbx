@@ -41,32 +41,30 @@
 
 ---
 
-## 低severity
+## 低severity（L1–L5 已修复，L6–L8 记录在案）
 
-### L1. `ParkExited` 事件硬编码 `context:"pocket"` 且 `key:""`
+### L1. ✅ 已修复 — `ParkExited` 事件硬编码 `context:"pocket"` 且 `key:""`
 - **位置**：`src/proxy/proxy_call/sip_session/session.rs:12840-12845`
-- **问题**：`ParkEntered` 携带真实 `context` 和 `key`，但 `ParkExited` 把 `context` 写死为 `"pocket"`、`key` 写死为空串。非 pocket 上下文（`park:other`）的退出事件会标错上下文；空 key 使 daemon 无法按 key 对账（只能靠 call_id）。
-- **建议**：session 层拿不到 app 的 context/key，可考虑由 app 在 `on_exit` 里发出 `ParkExited`（app 有 key，但缺 context 里的 session_id——与 M2 同源，存下 session_id 即可一并解决）。
+- **修复**：park app 在 `on_enter` 通过 `SessionExtensions::set_park_identity(context, key)` 发布真实身份；session 在 `AppExited` 处理里用 `extensions.park_identity()` 读取，缺失时回退 `"pocket"`/空串。`SessionExtensions` 新增 `park_identity()` / `set_park_identity()` 访问器（`src/proxy/proxy_call/session_hooks.rs`）。
+- **测试**：`park_identity_roundtrip`。
 
-### L2. `pending_bridge` 字段在最新改动后变为死状态（只写不读）
-- **位置**：`src/call/app/park.rs:474,490,596,933,952,1002`
-- **问题**：未提交改动把 `park_agent_connected` 里唯一的读（`if self.pending_bridge`）删掉，改为端腿 200 一律自动 bridge。现在 `pending_bridge` 只被写、从未被读。
-- **说明**：行为本身是 2026-11-27 定稿的有意改动（pocket 不再上报 answer，等 daemon bridge 会死锁），注释已说明。但遗留的死字段应清理，且 `stage:"leg"` 与 `stage:"bridge"` 在自动 bridge 上已无差异——建议确认这是否符合预期，并删除 `pending_bridge`。
+### L2. ✅ 已修复 — `pending_bridge` 字段在最新改动后变为死状态（只写不读）
+- **位置**：`src/call/app/park.rs`
+- **修复**：删除 `pending_bridge` 字段及其全部读写；`dial_agent_leg` 去掉只为它服务的 `stage` 参数。端腿 200 一律自动 bridge（2026-11-27 定稿行为不变）。
 
-### L3. `progress2` 不能是 http URL，与 `progress` 不一致
-- **位置**：`src/call/app/park.rs:879`（`filter(|p| p.starts_with("tone://") || Path::new(p).exists())`）
-- **问题**：`progress` 支持文件路径 / `tone://` / http(s) URL（controller 文档说明），但 `progress2` 的过滤只放行 `tone://` 和已存在的本地文件，http URL 会被静默丢弃（无日志）。
-- **建议**：与 `progress` 对齐，或至少对被过滤掉的情况打日志。
+### L3. ✅ 已修复 — `progress2` 不能是 http URL，与 `progress` 不一致
+- **位置**：`src/call/app/park.rs`（`park_agent_ringing` 处理）
+- **修复**：新增 `is_usable_ringback_source()`（`tone://` / `http(s)://` / 已存在本地文件），`progress2` 与 `progress` 对齐；配置了不可用值时打 `warn!` 而非静默丢弃。
+- **测试**：`usable_ringback_source_kinds`。
 
-### L4. `max=0` 语义为"全部拒绝"
-- **位置**：`src/call/app/park.rs:439`（`out.max = v.parse::<usize>().ok()`）、`park.rs:758-762`
-- **问题**：`park:pocket?max=0` → `max=Some(0)` → `register` 里 `len() >= 0` 恒真 → 恒 `Full` → 恒 486 拒绝。`max=0` 通常应表示"不限"或被忽略。
-- **建议**：`max=0` 视为未设置（回退 config/默认 2000）。
+### L4. ✅ 已修复 — `max=0` 语义为"全部拒绝"
+- **位置**：`src/call/app/park.rs`（`on_enter` 容量门）
+- **修复**：`max=0`（target 或 config）视为"不限"，回退到 config/默认 2000，不再恒 486。
 
-### L5. `ParkLookup::CcCall` 解析时忽略 `called`
-- **位置**：`src/call/app/park.rs:249-252`
-- **问题**：文档说该 lookup 是"cc_call_id + agent extension"，但 `resolve` 只按 `cc_call_id` 匹配，`called` 被忽略。同 cc_call_id 不同 called 时返回首个。
-- **建议**：要么按 `called` 二次过滤，要么修正文档。
+### L5. ✅ 已修复 — `ParkLookup::CcCall` 解析时忽略 `called`
+- **位置**：`src/call/app/park.rs`（`ParkRegistry::resolve`）
+- **修复**：`CcCall` 现在按 `called` 做二次过滤（`called` 为空时宽松）。
+- **测试**：`cc_call_lookup_filters_by_called`。
 
 ### L6. SSRF 用同步守卫，存在 DNS-rebinding 缺口（与 queue console 一致）
 - **位置**：`src/call/app/park_console.rs:109`（`is_url_ssrf_safe`）
@@ -79,8 +77,8 @@
 - **建议**：为一致性可给两个 GET 也加 `AuthRequired`（低优先）。
 
 ### L8. 异步上下文里的同步 `Path::exists()`
-- **位置**：`src/call/app/park.rs:544,879`
-- **说明**：`resolve_ringback` / `progress2` 过滤在 async fn 里做同步文件系统 `exists()`。`exists()` 很快，影响可忽略，仅记录。
+- **位置**：`src/call/app/park.rs`（`resolve_ringback` / `is_usable_ringback_source`）
+- **说明**：在 async fn 里做同步文件系统 `exists()`。`exists()` 很快，影响可忽略，仅记录。
 
 ---
 
@@ -94,4 +92,5 @@
 
 ## 测试覆盖观察
 - 已有：X-cid 解析（含降级）、registry 注册/列表/解析/容量、unpark payload 形状、`resolve_park_session` 优先级、ext 校验。
-- 缺口：M1（record 参数）、M2（key 冲突清理）、M3（出错路径 registry 清理）均无测试覆盖；建议补。
+- 已补（M1/M2/M3 + L1/L3/L5）：`resolve_record_precedence`、`drop_removes_own_registry_entry`、`drop_does_not_remove_other_call_with_same_key`、`drop_is_idempotent_after_on_exit_cleanup`、`usable_ringback_source_kinds`、`cc_call_lookup_filters_by_called`、`park_identity_roundtrip`。共 15 个 park 单测全绿。
+- 仍缺：M3 的"app 循环提前 Err 跳过 on_exit"端到端路径（需 mock controller 失败注入）；L1 的 `AppExited` 真实事件断言（需 session 级集成测试）。
