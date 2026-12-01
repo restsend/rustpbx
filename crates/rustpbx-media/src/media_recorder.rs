@@ -646,6 +646,20 @@ impl RecorderTask {
                             reply,
                         } => {
                             let result = self.set_recorder(recorder, max_duration).await;
+                            if result.is_ok() {
+                                // Re-anchor at install (incident 477410):
+                                // capture is armed by the first install
+                                // request, so the pre-install backlog never
+                                // had a recorder to go to — discard it here
+                                // instead of replaying it into the fresh
+                                // file. Mirrors the Resume path's
+                                // paused-backlog drop (re-anchor on fresh
+                                // media).
+                                drain_captures(&mut self.rtp_rx);
+                                if let Some(rx) = video_rx.as_mut() {
+                                    drain_captures(rx);
+                                }
+                            }
                             let _ = reply.send(result);
                         }
                         RecorderCommand::QueryStatus { reply } => {
@@ -1834,6 +1848,165 @@ mod tests {
         assert_eq!(CaptureChannel::from_code(1), Some(CaptureChannel::Caller));
         assert_eq!(CaptureChannel::from_code(2), Some(CaptureChannel::Callee));
         assert_eq!(CaptureChannel::from_code(0), None);
+    }
+
+    /// Incident 477410 (2026-11-29, outbound call 8802d3cf9bcf6872): a
+    /// production build captured RTP from the first early-media packet while
+    /// the agent compliance segment installed its WAV only at answer, then
+    /// replayed the retained ringing-period packets into the fresh recorder —
+    /// the file timeline was anchored at dial time (82.9 s WAV for a ~60 s
+    /// conversation, right channel opening with ~23 s of silence).
+    ///
+    /// Contract: capture is armed by the first recorder install request.
+    /// Everything captured before that must never reach the recorder, so the
+    /// recording spans install → stop only. (0.5.1 pins this via a gate in
+    /// its retain-and-replay pipeline; main's capture task discards
+    /// pre-install packets structurally — the recorder slot is `None` and
+    /// `write_rtp` no-ops — so these tests pin that shape against
+    /// regressing into retain-and-replay.)
+    #[tokio::test]
+    async fn capture_before_the_first_install_request_never_reaches_the_recorder() {
+        use rustrtc::peer_connection::RtpObserver;
+
+        struct Observing {
+            observed: Arc<parking_lot::Mutex<Vec<(u64, u16)>>>,
+        }
+        #[async_trait]
+        impl MediaRecorder for Observing {
+            async fn write_rtp(
+                &mut self,
+                _channel: CaptureChannel,
+                packet: &RtpPacket,
+                received_at_micros: u64,
+                _peer_addr: Option<std::net::SocketAddr>,
+            ) -> Result<()> {
+                self.observed
+                    .lock()
+                    .push((received_at_micros, packet.header.sequence_number));
+                Ok(())
+            }
+
+            async fn finalize(self: Box<Self>) -> Result<Option<RecordingResult>> {
+                Ok(None)
+            }
+        }
+
+        let (handle, sender, _) = RecorderHandle::new();
+        let tap = crate::ingress_tap::IngressTap::new(8, vec![0], Some(sender.clone()));
+        let addr: std::net::SocketAddr = "127.0.0.1:4000".parse().unwrap();
+
+        // Dial → ring window (the incident's 23 s of early media): the gate
+        // is closed, none of these packets may be captured.
+        for seq in 0..200u16 {
+            tap.on_ingress(&packet(0, seq, u32::from(seq) * 160), addr);
+        }
+        // Let the capture task drain (bounded wait — on a current-thread
+        // test runtime the task is polled only at await points). After the
+        // drain the channel must be EMPTY again: pre-install packets are
+        // consumed and discarded, never retained for replay.
+        for _ in 0..200 {
+            if sender.tx.capacity() == DEFAULT_CAPTURE_QUEUE_CAPACITY {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sender.tx.capacity(), DEFAULT_CAPTURE_QUEUE_CAPACITY);
+        assert_eq!(sender.dropped_packets(), 0);
+
+        // Answer: the install request arms capture.
+        let installed_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        handle
+            .set_recorder(
+                Box::new(Observing {
+                    observed: Arc::clone(&observed),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Conversation window.
+        for seq in 200..260u16 {
+            tap.on_ingress(&packet(0, seq, u32::from(seq) * 160), addr);
+        }
+        handle.stop_recorder().await.unwrap();
+
+        let observed = observed.lock();
+        assert_eq!(
+            observed.len(),
+            60,
+            "exactly the post-install packets may reach the recorder"
+        );
+        // No pre-install packet may leak in, whatever its capture position.
+        let stale: Vec<u16> = observed
+            .iter()
+            .filter(|(when, _)| when + 50_000 < installed_at)
+            .map(|(_, seq)| *seq)
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "packets captured before the install request leaked into the recording: {stale:?}"
+        );
+    }
+
+    /// The incident's observable outcome: the WAV spanned dial → hangup
+    /// (82.9 s) for a ~60 s conversation. Paced variant asserting the
+    /// finalized span tracks the post-install media window, not the whole
+    /// capture window.
+    #[tokio::test]
+    async fn answer_time_install_records_only_the_post_install_window() {
+        let mut session = RecordingSession::default();
+        let capture = session.setup_recorder_task().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("answer_install.wav");
+
+        // 1.2 s of paced ringing-period media before any recorder exists.
+        for seq in 0..60u16 {
+            capture.write_sample(
+                PacketDirection::Ingress,
+                &RtpPacket::new(
+                    RtpHeader::new(0, seq, u32::from(seq) * 160, 1234),
+                    vec![0u8; 160],
+                ),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Answer: the agent segment installs its WAV here.
+        session
+            .start_recording(
+                profile(),
+                RecorderOption::new(path.to_string_lossy().into_owned()),
+                2,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 2 s of conversation.
+        for seq in 60..160u16 {
+            capture.write_sample(
+                PacketDirection::Ingress,
+                &RtpPacket::new(
+                    RtpHeader::new(0, seq, u32::from(seq) * 160, 1234),
+                    vec![0u8; 160],
+                ),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let result = session.stop_recording().await.unwrap().unwrap();
+        assert!(
+            result.duration_secs > 1.7 && result.duration_secs < 2.6,
+            "WAV span must track the post-install media (≈2 s), got {} s — \
+             pre-install capture leaked into the file",
+            result.duration_secs
+        );
     }
 }
 
