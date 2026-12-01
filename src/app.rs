@@ -1225,17 +1225,14 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
                 // connections (WS clients stay served).
                 crate::rolling::run_public_http_listener(l, http_router, None, http_task_close)
                     .await;
-            } else if let Err(e) = axum::serve(
-                l,
-                http_router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            {
-                tracing::error!("HTTP server error: {}", e);
+                Ok(())
+            } else {
+                axum::serve(l, http_router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
             }
         } else {
             // worker mode: HTTP arrives via master-forwarded fds
-            std::future::pending::<()>().await;
+            std::future::pending::<std::io::Result<()>>().await
         }
     };
 
@@ -1313,9 +1310,38 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
             }
         }
     } else {
+        // ── HTTP/SIP isolation (0.5.1 hotfix, incident 2026-11-26) ──────────
+        // The inline serve future is polled inside this select! task: a
+        // sibling future blocking inside poll stalls the whole task and the
+        // HTTP accept loop stops forever — no panic, no error, the listener
+        // just stops accepting (taking down console/API AND SIP-over-WS
+        // together; upstream incident: accept backlog full at 63/128 while
+        // UDP SIP, media and queue ticks kept running). Run the accept loop
+        // on its own task so it is always polled by a free runtime worker,
+        // no matter what the SIP future does. Completion is reported through
+        // a oneshot; a task that dies without reporting (panic/abort) fails
+        // hard so the supervisor restarts the node instead of quietly
+        // serving SIP without console/API forever.
+        let (http_done_tx, http_done_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+        let http_join = tokio::spawn(async move {
+            let result = http_task.await;
+            let _ = http_done_tx.send(result);
+        });
         select! {
-            _ = http_task => {
-                info!("Server shut down gracefully");
+            http_result = async { http_done_rx.await } => {
+                match http_result {
+                    Ok(Ok(_)) => info!("Server shut down gracefully"),
+                    Ok(Err(e)) => {
+                        tracing::error!("Server error: {}", e);
+                        return Err(anyhow::anyhow!("Server error: {}", e));
+                    }
+                    // The isolated task ended without reporting (panic or
+                    // abort): fail hard so the supervisor restarts the node.
+                    Err(_) => {
+                        tracing::error!("HTTP serve task ended without reporting (panic?)");
+                        return Err(anyhow::anyhow!("HTTP serve task ended without reporting"));
+                    }
+                }
             }
             https_result = https_result_task => {
                 match https_result {
@@ -1335,6 +1361,13 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
                 info!("Application shutting down due to cancellation");
             }
         }
+
+        // Isolation cleanup: when a non-HTTP branch won the select (SIP
+        // error or cancellation), stop the HTTP serve task explicitly — the
+        // pre-isolation code achieved this by dropping the serve future
+        // inside select!, which closed the listener. abort() reclaims the
+        // listener before addon drain.
+        http_join.abort();
     }
 
     // Shutdown addons (release background tasks, connections, etc.)
