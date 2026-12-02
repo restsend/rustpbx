@@ -289,6 +289,21 @@ fn lock_settings_serial() -> std::sync::MutexGuard<'static, ()> {
     crate::call::session_id::settings_test_lock()
 }
 
+/// Puts the process-global generator settings back when a settings-swapping
+/// test ends (held under `lock_settings_serial`).
+struct CorrelationSettingsRestore(crate::call::session_id::SessionIdSettings);
+impl Drop for CorrelationSettingsRestore {
+    fn drop(&mut self) {
+        let s = &self.0;
+        crate::call::session_id::init_settings(
+            s.length,
+            s.header_mode,
+            s.inherit_callid,
+            s.source_header.clone(),
+        );
+    }
+}
+
 async fn inherited_session_id_session(header_id: &str, uui_id: Option<&str>) -> SipSession {
     inherited_session_id_session_with_enabled(header_id, uui_id, true).await
 }
@@ -404,28 +419,28 @@ async fn delivery_session_from_request(
         });
     }
     // `None` resolves the inbound id through the production seam so a
-    // request's headers (Session-ID / UUI / trunk correlation) decide it.
-    let local_id = match local_id {
-        Some(local_id) => local_id.to_owned(),
+    // request's headers (Session-ID / UUI / trunk correlation) decide it; a
+    // split trunk re-entry's root correlation rides the dialplan extensions
+    // exactly as the production UAS constructor installs it.
+    let (local_id, correlation) = match local_id {
+        Some(local_id) => (local_id.to_owned(), None),
         None => {
-            let resolved = crate::proxy::call::CallModule::resolve_inbound_session_id(
+            crate::proxy::call::CallModule::resolve_inbound_session_id(
                 &server,
                 &cookie,
                 &request,
                 &dialog.id().call_id,
                 enabled,
             )
-            .await;
-            assert!(
-                resolved.1.is_none(),
-                "the test request declares no trunk correlation"
-            );
-            resolved.0
+            .await
         }
     };
-    let dialplan = Dialplan::new(local_id.clone(), request, DialDirection::Inbound)
+    let mut dialplan = Dialplan::new(local_id.clone(), request, DialDirection::Inbound)
         .with_caller("sip:alice@example.test".parse().unwrap())
         .with_session_id_enabled(enabled);
+    if let Some(correlation) = correlation {
+        dialplan.extensions.insert(correlation);
+    }
     let context = CallContext {
         session_id: local_id,
         dialplan: Arc::new(dialplan),
@@ -1291,4 +1306,231 @@ async fn device_custom_root_linkage_is_opt_in() {
         None,
         "unknown leg= intents never root a call"
     );
+}
+
+/// A peer-dispatched TRUNK leg that re-enters an occupied root arrives with
+/// its own dispatch id on the CC UUI and the logical root as a UUI param
+/// (`reentry-root=`, trusted only behind the generated From marker): the
+/// delivery session runs under a distinct control id, keeps the dispatch
+/// binding for CC, owns no CC statistics but does own the CDR row keyed by
+/// its control id, and the root linkage is dropped for an untrusted or
+/// unmarked source.
+#[tokio::test]
+async fn split_trunk_reentry_peer_uses_distinct_control_and_keeps_dispatch_binding() {
+    use crate::proxy::tests::common::create_test_request;
+    use rsipstack::sip::{Method, Param, ToTypedHeader};
+
+    let dispatch = "0b9e6c1e1b404e8f";
+    let root = "external-root";
+    let mut request = create_test_request(Method::Invite, "alice", None, "example.test", None);
+    request.headers.push(crate::call::uui::build_uui_header(
+        dispatch, None, None, None, Some("agent"),
+    ));
+    // 0.5.1 carried the root in an X-RustPBX-Reentry-Root header; main keeps
+    // it on the CC UUI data segment behind the generated From marker.
+    crate::call::session_id::set_peer_reentry_root(&mut request.headers.0, root);
+
+    for (trusted, marked, logical_root) in [
+        (true, true, root),
+        (true, true, dispatch),
+        (true, false, root),
+        (false, true, root),
+    ] {
+        let mut request = request.clone();
+        crate::call::session_id::set_peer_reentry_root(&mut request.headers.0, logical_root);
+        if marked {
+            for header in request.headers.iter_mut() {
+                if let rsipstack::sip::Header::From(from) = header {
+                    let mut parsed = from.typed().unwrap();
+                    parsed.params.push(Param::Other(
+                        crate::call::session_id::PEER_REENTRY_FROM_PARAM.into(),
+                        None,
+                    ));
+                    *header = parsed.into();
+                }
+            }
+        }
+        let session =
+            delivery_session_from_request(request, None, true, trusted, false, false, false).await;
+        let ctx = session.session_hook_ctx();
+        let extensions = ctx.extensions.read();
+        let binding = extensions
+            .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+            .map(|id| id.0.as_str());
+        if trusted && marked {
+            assert_ne!(session.context.session_id, dispatch);
+            assert_eq!(ctx.logical_session_id(), logical_root);
+            assert_eq!(binding, Some(dispatch));
+            assert!(
+                !ctx.owns_statistics,
+                "the dispatcher owns statistics even if the delivery session has its own control ID"
+            );
+            assert_eq!(
+                session
+                    .record_snapshot()
+                    .extensions
+                    .get::<crate::callrecord::CdrRowOwner>(),
+                Some(&crate::callrecord::CdrRowOwner(true)),
+                "the delivery session owns the CDR identified by its own control ID",
+            );
+        } else {
+            assert_ne!(ctx.logical_session_id(), root);
+            if trusted {
+                assert_eq!(session.context.session_id, dispatch);
+            }
+            assert_eq!(binding, None);
+        }
+    }
+}
+
+/// The peer-facing INVITE of a split trunk re-entry carries the dispatch id
+/// on the CC UUI (never an internal Session-ID header the peer's legacy
+/// passthrough could forward) plus the root as `reentry-root=`; the peer
+/// relay then puts the ROOT - not the dispatch id - on the handset's
+/// Session-ID.
+#[tokio::test]
+async fn split_trunk_dispatch_keeps_internal_id_off_the_handset_session_id() {
+    use crate::call::domain::LegPurpose;
+    use crate::call::{DialDirection, Dialplan, Location, TransactionCookie};
+    use crate::proxy::call::TrunkReentryCorrelation;
+    use crate::proxy::tests::common::{
+        create_test_request, create_test_server, create_transaction,
+    };
+    use rsipstack::sip::{Method, SipMessage, Transport};
+    use rsipstack::transport::SipAddr;
+    use rsipstack::transport::{channel::ChannelConnection, connection::TransportEvent};
+
+    const ROOT: &str = "0b9e6c1e1b404e8f";
+    const DISPATCH: &str = "fedcba9876543210";
+    let _settings_serial = lock_settings_serial();
+    let _restore = CorrelationSettingsRestore(crate::call::session_id::settings());
+    crate::call::session_id::init_settings(
+        16,
+        crate::call::session_id::SessionIdHeaderMode::Native,
+        true,
+        None,
+    );
+    let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let (mut server, _) = create_test_server().await;
+    Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec!["192.0.2.44".parse().unwrap()];
+    let (tx, _) = create_transaction(request.clone()).await;
+    let (state_tx, _state_rx) = mpsc::unbounded_channel();
+    let dialog = server
+        .dialog_layer
+        .get_or_create_server_invite(&tx, state_tx, None, None)
+        .unwrap();
+    let mut dialplan = Dialplan::new(DISPATCH.into(), request, DialDirection::Inbound)
+        .with_caller("sip:customer@example.test".parse().unwrap())
+        .with_session_id_enabled(true);
+    dialplan
+        .extensions
+        .insert(TrunkReentryCorrelation(ROOT.into()));
+    let context = CallContext {
+        session_id: DISPATCH.into(),
+        dialplan: Arc::new(dialplan),
+        cookie: TransactionCookie::default(),
+        start_time: Instant::now(),
+        original_caller: "sip:customer@example.test".into(),
+        original_callee: "sip:ivr@example.test".into(),
+        max_forwards: 70,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        metadata: None,
+    };
+    let (mut origin, _, _commands) =
+        SipSession::new(server, CancellationToken::new(), None, context, dialog, false);
+    origin.set_root_session_id(ROOT.into());
+
+    let endpoint = &origin.server.endpoint.inner;
+    for addr in endpoint.transport_layer.get_addrs() {
+        endpoint.transport_layer.del_transport(&addr);
+    }
+    let local = SipAddr::new(Transport::Udp, "127.0.0.1:5060".try_into().unwrap());
+    let home = SipAddr::new(Transport::Udp, "192.0.2.44:5070".try_into().unwrap());
+    let (_incoming, incoming_rx) = mpsc::unbounded_channel();
+    let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel();
+    let channel = ChannelConnection::create_connection(incoming_rx, outgoing, local, None)
+        .await
+        .unwrap();
+    endpoint.transport_layer.add_transport(channel.into());
+
+    let agent: rsipstack::sip::Uri = "sip:agent@example.test".parse().unwrap();
+    let mut headers = vec![crate::call::uui::build_uui_header(
+        ROOT, Some("support"), None, None, None,
+    )];
+    crate::call::session_id::set_peer_reentry_root(&mut headers, ROOT);
+    let target = Location {
+        aor: agent.clone(),
+        registered_aor: Some(agent.clone()),
+        home_proxy: Some(home),
+        headers: Some(headers),
+        ..Default::default()
+    };
+    let leg_id = LegId::from("agent");
+    origin.legs.insert(leg_id.clone(), Leg::new(leg_id.clone()));
+    origin
+        .initiate_sip_leg(&leg_id, target, Some(LegPurpose::Agent), None)
+        .await
+        .unwrap();
+    let invite = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match outgoing_rx.recv().await {
+                Some(TransportEvent::Incoming(SipMessage::Request(request), _, _))
+                    if request.method == Method::Invite => break request,
+                Some(_) => {}
+                None => panic!("SIP transport closed before sending INVITE"),
+            }
+        }
+    })
+    .await
+    .expect("dispatch INVITE");
+    assert!(
+        invite
+            .headers
+            .iter()
+            .all(|h| !h.name().eq_ignore_ascii_case("Session-ID")),
+        "the peer's legacy header passthrough must not see an internal Session-ID"
+    );
+    let uui = crate::call::uui::extract_cc_uui(&invite.headers).expect("dispatch UUI");
+    assert_eq!(uui.session_id, DISPATCH);
+    assert_eq!(uui.queue_id.as_deref(), Some("support"));
+    assert_eq!(uui.leg.as_deref(), Some("agent"));
+    let uui_value = invite
+        .headers
+        .iter()
+        .find(|h| h.name().eq_ignore_ascii_case(crate::call::uui::UUI_HEADER_NAME))
+        .expect("CC UUI header on the dispatch INVITE")
+        .value()
+        .to_string();
+    assert_eq!(
+        crate::call::uui::uui_param(
+            &uui_value,
+            crate::call::session_id::PEER_REENTRY_ROOT_PARAM
+        )
+        .as_deref(),
+        Some(ROOT)
+    );
+
+    // A plain internal relay can have the regular Session-ID switch disabled.
+    // Verified peer reentry still has a business root to send to the handset.
+    let mut relay =
+        delivery_session_from_request(invite, None, false, true, false, false, false).await;
+    assert_eq!(relay.root_session_id_str(), ROOT);
+    let target = Location {
+        aor: agent.clone(),
+        registered_aor: Some(agent),
+        ..Default::default()
+    };
+    let (handset, ..) = relay
+        .build_target_invite_option(&target, None, None)
+        .await
+        .unwrap();
+    assert_eq!(header_count_of(&handset, "Session-ID"), 1);
+    assert_eq!(
+        header_value_of(&handset, "Session-ID")
+            .unwrap()
+            .split(';')
+            .next(),
+        Some(ROOT)
+    );
+    origin.cancel_token.cancel();
 }

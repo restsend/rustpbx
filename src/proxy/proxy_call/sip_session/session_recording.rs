@@ -1006,15 +1006,23 @@ impl SipSession {
         // One writer per `call_id` row (see `callrecord::CdrRowOwner`): the
         // session that minted the id writes it; a REFER-Replaces successor
         // inherited the id yet carries the transferred call's one record, so
-        // it writes too. Every other adopted leg leaves the row to its
-        // minter and only updates it later with its own fragments.
+        // it keeps writing. A split peer delivery mints a distinct control
+        // id - its CDR row is keyed by that id, so it writes it even though
+        // the dispatcher still owns the CC statistics. Every other adopted
+        // leg leaves the row to its minter and only updates it later with its
+        // own fragments.
         let transferred_identity = self
             .extensions
             .read()
             .get::<crate::call::TransferredRecordIdentity>()
             .cloned();
+        let split_delivery = self
+            .extensions
+            .read()
+            .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+            .is_some();
         extensions.insert(crate::callrecord::CdrRowOwner(
-            self.owns_statistics || transferred_identity.is_some(),
+            self.owns_statistics || transferred_identity.is_some() || split_delivery,
         ));
         // Per-leg media counters, captured once: they feed both the CDR
         // `media_quality` metadata and the answered-but-silent-leg detection

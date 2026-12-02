@@ -4117,15 +4117,27 @@ mod tests {
 
     #[tokio::test]
     async fn http_upload_success_writes_back_recording_url_and_trace() {
+        const ROOT_ID: &str = "original-session";
+        const UUID: &str = "a24a6f39-aaf8-4db7-a6e0-6348655aa1ac";
+        // A real WAV fixture from the media crate's test assets (0.5.1 keeps
+        // its own fixtures/sample.wav; main has none under src/).
+        const WAV: &[u8] =
+            include_bytes!("../../crates/rustpbx-media/test-assets/prompts/goodbye.wav");
+        const UPLOADED_URL: &str = "https://recordings.example/trace-success.wav";
         let requests = Arc::new(AtomicUsize::new(0));
         let request_count = requests.clone();
         let app = axum::Router::new().route(
             "/recording",
-            axum::routing::post(move |_request: axum::extract::Request| {
+            axum::routing::post(move |body: axum::body::Bytes| {
                 let request_count = request_count.clone();
                 async move {
+                    assert!(body.windows(WAV.len()).any(|window| window == WAV));
+                    assert!(body.windows(11).any(|window| window == b"filecontent"));
                     request_count.fetch_add(1, Ordering::Relaxed);
-                    "https://recordings.example/trace-success.wav"
+                    axum::Json(json!({
+                        "status": "success",
+                        "download_url_https": UPLOADED_URL,
+                    }))
                 }
             }),
         );
@@ -4139,59 +4151,128 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("trace-success.wav");
-        tokio::fs::write(&path, b"wav").await.expect("write");
+        tokio::fs::write(&path, WAV).await.expect("write");
         let path_str = path.to_string_lossy().into_owned();
         let policy = RecordingPolicy {
             enabled: Some(true),
             recording_type: Some(RecordingType::Http),
             url: Some(format!("http://{address}/recording")),
+            method: Some("POST".to_string()),
+            file_field: Some("filecontent".to_string()),
+            file_name: Some("{key}".to_string()),
+            content_type: Some("application/octet-stream".to_string()),
+            response_url_path: Some("download_url_https".to_string()),
+            response_success: Some(crate::http_util::SuccessRule {
+                path: "status".to_string(),
+                equals: json!("success"),
+            }),
             ..Default::default()
         };
-        let db = trace_test_db("http-success-trace").await;
+        let db = crate::models::connect_db("sqlite::memory:", None)
+            .await
+            .expect("in-memory CDR database");
+        crate::callrecord::create_call_record_table(&db, "rustpbx_call_records")
+            .await
+            .expect("create table");
         let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy)));
         let (hook, _, _) = RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()))
             .expect("hook with db");
+        let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+        let mut events = gateway.read().subscribe_events();
+        let hook = hook.with_rwi_gateway(gateway);
         let now = chrono::Utc::now();
-        let mut record = CallRecord {
-            call_id: "http-success-trace".to_string(),
+        // The returning leg of an R->G->R trunk re-entry: public call id =
+        // logical root, but a physically disjoint episode of that root.
+        let record = CallRecord {
+            call_id: ROOT_ID.to_string(),
+            session_id: Some(ROOT_ID.to_string()),
             start_time: now - chrono::Duration::seconds(8),
             answer_time: Some(now - chrono::Duration::seconds(7)),
             end_time: now,
             recorder: vec![CallRecordMedia {
-                unique_id: None,
-                track_id: "mixed".to_string(),
+                unique_id: Some(UUID.to_string()),
+                track_id: "segment:agent:1".to_string(),
                 path: path_str.clone(),
-                size: 3,
-                extra: None,
+                size: WAV.len() as u64,
+                extra: Some(HashMap::from([
+                    ("segment_type".to_string(), json!("agent")),
+                    ("agent_id".to_string(), json!("1001")),
+                ])),
             }],
-            details: CallDetails::default(),
+            details: CallDetails {
+                direction: "inbound".to_string(),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        hook.on_record_completed(std::slice::from_mut(&mut record))
+        let root_record = CallRecord {
+            call_id: ROOT_ID.to_string(),
+            session_id: Some(ROOT_ID.to_string()),
+            start_time: record.start_time - chrono::Duration::seconds(8),
+            end_time: record.start_time,
+            ..Default::default()
+        };
+        let mut records = [root_record, record];
+        crate::callrecord::database::persist_call_record_batch(&db, &mut records)
+            .await
+            .expect("persist root and returning-leg CDRs");
+        assert_eq!(records[1].call_id, ROOT_ID, "public call id stays the root");
+        let stored_id = records[1].stored_call_id().to_owned();
+        assert_ne!(stored_id, ROOT_ID, "the later episode gets its own row id");
+        hook.on_record_completed(&mut records[1..])
             .await
             .expect("hook");
 
         assert_eq!(requests.load(Ordering::Relaxed), 1);
-        // The row was saved before this hook ran with the local path; the
-        // successful upload must write the final URL back.
-        let row = stored_row(&db, "http-success-trace").await;
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let entry = events.recv().await.expect("recording event");
+                if entry.event.event_type == "recording_metadata_available" {
+                    break entry.event.payload;
+                }
+            }
+        })
+        .await
+        .expect("recording upload must notify the business index");
+        // The business index sees the LOGICAL root; the episode stays
+        // addressable by its public id and the segment's unique_id.
+        assert_eq!(event["session_id"], ROOT_ID);
+        assert_eq!(event["call_id"], ROOT_ID);
+        assert_eq!(event["metadata"]["unique_id"], UUID);
+        assert_eq!(event["metadata"]["agent_id"], "1001");
+        assert_eq!(event["metadata"]["download_url"], UPLOADED_URL);
+        // The rows were saved before this hook ran with the local path; the
+        // successful upload must write the final URL back to the EPISODE's
+        // row (by stored id), never to the root's.
+        let rows = CallRecordEntity::find()
+            .filter(Column::SessionId.eq(ROOT_ID))
+            .all(&db)
+            .await
+            .expect("query both CDRs by the original session ID");
+        assert_eq!(rows.len(), 2);
+        let root = rows
+            .iter()
+            .find(|row| row.call_id == ROOT_ID)
+            .expect("root CDR");
+        assert!(root.recording_url.is_none());
+        let row = rows
+            .iter()
+            .find(|row| row.call_id == stored_id)
+            .expect("returning-leg CDR");
         assert_eq!(
             row.recording_url.as_deref(),
-            Some("https://recordings.example/trace-success.wav"),
+            Some(UPLOADED_URL),
             "recording_url must be written back after a successful upload"
         );
         assert_eq!(row.recording_duration_secs, Some(8));
-        let trace = stored_trace(&db, "http-success-trace").await;
+        let trace = stored_trace(&db, &stored_id).await;
         let entry = trace_entry(&trace, "recording.uploaded");
         // Successful uploads are neutral `recording` timeline entries, not
         // error-tagged ones.
         assert_eq!(entry["kind"], "recording");
         assert_eq!(entry["severity"], "info");
-        assert_eq!(
-            entry["detail"]["url"],
-            "https://recordings.example/trace-success.wav"
-        );
-        assert_eq!(entry["detail"]["bytes"], 3);
+        assert_eq!(entry["detail"]["url"], UPLOADED_URL);
+        assert_eq!(entry["detail"]["bytes"], WAV.len());
     }
 
     #[tokio::test]
