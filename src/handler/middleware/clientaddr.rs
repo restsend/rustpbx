@@ -48,14 +48,17 @@ impl ClientAddr {
         connect_info: Option<SocketAddr>,
     ) -> Self {
         let trust_forwarded = forwarded_headers_trusted();
+        // The SCHEME header is a transport tag, not an identity claim: an
+        // upstream TLS terminator (the standard WSS deployment) rewrites the
+        // wire to plain WS while clients keep speaking WSS, so the endpoint's
+        // transport table and the REGISTER's advertised transport must agree
+        // on it. Unlike the FOR-family below it carries no source-IP trust —
+        // a forged value only mislabels the attacker's own connection.
         let is_secure = match uri.scheme_str() {
             Some("wss") | Some("https") => true,
-            _ => {
-                trust_forwarded
-                    && headers
-                        .get("x-forwarded-proto")
-                        .is_some_and(|v| v == "https")
-            }
+            _ => headers
+                .get("x-forwarded-proto")
+                .is_some_and(|v| v == "https"),
         };
 
         let mut remote_addr = connect_info
