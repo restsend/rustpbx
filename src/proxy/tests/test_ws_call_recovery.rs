@@ -18,19 +18,60 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn connect(port: u16) -> Ws {
+    connect_ws(port, false).await
+}
+
+/// The cc logout tests reuse this harness: `secure` models an upstream TLS
+/// terminator rewriting the scheme (same as the production /ws route).
+pub async fn connect_ws(port: u16, secure: bool) -> Ws {
     let mut request = format!("ws://127.0.0.1:{port}/")
         .into_client_request()
         .unwrap();
     request
         .headers_mut()
         .insert("sec-websocket-protocol", "sip".parse().unwrap());
+    if secure {
+        request
+            .headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+    }
     tokio_tungstenite::connect_async(request).await.unwrap().0
 }
 
-async fn receive(ws: &mut Ws) -> SipMessage {
+// Use the production HTTP-upgraded channel adapter, including its close semantics.
+pub async fn serve_ws(
+    ws_listener: tokio::net::TcpListener,
+    inner: Arc<crate::proxy::server::SipServerInner>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let endpoint = inner.endpoint.inner.clone();
+    let ws_cancel = cancel.clone();
+    let ws_router = axum::Router::new().route(
+        "/",
+        axum::routing::get(
+            async move |client: crate::handler::middleware::clientaddr::ClientAddr,
+                        upgrade: axum::extract::WebSocketUpgrade| {
+                upgrade.protocols(["sip"]).on_upgrade(async move |socket| {
+                    crate::proxy::ws::sip_ws_handler(ws_cancel, client, socket, endpoint, None)
+                        .await;
+                })
+            },
+        ),
+    );
+    tokio::spawn(async move {
+        axum::serve(
+            ws_listener,
+            ws_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    })
+}
+
+pub async fn receive(ws: &mut Ws) -> SipMessage {
     loop {
         match ws.next().await.expect("WS remains open").unwrap() {
             Message::Text(text) => return SipMessage::try_from(text.as_bytes()).unwrap(),
