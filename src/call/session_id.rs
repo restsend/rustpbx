@@ -137,6 +137,79 @@ pub(crate) fn extract_peer_consultation_ids(request: &Request) -> Option<(String
     (child != parent).then_some((parent, child))
 }
 
+/// Attended-transfer commit facts ride the `consult-state=talk` UUI header
+/// (RFC 7433) as parameters — never a custom header. The dispatching node
+/// stamps them on the UPDATE toward the retained participant's registration
+/// node; that node trusts them only from a cluster transport peer AND only
+/// when they match the consult ids captured by the original cluster INVITE.
+pub(crate) const COMMIT_ROOT: &str = "commit-root";
+pub(crate) const COMMIT_CONSULT: &str = "commit-consult";
+pub(crate) const COMMIT_DIRECTION: &str = "commit-direction";
+pub(crate) const COMMIT_TRANSFEROR: &str = "commit-transferor";
+pub(crate) const COMMIT_PARTIES: &str = "commit-parties";
+pub(crate) const COMMIT_PARAMS: [&str; 5] = [
+    COMMIT_ROOT,
+    COMMIT_CONSULT,
+    COMMIT_DIRECTION,
+    COMMIT_TRANSFEROR,
+    COMMIT_PARTIES,
+];
+
+/// The commit facts read from one `consult-state` UUI header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttendedCommit {
+    pub root: String,
+    pub consult: String,
+    pub direction: String,
+    pub transferor: Option<String>,
+    /// JSON `RootCallInfo`, when the dispatching node captured the parties.
+    pub parties: Option<String>,
+}
+
+/// Parse the commit facts: exactly one UUI header may carry them.
+pub(crate) fn attended_commit_from_headers(
+    headers: &rsipstack::sip::Headers,
+) -> Option<AttendedCommit> {
+    let commits: Vec<String> = headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case(crate::call::uui::UUI_HEADER_NAME))
+        .map(|h| h.value().to_string())
+        .filter(|v| crate::call::uui::uui_param(v, COMMIT_ROOT).is_some())
+        .collect();
+    if commits.len() != 1 {
+        return None;
+    }
+    let value = &commits[0];
+    Some(AttendedCommit {
+        root: crate::call::uui::uui_param(value, COMMIT_ROOT)?,
+        consult: crate::call::uui::uui_param(value, COMMIT_CONSULT)?,
+        direction: crate::call::uui::uui_param(value, COMMIT_DIRECTION)?,
+        transferor: crate::call::uui::uui_param(value, COMMIT_TRANSFEROR),
+        parties: crate::call::uui::uui_param(value, COMMIT_PARTIES),
+    })
+}
+
+/// Build the `consult-state=talk` UUI value carrying the commit facts.
+pub(crate) fn attended_commit_uui_value(
+    root: &str,
+    consult: &str,
+    direction: &str,
+    transferor: &str,
+    parties: Option<&serde_json::Value>,
+) -> String {
+    let mut params: Vec<(&str, &str)> = vec![
+        (COMMIT_ROOT, root),
+        (COMMIT_CONSULT, consult),
+        (COMMIT_DIRECTION, direction),
+        (COMMIT_TRANSFEROR, transferor),
+    ];
+    let parties_json = parties.map(serde_json::Value::to_string);
+    if let Some(parties) = parties_json.as_deref() {
+        params.push((COMMIT_PARTIES, parties));
+    }
+    crate::call::uui::append_uui_params("consult-state=talk", &params)
+}
+
 /// Serialisation lock for settings-swapping tests: the generator settings
 /// are process-global, so tests in this crate that install their own
 /// settings hold this lock for the whole test — sibling swaps (negative

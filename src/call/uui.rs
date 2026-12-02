@@ -276,6 +276,63 @@ pub fn build_uui_header(
     )
 }
 
+/// Append URL-encoded parameters to a UUI header value (`k=v;k2=v2`).
+pub fn append_uui_params(value: &str, params: &[(&str, &str)]) -> String {
+    let mut out = value.to_string();
+    for (key, value) in params {
+        out.push(';');
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&urlencoding::encode(value));
+    }
+    out
+}
+
+/// Read one parameter from a (possibly non-CC) UUI header value such as
+/// `consult-state=talk;k=v`. Values are URL-decoded like `qn`.
+pub fn uui_param(value: &str, key: &str) -> Option<String> {
+    value.split(';').skip(1).find_map(|param| {
+        let (k, v) = param.trim().split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| {
+                urlencoding::decode(v.trim())
+                    .map(|s| s.into_owned())
+                    .unwrap_or_else(|_| v.trim().to_string())
+            })
+    })
+}
+
+/// Whether any UUI header carries one of the named parameters.
+pub fn uui_param_present(headers: &[Header], keys: &[&str]) -> bool {
+    headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case(UUI_HEADER_NAME))
+        .any(|h| keys.iter().any(|k| uui_param(&h.value(), k).is_some()))
+}
+
+/// Drop the named parameters from every UUI header carrying them (in place).
+pub fn remove_uui_params(headers: &mut Vec<Header>, keys: &[&str]) {
+    for header in headers.iter_mut() {
+        if !header.name().eq_ignore_ascii_case(UUI_HEADER_NAME) {
+            continue;
+        }
+        let value = header.value().to_string();
+        let parts: Vec<&str> = value.split(';').collect();
+        let kept: Vec<&str> = parts
+            .iter()
+            .filter(|p| {
+                let key = p.split('=').next().unwrap_or(p).trim();
+                !keys.iter().any(|k| key.eq_ignore_ascii_case(k))
+            })
+            .copied()
+            .collect();
+        if kept.len() != parts.len() {
+            *header = Header::Other(UUI_HEADER_NAME.to_string(), kept.join(";"));
+        }
+    }
+}
+
 /// Stamp the additive consultation identity onto the CC UUI header
 /// (`consult-parent=` / `consult-session=` data segments, URL-encoded like
 /// `qn`). Merges into an existing CC UUI header, replacing any previous

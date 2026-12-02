@@ -734,6 +734,12 @@ pub enum CallCommand {
         partner_session: String,
         root_session_id: String,
         direction: crate::call::DialDirection,
+        /// The transferor's agent identity (when the REFER rode an agent's
+        /// dialog) — the departing seat named on `call_transfer_retained`.
+        transferor_agent: Option<String>,
+        /// The original parties captured by the dispatching node, carried to
+        /// the retained participant's registration node.
+        original_parties: Option<crate::rwi::RootCallInfo>,
         their_leg: LegId,
     },
 

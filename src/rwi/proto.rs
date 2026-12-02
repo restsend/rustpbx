@@ -89,6 +89,9 @@ pub(crate) struct RetainedTransfer {
     pub root_session_id: String,
     pub direction: String,
     pub agent_id: String,
+    /// The original parties (display names) captured by the dispatching node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<RootCallInfo>,
 }
 
 pub use crate::rwi::event::RwiEvent;

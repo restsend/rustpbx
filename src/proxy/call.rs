@@ -3278,6 +3278,27 @@ impl CallModule {
     async fn process_message(&self, tx: &mut Transaction) -> Result<()> {
         let dialog_id =
             DialogId::try_from((&tx.original, TransactionRole::Server)).map_err(|e| anyhow!(e))?;
+        // The initial INVITE's peer identity is insufficient for an UPDATE.
+        // Only the actual transport peer may supply the attended-commit
+        // facts (UUI params on the consult-state header): a request that is
+        // not an UPDATE, or does not arrive from a cluster peer's transport,
+        // has them stripped before any dialog sees it.
+        if crate::call::uui::uui_param_present(&tx.original.headers.0, &crate::call::session_id::COMMIT_PARAMS)
+            && (tx.original.method != rsipstack::sip::Method::Update
+                || !tx
+                    .connection
+                    .as_ref()
+                    .and_then(|connection| connection.get_remote_addr())
+                    .and_then(|source| source.addr.host.clone().try_into().ok())
+                    .is_some_and(|ip: std::net::IpAddr| {
+                        self.inner.server.cluster_peer_ips.contains(&ip)
+                    }))
+        {
+            crate::call::uui::remove_uui_params(
+                &mut tx.original.headers.0,
+                &crate::call::session_id::COMMIT_PARAMS,
+            );
+        }
         let mut dialog = match self.inner.dialog_layer.get_dialog(&dialog_id) {
             Some(dialog) => dialog,
             None => {
@@ -3635,5 +3656,60 @@ impl ProxyModule for CallModule {
 
     async fn on_transaction_end(&self, _tx: &mut Transaction) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::tests::common::{create_test_server, create_test_request, create_transaction};
+    use rsipstack::sip::Method;
+
+    /// The attended-commit facts (UUI params on the `consult-state` header)
+    /// survive only on an UPDATE arriving from a cluster peer's actual
+    /// transport; anything else has them stripped before a dialog sees it.
+    #[tokio::test]
+    async fn attended_commit_params_require_actual_cluster_transport() {
+        use crate::call::session_id::{COMMIT_PARAMS, COMMIT_ROOT, attended_commit_uui_value};
+        use crate::call::uui::{UUI_HEADER_NAME, uui_param};
+
+        for (method, peer, retained) in [
+            (Method::Update, "127.0.0.1", true),
+            (Method::Update, "192.0.2.44", false),
+            (Method::Invite, "127.0.0.1", false),
+        ] {
+            let label = format!("{method} from {peer}");
+            let (mut server, config) = create_test_server().await;
+            Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec![peer.parse().unwrap()];
+            let module = CallModule::new(config, server);
+            let mut request =
+                create_test_request(method, "dispatcher", None, "example.test", None);
+            let commit = attended_commit_uui_value(
+                "root-call",
+                "consult-call",
+                "inbound",
+                "agent-a",
+                None,
+            );
+            request
+                .headers
+                .push(rsipstack::sip::Header::UserToUser(commit.into()));
+            let (mut tx, _) = create_transaction(request).await;
+            module.process_message(&mut tx).await.unwrap();
+            let uui = tx
+                .original
+                .headers
+                .iter()
+                .find(|h| h.name().eq_ignore_ascii_case(UUI_HEADER_NAME))
+                .expect("the consult-state UUI header survives the gate");
+            let value = uui.value().to_string();
+            assert_eq!(uui_param(&value, COMMIT_ROOT).is_some(), retained, "{label}");
+            assert_eq!(
+                uui_param(&value, COMMIT_ROOT).is_some(),
+                COMMIT_PARAMS.iter().any(|k| uui_param(&value, k).is_some()),
+                "either every commit param survives or none does"
+            );
+            assert!(value.starts_with("consult-state=talk"), "{value}");
+        }
     }
 }

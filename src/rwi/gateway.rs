@@ -978,12 +978,16 @@ impl RwiGateway {
     /// Broadcast without the webhook tap — the committed-writer path
     /// publishes its own confirmed webhook for the same fact, so this mirrors
     /// only the session fan-out and the event tap.
+    // Wired by the cc committed agent-logout writer (cc Phase D cluster).
+    #[allow(dead_code)]
     pub(crate) fn broadcast_event_without_webhook(&self, event: &RwiEvent) {
         self.dispatch(&String::new(), event, DispatchTarget::Broadcast { webhook: false });
     }
 
     /// Whether any webhook consumer is attached (the outbox may be shared
     /// with another node, so absence here does not prove absence everywhere).
+    // Wired by the cc committed agent-logout writer (cc Phase D cluster).
+    #[allow(dead_code)]
     pub(crate) fn has_webhook(&self) -> bool {
         self.webhook_tx
             .as_ref()
@@ -1001,6 +1005,8 @@ impl RwiGateway {
     /// caller decides whether that is acceptable (another node sharing the
     /// outbox may still deliver). Consumed by the committed agent-logout
     /// writer (cc logout cluster).
+    // Wired by the cc committed agent-logout writer (cc Phase D cluster).
+    #[allow(dead_code)]
     pub(crate) fn enqueue_confirmed_webhook(
         &self,
         event: RwiEvent,
