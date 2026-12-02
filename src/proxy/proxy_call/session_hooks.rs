@@ -239,7 +239,9 @@ pub struct NormalizedHangupBy(pub String);
 
 /// The peer's control ID that owns the shared CC reservation.
 #[derive(Clone)]
-pub(crate) struct PeerDispatchSessionId(pub String);
+/// Visible to the CC addon: the peer-delivery binding keys on this control
+/// id (`agent_binding_session_id`).
+pub struct PeerDispatchSessionId(pub String);
 
 /// Active parent verified from the authenticated agent's occupied call.
 #[derive(Clone)]
