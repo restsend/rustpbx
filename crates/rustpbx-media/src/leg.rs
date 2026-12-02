@@ -437,9 +437,12 @@ impl LegInner {
             .push(sr_times.clone());
         let rtcp_stats = LegRtcpStats::new();
 
+        // rustrtc spawns the peer's socket / sender / receiver tasks during
+        // construction: bind them to the media runtime (when the process
+        // configured one) so RTP load never lands on the SIP runtime.
+        let worker = crate::runtime::bind_peer(&mut rtc_config);
+        let _media_context = worker.as_ref().map(|handle| handle.enter());
         let pc = {
-            let handle = tokio::runtime::Handle::try_current();
-            let _guard = handle.as_ref().ok().map(|h| h.enter());
             let span = tracing::info_span!("media_leg", session_id = rtc_config.label.as_deref(), leg_id = %label);
             span.in_scope(|| PeerConnection::new(rtc_config))
         };
@@ -1858,7 +1861,7 @@ fn build_rtc_config(cfg: &LegConfig) -> RtcConfiguration {
         rtp_buffer_capacity: 100,
         // Correlate rustrtc media/ICE logs with the call (see LegConfig::call_id).
         label: cfg.call_id.clone(),
-        runtime_handle: tokio::runtime::Handle::try_current().ok(),
+        runtime_handle: crate::runtime::media_runtime_handle(),
         media_capabilities: Some(rustrtc::config::MediaCapabilities {
             audio: cfg.codecs.iter().map(audio_capability_from_codec).collect(),
             video: cfg.video_codecs.clone(),
@@ -1993,10 +1996,6 @@ pub fn ensure_video_sender_for_pc(
 }
 
 /// The audio sender SSRC of a PC.
-fn sender_ssrc(pc: &PeerConnection) -> u32 {
-    sender_ssrc_for_kind(pc, rustrtc::MediaKind::Audio)
-}
-
 /// The leg's audio RTP sender (the owner of the outbound audio timeline).
 fn audio_rtp_sender(pc: &PeerConnection) -> Option<Arc<rustrtc::RtpSender>> {
     pc.get_transceivers()

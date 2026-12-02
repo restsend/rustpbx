@@ -280,7 +280,9 @@ impl LegPcmStream {
             active: observer_active.clone(),
         }));
 
-        tokio::spawn(decode_task(
+        // The decode task belongs to the peer's media runtime, not to
+        // whichever runtime attached the stream.
+        crate::runtime::peer_worker(pc).spawn(decode_task(
             pkt_rx,
             frame_tx,
             leg_id,

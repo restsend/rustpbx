@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -377,6 +377,7 @@ enum RecorderCommand {
 /// Control handle owned by [`RecordingSession`].
 pub(crate) struct RecorderHandle {
     tx: mpsc::UnboundedSender<RecorderCommand>,
+    capture_requests: Arc<AtomicUsize>,
 }
 
 /// Non-blocking media-path sender installed on the tapped legs' RTP
@@ -387,6 +388,11 @@ pub(crate) struct RecorderHandle {
 /// [`RecorderSender::capture_video_with_profile`]) so neither media kind can
 /// starve the other; both drain into the same recording task.
 pub struct RecorderSender {
+    /// Live recorder installs this session has (armed by the install
+    /// request, released when the recorder is finalized). Until a backend
+    /// is requested the taps skip every capture - no packet clone, no
+    /// queue slot - so a call that never records pays nothing per packet.
+    capture_requests: Arc<AtomicUsize>,
     tx: mpsc::Sender<CapturedRtp>,
     dropped: Arc<AtomicU64>,
     video_tx: Option<mpsc::Sender<CapturedRtp>>,
@@ -407,7 +413,9 @@ pub struct RecorderStatus {
 }
 
 impl RecorderHandle {
-    pub(crate) fn new() -> (
+    pub(crate) fn new(
+        session_id: Option<&str>,
+    ) -> (
         Self,
         RecorderSender,
         mpsc::UnboundedReceiver<RecordingCompletion>,
@@ -416,15 +424,31 @@ impl RecorderHandle {
         let (video_tx, video_rx) = mpsc::channel(DEFAULT_VIDEO_CAPTURE_QUEUE_CAPACITY);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (recorder_finished_tx, recorder_finished_rx) = mpsc::unbounded_channel();
+        let capture_requests = Arc::new(AtomicUsize::new(0));
+        // Tap drop counter shared by the sender and the task's diagnostics.
+        let dropped = Arc::new(AtomicU64::new(0));
+        // Queue-pressure diagnostics name the call on the recorder task.
+        let drop_counter = session_id
+            .filter(|id| !id.is_empty())
+            .map(|id| (id.to_string(), Arc::clone(&dropped)));
         let runtime = recorder_runtime_or_current();
+        let task_requests = Arc::clone(&capture_requests);
         runtime.spawn(async move {
-            RecorderTask::new(rtp_rx, command_rx, recorder_finished_tx)
-                .with_video_rx(video_rx)
-                .run()
-                .await;
+            RecorderTask::new(
+                rtp_rx,
+                command_rx,
+                recorder_finished_tx,
+                task_requests,
+                drop_counter,
+            )
+            .with_video_rx(video_rx)
+            .run()
+            .await;
         }.in_current_span().with_current_subscriber());
-        let sender = RecorderSender::new(rtp_tx).with_video_channel(video_tx);
-        (Self { tx: command_tx }, sender, recorder_finished_rx)
+        let sender = RecorderSender::new(rtp_tx, Arc::clone(&capture_requests))
+            .with_video_channel(video_tx)
+            .with_dropped_counter(dropped);
+        (Self { tx: command_tx, capture_requests }, sender, recorder_finished_rx)
     }
 
     pub(crate) async fn status(&self) -> Result<RecorderStatus> {
@@ -443,13 +467,19 @@ impl RecorderHandle {
         max_duration: Option<Duration>,
     ) -> Result<()> {
         let (reply, response) = oneshot::channel();
+        // Capture from the install request, including slow backend
+        // initialization; released again if the install fails.
+        self.capture_requests.fetch_add(1, Ordering::Release);
         self.tx
             .send(RecorderCommand::SetRecorder {
                 recorder,
                 max_duration,
                 reply,
             })
-            .map_err(|_| anyhow!("recording task stopped"))?;
+            .map_err(|_| {
+                self.capture_requests.fetch_sub(1, Ordering::Release);
+                anyhow!("recording task stopped")
+            })?;
         response
             .await
             .map_err(|_| anyhow!("recording task stopped"))?
@@ -479,13 +509,21 @@ impl RecorderHandle {
 }
 
 impl RecorderSender {
-    pub(crate) fn new(tx: mpsc::Sender<CapturedRtp>) -> Self {
+    pub(crate) fn new(tx: mpsc::Sender<CapturedRtp>, capture_requests: Arc<AtomicUsize>) -> Self {
         Self {
+            capture_requests,
             tx,
             dropped: Arc::new(AtomicU64::new(0)),
             video_tx: None,
             video_dropped: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Share the tap drop counter with the task's queue-pressure report.
+    /// Called once by [`RecorderHandle::new`].
+    pub(crate) fn with_dropped_counter(mut self, dropped: Arc<AtomicU64>) -> Self {
+        self.dropped = dropped;
+        self
     }
 
     /// Attach the video capture queue. Called once by
@@ -512,6 +550,10 @@ impl RecorderSender {
         peer_addr: Option<std::net::SocketAddr>,
         profile: Option<Arc<NegotiatedLegProfile>>,
     ) {
+        // No backend requested yet: skip the clone and the queue slot.
+        if self.capture_requests.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let received_at_micros = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_micros() as u64)
@@ -526,10 +568,9 @@ impl RecorderSender {
         if let Err(error) = self.tx.try_send(captured)
             && matches!(error, mpsc::error::TrySendError::Full(_))
         {
-            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            if dropped == 1 || dropped % 1000 == 0 {
-                warn!(dropped, "recording RTP queue full; packet dropped");
-            }
+            // Counted here; the recorder task reports it with the call's
+            // identity (report_queue_overflow) - never log on the media path.
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -547,6 +588,9 @@ impl RecorderSender {
         let Some(video_tx) = self.video_tx.as_ref() else {
             return;
         };
+        if self.capture_requests.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let received_at_micros = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_micros() as u64)
@@ -586,6 +630,7 @@ impl RecorderSender {
 impl Clone for RecorderSender {
     fn clone(&self) -> Self {
         Self {
+            capture_requests: Arc::clone(&self.capture_requests),
             tx: self.tx.clone(),
             dropped: Arc::clone(&self.dropped),
             video_tx: self.video_tx.clone(),
@@ -595,6 +640,12 @@ impl Clone for RecorderSender {
 }
 
 struct RecorderTask {
+    /// `(session_id, tap drop counter)`: the session the queue belongs to
+    /// and the shared count of packets the taps rejected.
+    drop_counter: Option<(String, Arc<AtomicU64>)>,
+    /// Drop count already reported for the current recorder.
+    reported_drops: u64,
+    capture_requests: Arc<AtomicUsize>,
     rtp_rx: mpsc::Receiver<CapturedRtp>,
     video_rx: Option<mpsc::Receiver<CapturedRtp>>,
     command_rx: mpsc::UnboundedReceiver<RecorderCommand>,
@@ -609,8 +660,13 @@ impl RecorderTask {
         rtp_rx: mpsc::Receiver<CapturedRtp>,
         command_rx: mpsc::UnboundedReceiver<RecorderCommand>,
         recorder_finished_tx: mpsc::UnboundedSender<RecordingCompletion>,
+        capture_requests: Arc<AtomicUsize>,
+        drop_counter: Option<(String, Arc<AtomicU64>)>,
     ) -> Self {
         Self {
+            drop_counter,
+            reported_drops: 0,
+            capture_requests,
             rtp_rx,
             video_rx: None,
             command_rx,
@@ -618,6 +674,20 @@ impl RecorderTask {
             recorder: None,
             paused: false,
             deadline: None,
+        }
+    }
+
+    /// Report tap-side queue drops with the call's identity: once on the
+    /// first drop of a recorder, then per further thousand.
+    fn report_queue_overflow(&mut self) {
+        if let Some((session_id, counter)) = &self.drop_counter {
+            let dropped = counter.load(Ordering::Relaxed);
+            if dropped > 0
+                && (self.reported_drops == 0 || dropped / 1000 > self.reported_drops / 1000)
+            {
+                warn!(%session_id, dropped, "recording RTP queue full; packet dropped");
+                self.reported_drops = dropped;
+            }
         }
     }
 
@@ -632,6 +702,7 @@ impl RecorderTask {
         // with the command/RTP branch bodies that need `&mut self`.
         let mut video_rx = self.video_rx.take();
         loop {
+            self.report_queue_overflow();
             tokio::select! {
                 biased;
                 command = self.command_rx.recv() => {
@@ -646,20 +717,18 @@ impl RecorderTask {
                             reply,
                         } => {
                             let result = self.set_recorder(recorder, max_duration).await;
-                            if result.is_ok() {
-                                // Re-anchor at install (incident 477410):
-                                // capture is armed by the first install
-                                // request, so the pre-install backlog never
-                                // had a recorder to go to — discard it here
-                                // instead of replaying it into the fresh
-                                // file. Mirrors the Resume path's
-                                // paused-backlog drop (re-anchor on fresh
-                                // media).
-                                drain_captures(&mut self.rtp_rx);
-                                if let Some(rx) = video_rx.as_mut() {
-                                    drain_captures(rx);
-                                }
+                            if result.is_err() {
+                                self.capture_requests.fetch_sub(1, Ordering::Release);
                             }
+                            // No re-anchoring at install (incident 477410 is
+                            // closed upstream of here): capture is armed by
+                            // the install request itself, so the only packets
+                            // queued at this point were tapped AFTER the
+                            // recording was requested - the start of the
+                            // recording, including a slow backend's
+                            // initialization window - and belong in the file.
+                            // An idle call never reaches the queue (see
+                            // RecorderSender::capture_requests).
                             let _ = reply.send(result);
                         }
                         RecorderCommand::QueryStatus { reply } => {
@@ -771,6 +840,10 @@ impl RecorderTask {
         video_rx: &mut Option<mpsc::Receiver<CapturedRtp>>,
     ) -> RecordingCompletion {
         self.deadline = None;
+        if self.recorder.is_some() {
+            self.capture_requests.fetch_sub(1, Ordering::Release);
+        }
+        self.report_queue_overflow();
         // Drain both queues into local buffers first: writing to the recorder
         // needs `&mut self`, so the borrow of the receivers must end first.
         let mut backlog = {
@@ -938,6 +1011,56 @@ mod tests {
         ) -> Result<Vec<u8>> {
             Ok(Vec::new())
         }
+    }
+
+    /// Until a backend is requested the taps skip the capture queue entirely
+    /// (no slot, no drop, no clone); a failed install releases the request
+    /// again; the install request itself arms capture, so a packet tapped
+    /// while the backend is still initializing is recorded; finalizing
+    /// releases it.
+    #[tokio::test]
+    async fn idle_capture_preserves_capacity_and_start_captures_immediately() {
+        use rustrtc::peer_connection::RtpObserver;
+        let (handle, sender, _) = RecorderHandle::new(None);
+        let tap = crate::ingress_tap::IngressTap::new(8, vec![0], Some(sender.clone()));
+        let addr = "127.0.0.1:4000".parse().unwrap();
+        let sample = packet(0, 1, 160);
+        for _ in 0..=DEFAULT_CAPTURE_QUEUE_CAPACITY {
+            tap.on_ingress(&sample, addr);
+        }
+        assert_eq!(tap.ingress_packet_count(), DEFAULT_CAPTURE_QUEUE_CAPACITY as u64 + 1);
+        assert_eq!(sender.tx.capacity(), DEFAULT_CAPTURE_QUEUE_CAPACITY);
+        assert_eq!(sender.dropped_packets(), 0);
+
+        let invalid = FileRecorder::new(
+            RecorderOption {
+                samplerate: Some(0),
+                ..Default::default()
+            },
+            profile(),
+            2,
+            false,
+        );
+        assert!(handle.set_recorder(Box::new(invalid), None).await.is_err());
+        tap.on_ingress(&sample, addr);
+        assert_eq!(sender.tx.capacity(), DEFAULT_CAPTURE_QUEUE_CAPACITY);
+
+        let backend = Arc::new(CountingBackend::new());
+        let recorder = Box::new(SipflowRecorder::new(backend.clone(), "idle-to-recording"));
+        let start = handle.set_recorder(recorder, None);
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("recorder worker has not been scheduled yet"),
+            _ = std::future::ready(()) => {}
+        }
+        tap.on_ingress(&sample, addr);
+        start.await.unwrap();
+        tap.on_egress(&sample, addr);
+        handle.stop_recorder().await.unwrap();
+        assert_eq!(backend.recorded.load(Ordering::SeqCst), 2);
+        tap.on_egress(&sample, addr);
+        assert_eq!(sender.tx.capacity(), DEFAULT_CAPTURE_QUEUE_CAPACITY);
     }
 
     #[tokio::test]
@@ -1168,8 +1291,21 @@ mod tests {
             let (tx, rx) = mpsc::channel(8);
             let (command_tx, command_rx) = mpsc::unbounded_channel();
             let (finished_tx, _finished_rx) = mpsc::unbounded_channel();
-            let task = tokio::spawn(RecorderTask::new(rx, command_rx, finished_tx).run());
-            let handle = RecorderHandle { tx: command_tx };
+            let capture_requests = Arc::new(AtomicUsize::new(0));
+            let task = tokio::spawn(
+                RecorderTask::new(
+                    rx,
+                    command_rx,
+                    finished_tx,
+                    Arc::clone(&capture_requests),
+                    None,
+                )
+                .run(),
+            );
+            let handle = RecorderHandle {
+                tx: command_tx,
+                capture_requests,
+            };
             handle.set_recorder(Box::new(FileRecorder::new(
                 RecorderOption {
                     recorder_file: path.to_string_lossy().into_owned(),
@@ -1567,7 +1703,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_stop_returns_recorder_result() {
-        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new();
+        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new(None);
         assert!(!handle.status().await.unwrap().active);
         let temp = tempfile::NamedTempFile::new().unwrap();
         let path = temp.path().to_string_lossy().into_owned();
@@ -1612,7 +1748,7 @@ mod tests {
 
     #[tokio::test]
     async fn max_duration_returns_recorder_result() {
-        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new();
+        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new(None);
         let temp = tempfile::NamedTempFile::new().unwrap();
         let path = temp.path().to_string_lossy().into_owned();
         drop(temp);
@@ -1649,7 +1785,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_command_handle_stops_task_and_finalizes_recorder() {
-        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new();
+        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new(None);
         let temp = tempfile::NamedTempFile::new().unwrap();
         let path = temp.path().to_string_lossy().into_owned();
         drop(temp);
@@ -1673,7 +1809,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_rtp_sender_stops_task_and_finalizes_recorder() {
-        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new();
+        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new(None);
         let temp = tempfile::NamedTempFile::new().unwrap();
         let path = temp.path().to_string_lossy().into_owned();
         drop(temp);
@@ -1699,7 +1835,7 @@ mod tests {
     async fn sipflow_does_not_flush_shared_backend_when_handle_is_dropped() {
         let backend = Arc::new(CountingBackend::new());
         let initial = SipflowRecorder::new(backend.clone(), "call-1");
-        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new();
+        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new(None);
         handle.set_recorder(Box::new(initial), None).await.unwrap();
         use rustrtc::peer_connection::RtpObserver;
         let tap = crate::ingress_tap::IngressTap::new(8, vec![0], Some(sender));
@@ -1740,7 +1876,7 @@ mod tests {
     async fn sipflow_swapped_legs_put_egress_on_leg0() {
         let backend = Arc::new(CountingBackend::new());
         let initial = SipflowRecorder::new(backend.clone(), "call-1").with_swapped_legs(true);
-        let (handle, sender, _recorder_finished_rx) = RecorderHandle::new();
+        let (handle, sender, _recorder_finished_rx) = RecorderHandle::new(None);
         handle.set_recorder(Box::new(initial), None).await.unwrap();
         use rustrtc::peer_connection::RtpObserver;
         let tap = crate::ingress_tap::IngressTap::new(8, vec![0], Some(sender));
@@ -1766,7 +1902,7 @@ mod tests {
     async fn stop_without_file_recorder_finishes_with_no_file_result() {
         let backend = Arc::new(CountingBackend::new());
         let initial = SipflowRecorder::new(backend.clone(), "call-1");
-        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new();
+        let (handle, sender, mut recorder_finished_rx) = RecorderHandle::new(None);
         handle.set_recorder(Box::new(initial), None).await.unwrap();
 
         sender.write_sample(PacketDirection::Ingress, &packet(0, 1, 160));
@@ -1794,7 +1930,7 @@ mod tests {
     async fn stop_then_set_another_recorder_keeps_task_alive() {
         let backend = Arc::new(CountingBackend::new());
         let initial = SipflowRecorder::new(backend.clone(), "call-1");
-        let (handle, _sender, mut recorder_finished_rx) = RecorderHandle::new();
+        let (handle, _sender, mut recorder_finished_rx) = RecorderHandle::new(None);
         handle.set_recorder(Box::new(initial), None).await.unwrap();
         let temp = tempfile::NamedTempFile::new().unwrap();
         let path = temp.path().to_string_lossy().into_owned();
@@ -1891,7 +2027,7 @@ mod tests {
             }
         }
 
-        let (handle, sender, _) = RecorderHandle::new();
+        let (handle, sender, _) = RecorderHandle::new(None);
         let tap = crate::ingress_tap::IngressTap::new(8, vec![0], Some(sender.clone()));
         let addr: std::net::SocketAddr = "127.0.0.1:4000".parse().unwrap();
 
@@ -2021,11 +2157,23 @@ pub struct RecordingSession {
 }
 
 impl RecordingSession {
+    /// Compatibility entry for hosts without a call identity. Queue
+    /// overflow is then reported without a session id.
     pub fn setup_recorder_task(&mut self) -> Result<RecorderSender> {
+        self.setup_recorder(None)
+    }
+
+    /// Emit queue pressure diagnostics on the recording task with the same
+    /// complete session ID the SIP call and CDR use.
+    pub fn setup_recorder_task_for_session(&mut self, session_id: &str) -> Result<RecorderSender> {
+        self.setup_recorder(Some(session_id))
+    }
+
+    fn setup_recorder(&mut self, session_id: Option<&str>) -> Result<RecorderSender> {
         if self.recorder_handle.is_some() {
             return Err(anyhow!("recording task is already started"));
         }
-        let (handle, sender, recorder_finished_rx) = RecorderHandle::new();
+        let (handle, sender, recorder_finished_rx) = RecorderHandle::new(session_id);
         self.recorder_handle = Some(handle);
         self.recorder_finished_rx = Some(recorder_finished_rx);
         self.capture_sender = Some(sender.clone());

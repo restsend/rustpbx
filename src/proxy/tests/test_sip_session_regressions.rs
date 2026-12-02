@@ -7460,3 +7460,201 @@ async fn ingress_stalled_fires_once_per_leg_when_media_stops_after_flowing() {
     .await;
     assert!(drained.is_ok(), "no second ReportCallError may appear");
 }
+
+/// Installing the process-wide runtime is irreversible; use the same test
+/// executable as a subprocess so other SIP tests keep their ambient runtime.
+#[test]
+fn media_legs_forward_on_the_configured_runtime() {
+    const CHILD: &str = "RUSTPBX_RUNTIME_ISOLATION_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(std::thread::current().name().unwrap())
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let runtime = |name| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(8 * 1024 * 1024)
+            .thread_name(name)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let media = runtime("media-wire-test");
+    let sip = runtime("sip-wire-test");
+    crate::utils::set_media_runtime(media.handle().clone());
+    sip.block_on(sip.spawn(async {
+        use crate::media::media_bridge::{LegSide, MediaBridge};
+        use rustrtc::peer_connection::RtpObserver;
+        use rustrtc::rtp::{RtpHeader, RtpPacket};
+        use tokio::time::{Duration, timeout};
+
+        struct Observe {
+            stage: &'static str,
+            ingress: bool,
+            blocked_sip: Option<std::sync::mpsc::SyncSender<u8>>,
+            tx: mpsc::UnboundedSender<(&'static str, String)>,
+        }
+        impl Observe {
+            fn note(&self, packet: &RtpPacket, ingress: bool) {
+                if ingress
+                    && (packet.payload.as_ref() == [0xa4; 160]
+                        || packet.payload.as_ref() == [0xa5; 160])
+                    && let Some(done) = &self.blocked_sip
+                {
+                    let _ = done.try_send(packet.payload[0]);
+                }
+                if self.ingress == ingress && packet.payload.as_ref() == [0xa3; 160] {
+                    self.tx
+                        .send((
+                            self.stage,
+                            std::thread::current().name().unwrap().to_owned(),
+                        ))
+                        .ok();
+                }
+            }
+        }
+        impl RtpObserver for Observe {
+            fn on_ingress(&self, p: &RtpPacket, _: std::net::SocketAddr) {
+                self.note(p, true)
+            }
+            fn on_egress(&self, p: &RtpPacket, _: std::net::SocketAddr) {
+                self.note(p, false)
+            }
+        }
+
+        let mut bridge = MediaBridge::new("runtime-isolation-wire");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (stall_tx, stall_rx) = std::sync::mpsc::sync_channel(1);
+        let mut peers = Vec::new();
+        let mut sessions = Vec::new();
+        for side in [LegSide::A, LegSide::B] {
+            let mut session = build_session(build_dialplan_with_mode(MediaProxyMode::Auto)).await;
+            let codec = crate::media::negotiate::MediaNegotiator::codec_info_for_type(
+                audio_codec::CodecType::PCMU,
+            );
+            let offer = session
+                .prepare_originate_caller_leg(vec![codec.clone()])
+                .await
+                .unwrap();
+            let leg = session.legs.media_leg(&LegId::from("caller")).unwrap();
+            let peer = crate::media::RtpTrackBuilder::new(format!("runtime-refer-{side:?}"))
+                .with_codec_info(vec![codec])
+                .build();
+            let answer = peer
+                .handshake(offer, rustrtc::SdpType::Answer)
+                .await
+                .unwrap();
+            leg.apply_remote_sdp(&answer, rustrtc::SdpType::Answer)
+                .await
+                .unwrap();
+            let pc = peer.get_peer_connection().await.unwrap();
+            pc.wait_for_connected().await.unwrap();
+            leg.pc().wait_for_connected().await.unwrap();
+            leg.pc().add_observer(Arc::new(Observe {
+                stage: if side == LegSide::A {
+                    "A socket ingress"
+                } else {
+                    "B rewrite egress"
+                },
+                ingress: side == LegSide::A,
+                blocked_sip: None,
+                tx: tx.clone(),
+            }));
+            if side == LegSide::B {
+                pc.add_observer(Arc::new(Observe {
+                    stage: "REFER socket ingress",
+                    ingress: true,
+                    blocked_sip: Some(stall_tx.clone()),
+                    tx: tx.clone(),
+                }));
+            }
+            bridge.replace_leg(side, leg).await;
+            peers.push((peer, pc));
+            sessions.push(session);
+        }
+        bridge.accept(LegSide::A).await;
+        bridge.accept(LegSide::B).await;
+        assert!(bridge.leg(LegSide::A).unwrap().egress_is_relay());
+        let sender = peers[0].1.get_transceivers()[0].sender().unwrap();
+        let mut seen = std::collections::BTreeMap::new();
+        timeout(Duration::from_secs(3), async {
+            let mut seq = 0u16;
+            while seen.len() != 3 {
+                peers[0]
+                    .1
+                    .send_raw_rtp(RtpPacket::new(
+                        RtpHeader::new(0, seq, u32::from(seq) * 160, sender.ssrc()),
+                        vec![0xa3; 160],
+                    ))
+                    .await
+                    .unwrap();
+                seq += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                while let Ok((which, worker)) = rx.try_recv() {
+                    seen.insert(which, worker);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing wire observations: {seen:?}"));
+        eprintln!("received RTP on {seen:?}");
+        assert!(
+            seen.values().all(|worker| worker == "media-wire-test"),
+            "{seen:?}"
+        );
+        // Hold the only SIP worker while a new packet goes over both UDP
+        // sockets. A socket driven by the SIP reactor also fails this test.
+        peers[0]
+            .1
+            .send_raw_rtp(RtpPacket::new(
+                RtpHeader::new(0, 6, 960, sender.ssrc()),
+                vec![0xa4; 160],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            stall_rx
+                .recv_timeout(Duration::from_millis(500))
+                .expect("forwarding must continue while the SIP worker is blocked"),
+            0xa4
+        );
+        // Exercise the paced sender as well as the inline relay. The encoded
+        // frame must be pulled, packetized and delivered with SIP still busy.
+        let (inject, input) = mpsc::channel(1);
+        bridge
+            .leg(LegSide::B)
+            .unwrap()
+            .set_egress_source(crate::media::egress::EgressSource::Inject {
+                rx: parking_lot::Mutex::new(input),
+            })
+            .await
+            .unwrap();
+        inject
+            .try_send(rustrtc::media::MediaSample::Audio(
+                rustrtc::media::AudioFrame {
+                    data: vec![0xa5; 160].into(),
+                    payload_type: Some(0),
+                    clock_rate: 8000,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            stall_rx
+                .recv_timeout(Duration::from_millis(500))
+                .expect("paced RTP must continue while the SIP worker is blocked"),
+            0xa5
+        );
+        bridge.close();
+        for (peer, _) in peers {
+            peer.stop().await;
+        }
+    }))
+    .unwrap();
+}

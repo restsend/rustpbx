@@ -357,14 +357,11 @@ where
 // calls should go through media_spawn() so they land on the media runtime
 // instead of the SIP runtime, preventing RTP load from starving SIP timers.
 // ---------------------------------------------------------------------------
-static MEDIA_RUNTIME: OnceLock<Handle> = OnceLock::new();
-/// Atomically set the global media runtime handle.  Must be called exactly
-/// once at startup, before any media task is spawned.
-pub fn set_media_runtime(handle: Handle) {
-    MEDIA_RUNTIME
-        .set(handle)
-        .expect("set_media_runtime called more than once");
-}
+// The cell lives in the media crate (rustpbx_media::runtime) so the media
+// constructors can bind rustrtc's peer tasks to the same runtime the builder
+// installs here; re-exported under the historical names.
+pub use rustpbx_media::runtime::{media_runtime_handle, set_media_runtime};
+use rustpbx_media::runtime::configured as media_runtime_configured;
 
 /// Spawn a future onto the dedicated media runtime.  Falls back to the
 /// ambient tokio runtime if the media runtime has not been initialised
@@ -378,7 +375,7 @@ where
     let location = std::panic::Location::caller();
     let loc = format!("{}:{}", location.file(), location.line());
     let _guard = TaskGuard::new(loc);
-    if let Some(handle) = MEDIA_RUNTIME.get() {
+    if let Some(handle) = media_runtime_configured() {
         handle.spawn(async move {
             let _guard = _guard;
             future.await
@@ -402,7 +399,7 @@ where
 pub fn media_enter() -> Option<tokio::runtime::EnterGuard<'static>> {
     // SAFETY: OnceLock::get() returns &Handle with the lifetime of the
     // OnceLock, which is 'static because MEDIA_RUNTIME is a static.
-    MEDIA_RUNTIME.get().map(|h| h.enter())
+    media_runtime_configured().map(|h| h.enter())
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +474,7 @@ pub fn tokio_runtime_metrics() -> serde_json::Value {
     }
 
     // Media runtime (if configured separately)
-    if let Some(handle) = MEDIA_RUNTIME.get() {
+    if let Some(handle) = media_runtime_configured() {
         collect_metrics("media", &handle.metrics());
     }
 
