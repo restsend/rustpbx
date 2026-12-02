@@ -328,6 +328,38 @@ mod tests {
         assert!(uui.leg.is_none());
     }
 
+    /// The consultation identity merges into the existing CC UUI header
+    /// (params replaced, never duplicated) and leaves a request without a
+    /// CC UUI header untouched — the root-adoption channel is never forked.
+    #[test]
+    fn consult_params_merge_into_existing_cc_uui_only() {
+        let mut headers = vec![
+            Header::Other("Max-Forwards".into(), "70".into()),
+            build_uui_header("root-1", Some("sales"), None, None, Some("agent")),
+        ];
+        set_uui_consult_params(&mut headers, "parent-1", "child-1");
+        let uui = extract_cc_uui_from_slice(&headers).expect("CC UUI survives");
+        assert_eq!(uui.session_id, "root-1");
+        assert_eq!(uui.queue_id.as_deref(), Some("sales"));
+        assert_eq!(uui.leg.as_deref(), Some("agent"));
+        assert_eq!(uui.consult_parent.as_deref(), Some("parent-1"));
+        assert_eq!(uui.consult_session.as_deref(), Some("child-1"));
+        assert_eq!(
+            headers.iter().filter(|h| h.name().eq_ignore_ascii_case(UUI_HEADER_NAME)).count(),
+            1,
+            "never a second UUI header"
+        );
+        // Re-stamping replaces instead of appending.
+        set_uui_consult_params(&mut headers, "parent-2", "child-2");
+        let uui = extract_cc_uui_from_slice(&headers).unwrap();
+        assert_eq!(uui.consult_parent.as_deref(), Some("parent-2"));
+        assert_eq!(uui.consult_session.as_deref(), Some("child-2"));
+
+        let mut bare = vec![Header::Other("Max-Forwards".into(), "70".into())];
+        set_uui_consult_params(&mut bare, "parent-1", "child-1");
+        assert!(bare.iter().all(|h| !h.name().eq_ignore_ascii_case(UUI_HEADER_NAME)));
+    }
+
     #[test]
     fn parse_minimal() {
         let uui = parse_uui("deadbeef;encoding=hex;purpose=call-center").unwrap();

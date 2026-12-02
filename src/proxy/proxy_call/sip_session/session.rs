@@ -3865,6 +3865,11 @@ impl SipSession {
     /// Resolve the caller's registered agent identity for direct calls that
     /// did not already obtain an authenticated identity during setup.
     async fn stamp_caller_agent_identity(&mut self) {
+        // On the target's home node the caller dialog is the dispatch hop.
+        // Only the dialed target is a local agent participant.
+        if self.meta.child_leg_role.is_some() {
+            return;
+        }
         let caller_id = LegId::from("caller");
         if self
             .legs
@@ -3889,6 +3894,23 @@ impl SipSession {
     /// Capture the parent before lifecycle hooks update the target's presence.
     async fn initialize_agent_consultation(&mut self) {
         use crate::call::app::agent_registry::PresenceState;
+        // A device-dialed consult leg (UUI `leg=consult`) is verified against
+        // the AUTHENTICATED agent's occupied call; an unauthenticated, trunk-
+        // sourced or cluster-peer request must not adopt a consult parent
+        // from its self-declared marker.
+        let marked_consult = self.meta.dial_leg_role.as_deref() == Some("consult")
+            && self.context.dialplan.direction != crate::call::DialDirection::Inbound;
+        if marked_consult
+            && (self
+                .context
+                .cookie
+                .get_extension::<crate::call::cookie::AuthenticatedSipUser>()
+                .is_none()
+                || self.context.cookie.get_extension::<TrunkContext>().is_some()
+                || Self::from_cluster_peer(&self.server, &self.context.cookie))
+        {
+            return;
+        }
         let Some(user) = self.context.cookie.get_user() else {
             return;
         };
@@ -3921,7 +3943,11 @@ impl SipSession {
         if parent == self.context.session_id {
             return;
         }
-        let Some(owner) = self.server.active_call_registry.get_handle(&parent) else {
+        let calls = &self.server.active_call_registry;
+        let Some(owner) = calls
+            .get_handle(&parent)
+            .or_else(|| calls.get_handle_by_call_id(&parent))
+        else {
             return;
         };
         let callee_id = match self.context.original_callee.parse::<rsipstack::sip::Uri>() {
@@ -3939,14 +3965,19 @@ impl SipSession {
             }
             _ => None,
         };
-        let Some(callee_id) = callee_id else {
-            return;
-        };
-        if callee_id == caller.agent_id {
+        if callee_id.as_ref() == Some(&caller.agent_id)
+            || (!marked_consult && callee_id.is_none())
+        {
             return;
         }
         self.set_caller_agent_identity(caller.agent_id);
-        Self::set_pinned_agent_id(&self.extensions, &callee_id);
+        let registered_consult_target = callee_id.is_some();
+        let originating_external_consult = !registered_consult_target
+            && self.context.dialplan.direction == crate::call::DialDirection::Outbound
+            && matches!(&self.context.dialplan.flow, crate::call::DialplanFlow::Targets(_));
+        if let Some(callee_id) = callee_id {
+            Self::set_pinned_agent_id(&self.extensions, &callee_id);
+        }
         let root = self
             .server
             .rwi_gateway
@@ -3954,15 +3985,28 @@ impl SipSession {
             .and_then(|gw| gw.read().meta_store.get_sync(owner.session_id()))
             .and_then(|meta| meta.session_id)
             .unwrap_or_else(|| parent.clone());
-        self.meta.root_session_id = Some(root.clone());
-        if let Some(gw) = &self.server.rwi_gateway {
-            let gw = gw.read();
-            let mut meta = gw
-                .meta_store
-                .get_sync(&self.context.session_id)
-                .unwrap_or_default();
-            meta.session_id = Some(root);
-            gw.meta_store.insert(self.context.session_id.clone(), meta);
+        if registered_consult_target {
+            // The existing direct agent-to-agent flow uses this root for
+            // hold/switch events and the attended-transfer control path.
+            self.set_root_session_id(root.clone());
+        }
+        if marked_consult {
+            if originating_external_consult {
+                self.extensions.write().insert(
+                    crate::proxy::proxy_call::session_hooks::VerifiedConsultationParent {
+                        binding_session_id: parent,
+                        root_session_id: root.clone(),
+                    },
+                );
+            }
+            self.meta.consult_parent_session_id = Some(root.clone());
+            if let Some(gw) = self.server.rwi_gateway.as_ref() {
+                let gw = gw.read();
+                if let Some(mut meta) = gw.meta_store.get_sync(&self.context.session_id) {
+                    meta.consult_parent_session_id = Some(root);
+                    gw.meta_store.insert(self.context.session_id.clone(), meta);
+                }
+            }
         }
     }
 
@@ -3983,6 +4027,17 @@ impl SipSession {
             .get(leg_id)
             .and_then(|leg| leg.agent_id.clone())
             .or_else(|| self.pinned_agent_id());
+        self.resolve_leg_agent_id(agent_uri, fallback).await
+    }
+
+    /// Resolve a leg's agent identity: a REGISTERED agent named by the leg's
+    /// own URI wins; anything else (unregistered user part, no registry)
+    /// falls back to `fallback` (the leg's stamped id or the session pin).
+    async fn resolve_leg_agent_id(
+        &self,
+        agent_uri: Option<&str>,
+        fallback: Option<String>,
+    ) -> Option<String> {
         let user = agent_uri
             .and_then(Self::uri_user_part)
             .filter(|u| Some(u.as_str()) != fallback.as_deref());
@@ -7151,6 +7206,15 @@ if self
                         .as_ref()
                         .is_some_and(|conference| &conference.leg_id == leg)
                 });
+                // The retained room leg (joined from a pre-transfer state)
+                // keeps its OWN attribution for the disconnect callback; the
+                // terminal CDR still belongs to the serving agent — do not
+                // freeze the served attribution from it.
+                let retained_room_leg = conference_leg
+                    && self
+                        .conference
+                        .as_ref()
+                        .is_some_and(|room| room.pre_transfer_state.is_some());
                 let conference_survives = if let Some(leg) = &terminated_leg {
                     self.detach_ended_conference_leg(leg).await
                 } else {
@@ -7170,10 +7234,13 @@ if self
                 {
                     // PRD s25 S5：转场离场坐席 = 本会话的实际服务坐席 —— 先把
                     // 归因冻结进 live pin（CDR/call_hangup 归属不变），再发
-                    // on_agent_disconnected。
-                    self.freeze_served_agent_attribution(
-                        terminated_leg.as_ref().expect("checked above"),
-                    );
+                    // on_agent_disconnected。 The retained room leg's callback
+                    // uses its own attribution instead (no freeze).
+                    if !retained_room_leg {
+                        self.freeze_served_agent_attribution(
+                            terminated_leg.as_ref().expect("checked above"),
+                        );
+                    }
                     for hook in self.server.session_hooks.iter() {
                         hook.on_agent_disconnected(&ctx, &*self.app_runtime).await;
                     }
@@ -9500,6 +9567,18 @@ if self
         // leg-scoped RWI event for it carries `leg_role: "agent"`. Idempotent.
         self.stamp_caller_agent_identity().await;
         self.meta.connected_callee = callee.clone();
+        // Outbound sessions may pin the originating agent. That pin belongs
+        // to the caller leg and cannot stand in for the destination identity.
+        let pinned_callee = self.pinned_agent_id().filter(|pinned| {
+            self.legs
+                .get(&LegId::from("caller"))
+                .and_then(|leg| leg.agent_id.as_ref())
+                != Some(pinned)
+        });
+        let callee_agent_id = match callee.as_deref() {
+            Some(uri) => self.resolve_leg_agent_id(Some(uri), pinned_callee).await,
+            None => None,
+        };
         // PRD s25 S5（C2）：入呼应答腿盖章服务坐席身份 —— 直拨入呼不经
         // queue 派发的 LegConnected 盖章点，离场冻结
         //（`freeze_served_agent_attribution`）按腿自身身份定归属，缺章则
@@ -9507,16 +9586,14 @@ if self
         //
         // OUTBOUND guard: on a direct softphone outbound the connected
         // callee leg is the CUSTOMER. The session pin names the ORIGINATING
-        // agent (the A/caller leg), and `leg_agent_id`'s session fallback
-        // would stamp that agent onto the customer leg — making the customer's
-        // own BYE look like an agent hangup (`hangup_by=agent`) and emitting
-        // a bogus `leg_role:"agent"` teardown for it. Only inbound/A2A shapes
+        // agent (the A/caller leg). Stamping the customer leg would make its
+        // BYE look like an agent hangup (`hangup_by=agent`) and emitting a
+        // bogus `leg_role:"agent"` teardown for it. Only inbound/A2A shapes
         // have the served agent on the callee leg.
         if self.context.dialplan.direction != DialDirection::Outbound
-            && let Some(ref callee_uri) = callee
+            && let Some(agent) = callee_agent_id.as_ref()
             && let Some(dialog_id) = self.meta.connected_callee_dialog_id.as_ref()
             && let Some(leg_id) = self.leg_id_for_dialog(&dialog_id.to_string())
-            && let Some(agent) = self.leg_agent_id(&leg_id, Some(callee_uri)).await
             && let Some(leg) = self.legs.get_mut(&leg_id)
             && leg.agent_id.is_none()
         {
@@ -9526,16 +9603,13 @@ if self
                 agent = %agent,
                 "inbound answer: served agent stamped on the connected leg"
             );
-            leg.agent_id = Some(agent);
+            leg.agent_id = Some(agent.clone());
         }
         // Pin the session attribution too (not just the leg): the CC hook's
         // priority-1 read drives the end-of-call CDR. Direct inbound calls
         // used to lean on the parties-based fallback, which breaks once a
         // later transfer replaces the parties (prd 2026-11-10).
-        if let Some(ref callee_uri) = callee
-            && let Some(dialog_id) = self.meta.connected_callee_dialog_id.as_ref()
-            && let Some(leg_id) = self.leg_id_for_dialog(&dialog_id.to_string())
-            && let Some(agent) = self.leg_agent_id(&leg_id, Some(callee_uri)).await
+        if let Some(agent) = callee_agent_id
             && self.pinned_agent_id().is_none()
         {
             Self::set_pinned_agent_id(&self.extensions, &agent);
@@ -10339,7 +10413,25 @@ if self
                 .answer_time
                 .map(|t| t.elapsed().as_secs())
                 .unwrap_or(0);
-            let ctx = self.session_hook_ctx();
+            let mut ctx = self.session_hook_ctx();
+            // The retained leg's own attribution: the terminal callback
+            // must name the SERVING agent even though the room detach
+            // removed their leg before this hook ran — the partner binding's
+            // snapshot first, then the ended-conference latch.
+            let ended_agent = self
+                .extensions
+                .read()
+                .get::<EndedConferenceAgent>()
+                .cloned();
+            if let Some((agent_id, generation)) = self
+                .transfer_partner
+                .as_ref()
+                .and_then(|partner| partner.retained_agent.as_ref())
+                .or_else(|| ended_agent.as_ref().map(|ended| &ended.0))
+            {
+                ctx.leg_agent_id = Some(agent_id.clone());
+                ctx.leg_generation = Some(*generation);
+            }
             let reason = self.meta.hangup_reason.clone();
             for hook in self.server.session_hooks.iter() {
                 hook.on_call_ended(&ctx, reason.as_ref(), duration_secs)

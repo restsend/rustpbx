@@ -176,6 +176,16 @@ pub fn merge_event_context(
         }
     };
     put(payload, "session_id", ctx.session_id.map(serde_json::Value::String));
+    put(
+        payload,
+        "consult_parent_session_id",
+        ctx.consult_parent_session_id.map(serde_json::Value::String),
+    );
+    put(
+        payload,
+        "consult_session_id",
+        ctx.consult_session_id.map(serde_json::Value::String),
+    );
     put(payload, "caller", ctx.caller.map(serde_json::Value::String));
     put(payload, "callee", ctx.callee.map(serde_json::Value::String));
     put(payload, "caller_name", ctx.caller_name.map(serde_json::Value::String));

@@ -1383,15 +1383,18 @@ impl SipSession {
             .unwrap_or_else(|| LegId::from("caller"));
         for (id, _) in self.legs.iter() {
             if let Some(media) = self.media_leg(id) {
-                // The recorded leg (caller, or the retained room leg after
-                // the handoff) captures the bridged audio on its own lanes;
-                // every other tap is disabled.
-                let (ingress, egress) = if *id == recorded_leg {
+                // The recorded leg captures the bridged audio on its OWN
+                // lanes (lane = leg identity: the caller leg's ingress is
+                // the caller channel, a callee-side retained leg's ingress
+                // is the callee channel); every other tap is disabled.
+                let route = if *id != recorded_leg {
+                    (None, None)
+                } else if id.as_str() == "caller" {
                     (Some(Caller), Some(Callee))
                 } else {
-                    (None, None)
+                    (Some(Callee), Some(Caller))
                 };
-                media.ingress_tap().set_capture_route(ingress, egress);
+                media.ingress_tap().set_capture_route(route.0, route.1);
             }
         }
     }
