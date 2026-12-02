@@ -163,6 +163,11 @@ pub trait SessionRegistry: Send + Sync + 'static {
     /// A dialog alias must never replace an existing canonical session.
     async fn register(&self, info: &SessionInfo) -> Result<(), RegistryError>;
 
+    /// Claim a new canonical ID atomically, never replacing a current owner.
+    async fn claim(&self, _info: &SessionInfo) -> Result<bool, RegistryError> {
+        Ok(false)
+    }
+
     /// Remove only the matching registration, never a different owner or alias target.
     /// Called on normal session end via [`SessionGuard`] RAII drop.
     async fn unregister(&self, info: &SessionInfo) -> Result<(), RegistryError>;
@@ -212,6 +217,9 @@ pub struct NoopSessionRegistry;
 impl SessionRegistry for NoopSessionRegistry {
     async fn register(&self, _info: &SessionInfo) -> Result<(), RegistryError> {
         Ok(())
+    }
+    async fn claim(&self, _info: &SessionInfo) -> Result<bool, RegistryError> {
+        Ok(true) // The caller separately reserves the process-local ID.
     }
     async fn unregister(&self, _info: &SessionInfo) -> Result<(), RegistryError> {
         Ok(())
@@ -280,6 +288,20 @@ impl SessionGuard {
             released: false,
             retry_delays: UNREGISTER_RETRY_DELAYS.to_vec(),
         })
+    }
+
+    /// Claim `info`'s canonical id atomically (never replacing a current
+    /// owner); `None` when another node already owns the id.
+    pub async fn claim(
+        registry: SessionRegistryRef,
+        info: SessionInfo,
+    ) -> Result<Option<Self>, RegistryError> {
+        Ok(registry.claim(&info).await?.then(|| Self {
+            info,
+            registry,
+            released: false,
+            retry_delays: UNREGISTER_RETRY_DELAYS.to_vec(),
+        }))
     }
 
     /// Explicitly unregister (async) and prevent the Drop from double-firing.
