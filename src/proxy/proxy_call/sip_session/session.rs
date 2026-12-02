@@ -294,7 +294,7 @@ pub struct SipSession {
 
     pub context: CallContext,
     /// Statistics belong to the session that minted the ID, even after agent transfers.
-    owns_statistics: bool,
+    pub(super) owns_statistics: bool,
     /// Shared owner for every concurrent-call permit held by this
     /// call. Cleanup releases the complete set; Drop is the safety net.
     pub concurrent_call_lease: crate::call::concurrent_call_limiter::ConcurrentCallLease,

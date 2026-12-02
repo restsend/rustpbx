@@ -1002,7 +1002,20 @@ impl SipSession {
         // (as a HashMap<String, String>). Routing metadata comes from the
         // dialplan extensions (also HashMap<String, String>). Values are JSON
         // so structured entries (e.g. the `trace` array) persist cleanly.
-        let extensions = self.context.dialplan.extensions.clone();
+        let mut extensions = self.context.dialplan.extensions.clone();
+        // One writer per `call_id` row (see `callrecord::CdrRowOwner`): the
+        // session that minted the id writes it; a REFER-Replaces successor
+        // inherited the id yet carries the transferred call's one record, so
+        // it writes too. Every other adopted leg leaves the row to its
+        // minter and only updates it later with its own fragments.
+        let transferred_identity = self
+            .extensions
+            .read()
+            .get::<crate::call::TransferredRecordIdentity>()
+            .cloned();
+        extensions.insert(crate::callrecord::CdrRowOwner(
+            self.owns_statistics || transferred_identity.is_some(),
+        ));
         // Per-leg media counters, captured once: they feed both the CDR
         // `media_quality` metadata and the answered-but-silent-leg detection
         // below. Empty when no bridge legs exist.

@@ -1,6 +1,7 @@
 use sea_orm::{DatabaseConnection, DbBackend, EntityTrait, Set};
 
 use crate::callrecord::CallRecord;
+use std::time::Duration;
 
 /// Null out a FK id when the referenced row no longer exists (e.g. an
 /// auto-created trunk / extension that was never persisted, or was deleted
@@ -182,19 +183,63 @@ async fn build_active_model(
     Ok(active)
 }
 
+/// How long a node that only carries a leg waits for the row's owner to write
+/// it, and how often it looks.
+const OWNER_ROW_WAIT_BUDGET: Duration = std::time::Duration::from_millis(1000);
+const OWNER_ROW_WAIT_INTERVAL: Duration = std::time::Duration::from_millis(20);
+
 pub async fn persist_call_records(
     db: &DatabaseConnection,
     records: &[CallRecord],
 ) -> anyhow::Result<()> {
-    use rustpbx_models::call_record::{Column, Entity};
-    use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func};
+    persist_call_records_waiting(db, records, OWNER_ROW_WAIT_BUDGET).await
+}
 
+/// [`persist_call_records`] with an explicit wait for the rows this node
+/// does not write; for tests.
+pub(crate) async fn persist_call_records_waiting(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    owner_wait: Duration,
+) -> anyhow::Result<()> {
     if records.is_empty() {
         return Ok(());
     }
 
-    let mut active_models = Vec::with_capacity(records.len());
-    for record in records {
+    // One node writes the row (see `CdrRowOwner`): the session that minted
+    // the call id. The other records in this batch are legs this node only
+    // carries. They still went through the enrich hooks before this call and
+    // still reach the completed hooks after it — those update the row in
+    // place (recording URL, signaling fragment, trace) — so return only
+    // once the owner's row is there for them to update.
+    let owned: Vec<&CallRecord> = records.iter().filter(|record| record.owns_cdr_row()).collect();
+    let carried: Vec<&CallRecord> = records
+        .iter()
+        .filter(|record| !record.owns_cdr_row())
+        .collect();
+    if !carried.is_empty() {
+        tracing::debug!(
+            batch_size = records.len(),
+            carried = carried.len(),
+            "call-record rows are written by the node that minted the call id; not inserting their rows"
+        );
+        crate::metrics::cdr::skipped_non_owner(carried.len() as u64);
+    }
+
+    if !owned.is_empty() {
+        upsert_owned_rows(db, &owned).await?;
+    }
+    wait_for_owner_rows(db, &carried, owner_wait).await;
+    Ok(())
+}
+
+/// Upsert the rows this node owns (see [`CdrRowOwner`]).
+async fn upsert_owned_rows(db: &DatabaseConnection, owned: &[&CallRecord]) -> anyhow::Result<()> {
+    use rustpbx_models::call_record::{Column, Entity};
+    use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func};
+
+    let mut active_models = Vec::with_capacity(owned.len());
+    for record in owned {
         active_models.push(build_active_model(db, record).await?);
     }
     let incoming = |column| -> Expr {
@@ -279,10 +324,57 @@ pub async fn persist_call_records(
             return Err(e.into());
         }
         tracing::debug!(
-            batch_size = records.len(),
+            batch_size = owned.len(),
             "call-record batch already stored with identical values"
         );
     }
 
     Ok(())
+}
+
+/// Wait until the rows of `records` exist — the nodes that minted their call
+/// ids write them — or `budget` runs out.
+///
+/// Both nodes process the same hangup at the same moment, and the owner
+/// writing its row within tens of milliseconds of it is not ordered against
+/// this node reaching its completed hooks. Without this wait an update that
+/// lands first would be a silent no-op and the leg's recording URL,
+/// signaling fragment and trace would never be stored. A budget that runs
+/// out means the owner never wrote its row (its node failed); this node's
+/// updates are then dropped, which is the price of one writer per row.
+async fn wait_for_owner_rows(db: &DatabaseConnection, records: &[&CallRecord], budget: Duration) {
+    use rustpbx_models::call_record::{Column, Entity};
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut pending: Vec<&str> = records
+        .iter()
+        .map(|record| record.call_id.as_str())
+        .collect();
+    while !pending.is_empty() {
+        let mut waiting = Vec::new();
+        for call_id in pending {
+            let written = Entity::find()
+                .filter(Column::CallId.eq(call_id))
+                .count(db)
+                .await
+                .unwrap_or(0)
+                > 0;
+            if !written {
+                waiting.push(call_id);
+            }
+        }
+        pending = waiting;
+        let now = tokio::time::Instant::now();
+        if pending.is_empty() || now >= deadline {
+            break;
+        }
+        tokio::time::sleep(OWNER_ROW_WAIT_INTERVAL.min(deadline - now)).await;
+    }
+    if !pending.is_empty() {
+        tracing::debug!(
+            calls = pending.len(),
+            "the nodes that minted these call ids have not written their call-record rows; updates from this node are dropped"
+        );
+    }
 }

@@ -295,6 +295,17 @@ pub mod cdr {
     }
 
     /// Records in a batch the saver failed to persist.
+    /// Records whose `call_id` row is written by the node that minted the id
+    /// (this node only carries a child leg); nothing was inserted for them.
+    pub fn skipped_non_owner(n: u64) {
+        metrics::counter!("cdr_records_skipped_non_owner_total").increment(n);
+    }
+
+    /// Batch save attempts retried after a transient database lock error.
+    pub fn save_retried() {
+        metrics::counter!("cdr_save_retries_total").increment(1);
+    }
+
     pub fn push_failed(n: u64) {
         metrics::counter!("cdr_records_push_failed_total").increment(n);
     }
