@@ -750,6 +750,14 @@ pub enum CallCommand {
         /// the local room binding completes it; peer delivery of the commit
         /// UPDATE runs on its own afterwards.
         completion: Option<oneshot::Sender<Result<(), String>>>,
+        /// Whether THIS (the receiving) session's room leg is the retained
+        /// (consult target) leg. Decided by the sender, which knows which
+        /// dialog the REFER rode and which session is the consult session.
+        /// `false`: the receiver only binds the cross-session hold path and
+        /// the commit duty runs in the session that holds the retained leg
+        /// (production 2026-11-26: the commit rode the binding blindly and
+        /// died on the customer-side leg).
+        execute_commit: bool,
     },
 
     /// Join the caller leg into a conference room, waiting for the leg to be

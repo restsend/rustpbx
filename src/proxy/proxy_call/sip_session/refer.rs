@@ -364,10 +364,48 @@ impl SipSession {
             Some(host_port) => Self::rewrite_refer_to_host(refer_to, &host_port),
             None => refer_to.to_string(),
         };
+        // Stamp the trunk correlation header ([proxy].session_id_default_header
+        // / trunk `session_id_header`) with the ROOT session id so the
+        // transferee's takeover INVITE re-enters under the SAME logical call.
+        // AudioCodes-style SBCs relay unknown in-dialog REFER headers onto
+        // the INVITE they generate; the configured header is the only
+        // correlation channel when the re-entry carries no Replaces ties
+        // (e.g. a transfer back into a queue extension over the trunk).
+        // Mirrors the standalone REFER execution branch below.
+        let mut relay_headers: Vec<rsipstack::sip::Header> = Vec::new();
+        if let Dialog::Invite(invite) = &peer_dialog {
+            let remote_uri = invite.snapshot().remote_uri.clone();
+            let header_name = self
+                .server
+                .data_context
+                .session_id_header_for_destination(
+                    &remote_uri.host().to_string(),
+                    remote_uri
+                        .host_with_port
+                        .port
+                        .map(|port| port.0)
+                        .unwrap_or(5060),
+                );
+            if let Some(name) = header_name
+                && let Some(root) =
+                    crate::call::session_id::normalize_custom(&self.root_session_id_str())
+            {
+                crate::call::session_id::set_correlation_header(
+                    &mut relay_headers,
+                    &name,
+                    &root,
+                );
+                info!(
+                    session_id = %self.context.session_id,
+                    header = %name,
+                    "Transfer REFER relay stamped with the trunk correlation header"
+                );
+            }
+        }
         let response = match peer_dialog {
             Dialog::Invite(invite) => {
                 invite
-                    .refer(refer_to.clone(), None, None)
+                    .refer(refer_to.clone(), Some(relay_headers), None)
                     .await
                     .map_err(|e| anyhow!("REFER relay failed: {e}"))?
             }
@@ -778,15 +816,29 @@ impl SipSession {
             // From here the local room owns teardown: a binding error can no
             // longer roll that ownership back safely.
             room_committed = true;
+            // Which session's room leg is the retained (consult target) leg?
+            // The two room legs are `opposite(REFER dialog)` (ours) and
+            // `opposite(Replaces dialog)` (the owner's). When the REFER rode
+            // the consult dialog — this session IS the consult session
+            // (`dial_leg_role = consult`, stamped from the device's UUI
+            // `leg=consult`) — our room leg is the retained one and the commit
+            // duty runs HERE; the owner only binds the hold path. Otherwise
+            // (REFER on the original dialog, Replaces naming the consult
+            // dialog) the owner's room leg is the retained one and the owner
+            // keeps the duty. Production 2026-11-26: the duty rode the binding
+            // blindly and died on the customer-side leg, so CCF never saw the
+            // handoff fact and the consult target never received its talk edge.
+            let consult_side = self.meta.dial_leg_role.as_deref() == Some("consult");
             let (completion, bound) = tokio::sync::oneshot::channel();
             permit.send(crate::call::domain::CallCommand::BindTransferPartner {
                 cmd_tx,
                 partner_session: self.id.to_string(),
-                root_session_id,
+                root_session_id: root_session_id.clone(),
                 direction: self.context.dialplan.direction,
-                transferor_agent,
-                original_parties,
+                transferor_agent: transferor_agent.clone(),
+                original_parties: original_parties.clone(),
                 their_leg: local_leg.clone(),
+                execute_commit: !consult_side,
                 completion: Some(completion),
             });
             self.bind_transfer_partner(
@@ -794,6 +846,15 @@ impl SipSession {
                 owner.session_id().to_string(),
                 remote_leg.clone(),
             );
+            if consult_side {
+                self.run_retained_commit(
+                    &local_leg,
+                    root_session_id,
+                    self.context.dialplan.direction,
+                    transferor_agent,
+                    original_parties,
+                );
+            }
             match tokio::time::timeout_at(binding_deadline, bound).await {
                 Ok(result) => {
                     result?.map_err(|error| anyhow!(error))?;
