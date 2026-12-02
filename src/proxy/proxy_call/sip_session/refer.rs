@@ -179,6 +179,10 @@ impl SipSession {
         let refer_to_clone = refer_to.clone();
         let server = self.server.clone();
         let original_session_id = original_handle.session_id().to_string();
+        // Resolve the root from the ORIGINAL session before the task spawns:
+        // the live session is the authority for its root (the gateway meta
+        // may already be gone by the time the transfer executes).
+        let root_session_id = self.root_session_id_str();
         crate::utils::spawn(async move {
             info!("Spawned inbound REFER background task");
 
@@ -198,7 +202,7 @@ impl SipSession {
             let (target_uri, _) = Self::parse_refer_to(&refer_to_clone);
 
             let result = Self::execute_inbound_refer_transfer(
-                &server, &original_handle, &original_session_id,
+                &server, &original_handle, &original_session_id, &root_session_id,
                 &target_uri,
             ).await;
 
@@ -769,7 +773,8 @@ impl SipSession {
                 .clone()
                 .try_reserve_owned()
                 .map_err(|e| anyhow!("Failed to reserve transfer partner command: {e}"))?;
-            manager.bind_transfer_owner(&room, &self.participant_leg(&local_leg), &remote_participant)?;
+            let local_participant = self.participant_leg(&local_leg);
+            manager.bind_transfer_owner(&room, &local_participant, &remote_participant)?;
             // From here the local room owns teardown: a binding error can no
             // longer roll that ownership back safely.
             room_committed = true;
@@ -789,15 +794,31 @@ impl SipSession {
                 owner.session_id().to_string(),
                 remote_leg.clone(),
             );
-            tokio::time::timeout_at(binding_deadline, bound)
-                .await.map_err(|_| anyhow!("Local transfer partner binding did not complete"))??
-                .map_err(|error| anyhow!(error))?;
-            info!(
-                session_id = %self.id,
-                peer_session = %owner.session_id(),
-                %local_leg, %remote_leg,
-                "Transfer partner bound — hold/unhold routes cross-session"
-            );
+            match tokio::time::timeout_at(binding_deadline, bound).await {
+                Ok(result) => {
+                    result?.map_err(|error| anyhow!(error))?;
+                    info!(
+                        session_id = %self.id,
+                        peer_session = %owner.session_id(),
+                        %local_leg, %remote_leg,
+                        "Transfer partner bound — hold/unhold routes cross-session"
+                    );
+                }
+                Err(_) => {
+                    // The conference manager owns the media commit. A delayed
+                    // local command still runs if both committed legs remain.
+                    let still_connected = manager.get_conference(&room).await.is_some_and(|state| {
+                        state.is_host(&local_participant)
+                            && state.participants.contains_key(&local_participant)
+                            && state.participants.contains_key(&remote_participant)
+                    });
+                    if !still_connected {
+                        return Err(anyhow!("Local transfer partner binding did not complete"));
+                    }
+                    warn!(session_id = %self.id, peer_session = %owner.session_id(), room = %room.0,
+                        "Attended transfer room committed with local partner binding pending");
+                }
+            }
             info!(session_id = %self.id, peer_session = %owner.session_id(), %local_leg, %remote_leg,
                 room = %room.0, "Attended REFER connected existing participants across sessions");
             Ok(())
@@ -1098,6 +1119,7 @@ impl SipSession {
         server: &SipServerRef,
         original_handle: &crate::proxy::proxy_call::sip_session::SipSessionHandle,
         original_session_id: &str,
+        root_session_id: &str,
         target_uri: &str,
     ) -> Result<(), (u16, String)> {
         info!(target_uri, "Starting inbound REFER transfer execution");
@@ -1118,18 +1140,9 @@ impl SipSession {
 
         // Resolve the root session id from the original session so the
         // transfer-target leg stays correlated with the whole logical call
-        // (RFC 7433 UUI, purpose=call-center). Falls back to the original
-        // session id when no meta is available.
-        let root_session_id = server
-            .rwi_gateway
-            .as_ref()
-            .and_then(|gw| {
-                gw.read()
-                    .meta_store
-                    .get_sync(original_session_id)
-                    .and_then(|m| m.session_id)
-            })
-            .unwrap_or_else(|| original_session_id.to_string());
+        // (RFC 7433 UUI, purpose=call-center) — resolved by the caller from
+        // the live session.
+        let root_session_id = root_session_id.to_string();
 
         let mut headers = vec![rsipstack::sip::Header::Other(
             "Max-Forwards".into(),

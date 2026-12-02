@@ -4491,16 +4491,9 @@ impl SipSession {
 
 
     fn session_id_for_outgoing_leg(&self) -> Option<String> {
-        if !self.context.dialplan.session_id_enabled {
-            return None;
-        }
-        let candidate = self
-            .meta
-            .root_session_id
+        self.session_id_raw_candidate()
             .as_deref()
-            .or(self.context.dialplan.session_id.as_deref())
-            .unwrap_or(&self.context.session_id);
-        crate::call::session_id::normalize_inherited(candidate)
+            .and_then(crate::call::session_id::normalize_inherited)
     }
 
     /// Raw (non-hex-gated) session id candidate for OUTGOING custom
@@ -4511,6 +4504,15 @@ impl SipSession {
     fn session_id_raw_candidate(&self) -> Option<String> {
         if !self.context.dialplan.session_id_enabled {
             return None;
+        }
+        // An external consultation stays a separate local call until REFER;
+        // its first trunk INVITE already needs the verified parent's root.
+        if let Some(parent) = self
+            .extensions
+            .read()
+            .get::<crate::proxy::proxy_call::session_hooks::VerifiedConsultationParent>()
+        {
+            return Some(parent.root_session_id.clone());
         }
         Some(
             self.meta
@@ -7050,16 +7052,11 @@ if self.meta.transferred
                 // correlation and its home node treats the dialog as a
                 // child leg of this logical call. A plain extension /
                 // trunk target keeps no marker (CTI parity — the agent-leg
-                // scheme must not leak onto it).
-                let target_is_agent = match (
-                    Self::uri_user_part(uri.as_str()),
-                    self.server.agent_registry.as_ref(),
-                ) {
-                    (Some(user), Some(registry)) => registry.get_agent(&user).await.is_some(),
-                    _ => false,
-                };
-                let refer_purpose =
-                    target_is_agent.then_some(crate::call::domain::LegPurpose::Agent);
+                // scheme must not leak onto it). The agent identity is
+                // resolved from the ROUTED location in add_leg_body: a
+                // pre-routing lookup on the Refer-To user part would let an
+                // arbitrary Contact user claim an unrelated agent's id.
+                let _ = &uri;
                 self.pending_refers.insert(
                     target_leg.clone(),
                     PendingRefer {
@@ -7079,7 +7076,7 @@ if self.meta.transferred
                         Some(target_leg.clone()),
                         vec![],
                         Some(LegId::from("caller")),
-                        refer_purpose,
+                        None,
                     )
                     .await
                 {
