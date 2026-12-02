@@ -532,6 +532,13 @@ impl BuiltinAppFactory {
                 if pending.joined_emitted {
                     app = app.with_joined_emitted_externally();
                 }
+                // A transfer-in entry inherits the transferrer's identity as
+                // caller ANI - the self-dispatch exclusion must stay off or a
+                // transfer back into their own queue would never dispatch
+                // (production 2026-11-26).
+                if pending.transfer_in {
+                    app = app.without_self_dispatch_guard();
+                }
                 // Dynamic dial-list re-resolution (wait-retention assignment /
                 // `resolve_agents`) must re-apply the enricher, or those
                 // paths deliver the agent INVITE without the screen-pop
@@ -622,6 +629,7 @@ mod tests {
             joined_emitted: false,
             joined_at: None,
             queue_enricher: None,
+            transfer_in: false,
         });
 
         let app = BuiltinAppFactory::new(None, None)
@@ -720,6 +728,7 @@ mod tests {
                         joined_emitted: false,
                         joined_at: None,
                         queue_enricher: None,
+                        transfer_in: false,
                     });
                     let app = BuiltinAppFactory::new(None, None)
                         .create_app("queue", None, &ctx)

@@ -10193,6 +10193,24 @@ if self.meta.transferred
     }
 
 
+    /// Whether THIS queue entry was reached through a transfer: the raw
+    /// `transfer_source` stashed by the transfer flow (NOT
+    /// `stashed_transfer_source`, whose agent-attribution fallback would
+    /// misread a plain agent call as a transfer). A transfer-in entry
+    /// inherits the transferrer's identity as caller ANI, so the queue's
+    /// caller self-dispatch exclusion must stay off - a transfer back into
+    /// the transferrer's own skill group dispatches to their device
+    /// (production 2026-11-26).
+    pub(super) fn queue_entry_is_transfer_in(&self) -> bool {
+        let Some(gw) = self.server.rwi_gateway.as_ref() else {
+            return false;
+        };
+        gw.read()
+            .meta_store
+            .get_sync(&self.context.session_id.to_string())
+            .is_some_and(|m| m.transfer_source.is_some())
+    }
+
     pub async fn accept_call(&mut self, callee: Option<String>, sdp: Option<String>) -> Result<()> {
         self.accept_call_with_headers(callee, sdp, Vec::new()).await
     }

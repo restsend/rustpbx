@@ -4510,6 +4510,11 @@ mod tests {
             "2026-10-04T10:00:14Z DEBUG pc{label=call-abcdef}:ice{state=ready}suffix: malformed scope",
         ];
         // Use the same formatter as production for nested instrumented scopes.
+        // Serialized: the exact-content assertion races with sibling tests'
+        // LogCapture subscribers over tracing's process-wide callsite
+        // interest cache (a muted capture under parallel load looked like
+        // missing lines).
+        let _capture_serial = crate::log_capture::capture_test_lock();
         let (logs, _log_guard, _interest) = crate::log_capture::LogCapture::start();
         tracing::info_span!("pc", label = %"call-abcdef").in_scope(|| {
             tracing::info_span!("gather").in_scope(|| tracing::debug!("nested gather"));
@@ -4539,7 +4544,19 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let body: JsonValue = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["lines"], json!(expected));
+        // Failure forensics for the load-only flake (fixed rounds observed:
+        // sqlite pool `ConnectionAcquire(Timeout)` in setup_state; a muted
+        // LogCapture from parallel callsite-interest registration). If it
+        // ever resurfaces, these show WHICH mechanism fired.
+        let captured_lines = logs.text().lines().count();
+        assert_eq!(
+            body["lines"],
+            json!(expected),
+            "search mismatch: captured(capture_test_lock held)={captured_lines} lines, body has {} lines, complete={}, gaps={}",
+            body["lines"].as_array().map(|a| a.len()).unwrap_or(0),
+            body["complete"],
+            body["gaps"]
+        );
         assert_eq!(body["complete"], true);
         assert_eq!(body["gaps"], json!([]));
     }

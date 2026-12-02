@@ -589,6 +589,12 @@ pub struct QueueApp {
     /// talked to themselves, then the single-step transfer from that
     /// self-dispatched state dropped the whole call).
     caller_agent_id: Option<String>,
+    /// Whether the caller self-dispatch exclusion is active for this entry.
+    /// On for direct queue dials; off for transfer-in entries, where the
+    /// caller ANI is the transferrer's inherited identity and their device is
+    /// a legitimate - sometimes the only - dispatch target (production
+    /// 2026-11-26 transfer-back loop; see `without_self_dispatch_guard`).
+    self_dispatch_guard: bool,
     /// Whether the `max_wait_timeout` has been armed for this queue entry.
     /// Re-entering wait retention (e.g. after a failed dial round) must NOT
     /// re-arm it — `set_timeout` replaces timers, which would extend the
@@ -690,6 +696,7 @@ impl QueueApp {
             attempted_agents: Vec::new(),
             no_answer_agents: Vec::new(),
             caller_agent_id: None,
+            self_dispatch_guard: true,
             max_wait_armed: false,
             max_wait_grace_used: false,
             max_wait_executed: false,
@@ -743,6 +750,18 @@ impl QueueApp {
     /// Mark that `queue_joined` was already broadcast upstream
     /// (`SipSession::start_queue_app`, before agent resolution) — `on_enter`
     /// must not emit it again.
+    /// Suppress the caller self-dispatch exclusion for this entry: the queue
+    /// was reached through a transfer (single-step / blind REFER), so the
+    /// caller ANI is the transferrer's identity and their device is a
+    /// legitimate - sometimes the only - dispatch target (production
+    /// 2026-11-26: transferring a call back into the transferrer's own skill
+    /// group; the identity is inherited, not self-dialed). Direct queue dials
+    /// keep the guard (production 2026-11-15 no-self-dispatch).
+    pub fn without_self_dispatch_guard(mut self) -> Self {
+        self.self_dispatch_guard = false;
+        self
+    }
+
     pub fn with_joined_emitted_externally(mut self) -> Self {
         self.joined_emitted_externally = true;
         self
@@ -982,7 +1001,7 @@ impl QueueApp {
     /// *81support and ACD handed the call BACK to 1003, production
     /// 2026-11-15). A non-agent caller leaves this empty.
     async fn resolve_caller_agent_id(&mut self) {
-        if self.caller_agent_id.is_some() {
+        if self.caller_agent_id.is_some() || !self.self_dispatch_guard {
             return;
         }
         if let Some(registry) = &self.agent_registry
@@ -4371,6 +4390,18 @@ mod caller_exclusion_tests {
         app.no_answer_agents = vec!["1001".into()];
         let excluded = app.dispatch_exclusions();
         assert_eq!(excluded, vec!["1001".to_string()]);
+
+        // Transfer-in: the guard is off - the caller identity is never
+        // resolved (`resolve_caller_agent_id` no-ops) and the rotation is the
+        // only exclusion source (the caller ANI is the transferrer's
+        // inherited identity, a legitimate dispatch target).
+        let mut transferred_in = QueueApp::new(QueuePlan::default(), QueueConfig {
+            name: "sg_self".into(),
+            ..Default::default()
+        })
+        .without_self_dispatch_guard();
+        transferred_in.no_answer_agents = vec!["1001".into()];
+        assert_eq!(transferred_in.dispatch_exclusions(), vec!["1001".to_string()]);
     }
 }
 

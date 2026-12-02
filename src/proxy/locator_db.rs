@@ -844,6 +844,56 @@ impl Locator for DbLocator {
         Ok(Some(sort_locations_by_recency(locations)))
     }
 
+    /// Grace-free removal: the caller has proven no live connection holds
+    /// this address, so freshness cannot belong to a reconnect. Otherwise the
+    /// same query as [`Self::unregister_with_address`], without the
+    /// `LastModified` cutoff.
+    async fn unregister_with_address_now(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>> {
+        let host = addr.addr.to_string();
+        let transport = addr
+            .r#type
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "UDP".to_string());
+
+        let removed_locations = Entity::find()
+            .filter(Column::Destination.eq(&host))
+            .filter(Column::Transport.eq(&transport))
+            .all(&self.db)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("Database error on lookup before strict unregister: {}", e)
+            })?;
+        if removed_locations.is_empty() {
+            return Ok(None);
+        }
+
+        Entity::delete_many()
+            .filter(Column::Destination.eq(&host))
+            .filter(Column::Transport.eq(&transport))
+            .exec(&self.db)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("Database error on strict unregister with address: {}", e)
+            })?;
+
+        let now_epoch = now_epoch_secs();
+        let mut locations = Vec::new();
+        for loc in removed_locations {
+            match model_to_location(&loc, now_epoch, Instant::now()) {
+                Ok(location) => locations.push(location),
+                Err(e) => {
+                    warn!(error = %e, aor = %loc.aor, "skipping unparsable unregistered location row");
+                }
+            }
+        }
+        info!(
+            count = locations.len(),
+            %addr,
+            "strict-unregistered locations (connection confirmed dead)"
+        );
+        Ok(Some(sort_locations_by_recency(locations)))
+    }
+
     async fn unregister_user_with_address_now(
         &self,
         username: &str,
@@ -945,6 +995,28 @@ impl Locator for DbLocator {
             .any(|location| !is_location_expired(location.expires, location.last_modified, now)))
     }
 
+    /// Same identity scope as [`Self::has_active_bindings`], enumerated and
+    /// filtered to currently-active bindings so callers can judge each
+    /// binding's reachability.
+    async fn active_bindings(&self, username: &str, realm: Option<&str>) -> Result<Vec<Location>> {
+        let Some((username, realm)) = self.normalize_identity(username, realm).await else {
+            return Ok(Vec::new());
+        };
+        let rows = Entity::find()
+            .filter(Column::Username.eq(username))
+            .filter(Column::Realm.eq(realm))
+            .all(&self.db)
+            .await
+            .map_err(|e| anyhow::anyhow!("Database error on binding enumeration: {}", e))?;
+        let now_epoch = now_epoch_secs();
+        let now_instant = Instant::now();
+        Ok(rows
+            .iter()
+            .filter(|row| !is_location_expired(row.expires, row.last_modified, now_epoch))
+            .filter_map(|row| model_to_location(row, now_epoch, now_instant).ok())
+            .collect())
+    }
+
     /// Realm-agnostic "is this user still registered" check for the CC
     /// offline watchdog. Matches BOTH identity forms a row can carry —
     /// the authenticated username key and the registered AOR user part —
@@ -1016,6 +1088,86 @@ impl Locator for DbLocator {
                     .2
                     .is_some_and(matches_stored_aor)
         }))
+    }
+
+    /// Realm-agnostic removal: same identity matching as
+    /// [`Self::has_active_binding_for_user`] (username / AoR user part /
+    /// metadata marker — SQL narrows candidates, decoded URI users enforce
+    /// exact identity), deleting every match regardless of which realm key
+    /// it was registered under. Removes BOTH live and grace-lagged rows: a
+    /// publish-offline logout must not leave a sibling that a later sweep
+    /// would resurrect as an Offline event.
+    async fn unregister_all_for_user(&self, username: &str) -> Result<Vec<Location>> {
+        use sea_orm::sea_query::{ExprTrait, Func, LikeExpr};
+
+        let user = username.trim().to_ascii_lowercase();
+        if user.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded_user = rsipstack::sip::Auth {
+            user: user.clone(),
+            password: None,
+        }
+        .to_string()
+        .to_ascii_lowercase();
+        let escaped = encoded_user
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let aor_pattern = LikeExpr::new(format!("%:{escaped}@%")).escape('\\');
+        let metadata_pattern =
+            LikeExpr::new(format!("%{REGISTERED_AOR_MARKER}%:{escaped}@%")).escape('\\');
+        let candidates = Entity::find()
+            .filter(
+                sea_orm::Condition::any()
+                    .add(Column::Username.eq(user.as_str()))
+                    .add(Func::lower(Expr::col(Column::Aor)).like(aor_pattern))
+                    .add(Func::lower(Expr::col(Column::UserAgent)).like(metadata_pattern)),
+            )
+            .all(&self.db)
+            .await
+            .map_err(|e| anyhow::anyhow!("Database error on unregister_all_for_user: {}", e))?;
+        // Persistence serializes URI users, while the SIP parser retains percent escapes.
+        // Decode stored AoRs once and enforce exact identity matching.
+        let matches_stored_aor = |aor: rsipstack::sip::Uri| {
+            aor.user()
+                .and_then(|value| urlencoding::decode(value).ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case(&user))
+        };
+        let victims: Vec<Model> = candidates
+            .into_iter()
+            .filter(|row| {
+                row.username.eq_ignore_ascii_case(&user)
+                    || row.aor.parse::<rsipstack::sip::Uri>().ok().is_some_and(matches_stored_aor)
+                    || decode_location_metadata(row.user_agent.as_deref())
+                        .2
+                        .is_some_and(matches_stored_aor)
+            })
+            .collect();
+        if victims.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut removed = Vec::new();
+        for row in &victims {
+            let result = Entity::delete_by_id(row.id.clone()).exec(&self.db).await;
+            match result {
+                Ok(_) => match model_to_location(row, now_epoch_secs(), Instant::now()) {
+                    Ok(location) => removed.push(location),
+                    Err(e) => {
+                        warn!(error = %e, aor = %row.aor, "skipping unparsable unregistered location row")
+                    }
+                },
+                Err(e) => {
+                    warn!(error = %e, aor = %row.aor, "publish-offline logout: binding delete failed")
+                }
+            }
+        }
+        info!(
+            user = %user,
+            count = removed.len(),
+            "unregistered all bindings for user (publish-offline logout)"
+        );
+        Ok(removed)
     }
 
     async fn diagnostic_lookup(&self, uri: &rsipstack::sip::Uri) -> Result<Vec<Location>> {
@@ -1573,6 +1725,82 @@ mod tests {
             Some("10.0.0.1:8443".to_string()),
             "new location has correct destination"
         );
+    }
+
+    /// The publish-offline logout removes bindings WITHOUT knowing the
+    /// REGISTER's auth realm: `unregister(username, None)` normalizes the
+    /// realm to "" and would miss every production row. The removal matches
+    /// the user across realm keys and AOR forms, and takes grace-lagged rows
+    /// together with the live one (a survivor would be resurrected as an
+    /// Offline event by the expiry sweep).
+    #[tokio::test]
+    async fn db_locator_unregister_all_for_user_spans_realms_and_aor_forms() {
+        let locator = DbLocator::new_with_migrate("sqlite::memory:".to_string(), true)
+            .await
+            .expect("create db locator");
+
+        let mk_binding = |port: u16| Location {
+            aor: "sip:1001@pbx.example.com".try_into().unwrap(),
+            expires: 120,
+            destination: Some(SipAddr {
+                r#type: Some(Transport::Wss),
+                addr: format!("192.168.10.50:{port}").try_into().unwrap(),
+            }),
+            transport: Some(Transport::Wss),
+            registered_username: Some("1001".into()),
+            ..Default::default()
+        };
+
+        // The same user under TWO different realm keys (an auth-realm
+        // migration shape), plus a row stored under a DIFFERENT username
+        // column whose registered AoR carries the user — the AoR user part
+        // is the identity the matcher must honor.
+        locator
+            .register("1001", Some("pbx.example.com"), mk_binding(6060))
+            .await
+            .unwrap();
+        locator
+            .register("1001", Some("other.corp"), mk_binding(6061))
+            .await
+            .unwrap();
+        let mut aor_form = mk_binding(6062);
+        aor_form.registered_username = None;
+        locator
+            .register("1001-web", Some("other.corp"), aor_form)
+            .await
+            .unwrap();
+        assert!(locator.has_active_binding_for_user("1001").await.unwrap());
+
+        let removed = locator
+            .unregister_all_for_user("1001")
+            .await
+            .expect("identity-scoped removal supported");
+        assert_eq!(removed.len(), 3, "every realm key and AOR form goes");
+        assert!(
+            !locator.has_active_binding_for_user("1001").await.unwrap(),
+            "every binding for the user is gone"
+        );
+
+        // A DIFFERENT user's binding is untouched.
+        locator
+            .register(
+                "1002",
+                Some("pbx.example.com"),
+                Location {
+                    aor: "sip:1002@pbx.example.com".try_into().unwrap(),
+                    expires: 120,
+                    destination: Some(SipAddr {
+                        r#type: Some(Transport::Wss),
+                        addr: "192.168.10.50:6070".try_into().unwrap(),
+                    }),
+                    transport: Some(Transport::Wss),
+                    registered_username: Some("1002".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(locator.has_active_binding_for_user("1002").await.unwrap());
     }
 
     /// Regression for issue #248: a multi-line ATA (e.g. Grandstream HT8xx)

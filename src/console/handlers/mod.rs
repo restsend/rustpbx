@@ -126,12 +126,18 @@ pub async fn pending_reloads_handler(State(state): State<Arc<ConsoleState>>) -> 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_helpers {
     use crate::{config::ConsoleConfig, console::ConsoleState, models::migration::Migrator};
-    use sea_orm::Database;
+    use sea_orm::{ConnectOptions, Database};
     use sea_orm_migration::MigratorTrait;
     use std::sync::Arc;
 
     pub async fn setup_state() -> Arc<ConsoleState> {
-        let db = Database::connect("sqlite::memory:")
+        // One pooled connection for an in-memory database: a multi-connection
+        // pool under a saturated test runner can stall the acquire past the
+        // 30s timeout (production-shaped `ConnectionAcquire(Timeout)` flake),
+        // and :memory: per-connection storage divergence is a footgun anyway.
+        let mut opts = ConnectOptions::new("sqlite::memory:");
+        opts.max_connections(1);
+        let db = Database::connect(opts)
             .await
             .expect("connect sqlite memory");
         Migrator::up(&db, None).await.expect("run migrations");

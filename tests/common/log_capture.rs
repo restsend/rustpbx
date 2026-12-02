@@ -5,6 +5,16 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Default)]
 pub(crate) struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
+/// Serialisation lock for tests that assert EXACT capture content: tracing
+/// caches callsite interest process-wide, so two parallel `LogCapture`
+/// subscribers can mute each other's events depending on registration
+/// order (the per-start `interest` guard narrows but cannot eliminate the
+/// race). Hold this for the whole capture-and-assert window.
+pub(crate) fn capture_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl std::io::Write for LogCapture {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);

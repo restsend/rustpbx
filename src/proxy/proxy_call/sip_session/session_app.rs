@@ -739,6 +739,10 @@ impl SipSession {
                 joined_emitted,
                 joined_at: Some(joined_at),
                 queue_enricher: queue_enricher_setup,
+                // A transfer-in entry inherits the transferrer's identity as
+                // caller ANI - their device must stay dispatchable when the
+                // call is transferred back into their own queue.
+                transfer_in: self.queue_entry_is_transfer_in(),
             });
         }
 

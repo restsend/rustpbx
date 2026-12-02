@@ -4167,6 +4167,13 @@ mod tests {
         }
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let output = log.clone();
+        // Keep callsite interest dynamic while parallel tests use other
+        // dispatches: the interest cache is PROCESS-GLOBAL, and a
+        // subscriber-less test registering this test's warn callsites first
+        // caches them as Never — muting THIS thread-local subscriber (the
+        // captured log came back empty, failing the phase assertions,
+        // load-only). Holding a live NoSubscriber dispatch forces re-evaluation.
+        let _interest = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false).without_time().with_max_level(tracing::Level::WARN)
             .with_writer(move || LogWriter(output.clone())).finish();
