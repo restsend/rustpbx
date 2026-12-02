@@ -1323,14 +1323,14 @@ async fn routed_consultation_cleanup_reports_each_agent_from_its_own_leg() {
     use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
     use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
 
-    // Control row (no consultation): main keeps the S17 A10 rule - a
-    // positional caller leg carries no leg role without an explicit Agent
-    // purpose, so the teardown cascade stays silent for it (the session
-    // event is its teardown record); upstream's fixture expected `caller`.
+    // Control row (no consultation): the attributed caller leg reports its
+    // own teardown under its raw `caller` role (0.5.1 a68e7d2e: a caller
+    // leg carrying CC attribution reports its teardown too - the S17 A10
+    // rule keeps its ROLE `caller`, not its silence).
     for (consultation, target_is_remote, cascade_leg) in [
         (true, true, None),
         (true, false, Some("callee")),
-        (false, true, None),
+        (false, true, Some("caller")),
     ] {
         let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
         let (server, _) =
