@@ -1516,6 +1516,7 @@ impl SipSession {
                                     from_peer,
                                     from_trunk,
                                     uui.leg.as_deref(),
+                                    &uui.session_id,
                                 ) && crate::call::session_id::normalize_custom(
                                     &uui.session_id,
                                 )
