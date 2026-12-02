@@ -5527,9 +5527,12 @@ impl SipSession {
     /// A local 3-way merge is a pure client-side conference (the server does
     /// not know about it) — the transferor UA announces merge edges to the
     /// consulted party via a body-less in-dialog UPDATE carrying this header.
+    /// An explicit `conference-scope=local` on the same header identifies a
+    /// client-local merge: `(phase, client_local)`. A bare marker is only a
+    /// presentation edge to relay.
     fn consult_state_marker_from_headers(
         headers: &rsipstack::sip::Headers,
-    ) -> Option<String> {
+    ) -> Option<(&'static str, bool)> {
         for header in headers.iter() {
             let value = match header {
                 rsipstack::sip::Header::UserToUser(value) => {
@@ -5545,13 +5548,16 @@ impl SipSession {
                 }
                 _ => continue,
             };
-            for part in value.split(';') {
-                let part = part.trim();
-                if let Some(state) = part.strip_prefix("consult-state=") {
-                    if matches!(state, "merged" | "talk") {
-                        return Some(state.to_string());
-                    }
-                }
+            let mut parts = value.split(';').map(str::trim);
+            if let Some(phase) = parts.find_map(|part| match part {
+                "consult-state=merged" => Some("merged"),
+                "consult-state=talk" => Some("talk"),
+                _ => None,
+            }) {
+                let local = value
+                    .split(';')
+                    .any(|part| part.trim() == "conference-scope=local");
+                return Some((phase, local));
             }
         }
         None
@@ -5682,7 +5688,7 @@ impl SipSession {
         if peer_commit {
             if side != DialogSide::Caller
                 || leg_id.as_str() != "caller"
-                || phase.as_deref() != Some("talk")
+                || phase.map(|(phase, _)| phase) != Some("talk")
                 || request.method != rsipstack::sip::Method::Update
                 || !request.body.is_empty()
                 || !self.accept_attended_commit(&request.headers)
@@ -5692,7 +5698,28 @@ impl SipSession {
             }
             tx_handle.reply(StatusCode::OK).await?;
         }
-        if let Some(phase) = phase {
+        if let Some((phase, client_local)) = phase {
+            // The device-facing PBX owns local conference reporting. Only an
+            // explicit `conference-scope=local` marker arriving from the
+            // device itself (a body-less UPDATE, not from a cluster peer and
+            // not the attended commit) synthesizes the client-side 3-way
+            // room; relaying the bare presentation marker keeps old devices
+            // compatible and does not depend on the next PBX supporting
+            // conference reporting.
+            if !peer_commit
+                && request.method == rsipstack::sip::Method::Update
+                && request.body.is_empty()
+                && !Self::from_cluster_peer(&self.server, &self.context.cookie)
+            {
+                match phase {
+                    "merged" if client_local => self.note_local_three_way_merged(),
+                    // The `talk` edge downgrades a client-side 3-way to a
+                    // complete transfer: a latched local room ends.
+                    "talk" => self.end_local_three_way(),
+                    _ => {}
+                }
+            }
+
             let target_side = match side {
                 DialogSide::Caller => DialogSide::Callee,
                 _ => DialogSide::Caller,
@@ -5712,15 +5739,6 @@ impl SipSession {
             // swallowed the marker and the agent stayed on the pre-merge
             // label although the P2P consult path relays fine).
             use crate::call::domain::LegState;
-            // Legs the marker is relayed to — needed by the terminal-hop
-            // gate below: a relay target that is itself a home-proxy mirror
-            // leg (`remote_registered`) means this session is an intermediate
-            // hop and the peer node's session will process the same marker
-            // again (cluster daisy chain).
-            let mut relay_targets: Vec<crate::call::domain::LegId> = match target_side {
-                DialogSide::Callee => vec![LegId::from("callee")],
-                DialogSide::Caller => vec![LegId::from("caller")],
-            };
             let response: Option<rsipstack::sip::Response> = match self
                 .send_mid_dialog_request_to_side(
                     target_side,
@@ -5742,7 +5760,6 @@ impl SipSession {
                         })
                         .map(|(id, _)| id.clone())
                         .collect();
-                    relay_targets = targets.clone();
                     if targets.is_empty() {
                         return Err(side_err);
                     }
@@ -5779,25 +5796,6 @@ impl SipSession {
             let response =
                 response.ok_or_else(|| anyhow!("consult_state UPDATE relay timed out"))?;
 
-            // Client-side local 3-way: `merged` announces the merge edge of a
-            // conference that exists only inside the transferor's UA (the
-            // server never creates a room). Synthesize the conference event
-            // trio once, at the TERMINAL hop only — an intermediate hop's
-            // relay target is a home-proxy mirror leg and the peer node's
-            // session will process this same marker again. `talk` (the
-            // complete-transfer downgrade edge) never creates a room.
-            let terminal_hop = relay_targets
-                .iter()
-                .any(|t| !self.legs.get(t).is_some_and(|leg| leg.remote_registered));
-            if terminal_hop && !peer_commit {
-                if phase == "merged" {
-                    self.note_local_three_way_merged();
-                } else {
-                    // The `talk` edge downgrades the client-side 3-way to a
-                    // complete transfer: the synthesized room ends.
-                    self.end_local_three_way();
-                }
-            }
 
             // A peer commit was already confirmed by this PBX above; the
             // handset's answer to the relayed marker only closes the relay.
@@ -14802,7 +14800,7 @@ impl SipSession {
                 .collect();
             if members.is_empty() {
                 info!(session_id = %self.id, %conf_id,
-                    "consult-state=merged at terminal hop but no connected legs — conference events skipped");
+                    "consult-state=merged;conference-scope=local but no connected legs — conference events skipped");
                 return;
             }
             info!(session_id = %self.id, %conf_id, members = ?members,
@@ -17628,8 +17626,8 @@ mod consult_state_marker_tests {
         .into();
         let phase = SipSession::consult_state_marker_from_headers(&headers);
         assert_eq!(
-            phase.as_deref(),
-            Some("merged"),
+            phase,
+            Some(("merged", false)),
             "typed UserToUser header must yield the marker phase"
         );
 
@@ -17639,7 +17637,15 @@ mod consult_state_marker_tests {
         )]
         .into();
         let phase = SipSession::consult_state_marker_from_headers(&headers);
-        assert_eq!(phase.as_deref(), Some("talk"), "Other-form header also matches");
+        assert_eq!(phase, Some(("talk", false)), "Other-form header also matches");
+
+        // The explicit local scope rides the same header (RFC 7433 params).
+        let headers: rsipstack::sip::Headers = vec![rsipstack::sip::Header::UserToUser(
+            "consult-state=merged;conference-scope=local".into(),
+        )]
+        .into();
+        let phase = SipSession::consult_state_marker_from_headers(&headers);
+        assert_eq!(phase, Some(("merged", true)), "local scope is reported");
     }
 }
 

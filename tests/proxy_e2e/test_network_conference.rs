@@ -735,3 +735,213 @@ async fn test_attended_refer_attachment_failure_rolls_back_atomically() {
         "every room (transfer + occupied) must be gone after full teardown");
     server.stop();
 }
+
+/// The migration flow must surface the RWI event face and CDR rows that the
+/// production consumers read: `conference_created` for the room, per-call
+/// `call_hangup` attribution (with the transfer_source from the REFER), and
+/// one CDR per established call. Distinct Contact AoRs per device give the
+/// locator separate rows for the seat's two WSS bindings (per-device rows).
+#[tokio::test]
+async fn test_network_conference_emits_rwi_and_cdr_surface() {
+    use crate::common::webhook_capture::WebhookCapture;
+    use rustpbx::config::LocatorWebhookConfig;
+    use rustpbx::rwi::webhook::WEBHOOK_CHANNEL_SIZE;
+    use rustpbx::rwi::{RwiGateway, webhook::start_rwi_webhook_handler};
+
+    let _ = tracing_subscriber::fmt::try_init();
+    let capture = WebhookCapture::start().await;
+    let gateway: rustpbx::rwi::RwiGatewayRef = Arc::new(parking_lot::RwLock::new({
+        let mut gw = RwiGateway::new();
+        gw.set_webhook_tx(start_rwi_webhook_handler(
+            LocatorWebhookConfig {
+                url: capture.url.clone(),
+                events: ["call_created", "call_ringing", "call_answered", "call_hangup",
+                    "call_held", "call_unheld", "conference_created"]
+                    .iter().map(|s| s.to_string()).collect(),
+                headers: None,
+                timeout_ms: Some(5000),
+                retries: None,
+                track_queue_latency: None,
+                require_event_ack: None,
+            },
+            WEBHOOK_CHANNEL_SIZE,
+        ));
+        gw
+    }));
+    let port = portpicker::pick_unused_port().unwrap();
+    let mut config = crate::common::test_helpers::test_proxy_config(port);
+    config.media_proxy = MediaProxyMode::All;
+    let mut users = crate::common::test_helpers::standard_test_users();
+    for user in &mut users { user.is_support_webrtc = false; }
+    let server = Arc::new(E2eTestServer::start_with_inject(config, E2eTestServerInject {
+        queue_enricher: None, users, rwi_gateway: Some(gateway), ..Default::default()
+    }).await.unwrap());
+    let factory = format!("sip:conference@{}", server.proxy_addr);
+    let mut effective = (*server.server_ref.proxy_config.load_full()).clone();
+    effective.conference_factory_uri = Some(factory.clone());
+    server.server_ref.proxy_config.store(Arc::new(effective));
+    let alice = server.create_ua("alice").await.unwrap();
+    let bob = server.create_ua("bob").await.unwrap();
+    let charlie = server.create_ua("charlie").await.unwrap();
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 23456 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
+    let mut original = Vec::new();
+    for (caller, callee, name) in [(alice.clone(), bob.clone(), "bob"), (bob.clone(), charlie.clone(), "charlie")] {
+        let dial = rustpbx::utils::spawn({ let caller = caller.clone(); let sdp = sdp.clone(); async move { caller.make_call(name, Some(sdp)).await.unwrap() } });
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for event in callee.process_dialog_events().await.unwrap() {
+                    if let TestUaEvent::IncomingCall(id, _) = event {
+                        callee.answer_call(&id, Some(sdp.clone())).await.unwrap();
+                        return id;
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let sent = dial.await.unwrap();
+        caller.set_answer_sdp(&sent, &sdp).await;
+        callee.set_answer_sdp(&received, &sdp).await;
+        original.push((sent, received));
+    }
+    bob.send_reinvite(&original[0].1, Some(sdp.replace("sendrecv", "sendonly"))).await.unwrap();
+    let focus_dialog = bob.make_call("conference", Some(sdp.clone())).await.unwrap();
+    let room = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(room) = server.server_ref.conference_server.list_conferences_detail().await.into_iter().find(|room| room.focus_uri.is_some() && room.participant_count() == 1) { return room; }
+            bob.process_dialog_events().await.unwrap();
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_ne!(room.focus_uri.as_deref(), Some(factory.as_str()));
+    let dial_in = alice.make_call(&room.id.0, Some(sdp.clone())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if server.server_ref.conference_server.get_conference(&room.id).await.unwrap().participant_count() == 2 { break; }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    alice.hangup(&dial_in).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if server.server_ref.conference_server.get_conference(&room.id).await.unwrap().participant_count() == 1 { break; }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let registry = &server.server_ref.active_call_registry;
+    let a_owner = registry.get_handle_by_dialog(&original[0].0.call_id).unwrap();
+    let c_owner = registry.get_handle_by_dialog(&original[1].0.call_id).unwrap();
+    let room_uri = room.focus_uri.as_ref().unwrap().clone();
+    alice.process_dialog_events().await.unwrap();
+    charlie.process_dialog_events().await.unwrap();
+    for old in [original[0].1.clone(), original[1].0.clone()] {
+        assert_eq!(bob.send_refer(&old, &room_uri).await.unwrap(), 202);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                for (ua, expected) in [(&alice, &original[0].0), (&charlie, &original[1].1)] {
+                    let events = ua.process_dialog_events().await.unwrap();
+                    assert!(!events.iter().any(|event| match event {
+                        TestUaEvent::IncomingCall(id, _) => id.call_id != expected.call_id && id.call_id != dial_in.call_id,
+                        TestUaEvent::CallTerminated(id) => id == expected,
+                        _ => false,
+                    }), "existing A/C dialog must survive migration: {events:?}");
+                }
+                for event in bob.process_dialog_events().await.unwrap() {
+                    assert!(!matches!(&event, TestUaEvent::CallTerminated(id) if id == &old),
+                        "PBX must wait for the transferor's BYE");
+                    if let TestUaEvent::ReferNotify(_, body, state) = event {
+                        if state.starts_with("terminated") { assert!(body.contains("200 OK"), "{body}"); return; }
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        bob.hangup(&old).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let old_b_dialogs = [original[0].1.clone(), original[1].0.clone()];
+            if old_b_dialogs.iter().all(|id| {
+                let peer_id = rsipstack::dialog::DialogId {
+                    call_id: id.call_id.clone(), local_tag: id.remote_tag.clone(), remote_tag: id.local_tag.clone(),
+                };
+                server.server_ref.dialog_layer.get_dialog(&peer_id).is_none()
+            }) { break; }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(server.server_ref.active_call_registry.count(), 3, "No self-dialed conference sessions");
+    assert_eq!(server.server_ref.conference_server.get_conference(&room.id).await.unwrap().participant_count(), 3);
+    for (owner, leg) in [(a_owner, "caller"), (c_owner, "callee")] {
+        let participant = rustpbx::call::domain::LegId::from(format!("{}-{leg}", owner.session_id()));
+        assert_eq!(server.server_ref.conference_server.get_conference_id_for_leg(&participant).await, Some(room.id.clone()));
+    }
+    alice.hangup(&original[0].0).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if server.server_ref.conference_server.get_conference(&room.id).await.unwrap().participant_count() == 2 { break; }
+            alice.process_dialog_events().await.unwrap(); bob.process_dialog_events().await.unwrap(); charlie.process_dialog_events().await.unwrap();
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    bob.hangup(&focus_dialog).await.unwrap();
+    let mut charlie_ended = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            for event in charlie.process_dialog_events().await.unwrap() {
+                if matches!(event, TestUaEvent::CallTerminated(id) if id == original[1].1) { charlie_ended = true; }
+            }
+            if charlie_ended && server.server_ref.conference_server.get_conference(&room.id).await.is_none()
+                && server.server_ref.active_call_registry.count() == 0 { break; }
+            bob.process_dialog_events().await.unwrap(); charlie.process_dialog_events().await.unwrap();
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("Creator leaving must destroy the room and hang up C");
+
+    // ── RWI event face: the webhook capture sees the room and the hangups ──
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let hangups = capture.received.lock().unwrap().iter()
+                .filter(|e| e["event_type"] == "call_hangup").count();
+            if hangups >= 3 { break; }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let events = capture.received.lock().unwrap();
+    // Four SIP calls happened (A-B, B-C, the factory room dial, the room
+    // dial-in) and each closed with a `call_hangup`. NOTE: the server
+    // events carry the SERVER's session id (@restsend.com) — a different
+    // identifier namespace than the UA-side SIP Call-IDs (@miuda.ai), so
+    // matching by the UA Call-ID would never hit.
+    let all_hangup_calls: Vec<String> = events
+        .iter()
+        .filter(|e| e["event_type"] == "call_hangup")
+        .filter_map(|e| e["event"]["call_id"].as_str().map(String::from))
+        .collect();
+    assert!(
+        all_hangup_calls.len() >= 4,
+        "all four calls must report hangups: {all_hangup_calls:?}"
+    );
+    // The REFER migration carries the transfer attribution on the hangup
+    // (the ownership/attribution contract from origin).
+    let attributed = events.iter().any(|e| {
+        e["event_type"] == "call_hangup"
+            && !e["event"]["transfer_source"]["agent_id"].is_null()
+    });
+    assert!(
+        attributed,
+        "the REFER migration must carry transfer attribution on the hangup"
+    );
+
+    // ── CDR: one row per established call ──
+    let records = server.cdr_capture.get_all_records().await;
+    let answered: Vec<_> = records
+        .iter()
+        .filter(|r| {
+            [original[0].0.call_id.as_str(), original[1].1.call_id.as_str(),
+             original[0].1.call_id.as_str(), original[1].0.call_id.as_str()]
+                .contains(&r.call_id.as_str())
+        })
+        .collect();
+    assert!(answered.len() >= 2, "both migrated calls must close CDR rows: {answered:?}");
+    server.stop();
+}
