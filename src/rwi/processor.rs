@@ -1866,55 +1866,61 @@ impl RwiCommandProcessor {
                                 }
                             }
                             Some(command) = cmd_rx.recv() => {
-                                if let CallCommand::Hangup(hangup) = &command {
-                                    setup_hangup = Some((
+                                let abort_hangup = match &command {
+                                    CallCommand::Hangup(hangup) => Some((
                                         hangup.reason.as_ref().map(ToString::to_string),
                                         hangup.code,
-                                    ));
-                                    let command_result = session.execute_command(command, None).await;
+                                    )),
+                                    CallCommand::Reject { reason, .. } => Some((
+                                        reason.clone().or_else(|| Some("rejected".to_string())),
+                                        None,
+                                    )),
+                                    _ => None,
+                                };
+                                if let Some((reason, code)) = abort_hangup {
+                                    setup_hangup = Some((reason, code));
+                                    let command_result =
+                                        Box::pin(session.execute_command(command, None)).await;
                                     if !command_result.success {
                                         tracing::warn!(
                                             call_id = %call_id,
                                             error = ?command_result.message,
-                                            "pre-answer hangup command failed"
+                                            "pre-answer terminate command failed"
                                         );
                                     }
                                     break None;
                                 }
 
-                                if matches!(
-                                    &command,
-                                    CallCommand::StartRecording { .. }
-                                        | CallCommand::PauseRecording
-                                        | CallCommand::ResumeRecording
-                                        | CallCommand::StopRecording
-                                        | CallCommand::QueryRecorderStatus { .. }
-                                ) {
-                                    let starts_recording =
-                                        matches!(&command, CallCommand::StartRecording { .. });
-                                    let stops_recording =
-                                        matches!(&command, CallCommand::StopRecording);
-                                    let command_result = session.execute_command(command, None).await;
-                                    if command_result.success {
-                                        if starts_recording {
-                                            originate_recording_started = true;
-                                        } else if stops_recording {
-                                            originate_recording_started = false;
-                                            // An explicit pre-answer stop also ends
-                                            // the ringback segment if it was the one rolling.
-                                            originate_ringing_active = false;
-                                        }
-                                    } else {
-                                        tracing::warn!(
-                                            call_id = %call_id,
-                                            error = ?command_result.message,
-                                            "pre-answer recording command failed"
-                                        );
-                                    }
+                                if !SipSession::is_pre_answer_command(&command) {
+                                    pending_commands.push_back(command);
                                     continue;
                                 }
 
-                                pending_commands.push_back(command);
+                                let starts_recording =
+                                    matches!(&command, CallCommand::StartRecording { .. });
+                                let stops_recording =
+                                    matches!(&command, CallCommand::StopRecording);
+                                let command_result =
+                                    Box::pin(session.execute_command(command, None)).await;
+                                if command_result.success {
+                                    if starts_recording {
+                                        originate_recording_started = true;
+                                    } else if stops_recording {
+                                        originate_recording_started = false;
+                                        // An explicit pre-answer stop also ends
+                                        // the ringback segment if it was the one rolling.
+                                        originate_ringing_active = false;
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        call_id = %call_id,
+                                        error = ?command_result.message,
+                                        "pre-answer command failed"
+                                    );
+                                }
+                                if session.cancel_token.is_cancelled() {
+                                    break None;
+                                }
                             }
                             recording_result = SipSession::recv_recorder_finished(
                                 &mut session.media.recording,
@@ -2174,8 +2180,14 @@ impl RwiCommandProcessor {
                     }
                     Ok(None) => {
                         let (reason, sip_status) = setup_hangup.take().unwrap_or_default();
-                        // Pre-answer hangup command (CTI cancelled the call).
-                        setup_end_reason = Some(CallRecordHangupReason::Canceled);
+                        // Pre-answer hangup/reject command (CTI or live quality cancelled the call).
+                        setup_end_reason = Some(
+                            session
+                                .meta
+                                .hangup_reason
+                                .clone()
+                                .unwrap_or(CallRecordHangupReason::Canceled),
+                        );
                         let gw = gateway.read();
                         gw.send_to_owner(&crate::rwi::CallHangup {
                             scope: crate::rwi::CallHangupScope::Call,

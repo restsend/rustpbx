@@ -143,3 +143,674 @@ async fn test_caller_cancel_reaches_invites_outbound_proxy() -> Result<()> {
     assert_eq!(result?.unwrap_err().to_string(), "Call failed: 487 Request Terminated");
     Ok(())
 }
+
+struct PausedAckLocator {
+    inner: rustpbx::proxy::locator::MemoryLocator,
+    started: tokio_util::sync::CancellationToken,
+    release: tokio_util::sync::CancellationToken,
+    finished: tokio_util::sync::CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl rustpbx::proxy::locator::Locator for PausedAckLocator {
+    fn set_realm_checker(&self, checker: rustpbx::proxy::locator::RealmChecker) {
+        self.inner.set_realm_checker(checker);
+    }
+
+    async fn register(
+        &self,
+        username: &str,
+        realm: Option<&str>,
+        location: rustpbx::call::Location,
+    ) -> Result<()> {
+        self.inner.register(username, realm, location).await
+    }
+
+    async fn has_active_bindings(&self, username: &str, realm: Option<&str>) -> Result<bool> {
+        self.inner.has_active_bindings(username, realm).await
+    }
+
+    async fn unregister(&self, username: &str, realm: Option<&str>) -> Result<()> {
+        self.inner.unregister(username, realm).await
+    }
+
+    async fn unregister_with_address(
+        &self,
+        addr: &rsipstack::transport::SipAddr,
+    ) -> Result<Option<Vec<rustpbx::call::Location>>> {
+        self.inner.unregister_with_address(addr).await
+    }
+
+    async fn lookup(&self, uri: &rsipstack::sip::Uri) -> Result<Vec<rustpbx::call::Location>> {
+        if uri.user() == Some("ack-target") && !self.started.is_cancelled() {
+            let _finished = self.finished.clone().drop_guard();
+            self.started.cancel();
+            self.release.cancelled().await;
+        }
+        self.inner.lookup(uri).await
+    }
+}
+
+#[tokio::test]
+async fn test_caller_cancel_during_udp_callee_ack_still_sends_bye() -> Result<()> {
+    use crate::common::test_helpers::{
+        register_standard_modules, standard_test_users, test_proxy_config,
+    };
+    use crate::common::test_ua::TestUaConfig;
+    use rsipstack::sip::Header;
+    use rustpbx::proxy::{server::SipServerBuilder, user::MemoryUserBackend};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let callee = UdpSocket::bind("127.0.0.1:0").await?;
+    let callee_addr = callee.local_addr()?;
+    let trunk = TrunkConfig {
+        dest: format!("sip:{callee_addr}"),
+        transport: Some("udp".into()),
+        ..Default::default()
+    };
+    let route = RouteRule {
+        name: "to_carrier".into(),
+        match_conditions: MatchConditions {
+            to_user: Some("^5100$".into()),
+            ..Default::default()
+        },
+        action: RouteAction {
+            action: Some("forward".into()),
+            dest: Some(DestConfig::Single("carrier".into())),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let proxy_port = portpicker::pick_unused_port().context("no free SIP port")?;
+    let mut config = test_proxy_config(proxy_port);
+    config.nat_fix = false;
+    config.ensure_user = Some(false);
+    config.trunks.insert("carrier".into(), trunk);
+    config.routes = Some(vec![route]);
+    let users = MemoryUserBackend::new(None);
+    for user in standard_test_users() {
+        users.create_user(user).await?;
+    }
+    let ack_started = CancellationToken::new();
+    let ack_release = CancellationToken::new();
+    let ack_finished = CancellationToken::new();
+    let locator = PausedAckLocator {
+        inner: rustpbx::proxy::locator::MemoryLocator::new(),
+        started: ack_started.clone(),
+        release: ack_release.clone(),
+        finished: ack_finished.clone(),
+    };
+    let shutdown = CancellationToken::new();
+    let _stop_server = shutdown.clone().drop_guard();
+    let server = register_standard_modules(
+        SipServerBuilder::new(Arc::new(config))
+            .with_user_backend(Box::new(users))
+            .with_locator(Box::new(locator))
+            .with_cancel_token(shutdown),
+    )
+    .build()
+    .await?;
+    let server_ref = server.get_inner();
+    tokio::spawn(async move { server.serve().await });
+
+    let mut alice = TestUa::new(TestUaConfig {
+        webrtc: false,
+        username: "alice".into(),
+        password: "password123".into(),
+        realm: "127.0.0.1".into(),
+        local_port: portpicker::pick_unused_port().context("no free caller SIP port")?,
+        proxy_addr: format!("127.0.0.1:{proxy_port}").parse()?,
+    });
+    alice.start().await?;
+    alice.register().await?;
+
+    let caller_rtp = RtpReceiver::bind(0).await?;
+    let callee_rtp = RtpReceiver::bind(0).await?;
+    let endpoint = &server_ref.endpoint.inner;
+    let dialogs = &server_ref.dialog_layer;
+    let call = alice.make_call("5100", Some(make_sdp(caller_rtp.port()?)));
+    let cancel_during_ack = async {
+        let mut buf = [0; 8192];
+        let (len, pbx) = timeout(WAIT, callee.recv_from(&mut buf))
+            .await
+            .context("callee did not receive UDP INVITE")??;
+        let invite = Request::try_from(&buf[..len])?;
+        assert_eq!(invite.method, Method::Invite);
+
+        let mut ringing = endpoint.make_response(&invite, StatusCode::Ringing, None);
+        ringing.to_header_mut()?.mut_tag("carrier-tag".into())?;
+        callee.send_to(ringing.to_string().as_bytes(), pbx).await?;
+
+        // Put the lookup marker only in the final Contact so ACK is the first
+        // request to use it. Its destination is the same UDP socket as the INVITE.
+        let answer = make_sdp(callee_rtp.port()?).into_bytes();
+        let mut ok = endpoint.make_response(&invite, StatusCode::OK, Some(answer));
+        ok.to_header_mut()?.mut_tag("carrier-tag".into())?;
+        ok.headers.push(Header::Contact(
+            format!("<sip:ack-target@{callee_addr};transport=udp>").into(),
+        ));
+        ok.headers
+            .push(Header::ContentType("application/sdp".into()));
+        callee.send_to(ok.to_string().as_bytes(), pbx).await?;
+
+        timeout(WAIT, ack_started.cancelled())
+            .await
+            .context("PBX did not start the callee's UDP ACK lookup")?;
+        let callee_dialog = dialogs
+            .get_client_dialog_by_call_id(invite.call_id_header()?.value())
+            .into_iter()
+            .find(|dialog| dialog.state().is_confirmed())
+            .context("callee must be confirmed while ACK is held")?;
+
+        cancel_ringing_call(&alice).await?;
+        Ok::<_, anyhow::Error>(callee_dialog.id())
+    };
+
+    let (call_result, cancel_result) = tokio::join!(timeout(WAIT * 3, call), cancel_during_ack);
+    let callee_id = cancel_result?;
+    assert_eq!(
+        call_result?.unwrap_err().to_string(),
+        "Call failed: 487 Request Terminated"
+    );
+
+    // Observe a dropped lookup while it is still held. A fixed dial loop can
+    // keep the lookup alive until release, so this wait is deliberately bounded.
+    let _ = timeout(Duration::from_millis(250), ack_finished.cancelled()).await;
+    ack_release.cancel();
+
+    for method in [Method::Ack, Method::Bye] {
+        let (request, source) = timeout(WAIT, async {
+            let mut buf = [0; 8192];
+            loop {
+                let (len, source) = callee.recv_from(&mut buf).await?;
+                let request = Request::try_from(&buf[..len])?;
+                if request.method != Method::Invite {
+                    return Ok::<_, anyhow::Error>((request, source));
+                }
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "callee did not receive UDP {method} after caller got 487 (callee dialog still registered: {})",
+                dialogs.get_dialog(&callee_id).is_some()
+            )
+        })??;
+        assert_eq!(request.method, method);
+        assert_eq!(request.call_id_header()?.value(), callee_id.call_id);
+        if method == Method::Bye {
+            let response = endpoint.make_response(&request, StatusCode::OK, None);
+            callee.send_to(response.to_string().as_bytes(), source).await?;
+        }
+    }
+
+    crate::common::wait::wait_until(WAIT, || async {
+        dialogs.get_dialog(&callee_id).is_none()
+    })
+    .await
+    .expect("cancelled callee dialog should be removed after BYE");
+    Ok(())
+}
+
+/// Real-time quality autostarted on `EarlyMedia` during an inbound UAS dial
+/// can execute `Trace` and cancel the still-ringing callee via `Hangup` before
+/// 200 OK, sending SIP CANCEL to the callee, 487 to the caller, and recording
+/// `Autohangup` + quality traces in the CDR.
+#[tokio::test]
+async fn test_inbound_dial_live_quality_hangup_cancels_ringing_callee() -> Result<()> {
+    use crate::common::e2e_test_server::E2eTestServerInject;
+    use crate::common::rtp_utils::RtpPacket;
+    use futures::{SinkExt, StreamExt};
+    use rustpbx::call::quality::{QualityConfig, QualitySides, QualityStartWhen};
+    use rustpbx::callrecord::CallRecordHangupReason;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let quality_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let quality_url = format!("ws://{}", quality_listener.local_addr()?);
+
+    let config = ProxyConfig {
+        media_proxy: MediaProxyMode::All,
+        max_ring_time: Some(30),
+        quality: Some(QualityConfig {
+            enabled: true,
+            url: quality_url,
+            sides: QualitySides::Callee,
+            start_when: QualityStartWhen::EarlyMedia,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let server =
+        E2eTestServer::start_with_inject(config, E2eTestServerInject::default()).await?;
+    let alice = server.create_ua("alice").await?;
+    let bob = server.create_ua("bob").await?;
+
+    let quality_task = tokio::spawn(async move {
+        let (socket, _) = timeout(WAIT, quality_listener.accept())
+            .await
+            .context("quality WS did not connect on 183 early media")??;
+        let mut ws = tokio_tungstenite::accept_async(socket).await?;
+        let start = timeout(WAIT, ws.next())
+            .await
+            .context("quality WS did not send start message")?
+            .context("quality WS closed before start")??;
+        let start_json: serde_json::Value = serde_json::from_str(start.to_text()?)?;
+        assert_eq!(start_json["side"], "callee");
+
+        // Wait for non-silent early-media PCM16 frame from callee.
+        timeout(WAIT, async {
+            while let Some(msg) = ws.next().await {
+                let msg = msg?;
+                if msg.is_binary() {
+                    let pcm = msg.into_data();
+                    if pcm
+                        .chunks_exact(2)
+                        .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 1000)
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            }
+            anyhow::bail!("quality WS closed before receiving early-media PCM")
+        })
+        .await??;
+
+        // Send a calltrace event followed by a hangup command while callee is still ringing.
+        ws.send(Message::Text(
+            serde_json::json!({
+                "type": "calltrace",
+                "kind": "quality",
+                "code": "quality.early_signal",
+                "message": "detected early announcement"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+        ws.send(Message::Text(
+            serde_json::json!({
+                "type": "hangup",
+                "reason": "quality.voicemail_early_media"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+
+        // Drain until PBX closes the quality WS on teardown.
+        let _ = timeout(WAIT, async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.is_close() {
+                    break;
+                }
+            }
+        })
+        .await;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let alice_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+    let bob_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+    let alice_sdp = crate::common::test_helpers::pcmu_sdp("127.0.0.1", alice_rtp.local_addr()?.port());
+    let bob_sdp = crate::common::test_helpers::pcmu_sdp("127.0.0.1", bob_rtp.local_addr()?.port());
+
+    let call = alice.make_call("bob", Some(alice_sdp));
+    let callee_flow = async {
+        let (bob_id, offer) = wait_for_event(&bob, |event| match event {
+            TestUaEvent::IncomingCall(id, offer) => Some((id, offer)),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive INVITE")?;
+        let pbx_rtp_target = rustpbx::sipflow::extract_rtp_addr(
+            &offer.context("callee INVITE missing SDP offer")?,
+        )
+        .context("callee SDP missing RTP address")?;
+
+        bob.send_ringing(&bob_id, Some(bob_sdp)).await?;
+
+        // Stream early-media PCMU RTP toward PBX while keeping the dialog unanswered.
+        let rtp_sender = tokio::spawn(async move {
+            for seq in 0..40u16 {
+                let packet = RtpPacket::new(
+                    0,
+                    seq,
+                    u32::from(seq) * 160,
+                    0x22334455,
+                    vec![0x00; 160],
+                )
+                .encode();
+                let _ = bob_rtp.send_to(&packet, &pbx_rtp_target).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        // Quality service must trigger SIP CANCEL to bob well before the 30s ring timeout.
+        wait_for_event(&bob, |event| match event {
+            TestUaEvent::CallTerminated(id) if id == bob_id => Some(()),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive SIP CANCEL after live_quality hangup")?;
+        rtp_sender.abort();
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let (call_res, callee_res) = tokio::join!(timeout(WAIT * 3, call), callee_flow);
+    callee_res?;
+    quality_task.await??;
+    assert_eq!(
+        call_res?.unwrap_err().to_string(),
+        "Call failed: 487 Request Terminated"
+    );
+
+    let records = server
+        .cdr_capture
+        .wait_for_records(1, WAIT)
+        .await
+        .context("CDR record missing after early live_quality hangup")?;
+    let record = &records[0];
+    assert_eq!(record.hangup_reason, Some(CallRecordHangupReason::Autohangup));
+    let trace = record
+        .details
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("trace"))
+        .and_then(|v| v.as_array())
+        .context("CDR missing trace array")?;
+    assert!(
+        trace.iter().any(|e| e["code"] == "quality.early_signal"),
+        "pre-answer Trace command must be recorded in CDR trace: {trace:?}"
+    );
+    assert!(
+        trace.iter().any(|e| e["kind"] == "end"
+            && e["detail"]["source"] == "realtime_quality"
+            && e["detail"]["reason"] == "quality.voicemail_early_media"),
+        "CDR end trace must carry realtime_quality hangup detail: {trace:?}"
+    );
+
+    server.stop();
+    Ok(())
+}
+
+/// RFC 3261 §15: when `CallCommand::Answer` sends 200 OK to the caller during
+/// dialing (putting the caller dialog in `WaitAck`) and `CallCommand::Hangup`
+/// arrives before the caller sends ACK, the callee must receive CANCEL, the
+/// caller must NOT receive BYE while withholding ACK, and once the caller sends
+/// ACK the PBX must send BYE to terminate the confirmed caller dialog.
+#[tokio::test]
+async fn test_setup_answer_then_hangup_defers_caller_bye_until_ack() -> Result<()> {
+    use crate::common::e2e_test_server::E2eTestServerInject;
+    use rsipstack::sip::{Response, SipMessage, prelude::ToTypedHeader};
+    use rustpbx::call::domain::{CallCommand, HangupCommand, LegId};
+
+    let mut users = crate::common::test_helpers::standard_test_users();
+    for user in &mut users {
+        if user.username == "bob" {
+            user.allow_guest_calls = true;
+        }
+    }
+    let server = E2eTestServer::start_with_inject(
+        ProxyConfig {
+            media_proxy: MediaProxyMode::All,
+            ..Default::default()
+        },
+        E2eTestServerInject {
+            users,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let bob = server.create_ua("bob").await?;
+
+    let caller = UdpSocket::bind("127.0.0.1:0").await?;
+    let caller_addr = caller.local_addr()?;
+    let caller_rtp = RtpReceiver::bind(0).await?;
+    let sdp = make_sdp(caller_rtp.port()?);
+    let call_id = format!("waitack-hangup-{}", uuid::Uuid::new_v4().simple());
+    let from_tag = "caller-waitack-tag";
+    let pbx_addr = server.proxy_addr;
+
+    let invite = format!(
+        "INVITE sip:bob@{pbx_addr} SIP/2.0\r\n\
+         Via: SIP/2.0/UDP {caller_addr};branch=z9hG4bK-waitack-inv\r\n\
+         Max-Forwards: 70\r\n\
+         From: <sip:alice@{caller_addr}>;tag={from_tag}\r\n\
+         To: <sip:bob@{pbx_addr}>\r\n\
+         Call-ID: {call_id}\r\n\
+         CSeq: 1 INVITE\r\n\
+         Contact: <sip:alice@{caller_addr};transport=udp>\r\n\
+         Content-Type: application/sdp\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {sdp}",
+        sdp.len()
+    );
+    caller.send_to(invite.as_bytes(), pbx_addr).await?;
+
+    let bob_id = wait_for_event(&bob, |event| match event {
+        TestUaEvent::IncomingCall(id, _) => Some(id),
+        _ => None,
+    })
+    .await
+    .context("callee did not receive INVITE")?;
+    bob.send_ringing(&bob_id, None).await?;
+
+    let handle = wait_for_value(WAIT, || async {
+        server
+            .server_ref
+            .active_call_registry
+            .get_handle_by_call_id(&call_id)
+    })
+    .await
+    .ok()
+    .context("session handle not registered")?;
+
+    // Answer the caller during dialing, then withhold ACK.
+    handle.send_command(CallCommand::Answer {
+        leg_id: LegId::from("caller"),
+    })?;
+
+    let (ok_resp, ok_source) = timeout(WAIT, async {
+        let mut buf = [0u8; 8192];
+        loop {
+            let (len, src) = caller.recv_from(&mut buf).await?;
+            if let Ok(SipMessage::Response(resp)) = SipMessage::try_from(&buf[..len])
+                && resp.status_code == StatusCode::OK
+            {
+                return Ok::<(Response, std::net::SocketAddr), anyhow::Error>((resp, src));
+            }
+        }
+    })
+    .await
+    .context("caller did not receive 200 OK after Answer")??;
+
+    // Now hang up the session while the caller dialog is still in WaitAck.
+    handle.send_command(CallCommand::Hangup(HangupCommand::all(None, None)))?;
+
+    // Callee must be cancelled promptly.
+    wait_for_event(&bob, |event| match event {
+        TestUaEvent::CallTerminated(id) if id == bob_id => Some(()),
+        _ => None,
+    })
+    .await
+    .context("callee did not receive CANCEL after setup hangup")?;
+
+    // While ACK is withheld, PBX must NOT send BYE to the caller (200 OK
+    // retransmissions are expected).
+    let premature_bye = timeout(Duration::from_millis(400), async {
+        let mut buf = [0u8; 8192];
+        loop {
+            let (len, _) = caller.recv_from(&mut buf).await?;
+            if let Ok(SipMessage::Request(req)) = SipMessage::try_from(&buf[..len])
+                && req.method == Method::Bye
+            {
+                return Ok::<Request, anyhow::Error>(req);
+            }
+        }
+    })
+    .await;
+    assert!(
+        premature_bye.is_err(),
+        "caller must not receive BYE before ACK (RFC 3261 §15), got: {premature_bye:?}"
+    );
+
+    // Send ACK for the 200 OK; PBX must now send BYE.
+    let to_header = ok_resp.to_header()?.value().to_string();
+    let ack_uri = ok_resp
+        .contact_header()
+        .ok()
+        .and_then(|c| c.typed().ok())
+        .map(|c| c.uri.to_string())
+        .unwrap_or_else(|| format!("sip:bob@{pbx_addr}"));
+    let ack = format!(
+        "ACK {ack_uri} SIP/2.0\r\n\
+         Via: SIP/2.0/UDP {caller_addr};branch=z9hG4bK-waitack-ack\r\n\
+         Max-Forwards: 70\r\n\
+         From: <sip:alice@{caller_addr}>;tag={from_tag}\r\n\
+         To: {to_header}\r\n\
+         Call-ID: {call_id}\r\n\
+         CSeq: 1 ACK\r\n\
+         Content-Length: 0\r\n\
+         \r\n"
+    );
+    caller.send_to(ack.as_bytes(), ok_source).await?;
+
+    let (bye_req, bye_source) = timeout(WAIT, async {
+        let mut buf = [0u8; 8192];
+        loop {
+            let (len, src) = caller.recv_from(&mut buf).await?;
+            if let Ok(SipMessage::Request(req)) = SipMessage::try_from(&buf[..len])
+                && req.method == Method::Bye
+            {
+                return Ok::<(Request, std::net::SocketAddr), anyhow::Error>((req, src));
+            }
+        }
+    })
+    .await
+    .context("caller did not receive deferred BYE after sending ACK")??;
+    assert_eq!(bye_req.call_id_header()?.value(), call_id);
+
+    let bye_ok = server
+        .server_ref
+        .endpoint
+        .inner
+        .make_response(&bye_req, StatusCode::OK, None);
+    caller
+        .send_to(bye_ok.to_string().as_bytes(), bye_source)
+        .await?;
+
+    server.stop();
+    Ok(())
+}
+
+/// A pre-answer `CallCommand::Reject` with reason `"busy"` must reject the
+/// caller with `486 Busy Here` and CANCEL the ringing callee.
+#[tokio::test]
+async fn test_setup_reject_with_busy_sends_486_and_cancels_callee() -> Result<()> {
+    use rustpbx::call::domain::{CallCommand, LegId};
+
+    let server = E2eTestServer::start_with_mode(MediaProxyMode::All).await?;
+    let alice = server.create_ua("alice").await?;
+    let bob = server.create_ua("bob").await?;
+    let rtp = RtpReceiver::bind(0).await?;
+
+    let call = alice.make_call("bob", Some(make_sdp(rtp.port()?)));
+    let reject_flow = async {
+        let bob_id = wait_for_event(&bob, |event| match event {
+            TestUaEvent::IncomingCall(id, _) => Some(id),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive INVITE")?;
+        bob.send_ringing(&bob_id, None).await?;
+
+        let handle = wait_for_value(WAIT, || async {
+            server
+                .server_ref
+                .active_call_registry
+                .handles_snapshot()
+                .into_iter()
+                .next()
+        })
+        .await
+        .ok()
+        .context("session handle not registered")?;
+        handle.send_command(CallCommand::Reject {
+            leg_id: LegId::from("caller"),
+            reason: Some("busy".to_string()),
+        })?;
+
+        wait_for_event(&bob, |event| match event {
+            TestUaEvent::CallTerminated(id) if id == bob_id => Some(()),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive CANCEL after setup reject")?;
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let (call_res, reject_res) = tokio::join!(timeout(WAIT * 3, call), reject_flow);
+    reject_res?;
+    assert_eq!(call_res?.unwrap_err().to_string(), "Call failed: 486 Busy Here");
+
+    server.stop();
+    Ok(())
+}
+
+/// A pre-answer `CallCommand::Hangup` carrying a non-rejection status code like
+/// `Some(200)` (e.g. RWI/Console normal clearing) must NOT answer the caller
+/// with 200 OK; it must reject the caller with 487 and CANCEL the callee.
+#[tokio::test]
+async fn test_setup_hangup_with_200_rejects_caller_with_487() -> Result<()> {
+    use rustpbx::call::domain::{CallCommand, HangupCommand};
+
+    let server = E2eTestServer::start_with_mode(MediaProxyMode::All).await?;
+    let alice = server.create_ua("alice").await?;
+    let bob = server.create_ua("bob").await?;
+    let rtp = RtpReceiver::bind(0).await?;
+
+    let call = alice.make_call("bob", Some(make_sdp(rtp.port()?)));
+    let hangup_flow = async {
+        let bob_id = wait_for_event(&bob, |event| match event {
+            TestUaEvent::IncomingCall(id, _) => Some(id),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive INVITE")?;
+        bob.send_ringing(&bob_id, None).await?;
+
+        let handle = wait_for_value(WAIT, || async {
+            server
+                .server_ref
+                .active_call_registry
+                .handles_snapshot()
+                .into_iter()
+                .next()
+        })
+        .await
+        .ok()
+        .context("session handle not registered")?;
+        handle.send_command(CallCommand::Hangup(HangupCommand::all(None, Some(200))))?;
+
+        wait_for_event(&bob, |event| match event {
+            TestUaEvent::CallTerminated(id) if id == bob_id => Some(()),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive CANCEL after code-200 setup hangup")?;
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let (call_res, hangup_res) = tokio::join!(timeout(WAIT * 3, call), hangup_flow);
+    hangup_res?;
+    assert_eq!(
+        call_res?.unwrap_err().to_string(),
+        "Call failed: 487 Request Terminated"
+    );
+
+    server.stop();
+    Ok(())
+}
