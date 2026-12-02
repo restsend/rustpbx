@@ -298,6 +298,7 @@ async fn attended_partner_hangs_up_while_the_peer_update_is_pending() {
     handle.send_command(CallCommand::ConferenceEnded {
         conference_id: room.into(),
         transfer_committed: true,
+        hangup_reason: None,
     }).unwrap();
     let bye = timeout(Duration::from_secs(1), async {
         loop {
@@ -544,6 +545,7 @@ async fn attended_room_teardown_reports_the_retained_agent_leg() {
                     "partner" | "partner-before-bind" => CallCommand::ConferenceEnded {
                         conference_id: "transfer-room".into(),
                         transfer_committed: true,
+                        hangup_reason: None,
                     },
                     "participant" | "participant-before-bind" => CallCommand::LegEnded {
                         leg_id: retained,
@@ -700,6 +702,308 @@ async fn attended_room_records_both_directions_on_the_retained_customer_leg() {
         assert!(samples.iter().all(|s| s.abs() < 15000), "private consultation leaked");
     }
 }
+
+#[tokio::test]
+async fn attended_room_teardown_preserves_the_customer_bye_on_the_local_agent_leg() {
+    use crate::call::{DialDirection, Dialplan, TransactionCookie};
+    use crate::proxy::tests::common::{
+        create_test_request, create_test_server_with_rwi_gateway, create_transaction,
+    };
+
+    const ROOT: &str = "aabbccddeeff0011";
+    for (agent_home_child, customer_bye) in [(false, true), (true, true), (true, false)] {
+        let gateway = crate::rwi::RwiGateway::new();
+        let mut events = gateway.subscribe_events();
+        let (mut server, _) = create_test_server_with_rwi_gateway(
+            Default::default(),
+            Arc::new(parking_lot::RwLock::new(gateway)),
+        )
+        .await;
+        Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec!["192.0.2.44".parse().unwrap()];
+        let invite = || {
+            create_test_request(
+                rsipstack::sip::Method::Invite,
+                "1001",
+                None,
+                "example.test",
+                None,
+            )
+        };
+        let make_context = |id: &str, request, direction, cookie| CallContext {
+            session_id: id.into(),
+            dialplan: Arc::new(Dialplan::new(id.into(), request, direction)),
+            cookie,
+            start_time: Instant::now(),
+            original_caller: "sip:1001@example.test".into(),
+            original_callee: "sip:1002@example.test".into(),
+            max_forwards: 70,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            metadata: None,
+        };
+        let mut request = invite();
+        let cookie = TransactionCookie::default();
+        if agent_home_child {
+            request.headers.push(crate::call::uui::build_uui_header(
+                ROOT,
+                None,
+                None,
+                None,
+                Some("agent"),
+            ));
+            cookie.insert_extension(crate::call::CallerPeerContext("192.0.2.44:5060".into()));
+        }
+        let (transaction, _) = create_transaction(request.clone()).await;
+        let (dialog_states, _states) = mpsc::unbounded_channel();
+        let customer_dialog = server
+            .dialog_layer
+            .get_or_create_server_invite(&transaction, dialog_states, None, None)
+            .unwrap();
+        let customer_dialog_id = customer_dialog.id();
+        let (mut customer, customer_handle, _customer_commands) = SipSession::new(
+            server.clone(),
+            CancellationToken::new(),
+            None,
+            make_context(ROOT, request, DialDirection::Inbound, cookie),
+            customer_dialog,
+            false,
+        );
+        assert_eq!(
+            customer.meta.child_leg_role.as_deref(),
+            agent_home_child.then_some("agent"),
+        );
+        let (mut agent, agent_handle, mut agent_commands) = SipSession::new_uac(
+            server.clone(),
+            CancellationToken::new(),
+            None,
+            make_context(
+                "consult-session",
+                invite(),
+                DialDirection::Outbound,
+                TransactionCookie::default(),
+            ),
+            false,
+        );
+        let room = crate::call::runtime::ConferenceId::from("attended-room");
+        let caller = LegId::from("caller");
+        let target = LegId::from("answered-dial-leg");
+        for (session, leg_id, agent_id) in [
+            (&mut customer, &caller, None),
+            (&mut agent, &target, Some("agent-b")),
+        ] {
+            let mut leg = Leg::new(leg_id.clone());
+            leg.agent_id = agent_id.map(str::to_owned);
+            leg.state = LegState::Connected;
+            session.legs.insert(leg_id.clone(), leg);
+            session.meta.answer_time = Some(Instant::now());
+            session.conference = Some(ConferenceAttachment {
+                leg_id: leg_id.clone(),
+                conference_id: room.clone(),
+                pre_transfer_state: Some(LegState::Connected),
+            });
+        }
+        let manager = server.conference_server.manager_raw();
+        manager.create_conference(room.clone(), Some(2)).await.unwrap();
+        let customer_participant = customer.participant_leg(&caller);
+        let agent_participant = agent.participant_leg(&target);
+        for (participant, handle) in [
+            (&customer_participant, &customer_handle),
+            (&agent_participant, &agent_handle),
+        ] {
+            manager.add_participant(&room, participant.clone()).await.unwrap();
+            manager
+                .bind_participant_session(&room, participant, handle.command_sender())
+                .unwrap();
+        }
+        manager
+            .bind_transfer_owner(&room, &customer_participant, &agent_participant)
+            .unwrap();
+        assert!(agent.execute_command(
+            CallCommand::BindTransferPartner {
+                cmd_tx: customer_handle.command_sender(),
+                partner_session: ROOT.into(),
+                root_session_id: ROOT.into(),
+                direction: DialDirection::Inbound,
+                transferor_agent: Some("agent-a".into()),
+                original_parties: None,
+                their_leg: caller,
+                completion: None,
+            },
+            None,
+        ).await.success);
+
+        if agent_home_child {
+            let callee = LegId::from("callee");
+            let mut transferor = Leg::new(callee.clone());
+            transferor.agent_id = Some("agent-a".into());
+            transferor.state = LegState::Connected;
+            customer.legs.insert(callee.clone(), transferor);
+            let transferor_dialog_id = DialogId {
+                call_id: "transferor-dialog".into(),
+                local_tag: "local".into(),
+                remote_tag: "remote".into(),
+            };
+            customer
+                .pending_dynamic_dialogs
+                .insert(transferor_dialog_id.clone(), callee);
+            customer
+                .finish_attended_refer(&transferor_dialog_id, "sip:1002@example.test", 200)
+                .await;
+            assert_eq!(
+                customer.meta.hangup_reason,
+                Some(CallRecordHangupReason::ByRefer),
+            );
+        }
+        if customer_bye {
+            customer
+                .handle_dialog_state(DialogState::Terminated(
+                    customer_dialog_id,
+                    TerminatedReason::UacBye,
+                ))
+                .await
+                .unwrap();
+        } else {
+            manager.destroy_conference(&room).await.unwrap();
+        }
+        let end = agent_commands.try_recv().expect("room teardown dispatched to the retained agent");
+        assert!(agent.execute_command(end, None).await.success);
+        agent.cleanup().await;
+        if agent_home_child {
+            customer.cleanup().await;
+        }
+
+        let hangups: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|entry| entry.event)
+            .filter(|event| event.event_type == "call_hangup")
+            .map(|event| event.payload)
+            .collect();
+        if agent_home_child {
+            let releases: Vec<_> = hangups
+                .iter()
+                .filter(|event| event["call_id"] == ROOT && event["leg_role"] == "agent")
+                .collect();
+            assert_eq!(releases.len(), 1);
+            assert_eq!(releases[0]["reason"], "refer");
+            assert_eq!(releases[0]["hangup_by"], "transfer");
+        }
+        let releases: Vec<_> = hangups
+            .iter()
+            .filter(|event| event["leg_id"] == target.as_str())
+            .collect();
+        assert_eq!(releases.len(), 1);
+        let release = releases[0];
+        assert_eq!(release["call_id"], "consult-session");
+        assert_eq!(release["session_id"], ROOT);
+        assert_eq!(release["retained_transfer"]["agent_id"], "agent-b");
+        let expected = if customer_bye {
+            serde_json::json!("caller")
+        } else {
+            serde_json::Value::Null
+        };
+        assert_eq!(
+            release["reason"], expected,
+            "agent home child: {agent_home_child}"
+        );
+        assert_eq!(
+            release["hangup_by"], expected,
+            "agent home child: {agent_home_child}"
+        );
+    }
+}
+
+
+#[tokio::test]
+async fn routed_consultation_cleanup_reports_each_agent_from_its_own_leg() {
+    use crate::call::{DialDirection, Dialplan};
+    use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+
+    // Control row (no consultation): main keeps the S17 A10 rule - a
+    // positional caller leg carries no leg role without an explicit Agent
+    // purpose, so the teardown cascade stays silent for it (the session
+    // event is its teardown record); upstream's fixture expected `caller`.
+    for (consultation, target_is_remote, cascade_leg) in [
+        (true, true, None),
+        (true, false, Some("callee")),
+        (false, true, None),
+    ] {
+        let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+        let (server, _) =
+            create_test_server_with_rwi_gateway(Default::default(), gateway.clone()).await;
+        let request = create_test_request(
+            rsipstack::sip::Method::Invite,
+            "agent-a",
+            None,
+            "rustpbx.com",
+            None,
+        );
+        let dialplan = Dialplan::new("consult".into(), request, DialDirection::Outbound);
+        let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+        let caller = LegId::from("caller");
+        let callee = LegId::from("callee");
+        let caller_leg = session.legs.get_mut(&caller).expect("original caller");
+        caller_leg.agent_id = Some("agent-a".into());
+        caller_leg.state = LegState::Ended;
+        let mut target = Leg::new(callee.clone());
+        target.agent_id = Some("agent-b".into());
+        target.state = LegState::Connected;
+        target.remote_registered = target_is_remote;
+        session.legs.insert(callee, target);
+
+        if consultation {
+            session.meta.consult_parent_session_id = Some("root-call".into());
+            session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+                agent_id: "agent-a".into(),
+                root_session_id: "root-call".into(),
+                connected: true,
+            });
+        }
+        session.session_ext_set(
+            "agent_id",
+            if consultation { "agent-b" } else { "agent-a" }.to_owned(),
+        );
+        session.refresh_rwi_meta();
+        session.meta.hangup_reason = Some(CallRecordHangupReason::ByCaller);
+        let mut events = gateway.read().subscribe_events();
+
+        session.cleanup().await;
+
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|entry| entry.event)
+            .collect();
+        let origins: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "call_consultation_origin")
+            .collect();
+        assert_eq!(origins.len(), usize::from(consultation));
+        if let Some(origin) = origins.first() {
+            assert_eq!(origin.payload["agent_id"], "agent-a");
+            assert_eq!(origin.payload["consultation_stage"], "released");
+            assert_eq!(origin.payload["consult_parent_session_id"], "root-call");
+        }
+        let hangups: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "call_hangup")
+            .collect();
+        let cascade_legs: Vec<_> = hangups
+            .iter()
+            .filter(|event| event.payload["scope"] == "leg")
+            .map(|event| event.payload["leg_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            cascade_legs,
+            cascade_leg.into_iter().collect::<Vec<_>>(),
+            "consultation={consultation}, target_is_remote={target_is_remote}"
+        );
+        assert_eq!(
+            hangups
+                .iter()
+                .filter(|event| event.payload["scope"] == "call")
+                .count(),
+            1,
+        );
+    }
+}
+
 
 #[tokio::test]
 async fn sequential_route_retry_uses_real_status_time_limits_and_attempt_context() {

@@ -5945,8 +5945,25 @@ if self.meta.transferred
                     self.release_transferor_caller_leg(&dialog_id).await;
                     return Ok(());
                 }
-if self
-                    .detach_ended_conference_leg(&LegId::from("caller"))
+                // An inbound caller's BYE detaches the room owner before
+                // the session records its own terminal reason below: carry
+                // ByCaller onto the surviving leg. On an agent-home child
+                // REFER describes the departed transferor — the incoming
+                // BYE still ends the customer leg; any other recorded
+                // reason is not the caller's.
+                let can_attribute_caller_bye = match self.meta.hangup_reason {
+                    None | Some(CallRecordHangupReason::ByCaller) => true,
+                    Some(CallRecordHangupReason::ByRefer) => {
+                        self.meta.child_leg_role.as_deref() == Some("agent")
+                    }
+                    _ => false,
+                };
+                let caller_bye = (matches!(reason, TerminatedReason::UacBye)
+                    && self.context.dialplan.direction == crate::call::DialDirection::Inbound
+                    && can_attribute_caller_bye)
+                    .then_some(CallRecordHangupReason::ByCaller);
+                if self
+                    .detach_ended_conference_leg(&LegId::from("caller"), caller_bye)
                     .await
                 {
                     let external_parent = self
@@ -7229,7 +7246,7 @@ if self
         }
         .await;
         if let Err(error) = result {
-            self.leave_conference_leg(&peer).await.ok();
+            self.leave_conference_leg(&peer, None).await.ok();
             if let Some(previous) = pre_transfer_state {
                 self.restore_conference_peer(&peer, previous).await;
             }
@@ -7254,7 +7271,7 @@ if self
         else {
             return false;
         };
-        if let Err(error) = self.leave_conference_leg(&leg).await {
+        if let Err(error) = self.leave_conference_leg(&leg, None).await {
             warn!(session_id = %self.id, %leg, %error, "Failed to detach transfer room participant");
         }
         self.restore_conference_peer(&leg, previous).await;
@@ -7633,7 +7650,7 @@ if self
                         .as_ref()
                         .is_some_and(|room| room.pre_transfer_state.is_some());
                 let conference_survives = if let Some(leg) = &terminated_leg {
-                    self.detach_ended_conference_leg(leg).await
+                    self.detach_ended_conference_leg(leg, None).await
                 } else {
                     false
                 };
@@ -10576,7 +10593,7 @@ if self
             // This actor can no longer process a BindTransferPartner command:
             // revoke any tentative room member before closing the data join.
             if let Some(leg) = self.conference.as_ref().map(|room| room.leg_id.clone()) {
-                if let Err(error) = self.leave_conference_leg(&leg).await {
+                if let Err(error) = self.leave_conference_leg(&leg, None).await {
                     warn!(session_id = %self.id, %leg, %error,
                         "Cannot close consultation data join after room detach failed");
                 } else {
@@ -10887,6 +10904,7 @@ if self
         // Emit hangup webhook with Display (lowercase) reason and actual SIP status.
         let hangup_reason_str = self.meta.hangup_reason.clone().map(|r| r.to_string());
         let sip_status = self.meta.last_error.as_ref().map(|(sc, _)| sc.code());
+        let consultation_origin_owns_caller = self.routed_consultation_origin.is_some();
         self.release_consultation_origin(hangup_reason_str.as_deref(), hangup_by.as_deref());
 
         // Teardown-cascade leg events: attribution duplicates of the session
@@ -10919,6 +10937,11 @@ if self
         // teardown.
         if self.meta.child_leg_role.is_none() {
             for (leg_id, leg_role) in self.cc_leg_teardowns() {
+                // The dedicated consultation release already identifies A;
+                // generic enrichment would attribute A's caller leg to B.
+                if consultation_origin_owns_caller && leg_id == "caller" {
+                    continue;
+                }
                 info!(
                     session_id = %self.id,
                     %leg_id,
@@ -13295,6 +13318,7 @@ impl SipSession {
             CallCommand::ConferenceEnded {
                 conference_id,
                 transfer_committed,
+                hangup_reason,
             } => {
                 if self
                     .conference
@@ -13327,8 +13351,12 @@ impl SipSession {
                     .ok();
                 info!(session_id = %self.id, %conference_id, leg = %attachment.leg_id,
                     "Conference ended; hanging up participant");
-                self.handle_hangup(&HangupCommand::local("conference ended", None, None))
-                    .await
+                self.handle_hangup(&HangupCommand::local(
+                    "conference ended",
+                    hangup_reason,
+                    None,
+                ))
+                .await
             }
 
             CallCommand::JoinConference { conf_id } => {
@@ -13895,7 +13923,7 @@ impl SipSession {
                 {
                     self.emit_rwi_leg_hangup(&leg_id, Some(reason.clone()));
                     self.update_leg_state(&leg_id, LegState::Ended);
-                    self.detach_ended_conference_leg(&leg_id).await;
+                    self.detach_ended_conference_leg(&leg_id, None).await;
                     return Self::ok_or_failure(self.handle_remove_leg(leg_id, None).await);
                 }
                 if self.pending_refers.contains_key(&leg_id) {

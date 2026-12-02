@@ -714,6 +714,10 @@ pub enum CallCommand {
         /// `false` on an uncommitted end: the owning session rolls the room
         /// back and restores the customer to their held pre-transfer state.
         transfer_committed: bool,
+        /// An attended transfer carries the departing owner's terminal
+        /// reason onto the surviving leg (e.g. the inbound caller's BYE);
+        /// `None` for ordinary SIP rooms, which have their own lifecycle.
+        hangup_reason: Option<crate::callrecord::CallRecordHangupReason>,
     },
 
     /// Ask the owning session to attach the peer of an established SIP dialog.
