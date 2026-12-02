@@ -120,8 +120,10 @@ pub struct ReplacedSessionRecord {
 }
 
 /// Persistent record ID adopted by a successfully replaced SIP session.
+/// Read by the CC addon to key the transferred call's CDR row on the id the
+/// replacement adopted.
 #[derive(Clone, Debug)]
-pub(crate) struct TransferredRecordIdentity(pub String);
+pub struct TransferredRecordIdentity(pub String);
 
 /// Attended-transfer REFER-Replaces chain: marker on the REPLACEMENT session
 /// — its target leg is a RFC 3891 auto-answered transfer. The CC hook admits

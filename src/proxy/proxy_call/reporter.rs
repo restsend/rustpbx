@@ -1006,6 +1006,7 @@ mod tests {
             ended_at: Some("t1".into()),
             duration_secs: 1.5,
             media_kind: None,
+            metadata: Default::default(),
         }];
 
         let (recorder, meta) = collect_recording_artifacts(&snapshot, "root-sess", false, None);
@@ -1058,6 +1059,7 @@ mod tests {
             ended_at: None,
             duration_secs: 2.0,
             media_kind: Some("video".into()),
+            metadata: Default::default(),
         }];
         let (recorder, meta) = collect_recording_artifacts(&snapshot, "root", false, None);
         assert_eq!(recorder.len(), 1);
@@ -1102,6 +1104,7 @@ mod tests {
             ended_at: None,
             duration_secs: 0.0,
             media_kind: None,
+            metadata: Default::default(),
         }];
         let (recorder, _) = collect_recording_artifacts(&snapshot, "root", false, None);
         assert!(recorder.is_empty());

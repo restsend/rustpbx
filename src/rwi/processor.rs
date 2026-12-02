@@ -1293,7 +1293,15 @@ impl RwiCommandProcessor {
                                             if size == 0 {
                                                 return None;
                                             }
-                                            let mut extra = std::collections::HashMap::new();
+                                            let mut extra: std::collections::HashMap<
+                                                String,
+                                                serde_json::Value,
+                                            > = segment
+                                                .metadata
+                                                .clone()
+                                                .into_iter()
+                                                .map(|(key, value)| (key, value))
+                                                .collect();
                                             extra.insert(
                                                 "session_id".to_string(),
                                                 serde_json::Value::String(cdr_call_id.clone()),

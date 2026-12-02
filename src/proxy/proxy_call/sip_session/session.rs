@@ -12676,6 +12676,10 @@ impl SipSession {
                     if want_video {
                         self.set_video_capture_enabled(true);
                     }
+                    // Snapshot the session extensions (agent attribution,
+                    // routing metadata) at start: the completed segment
+                    // carries it into originate-path CDRs whose recording
+                    // metadata is assembled from gateway state.
                     self.recording.active = Some(crate::callrecord::ActiveRecording {
                         path,
                         segment_type: segment_type.clone(),
@@ -12687,6 +12691,15 @@ impl SipSession {
                         notify_app,
                         unique_id: unique_id.clone(),
                         discard: config.discard.unwrap_or(false),
+                        metadata: self
+                            .extensions
+                            .read()
+                            .get::<std::collections::HashMap<String, String>>()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(k, v)| (k, serde_json::Value::String(v)))
+                            .collect(),
                     });
                     if config.beep {
                         self.handle_play(

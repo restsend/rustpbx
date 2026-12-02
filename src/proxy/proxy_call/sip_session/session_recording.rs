@@ -310,6 +310,15 @@ impl SipSession {
                 source: crate::callrecord::RecordingSource::Full,
                 segment_id: "full".to_string(),
                 seq: 1,
+                metadata: self
+                    .extensions
+                    .read()
+                    .get::<std::collections::HashMap<String, String>>()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(k, v)| (k, serde_json::Value::String(v)))
+                    .collect(),
                 label: "full".to_string(),
                 started_at: chrono::Utc::now(),
                 notify_app: false,
@@ -452,6 +461,10 @@ impl SipSession {
             let _ = std::fs::remove_file(crate::callrecord::upload_failed_marker_path(path));
             return None;
         }
+        let segment_metadata = active
+            .as_ref()
+            .map(|active| active.metadata.clone())
+            .unwrap_or_default();
         let (segment_type, segment_id, seq, label, started_at, unique_id, notify_app) =
             if let Some(active) = active {
                 (
@@ -487,6 +500,7 @@ impl SipSession {
                 duration_secs: result.duration_secs,
                 unique_id: unique_id.clone(),
                 media_kind: None,
+                metadata: segment_metadata,
             });
         Some((notify_app, unique_id))
     }
@@ -822,6 +836,7 @@ impl SipSession {
                             duration_secs: extra.duration_secs,
                             unique_id: Some(unique_id),
                             media_kind: Some("video".to_string()),
+                            metadata: parent.metadata.clone(),
                         },
                     );
                 }
