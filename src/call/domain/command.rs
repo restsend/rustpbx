@@ -712,6 +712,13 @@ pub enum CallCommand {
         hangup_reason: Option<crate::callrecord::CallRecordHangupReason>,
     },
 
+    /// The retained participant's registration node answered the armed
+    /// attended-transfer commit with a refusal. Internal: the delivery task
+    /// reports back to the owning session, which holds the data join the
+    /// retained outcome was reported under.
+    #[serde(skip)]
+    RetainedCommitRejected { leg: LegId },
+
     /// Ask the owning session to attach the peer of an established SIP dialog.
     #[serde(skip)]
     JoinConferencePeer {

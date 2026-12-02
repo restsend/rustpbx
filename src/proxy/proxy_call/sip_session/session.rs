@@ -280,6 +280,10 @@ pub struct SipSession {
     retained_transfer: Option<(LegId, crate::rwi::proto::RetainedTransfer)>,
     routed_consultation_origin: Option<RoutedConsultationOrigin>,
     routed_consultation_data_join: Option<RoutedConsultationDataJoin>,
+    /// The join a retained outcome was reported under, kept until the commit
+    /// UPDATE is answered: a refusal closes that promise (the join itself is
+    /// consumed by the report, so cleanup cannot do it).
+    reported_retained_commit: Option<(LegId, RoutedConsultationDataJoin)>,
     consultation_peer_dialog_id: Option<String>,
 
     /// REFER-Replaces chain: a REFER relayed to the transferee UA whose
@@ -2086,6 +2090,7 @@ impl SipSession {
             retained_transfer: None,
             routed_consultation_origin: None,
             routed_consultation_data_join: None,
+            reported_retained_commit: None,
             consultation_peer_dialog_id,
             pending_relayed_refer: None,
             registry_instance: sip_handle.instance_token(),
@@ -4688,6 +4693,9 @@ impl SipSession {
         });
     }
 
+    /// Report the retained consultation outcome for `leg`'s dialog. Returns
+    /// whether an outcome was actually published — a refused commit only
+    /// closes a promise that was made (see `close_rejected_retained_commit`).
     fn report_retained_consultation(
         &mut self,
         leg: &LegId,
@@ -4695,14 +4703,14 @@ impl SipSession {
         direction: &str,
         transferor: Option<&str>,
         original_parties: Option<&crate::rwi::proto::RootCallInfo>,
-    ) {
+    ) -> bool {
         let Some(dialog) = self.legs.get_dialog(leg).map(|dialog| dialog.id().call_id) else {
-            return;
+            return false;
         };
         let Some(join) = self.routed_consultation_data_join.take_if(
             |join| join.peer_dialog_ids.contains(&dialog),
         ) else {
-            return;
+            return false;
         };
         let transferor = transferor.unwrap_or(&join.originating_agent_id);
         if let Some((agent, _)) = self.conference_leg_agent()
@@ -4722,12 +4730,37 @@ impl SipSession {
                 ..Default::default()
             };
             self.emit_consultation_outcome(&join, Some((&dialog, &retained, &source)));
+            // Keep the join for the delivery task's verdict: a refusal has to
+            // close this promise, and the report consumed the join above.
+            self.reported_retained_commit = Some((leg.clone(), join));
+            true
         } else {
             // The room retained this dialog. Missing or conflicting attribution
             // cannot be reported as an ordinary consultation at cleanup.
             warn!(session_id = %self.id, %dialog,
                   "Retained consultation attribution is missing or conflicts with the originating consultation");
+            false
         }
+    }
+
+    /// The registration node answered the armed commit with a refusal (any
+    /// failed `accept_attended_commit` gate → 409): it never armed the handoff
+    /// fact, so the `retained` outcome already reported for this leg would
+    /// leave its consumer waiting for that fact for the life of the call
+    /// (production 2026-12-02, vendor G). Close the promise now with the
+    /// join's terminal outcome — the same `closed` the cleanup path would
+    /// emit when this session ends. Idempotent: the kept join is consumed. A
+    /// commit that got no answer at all does not come here (the fact may
+    /// exist; cleanup bounds that).
+    fn close_rejected_retained_commit(&mut self, leg: &LegId) {
+        // One commit is in flight per session, so whatever is kept belongs to
+        // this refusal.
+        let Some((_promised_leg, join)) = self.reported_retained_commit.take() else {
+            return;
+        };
+        warn!(session_id = %self.id, %leg,
+              "Retained transfer commit refused by the retained participant — closing the retained consultation outcome");
+        self.emit_consultation_outcome(&join, None);
     }
 
     /// Execute the retained-transfer commit duty on this session's room leg
@@ -4749,6 +4782,9 @@ impl SipSession {
 
         let direction = direction.to_string();
         let mut headers = vec![Header::UserToUser("consult-state=talk".into())];
+        // Whether the retained outcome was actually reported for this leg —
+        // only then does a refused commit have a promise to close.
+        let mut promised = false;
         if self.legs.get(leg).is_some_and(|leg| leg.remote_registered) {
             // Arm the cross-node commit FIRST: the retained outcome is a
             // promise that the handoff fact (`call_transfer_retained`) will
@@ -4769,7 +4805,7 @@ impl SipSession {
                     commit.push_str(&serde_json::json!(parties).to_string());
                 }
                 headers.push(Header::Other(ATTENDED_COMMIT_HEADER.into(), commit));
-                self.report_retained_consultation(
+                promised = self.report_retained_consultation(
                     leg, &root_session_id, &direction, transferor_agent.as_deref(),
                     original_parties.as_ref(),
                 );
@@ -4791,12 +4827,34 @@ impl SipSession {
             leg, rsipstack::sip::Method::Update, headers, None,
         );
         let session_id = self.id.clone();
+        let context_session_id = self.context.session_id.clone();
         let leg_id = leg.clone();
+        let cmd_tx = self.cmd_tx.clone();
         // The transaction owns its dialog and must leave this
         // session free to handle hold and hangup commands.
         crate::utils::spawn(async move {
             match update.await {
                 Ok(Some(response)) if (200..300).contains(&response.status_code.code()) => {}
+                Ok(Some(response)) if promised => {
+                    // The registration node refused the commit: it never armed
+                    // the handoff fact, so the retained outcome reported for
+                    // this leg would leave its consumer waiting for that fact
+                    // for the life of the call. Close the promise inside the
+                    // actor, which kept the data join. An unanswered commit
+                    // does not come here (the fact may exist).
+                    warn!(
+                        %session_id,
+                        leg_id = %leg_id,
+                        status = response.status_code.code(),
+                        "Attended transfer commit refused by the retained participant — closing the retained outcome"
+                    );
+                    Self::send_or_log_cmd(
+                        &cmd_tx,
+                        CallCommand::RetainedCommitRejected { leg: leg_id },
+                        "retained commit rejected",
+                        &context_session_id,
+                    );
+                }
                 result => {
                     warn!(
                         %session_id,
@@ -16210,6 +16268,11 @@ impl SipSession {
                     })
                 });
                 let _ = reply.send(answer);
+                CommandResult::success()
+            }
+
+            CallCommand::RetainedCommitRejected { leg } => {
+                self.close_rejected_retained_commit(&leg);
                 CommandResult::success()
             }
 
