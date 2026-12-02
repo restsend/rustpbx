@@ -434,6 +434,64 @@ async fn test_persist_call_record_keeps_existing_fk_ids() {
     assert_eq!(row.extension_id, Some(ext.id));
 }
 
+#[tokio::test]
+async fn test_persist_call_records_batch_resolves_mixed_fk_ids() {
+    use rustpbx_models::call_record::Column;
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+    let db = rustpbx_models::create_db("sqlite::memory:", None)
+        .await
+        .expect("migrated in-memory db");
+
+    let ext = rustpbx_models::extension::ActiveModel {
+        extension: Set("9002".to_string()),
+        display_name: Set(Some("Batch Test".to_string())),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("extension insert");
+
+    // Record 1: valid extension_id + stale department_id
+    let mut r1 = make_record();
+    r1.call_id = "batch-fk-1".to_string();
+    r1.details.extension_id = Some(ext.id);
+    r1.details.department_id = Some(999_991);
+
+    // Record 2: duplicate valid extension_id + non-positive sip_trunk_id
+    let mut r2 = make_record();
+    r2.call_id = "batch-fk-2".to_string();
+    r2.details.extension_id = Some(ext.id);
+    r2.details.sip_trunk_id = Some(0);
+
+    // Record 3: stale extension_id + stale route_id
+    let mut r3 = make_record();
+    r3.call_id = "batch-fk-3".to_string();
+    r3.details.extension_id = Some(999_992);
+    r3.details.route_id = Some(999_993);
+
+    crate::callrecord::database::persist_call_records(&db, &[r1, r2, r3])
+        .await
+        .expect("batch persist should succeed");
+
+    for (call_id, expected_ext) in [
+        ("batch-fk-1", Some(ext.id)),
+        ("batch-fk-2", Some(ext.id)),
+        ("batch-fk-3", None),
+    ] {
+        let row = <rustpbx_models::call_record::Entity as sea_orm::EntityTrait>::find()
+            .filter(Column::CallId.eq(call_id))
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("row exists");
+        assert_eq!(row.extension_id, expected_ext, "call_id={call_id}");
+        assert_eq!(row.department_id, None, "call_id={call_id}");
+        assert_eq!(row.sip_trunk_id, None, "call_id={call_id}");
+        assert_eq!(row.route_id, None, "call_id={call_id}");
+    }
+}
+
 // ── CustomDatabaseSaver ──────────────────────────────────────────────────────
 
 #[tokio::test]
