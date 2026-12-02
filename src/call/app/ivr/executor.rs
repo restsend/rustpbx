@@ -1134,6 +1134,7 @@ impl StepIvrApp {
             variables: self.sess.variables.clone(),
             sip_headers: self.get_sip_headers(),
             route_name: self.route_name.clone(),
+            root_session_id: None,
             custom_data: self.custom_data.clone(),
             transferred_from: self.transferred_from.clone(),
         }
@@ -2276,6 +2277,15 @@ impl CallApp for StepIvrApp {
             }
         }
 
+        // A split trunk re-entry runs this IVR visit on its own control
+        // session while the business root stays the logical call.
+        let root_session_id = context
+            .rwi_gateway
+            .as_ref()
+            .and_then(|gw| gw.read().meta_store.get_sync(&context.call_info.session_id))
+            .filter(|meta| meta.routing_session_id.as_ref() == Some(&context.call_info.session_id))
+            .and_then(|meta| meta.session_id)
+            .filter(|root| root != &context.call_info.session_id);
         let sess_ctx = SessionContext {
             session_id: context.call_info.session_id.clone(),
             app_execution_id: invocation.app_execution_id,
@@ -2287,6 +2297,7 @@ impl CallApp for StepIvrApp {
             variables: self.sess.variables.clone(),
             sip_headers: Some(headers),
             route_name: self.route_name.clone(),
+            root_session_id,
             custom_data: self.custom_data.clone(),
             transferred_from: self.transferred_from.clone(),
         };

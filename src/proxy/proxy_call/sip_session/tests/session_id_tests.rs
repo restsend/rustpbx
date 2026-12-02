@@ -405,15 +405,24 @@ async fn delivery_session_from_request(
     }
     // `None` resolves the inbound id through the production seam so a
     // request's headers (Session-ID / UUI / trunk correlation) decide it.
-    let local_id = local_id.map(str::to_owned).unwrap_or_else(|| {
-        crate::proxy::call::CallModule::resolve_inbound_session_id(
-            &server,
-            &cookie,
-            &request,
-            &dialog.id().call_id,
-            enabled,
-        )
-    });
+    let local_id = match local_id {
+        Some(local_id) => local_id.to_owned(),
+        None => {
+            let resolved = crate::proxy::call::CallModule::resolve_inbound_session_id(
+                &server,
+                &cookie,
+                &request,
+                &dialog.id().call_id,
+                enabled,
+            )
+            .await;
+            assert!(
+                resolved.1.is_none(),
+                "the test request declares no trunk correlation"
+            );
+            resolved.0
+        }
+    };
     let dialplan = Dialplan::new(local_id.clone(), request, DialDirection::Inbound)
         .with_caller("sip:alice@example.test".parse().unwrap())
         .with_session_id_enabled(enabled);

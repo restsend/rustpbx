@@ -6677,6 +6677,7 @@ async fn test_step_provider_http_contract() {
             "34".to_string(),
         )])),
         route_name: None,
+        root_session_id: None,
         custom_data: None,
         transferred_from: None,
     };

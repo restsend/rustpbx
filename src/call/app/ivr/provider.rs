@@ -72,6 +72,10 @@ pub struct SessionContext {
     /// Name of the matched route that sent this call into the IVR.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_name: Option<String>,
+    /// Business root when the IVR runs on a distinct call-control session
+    /// (a split trunk re-entry): the provider attributes the visit to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<String>,
     /// Arbitrary passthrough data set by the caller / external system.
     /// The provider receives this and can use it for correlation.
     #[serde(skip_serializing_if = "Option::is_none")]

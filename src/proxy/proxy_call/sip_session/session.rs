@@ -1461,7 +1461,12 @@ impl SipSession {
         // junk, so the UUI fallback only seeds root linkage from UUID-like
         // data when a leg intent is declared (legacy peer correlation without
         // `leg=` stays raw for mixed-version clusters).
-        let (root_session_id, child_leg_role, dial_leg_role) = match mode {
+        // A peer dispatching an independently controlled trunk leg declares
+        // the logical root separately (CC UUI reentry-root + From marker):
+        // this child then runs under its own control id (`generate()` on the
+        // dispatching side) while correlating to that root.
+        let mut peer_dispatch_id = None;
+        let (mut root_session_id, child_leg_role, dial_leg_role) = match mode {
             ConstructMode::Uas { server_dialog } => {
                 let request = server_dialog.initial_request();
                 let cc_uui = crate::call::uui::extract_cc_uui(&request.headers);
@@ -1544,6 +1549,27 @@ impl SipSession {
                     .map(str::to_string);
                 let child = if from_peer { declared.clone() } else { None };
                 let dial = if from_peer { None } else { declared };
+                // A trusted peer re-entry root replaces the declared dispatch
+                // id as the logical root; the dispatch id stays the peer's
+                // control id that owns the CC reservation.
+                let root = if child.is_some()
+                    && let Some(dispatch_id) = root.as_ref()
+                    && let Some(logical_root) =
+                        crate::call::session_id::extract_peer_reentry_root(&request)
+                {
+                    peer_dispatch_id = Some(dispatch_id.clone());
+                    Some(logical_root)
+                } else {
+                    root
+                };
+                // A split trunk re-entry on THIS node: the root is the
+                // correlation carried by the dialplan, whatever the headers say.
+                let root = context
+                    .dialplan
+                    .extensions
+                    .get::<crate::proxy::call::TrunkReentryCorrelation>()
+                    .map(|correlation| correlation.0.clone())
+                    .or(root);
                 (root, child, dial)
             }
             ConstructMode::Uac => (None, None, None),
@@ -1587,6 +1613,19 @@ impl SipSession {
                 .and_then(|m| m.get("route_name").cloned()),
         };
         let session_extensions = crate::proxy::proxy_call::session_hooks::SessionExtensions::new();
+        let split_peer_delivery = peer_dispatch_id.is_some();
+        let routing_session_id = Self::routing_session_id(
+            &context,
+            peer_dispatch_id.as_deref(),
+            root_session_id.as_deref(),
+        );
+        if let Some(dispatch_id) = peer_dispatch_id {
+            session_extensions
+                .write()
+                .insert(crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId(
+                    dispatch_id,
+                ));
+        }
         // Recording ownership handoff (0.5.1 5d2ffe90): carry the replaced
         // session's record into the session extensions so the connected
         // handler can request the handoff from the old session's actor.
@@ -1666,9 +1705,11 @@ impl SipSession {
                         callee_name: extract_sip_username(&original_callee),
                         call_id: Some(session_id_str.clone()),
                         start_time: Some(context.created_at.clone()),
+                        routing_session_id: routing_session_id.clone(),
                     }),
                     ConstructMode::Uac => None,
                 },
+                routing_session_id,
                 ..Default::default()
             };
             // A device-dialed transfer leg also marks the ROOT session's
@@ -1708,7 +1749,10 @@ impl SipSession {
         meta.consult_session_id = consult_session_id;
         meta.child_leg_role = child_leg_role;
         meta.dial_leg_role = dial_leg_role;
-        let owns_statistics = crate::proxy::proxy_call::session_hooks::owns_statistics_at_birth(
+        // A split peer delivery owns neither the visit's statistics nor its
+        // record: the dispatching control session does.
+        let owns_statistics = !split_peer_delivery
+            && crate::proxy::proxy_call::session_hooks::owns_statistics_at_birth(
             meta.child_leg_role.is_some(),
             meta.child_leg_role.as_deref(),
             meta.root_session_id.as_deref(),
@@ -1928,9 +1972,7 @@ impl SipSession {
         initial_request: rsipstack::sip::Request,
         original_callee: &str,
     ) -> bool {
-        if session.context.dialplan.direction != DialDirection::Outbound
-            || !session.owns_originating_seat()
-        {
+        if !session.owns_originating_seat() {
             return false;
         }
         let (Some(registry), Some(gw)) = (&server.agent_registry, &server.rwi_gateway) else {
@@ -1960,6 +2002,13 @@ impl SipSession {
             return false;
         }
         let dest_user = extract_sip_username(original_callee).unwrap_or_default();
+        let dest_is_agent = !dest_user.is_empty() && registry.get_agent(&dest_user).await.is_some();
+        // An extension-to-extension dial only pins the originating seat when
+        // the destination is an agent too (A2A): a plain internal call keeps
+        // its positional roles.
+        if session.context.dialplan.direction == DialDirection::Internal && !dest_is_agent {
+            return false;
+        }
 
         for cand in candidates {
             let Some(agent) = registry.get_agent(&cand).await else {
@@ -3570,6 +3619,14 @@ impl SipSession {
                 agent_name: agent_name.clone(),
                 queue_id: queue_id.clone(),
                 root: Some(crate::rwi::proto::RootCallInfo {
+                    routing_session_id: Self::routing_session_id(
+                        &self.context,
+                        self.extensions
+                            .read()
+                            .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+                            .map(|dispatch| dispatch.0.as_str()),
+                        self.meta.root_session_id.as_deref(),
+                    ),
                     caller: Some(self.context.original_caller.clone()),
                     caller_name: extract_sip_username(&self.context.original_caller),
                     callee: Some(self.context.original_callee.clone()),
@@ -3654,6 +3711,14 @@ impl SipSession {
             session_id: self.context.session_id.clone(),
             leg_generation: None,
             root_session_id: self.meta.root_session_id.clone(),
+            routing_session_id: Self::routing_session_id(
+                &self.context,
+                self.extensions
+                    .read()
+                    .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+                    .map(|dispatch| dispatch.0.as_str()),
+                self.meta.root_session_id.as_deref(),
+            ),
             caller: self.context.original_caller.clone(),
             callee: self.context.original_callee.clone(),
             connected_callee: self.meta.connected_callee.clone(),
@@ -3848,6 +3913,28 @@ impl SipSession {
         {
             self.extensions.write().insert(EndedConferenceAgent(agent));
         }
+    }
+
+    /// The control session that owns this session's IVR/queue visit. A split
+    /// trunk re-entry owns its own visit (it runs under its own control id,
+    /// correlated to the root); otherwise a peer dispatch whose control id
+    /// differs from the root owns the visit.
+    fn routing_session_id(
+        context: &CallContext,
+        peer_dispatch_id: Option<&str>,
+        root_id: Option<&str>,
+    ) -> Option<String> {
+        if context
+            .dialplan
+            .extensions
+            .get::<crate::proxy::call::TrunkReentryCorrelation>()
+            .is_some()
+        {
+            return Some(context.session_id.clone());
+        }
+        peer_dispatch_id
+            .filter(|dispatch| root_id.is_some_and(|root| root != *dispatch))
+            .map(str::to_owned)
     }
 
     /// The dialog's SIP headers, with the routing layer's configured

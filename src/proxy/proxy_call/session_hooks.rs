@@ -237,6 +237,10 @@ pub struct OriginatingAgentSnapshot(pub crate::call::app::agent_registry::AgentR
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NormalizedHangupBy(pub String);
 
+/// The peer's control ID that owns the shared CC reservation.
+#[derive(Clone)]
+pub(crate) struct PeerDispatchSessionId(pub String);
+
 /// Active parent verified from the authenticated agent's occupied call.
 #[derive(Clone)]
 pub struct VerifiedConsultationParent {
@@ -255,6 +259,9 @@ pub struct CallSessionContext {
     /// inherited across transfers). `None` means this session is the root —
     /// resolve with `session_id`. See `call::uui` / RFC 7433 UUI.
     pub root_session_id: Option<String>,
+    /// Control session that owns this session's IVR/queue visit on a split
+    /// trunk re-entry (or the peer dispatch's). `None` for ordinary calls.
+    pub routing_session_id: Option<String>,
     /// Original caller URI / number as it arrived.
     pub caller: String,
     /// Original callee URI / number as it arrived.
@@ -328,6 +335,7 @@ impl Clone for CallSessionContext {
             session_id: self.session_id.clone(),
             leg_generation: self.leg_generation,
             root_session_id: self.root_session_id.clone(),
+            routing_session_id: self.routing_session_id.clone(),
             caller: self.caller.clone(),
             callee: self.callee.clone(),
             connected_callee: self.connected_callee.clone(),

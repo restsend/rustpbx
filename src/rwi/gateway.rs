@@ -1096,6 +1096,18 @@ impl RwiGateway {
         self.merge_leg_sections(&mut payload, meta.leg_id.as_deref(), &leg_sections);
         let agent_id = meta.agent_id.as_deref().or(ctx_agent_id.as_deref());
         self.inject_origin_fields(&mut payload, agent_id);
+        // Preserve the IVR execution id while carrying the trusted business
+        // root of a split trunk re-entry (the visit runs on a control session
+        // distinct from the root).
+        if event_type == "ivr_step_trace"
+            && let Some(call_id) = call_id.as_deref()
+            && let Some(stored) = self.meta_store.get_sync(call_id)
+            && stored.routing_session_id.as_deref() == Some(call_id)
+            && let Some(root) = stored.session_id.as_deref().filter(|root| *root != call_id)
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("root_session_id".to_string(), serde_json::Value::String(root.to_owned()));
+        }
         RwiEvent {
             event_type,
             kind,
@@ -2619,6 +2631,7 @@ mod tests {
                 caller: Some("sip:alice@localhost".to_string()),
                 callee: Some("sip:4000@localhost".to_string()),
                 root: Some(crate::rwi::RootCallInfo {
+                    routing_session_id: None,
                     caller: Some("sip:alice@localhost".to_string()),
                     caller_name: Some("alice".to_string()),
                     callee: Some("sip:4000@localhost".to_string()),

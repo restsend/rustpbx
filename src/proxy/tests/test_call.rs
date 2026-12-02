@@ -2568,7 +2568,7 @@ async fn redial_child_leg_session_id_adopts_root() {
     let request = child_leg_invite(&call_id, root);
     let resolved = CallModule::resolve_inbound_session_id(
         &server, &cookie, &request, &call_id, true,
-    );
+    ).await.0;
     assert_eq!(
         resolved, root,
         "a cluster child leg must adopt the root session id, not a fresh per-leg id"
@@ -2587,7 +2587,9 @@ async fn redial_child_leg_adopts_root_even_without_session_id_layer() {
     let request = child_leg_invite(&call_id, root);
     let resolved = CallModule::resolve_inbound_session_id(
         &server, &cookie, &request, &call_id, false,
-    );
+    )
+    .await
+    .0;
     assert_eq!(
         resolved, root,
         "raw-Call-ID fallback must not leak the -r2 suffix into the session id"
@@ -2607,7 +2609,7 @@ async fn first_dial_child_leg_keeps_root_via_call_id() {
     let request = child_leg_invite(&call_id, root);
     let resolved = CallModule::resolve_inbound_session_id(
         &server, &cookie, &request, &call_id, true,
-    );
+    ).await.0;
     assert_eq!(resolved, root);
 }
 
@@ -2625,7 +2627,7 @@ async fn non_peer_redial_keeps_unique_id() {
     let request = child_leg_invite(&call_id, root);
     let resolved = CallModule::resolve_inbound_session_id(
         &server, &cookie, &request, &call_id, true,
-    );
+    ).await.0;
     assert_ne!(resolved, root);
     assert_eq!(
         resolved.len(),
@@ -2676,7 +2678,7 @@ async fn live_local_root_id_blocks_adoption() {
     let request = child_leg_invite(&call_id, root);
     let resolved = CallModule::resolve_inbound_session_id(
         &server, &cookie, &request, &call_id, true,
-    );
+    ).await.0;
     assert_ne!(
         resolved, root,
         "a live local session with the root id must block adoption"
@@ -2852,19 +2854,31 @@ async fn multi_hop_trunk_reentry_adopts_live_root_by_default() {
         let _settings = TrunkCorrelationSettings::install(CORRELATION_HEADER);
         let resolved = CallModule::resolve_inbound_session_id(
             &server, &cookie, &request, SBC_CALL_ID, true,
-        );
+        )
+        .await;
         server.active_call_registry.remove(ROOT);
         let adopted_after_teardown = CallModule::resolve_inbound_session_id(
             &server, &cookie, &request, SBC_CALL_ID, true,
-        );
+        )
+        .await;
         (resolved, adopted_after_teardown)
     };
-    assert_eq!(
-        resolved, ROOT,
-        "a re-entering leg of a live logical call must keep the root session id"
+    // Re-entry while the prior R leg is still live: the leg runs under its
+    // OWN control id (independent CDR episode / recording upload) and keeps
+    // the root as its logical session (0.5.1 bb8cf274).
+    assert_ne!(
+        resolved.0, ROOT,
+        "a re-entering leg of a live logical call gets its own control id"
     );
     assert_eq!(
-        adopted_after_teardown, ROOT,
+        resolved.1.map(|c| c.0),
+        Some(ROOT.to_string()),
+        "the live root stays the leg's logical session"
+    );
+    // Once the prior leg is gone the root is free again.
+    assert_eq!(
+        adopted_after_teardown,
+        (ROOT.to_string(), None),
         "adoption must not depend on whether the prior leg is still live"
     );
 }
