@@ -176,6 +176,13 @@ pub fn merge_event_context(
         }
     };
     put(payload, "session_id", ctx.session_id.map(serde_json::Value::String));
+    // Control session of a split trunk re-entry (present only when the visit
+    // runs on a session distinct from its trusted business root).
+    put(
+        payload,
+        "routing_session_id",
+        ctx.routing_session_id.map(serde_json::Value::String),
+    );
     put(
         payload,
         "consult_parent_session_id",
