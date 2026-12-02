@@ -333,6 +333,34 @@ pub fn remove_uui_params(headers: &mut Vec<Header>, keys: &[&str]) {
     }
 }
 
+/// Set (replace or append) one URL-encoded parameter on the existing CC UUI
+/// header. A request without a CC UUI header is left untouched.
+pub fn set_uui_param(headers: &mut Vec<Header>, key: &str, value: &str) {
+    let existing = headers.iter().position(|h| {
+        h.name().eq_ignore_ascii_case(UUI_HEADER_NAME) && parse_uui(&h.value()).is_some()
+    });
+    let Some(pos) = existing else {
+        return;
+    };
+    let current = headers[pos].value().to_string();
+    let kept: Vec<&str> = current
+        .split(';')
+        .filter(|p| {
+            let k = p.split('=').next().unwrap_or(p).trim();
+            !k.eq_ignore_ascii_case(key)
+        })
+        .collect();
+    headers[pos] = Header::Other(
+        UUI_HEADER_NAME.to_string(),
+        format!(
+            "{};{}={}",
+            kept.join(";"),
+            key,
+            urlencoding::encode(value)
+        ),
+    );
+}
+
 /// Stamp the additive consultation identity onto the CC UUI header
 /// (`consult-parent=` / `consult-session=` data segments, URL-encoded like
 /// `qn`). Merges into an existing CC UUI header, replacing any previous

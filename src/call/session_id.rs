@@ -219,8 +219,17 @@ pub(crate) fn attended_commit_uui_value(
 pub(crate) const CONSULT_DATA_JOIN_PARAM: &str = "cc-consult-data-join-v1";
 
 /// Whether the peer's INVITE opted into the consultation data join: exactly
-/// one From header carrying the marker as a valueless parameter.
+/// one generated From marker (see [`generated_from_marker`]).
 pub(crate) fn peer_consultation_uses_data_join(request: &Request) -> bool {
+    generated_from_marker(request, CONSULT_DATA_JOIN_PARAM)
+}
+
+/// Whether the request's generated From header carries exactly one
+/// valueless `marker` URI parameter (RFC 3261). Only the dispatcher that
+/// generated the From can supply it: location-supplied headers can carry
+/// arbitrary copied metadata from older nodes, so a header alone never
+/// proves the origin.
+fn generated_from_marker(request: &Request, marker: &str) -> bool {
     use rsipstack::sip::{Param, ToTypedHeader};
 
     let mut from_headers = request.headers.iter().filter(|header| {
@@ -236,9 +245,42 @@ pub(crate) fn peer_consultation_uses_data_join(request: &Request) -> bool {
         return false;
     };
     let mut markers = from.params.iter().filter(|param| {
-        matches!(param, Param::Other(name, _) if name.value().eq_ignore_ascii_case(CONSULT_DATA_JOIN_PARAM))
+        matches!(param, Param::Other(name, _) if name.value().eq_ignore_ascii_case(marker))
     });
     matches!(markers.next(), Some(Param::Other(_, None))) && markers.next().is_none()
+}
+
+/// Logical root a peer dispatches an independently controlled trunk leg
+/// under. It rides the CC UUI header as the `reentry-root=` data segment
+/// (RFC 7433; the 0.5.1 X-RustPBX-Reentry-Root header is not absorbed) and
+/// is trusted only behind the generated From marker
+/// `rustpbx-reentry-v1`.
+pub(crate) const PEER_REENTRY_FROM_PARAM: &str = "rustpbx-reentry-v1";
+pub(crate) const PEER_REENTRY_ROOT_PARAM: &str = "reentry-root";
+
+pub(crate) fn extract_peer_reentry_root(request: &Request) -> Option<String> {
+    if !generated_from_marker(request, PEER_REENTRY_FROM_PARAM) {
+        return None;
+    }
+    // The CC UUI header's raw value carries the data segments; the param is
+    // read from it directly (exactly one CC UUI header, as everywhere).
+    let mut values = request.headers.iter().filter(|header| {
+        header.name().eq_ignore_ascii_case(crate::call::uui::UUI_HEADER_NAME)
+            && crate::call::uui::parse_uui(&header.value()).is_some()
+    }).map(|header| header.value().to_string());
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let root = crate::call::uui::uui_param(&value, PEER_REENTRY_ROOT_PARAM)?;
+    normalize_custom(&root)
+}
+
+/// Stamp the logical root onto the CC UUI header for a peer-dispatched
+/// trunk leg (the producer side of [`extract_peer_reentry_root`]). The
+/// From marker is the caller's job (it must be on the generated From).
+pub(crate) fn set_peer_reentry_root(headers: &mut Vec<rsipstack::sip::Header>, root: &str) {
+    crate::call::uui::set_uui_param(headers, PEER_REENTRY_ROOT_PARAM, root);
 }
 
 /// Serialisation lock for settings-swapping tests: the generator settings
@@ -570,6 +612,69 @@ pub fn set_correlation_header(headers: &mut Vec<Header>, name: &str, value: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The peer re-entry root rides the CC UUI `reentry-root=` segment and
+    /// is trusted only behind the generated From marker; a copied
+    /// X-RustPBX-Reentry-Root header never counts (0.5.1's wire shape is
+    /// not absorbed).
+    #[test]
+    fn peer_reentry_root_requires_generated_from_marker_and_uui_segment() {
+        use crate::call::uui::{UUI_HEADER_NAME, build_uui_header, set_uui_param};
+        use rsipstack::sip::{Header, Param, ToTypedHeader};
+
+        fn request(markers: usize, with_uui: bool, with_x_header: bool) -> Request {
+            let mut request = crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                "dispatcher",
+                None,
+                "example.test",
+                None,
+            );
+            if with_uui {
+                let mut headers = vec![build_uui_header(
+                    "dispatch-call",
+                    None,
+                    None,
+                    None,
+                    Some("agent"),
+                )];
+                set_uui_param(&mut headers, PEER_REENTRY_ROOT_PARAM, "trunk-root");
+                request.headers.extend(headers);
+            }
+            if with_x_header {
+                request
+                    .headers
+                    .push(Header::Other("X-RustPBX-Reentry-Root".into(), "trunk-root".into()));
+            }
+            for header in request.headers.iter_mut() {
+                if let Header::From(from) = header {
+                    let mut from = from.typed().unwrap();
+                    from.params.extend((0..markers).map(|_| {
+                        Param::Other(PEER_REENTRY_FROM_PARAM.into(), None)
+                    }));
+                    *header = from.into();
+                    break;
+                }
+            }
+            request
+        }
+
+        assert_eq!(
+            extract_peer_reentry_root(&request(1, true, false)).as_deref(),
+            Some("trunk-root")
+        );
+        // No generated marker: never trusted, whatever headers are present.
+        assert!(extract_peer_reentry_root(&request(0, true, true)).is_none());
+        // Duplicated marker: not a generated From.
+        assert!(extract_peer_reentry_root(&request(2, true, false)).is_none());
+        // The 0.5.1 header alone (or beside the UUI segment) is not a channel.
+        assert!(extract_peer_reentry_root(&request(1, false, true)).is_none());
+        let mut both = request(1, false, true);
+        both.headers.push(Header::Other(UUI_HEADER_NAME.into(), build_uui_header(
+            "x", None, None, None, None,
+        ).value().to_string()));
+        assert!(extract_peer_reentry_root(&both).is_none());
+    }
 
     #[test]
     fn device_custom_root_linkage_gates_every_dimension() {
