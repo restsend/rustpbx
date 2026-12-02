@@ -8,6 +8,7 @@ use crate::proxy::cluster_sync::ClusterSync;
 use crate::proxy::locator::{Locator, LocatorEvent, LocatorEventLock};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use rsipstack::transport::SipAddr;
 use rsipstack::dialog::DialogId;
 use rsipstack::dialog::dialog::DialogState;
 use rsipstack::sip::prelude::{HeadersExt, ToTypedHeader};
@@ -299,7 +300,18 @@ pub trait BusinessStatusProvider: Send + Sync {
 /// state the agent meant to publish.
 #[async_trait]
 pub trait PresencePublishHook: Send + Sync {
-    async fn on_publish(&self, identity: &str, state: &PresenceState, body: &[u8]) -> bool;
+    /// `source` is the remote address of the connection the PUBLISH arrived
+    /// on (`None` when the transport cannot answer, e.g. some test paths).
+    /// A client-initiated offline publication must only retire the binding
+    /// that rode THIS connection — a stale socket's goodbye must never
+    /// remove a replacement registration's binding.
+    async fn on_publish(
+        &self,
+        identity: &str,
+        state: &PresenceState,
+        body: &[u8],
+        source: Option<&SipAddr>,
+    ) -> bool;
 
     /// Addons can return a committed business result for an opted-in
     /// publication. `response` (if present) is attached to the PUBLISH 200 OK
@@ -311,10 +323,11 @@ pub trait PresencePublishHook: Send + Sync {
         identity: &str,
         state: &PresenceState,
         body: &[u8],
+        source: Option<&SipAddr>,
     ) -> PresencePublishConfirmation {
         PresencePublishConfirmation {
             response: None,
-            consumed: self.on_publish(identity, state, body).await,
+            consumed: self.on_publish(identity, state, body, source).await,
             renew_lease: false,
         }
     }
@@ -1798,11 +1811,18 @@ impl PresenceModule {
         // back to the publisher in the 200 OK — the RFC 3842 MWI pattern.
         let wants_confirmation =
             auth_user.is_some() && expires > 0 && requests_presence_result(&tx.original);
+        // The connection the PUBLISH rode in on: a client-initiated offline
+        // publication may only retire ITS OWN binding (a stale socket's
+        // goodbye must not remove a replacement registration's binding).
+        let publish_source = tx
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.get_remote_addr());
         let mut confirmation = None;
         for hook in self.manager.publish_hooks() {
             if wants_confirmation {
                 let result = hook
-                    .confirm_publish(&identity, &current, &publish_body)
+                    .confirm_publish(&identity, &current, &publish_body, publish_source)
                     .await;
                 consumed |= result.consumed;
                 if result.renew_lease {
@@ -1815,7 +1835,9 @@ impl PresenceModule {
                     confirmation = result.response;
                 }
             } else {
-                consumed |= hook.on_publish(&identity, &current, &publish_body).await;
+                consumed |= hook
+                    .on_publish(&identity, &current, &publish_body, publish_source)
+                    .await;
             }
         }
         if consumed {

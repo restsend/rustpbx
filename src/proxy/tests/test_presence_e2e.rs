@@ -168,7 +168,13 @@ struct ReceiptProbeHook {
 
 #[async_trait::async_trait]
 impl crate::proxy::presence::PresencePublishHook for ReceiptProbeHook {
-    async fn on_publish(&self, _identity: &str, _state: &PresenceState, _body: &[u8]) -> bool {
+    async fn on_publish(
+        &self,
+        _identity: &str,
+        _state: &PresenceState,
+        _body: &[u8],
+        _source: Option<&rsipstack::transport::SipAddr>,
+    ) -> bool {
         self.plain_published
             .store(true, std::sync::atomic::Ordering::SeqCst);
         true
@@ -179,6 +185,7 @@ impl crate::proxy::presence::PresencePublishHook for ReceiptProbeHook {
         _identity: &str,
         _state: &PresenceState,
         _body: &[u8],
+        _source: Option<&rsipstack::transport::SipAddr>,
     ) -> crate::proxy::presence::PresencePublishConfirmation {
         self.confirmed
             .store(true, std::sync::atomic::Ordering::SeqCst);

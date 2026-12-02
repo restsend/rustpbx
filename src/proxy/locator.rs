@@ -280,6 +280,15 @@ pub trait Locator: Send + Sync {
     ) -> Result<Option<Vec<Location>>> {
         anyhow::bail!("unregister_user_with_address_now not supported by this locator backend")
     }
+    /// The user's currently active (non-expired) bindings under ANY realm
+    /// key — the enumerated form of [`Self::has_active_binding_for_user`]
+    /// (same identity matching), for callers holding only a presence identity
+    /// and no REGISTER realm, so they can judge each binding's reachability.
+    /// Unsupported backends return an error; callers must fail open (treat
+    /// as nothing to judge).
+    async fn active_bindings_for_user(&self, _username: &str) -> Result<Vec<Location>> {
+        anyhow::bail!("active_bindings_for_user not supported by this locator backend")
+    }
     /// Grace-free [`Self::unregister_with_address`]: remove every binding on
     /// this address regardless of how recently it was (re)registered.
     ///
@@ -1141,6 +1150,34 @@ impl Locator for MemoryLocator {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    async fn active_bindings_for_user(&self, username: &str) -> Result<Vec<Location>> {
+        let user = username.trim().to_ascii_lowercase();
+        if user.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key_prefix = format!("{user}@");
+        let now = Instant::now();
+        let mut bindings = Vec::new();
+        for entry in self.locations.iter() {
+            let ident_match =
+                entry.key() == &user || entry.key().starts_with(key_prefix.as_str());
+            for loc in entry.value().values() {
+                if loc.is_expired_at(now) {
+                    continue;
+                }
+                let aor_match = uri_user_matches(&loc.aor, &user)
+                    || loc
+                        .registered_aor
+                        .as_ref()
+                        .is_some_and(|aor| uri_user_matches(aor, &user));
+                if ident_match || aor_match {
+                    bindings.push(loc.clone());
+                }
+            }
+        }
+        Ok(bindings)
     }
 
     /// Full scan: a registration may be keyed under ANY realm
