@@ -2426,7 +2426,7 @@ pub(crate) async fn update_proxy_settings(
         }
     }
 
-    if let Some(mut webhook) = payload.rwi_webhook {
+    if let Some(webhook) = payload.rwi_webhook {
         if webhook.url.is_empty() {
             remove_rwi_webhook = true;
         } else {
