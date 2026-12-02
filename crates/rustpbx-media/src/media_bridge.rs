@@ -811,10 +811,14 @@ impl MediaBridge {
     /// Play a media source on a leg **without** breaking the opposite leg's
     /// egress.  Unlike [`Self::play`], this does NOT call `unbridge()` first,
     /// so the opposite leg keeps whatever it was playing (e.g. looping hold
-    /// music during an `ivr.exec` flow).
+    /// music during an `ivr.exec` flow, or the live relay of the other
+    /// direction).
     ///
-    /// Should only be used when the route is already inactive (e.g. after a
-    /// `hold()`).  If the route is active, use [`Self::play`] instead.
+    /// On an active relay the selected listener receives only the local
+    /// audio: that leg's egress leaves the relay, so the route cache is
+    /// invalidated - a later [`Self::resume`] / [`Self::bridge`] rebuilds both
+    /// directions instead of short-circuiting on the stale "already
+    /// bridged" verdict and leaving this leg on silence.
     pub async fn play_side_only(
         &mut self,
         side: LegSide,
@@ -824,6 +828,7 @@ impl MediaBridge {
         let leg = self
             .leg(side)
             .ok_or_else(|| anyhow!("no leg on {side:?}"))?;
+        self.invalidate_route_cache();
         self.play_peer(leg, audio, loop_playback).await
     }
 
@@ -963,11 +968,14 @@ impl MediaBridge {
     /// Stop a running playback on a leg. Fires the handle's `done` with
     /// `interrupted: true`. Replaces the leg's current source with silence.
     /// Not needed before bridging or selecting another source, since replacing
-    /// the source already stops playback.
+    /// the source already stops playback. The leg is off any relay
+    /// afterwards, so the route cache is invalidated like
+    /// [`Self::play_side_only`] does.
     pub async fn stop_play(&mut self, side: LegSide) -> Result<()> {
         let leg = self
             .leg(side)
             .ok_or_else(|| anyhow!("no leg on {side:?}"))?;
+        self.invalidate_route_cache();
         leg.stop_playback().await
     }
 
@@ -2622,6 +2630,52 @@ fn wire_rtcp_sender_forward(
                     };
 
                     let Ok(packet) = packet else { break };
+                    // The number space in an audio NACK belongs to the
+                    // downstream sender. Resolve each number through the RTP
+                    // rewrite history that produced it - a hole inside a
+                    // stable source, a hole a retired source left behind, or
+                    // a locally injected control packet (no upstream identity)
+                    // - instead of mapping everything onto the active run.
+                    if let RtcpPacket::GenericNack(nack) = &packet {
+                        if nack.media_ssrc == source_ssrc
+                            && let Some(downstream) = sender.transport()
+                        {
+                            let upstream = dst_tx.clone();
+                            let sources = if kind == MediaKind::Audio {
+                                upstream.rewrite_nack_sources(
+                                    &downstream,
+                                    source_ssrc,
+                                    &nack.lost_packets,
+                                )
+                            } else {
+                                // The vendor timeline owns active-run video NACK mapping.
+                                timeline
+                                    .peer_source_ssrc()
+                                    .map(|ssrc| (ssrc, timeline.translate_nack(ssrc, &nack.lost_packets)))
+                                    .into_iter()
+                                    .collect()
+                            };
+                            for (media_ssrc, lost_packets) in sources {
+                                if lost_packets.is_empty() {
+                                    continue;
+                                }
+                                // Compound RTCP for SIP peers without rtcp-rsize.
+                                let rr = RtcpPacket::ReceiverReport(ReceiverReport {
+                                    sender_ssrc: nack.sender_ssrc,
+                                    report_blocks: Vec::new(),
+                                });
+                                let feedback = RtcpPacket::GenericNack(GenericNack {
+                                    sender_ssrc: nack.sender_ssrc,
+                                    media_ssrc,
+                                    lost_packets,
+                                });
+                                if upstream.send_rtcp(&[rr, feedback]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     // The timeline identifies the active source. The ingress tap
                     // verifies that source belongs to this leg and media type.
                     let Some(target) = timeline.peer_source_ssrc() else {
@@ -2654,18 +2708,6 @@ fn wire_rtcp_sender_forward(
                                         ssrc: target,
                                         sequence_number: request.sequence_number,
                                     }],
-                                }),
-                            )
-                        }
-                        RtcpPacket::GenericNack(nack) => {
-                            let lost_packets = timeline.translate_nack(target, &nack.lost_packets);
-                            if lost_packets.is_empty() { continue; }
-                            (
-                                nack.sender_ssrc,
-                                RtcpPacket::GenericNack(GenericNack {
-                                    sender_ssrc: nack.sender_ssrc,
-                                    media_ssrc: target,
-                                    lost_packets,
                                 }),
                             )
                         }

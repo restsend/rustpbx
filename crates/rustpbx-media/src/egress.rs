@@ -198,6 +198,26 @@ pub(crate) struct EgressPipeline {
 
 const VOLUME_FINALIZE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Send a locally generated control packet (RFC 4733 telephone-event) on
+/// the sender's outbound timeline: the timeline assigns the wire sequence
+/// number and SSRC (continuing the sequence space the receiver follows for
+/// relayed or generated media, then ends the peer mapping so the relay
+/// re-anchors instead of reusing that number); the timestamp is the caller's.
+pub(crate) async fn send_control_packet(
+    sender: &rustrtc::RtpSender,
+    mut packet: rustrtc::rtp::RtpPacket,
+) -> Result<()> {
+    let transport = sender
+        .transport()
+        .ok_or_else(|| anyhow::anyhow!("audio RTP transport is not ready"))?;
+    if let Some((id, mid)) = sender.sdes_mid() {
+        packet.header.set_extension(id, mid.as_bytes())?;
+    }
+    sender.timeline().write_control(&mut packet);
+    transport.send_rtp(packet).await?;
+    Ok(())
+}
+
 enum EgressCmd {
     FinalizeVolume(oneshot::Sender<()>),
     VolumeStats {

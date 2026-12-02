@@ -328,11 +328,11 @@ struct DtmfSendState {
     /// clock rate, e.g. 48000 for opus, 8000 for PCMU/G722). Defaults to
     /// 8000 when no profile is applied yet.
     dtmf_clock_rate: u32,
-    /// Next sequence number for outbound telephone-event packets.
-    sequence: u16,
-    /// Timestamp base. Advanced by the event duration for each digit so
-    /// successive digits do not collide.
-    timestamp: u32,
+    /// End of the last injected event, in the negotiated event clock: the
+    /// next event starts there (or at the leg's current media timestamp,
+    /// whichever is later) so successive digits never collide and an event
+    /// never precedes the media already on the wire.
+    next_timestamp: Option<u32>,
 }
 
 /// Shared RTP inactivity timeout state. The monitor task only polls while a
@@ -1505,46 +1505,57 @@ impl LegInner {
     /// audio codec PT) and use the leg's audio sender SSRC so the remote maps
     /// them onto the correct stream.
     ///
-    /// The send state (sequence / timestamp) is per-leg and advances per digit,
-    /// so consecutive `send_dtmf` calls produce coherent RTP. Digits that are
-    /// not valid DTMF characters are skipped. A no-op (Ok) before the leg has
-    /// negotiated a telephone-event codec.
+    /// The packets are control packets on the leg's outbound timeline: the
+    /// timeline assigns their wire sequence numbers, so an event injected
+    /// while peer audio is being relayed (or a prompt is playing) continues
+    /// the SAME sequence space the receiver already follows instead of
+    /// restarting at 0 next to the relayed stream, and the relay re-anchors
+    /// after it rather than reusing those numbers. The timestamp follows the
+    /// last injected event or the leg's current media timestamp, whichever is
+    /// later. Digits that are not valid DTMF characters are skipped. A no-op
+    /// (Ok) before the leg has negotiated a telephone-event codec.
     pub async fn send_dtmf(&self, digits: &str) -> Result<()> {
-        let ssrc = sender_ssrc(&self.pc);
-        if ssrc == 0 {
-            return Err(anyhow!("leg {} has no audio sender SSRC yet", self.id));
-        }
+        let Some(sender) = audio_rtp_sender(&self.pc) else {
+            return Err(anyhow!("leg {} has no audio sender yet", self.id));
+        };
         let Some(dtmf_pt) = self.dtmf_send.lock().dtmf_pt else {
             return Ok(()); // no negotiated telephone-event codec
         };
+        let timeline = sender.timeline();
+        let ssrc = sender.ssrc();
 
         let mut digits_sent = 0usize;
         for c in digits.chars() {
             let Some(code) = crate::telephone_event::dtmf_char_to_code(c) else {
                 continue;
             };
-            let (seq, ts, duration) = {
-                let mut st = self.dtmf_send.lock();
-                let (seq, ts) = (st.sequence, st.timestamp);
-                st.sequence = st.sequence.wrapping_add(2);
-                let duration = dtmf_event_duration_for_clock(st.dtmf_clock_rate);
-                st.timestamp = st.timestamp.wrapping_add(duration as u32);
-                (seq, ts, duration)
+            let (ts, duration) = {
+                let mut state = self.dtmf_send.lock();
+                let media = timeline.timestamp();
+                // Keep the end of the last injected event unless the leg's
+                // media has already moved past it.
+                let ts = state
+                    .next_timestamp
+                    .filter(|event| event.wrapping_sub(media) < 0x8000_0000)
+                    .unwrap_or(media);
+                let duration = dtmf_event_duration_for_clock(state.dtmf_clock_rate);
+                state.next_timestamp = Some(ts.wrapping_add(u32::from(duration)));
+                (ts, duration)
             };
 
             // Start packet: E=0, duration=0.
             let start = RtpPacket::new(
-                RtpHeader::new(dtmf_pt, seq, ts, ssrc),
+                RtpHeader::new(dtmf_pt, 0, ts, ssrc),
                 crate::telephone_event::telephone_event_payload(code, false, 0),
             );
-            self.pc.send_raw_rtp(start).await?;
+            crate::egress::send_control_packet(&sender, start).await?;
             // End packet: E=1, duration = total event length (20 ms in the
             // negotiated telephone-event clock units).
             let end = RtpPacket::new(
-                RtpHeader::new(dtmf_pt, seq.wrapping_add(1), ts, ssrc),
+                RtpHeader::new(dtmf_pt, 0, ts, ssrc),
                 crate::telephone_event::telephone_event_payload(code, true, duration),
             );
-            self.pc.send_raw_rtp(end).await?;
+            crate::egress::send_control_packet(&sender, end).await?;
             digits_sent += 1;
         }
         debug!(leg = %self.id, digits_sent, "send_dtmf: RFC 2833 telephone-events sent");
@@ -1984,6 +1995,14 @@ pub fn ensure_video_sender_for_pc(
 /// The audio sender SSRC of a PC.
 fn sender_ssrc(pc: &PeerConnection) -> u32 {
     sender_ssrc_for_kind(pc, rustrtc::MediaKind::Audio)
+}
+
+/// The leg's audio RTP sender (the owner of the outbound audio timeline).
+fn audio_rtp_sender(pc: &PeerConnection) -> Option<Arc<rustrtc::RtpSender>> {
+    pc.get_transceivers()
+        .into_iter()
+        .find(|t| t.kind() == rustrtc::MediaKind::Audio)
+        .and_then(|t| t.sender())
 }
 
 #[cfg(test)]
@@ -3024,8 +3043,7 @@ mod p24_uac_test {
         // profile (RFC 4733 telephone-event on PT 101).
         let send_state = leg.dtmf_send.lock();
         assert_eq!(send_state.dtmf_pt, Some(101));
-        assert_eq!(send_state.sequence, 0);
-        assert_eq!(send_state.timestamp, 0);
+        assert_eq!(send_state.next_timestamp, None);
     }
 
     /// Field-report repro fingerprint: recording-anchored MediaBridge builds
