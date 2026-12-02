@@ -1,5 +1,5 @@
 use super::locator::{
-    Locator, LocatorEvent, LocatorEventLock, LocatorEventSender, RealmChecker,
+    ActiveRegistrationSnapshot, Locator, LocatorEvent, LocatorEventLock, LocatorEventSender, RealmChecker,
     UNREGISTER_GRACE_SECS, choose_registered_aor, invalid_host_fallback, is_local_realm,
     is_location_expired, locations_without_active_bindings, now_epoch_secs,
     sort_locations_by_recency,
@@ -1170,6 +1170,54 @@ impl Locator for DbLocator {
         Ok(removed)
     }
 
+    async fn lock_active_registrations(
+        &self,
+        username: &str,
+        realm: Option<&str>,
+        local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        use sea_orm::sea_query::{Expr, ExprTrait};
+
+        let Some((username, realm)) = self.normalize_identity(username, realm).await else {
+            return Ok(ActiveRegistrationSnapshot::default());
+        };
+
+        let now = now_epoch_secs();
+        let cutoff = now - LOCATOR_EXPIRE_GRACE_SECS;
+        let query = Entity::find()
+            .filter(Column::Username.eq(username))
+            .filter(Column::Realm.eq(realm))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(Column::Expires.lte(0))
+                    .add(Expr::col(Column::LastModified).add(Expr::col(Column::Expires)).gt(cutoff)),
+            )
+            // A fresh native engine creates a new Contact; renewing an older
+            // Contact must not make it the current desktop again.
+            .order_by_desc(Column::Id);
+        let mut snapshot = ActiveRegistrationSnapshot::default();
+        let binding = if self.db.get_database_backend() == sea_orm::DbBackend::Sqlite {
+            // SQLite shares the node's existing locator-event lock.
+            snapshot._local_lock = Some(local_lock.clone().lock_owned().await);
+            query.one(&self.db).await?
+        } else {
+            // Holding only this identity's rows avoids blocking unrelated REGISTERs.
+            let transaction = self.db.begin().await?;
+            let binding = query.lock_exclusive().one(&transaction).await?;
+            snapshot._database_lock = Some(transaction);
+            binding
+        };
+        let now = now_epoch_secs();
+        if let Some(binding) = binding
+            && !is_location_expired(binding.expires, binding.last_modified, now)
+        {
+            snapshot
+                .bindings
+                .push(model_to_location(&binding, now, Instant::now())?);
+        }
+        Ok(snapshot)
+    }
+
     async fn diagnostic_lookup(&self, uri: &rsipstack::sip::Uri) -> Result<Vec<Location>> {
         let realm = uri.host().to_string();
         let Some((username, realm)) = self
@@ -1801,6 +1849,51 @@ mod tests {
             .await
             .unwrap();
         assert!(locator.has_active_binding_for_user("1002").await.unwrap());
+    }
+
+    /// The snapshot holds the node's locator-event lock on SQLite (no row
+    /// locks) and lists only the live binding; an unknown identity yields an
+    /// empty snapshot that pins nothing.
+    #[tokio::test]
+    async fn db_locator_lock_active_registrations_pins_the_local_lock() {
+        let locator = DbLocator::new_with_migrate("sqlite::memory:".to_string(), true)
+            .await
+            .expect("create db locator");
+        let lock: LocatorEventLock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        locator
+            .register(
+                "1001",
+                Some("pbx.example.com"),
+                Location {
+                    aor: "sip:1001@pbx.example.com".try_into().unwrap(),
+                    expires: 120,
+                    destination: Some(SipAddr {
+                        r#type: Some(Transport::Wss),
+                        addr: "192.168.10.50:6060".try_into().unwrap(),
+                    }),
+                    transport: Some(Transport::Wss),
+                    registered_username: Some("1001".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let snapshot = locator
+            .lock_active_registrations("1001", Some("pbx.example.com"), &lock)
+            .await
+            .expect("snapshot");
+        assert_eq!(snapshot.bindings.len(), 1);
+        assert_eq!(snapshot.bindings[0].aor.to_string(), "sip:1001@pbx.example.com");
+        assert!(lock.try_lock().is_err(), "held while the snapshot lives");
+        drop(snapshot);
+        assert!(lock.try_lock().is_ok(), "released with the snapshot");
+
+        let unknown = locator
+            .lock_active_registrations("nobody", Some("pbx.example.com"), &lock)
+            .await
+            .expect("snapshot");
+        assert!(unknown.bindings.is_empty());
     }
 
     /// Regression for issue #248: a multi-line ATA (e.g. Grandstream HT8xx)

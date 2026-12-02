@@ -3,7 +3,7 @@ use crate::call::Location;
 use crate::call::TransactionCookie;
 use crate::config::ProxyConfig;
 use crate::models::presence;
-use crate::proxy::cluster_event::{EventSource, event_etags};
+use crate::proxy::cluster_event::{EventSource, WebSocketPublishFlow, event_etags};
 use crate::proxy::cluster_sync::ClusterSync;
 use crate::proxy::locator::{Locator, LocatorEvent, LocatorEventLock};
 use anyhow::{Result, anyhow};
@@ -890,7 +890,7 @@ impl PresenceManager {
             // An addon may defer logout or reject the write. Admit expiry
             // before notifying subscribers, just like a client PUBLISH.
             if let Some(hub) = hub {
-                hub.emit_presence_change_locked(&identity, None, &state)
+                hub.emit_presence_change_locked(&identity, None, &state, None)
                     .await;
             } else {
                 self.update_state(&identity, state, &EventSource::Local)
@@ -1656,9 +1656,8 @@ impl PresenceModule {
 
         // If authenticated, use the authenticated username to avoid spoofing
         // and support non-extension users.
-        let authenticated = auth_user.is_some();
-        let identity = if let Some(user) = auth_user {
-            user.username
+        let identity = if let Some(user) = &auth_user {
+            user.username.clone()
         } else {
             match from.uri.user() {
                 Some(u) => u.to_string(),
@@ -1798,7 +1797,7 @@ impl PresenceModule {
         // deprecated legacy header) may carry a committed business result
         // back to the publisher in the 200 OK — the RFC 3842 MWI pattern.
         let wants_confirmation =
-            authenticated && expires > 0 && requests_presence_result(&tx.original);
+            auth_user.is_some() && expires > 0 && requests_presence_result(&tx.original);
         let mut confirmation = None;
         for hook in self.manager.publish_hooks() {
             if wants_confirmation {
@@ -1831,7 +1830,33 @@ impl PresenceModule {
         // Addon admission precedes persistence and NOTIFY, so a rejected
         // automatic client request cannot overwrite the authoritative mirror.
         if let Some(hub) = &self.server.cluster_event_hub {
-            hub.emit_presence_change(&identity, Some(&old_state), &current)
+            use rsipstack::sip::Transport;
+            use rsipstack::transport::SipAddr;
+            // An offline PUBLISH on a WebSocket carries its flow so the addon
+            // can scope the logout to the seat on THAT connection (a seat
+            // live on another connection stays logged in).
+            let flow = if current.status == PresenceStatus::Offline {
+                tx.connection
+                    .as_ref()
+                    .and_then(|connection| connection.get_remote_addr())
+                    .filter(|addr| matches!(addr.r#type, Some(Transport::Ws | Transport::Wss)))
+                    .map(|remote| WebSocketPublishFlow {
+                        // The native From may contain a private socket address.
+                        // The registrar route is the identity domain on this ingress.
+                        realm: auth_user
+                            .and_then(|user| user.realm)
+                            .or_else(|| Some(tx.original.uri.host_with_port.to_string())),
+                        remote: remote.clone(),
+                        home_proxy: self.server.cluster_self_addr.clone().or_else(|| {
+                            self.server
+                                .default_contact_uri()
+                                .and_then(|uri| SipAddr::try_from(uri).ok())
+                        }),
+                    })
+            } else {
+                None
+            };
+            hub.emit_presence_change_from_flow(&identity, Some(&old_state), &current, flow.as_ref())
                 .await;
         } else {
             let publication_lock = self.manager.publication_lock(&identity);

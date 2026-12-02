@@ -87,6 +87,15 @@ pub struct LocatorStats {
     pub non_webrtc_locations: usize,
 }
 
+/// Current bindings pinned while an operation authorized by a registration
+/// is applied. Shared stores hold their row lock for the snapshot's lifetime.
+#[derive(Default)]
+pub struct ActiveRegistrationSnapshot {
+    pub bindings: Vec<Location>,
+    pub(super) _database_lock: Option<sea_orm::DatabaseTransaction>,
+    pub(super) _local_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
 pub type LocatorEventSender = tokio::sync::broadcast::Sender<LocatorEvent>;
 pub type LocatorEventReceiver = tokio::sync::broadcast::Receiver<LocatorEvent>;
 pub type LocatorEventLock = Arc<tokio::sync::Mutex<()>>;
@@ -239,6 +248,18 @@ pub trait Locator: Send + Sync {
             return Ok(true);
         }
         self.has_active_bindings(username, Some("localhost")).await
+    }
+    /// Read exact active bindings without emitting expiry or registration
+    /// events. Shared stores hold a row lock across the caller's authorized
+    /// operation (the snapshot's lifetime); `local_lock` is the node's
+    /// locator-event lock, taken for stores without row locks.
+    async fn lock_active_registrations(
+        &self,
+        _username: &str,
+        _realm: Option<&str>,
+        _local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        Ok(ActiveRegistrationSnapshot::default())
     }
     async fn unregister(&self, username: &str, realm: Option<&str>) -> Result<()>;
     async fn unregister_with_address(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>>;
@@ -1077,6 +1098,29 @@ impl Locator for MemoryLocator {
             .locations
             .get(&identifier)
             .is_some_and(|map| map.values().any(|location| !location.is_expired_at(now))))
+    }
+
+    async fn lock_active_registrations(
+        &self,
+        username: &str,
+        realm: Option<&str>,
+        local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        let identifier = self.get_identifier(username, realm).await;
+        let lock = local_lock.clone().lock_owned().await;
+        let now = Instant::now();
+        let bindings = self.locations.get(&identifier).map_or_else(Vec::new, |entry| {
+            entry
+                .values()
+                .filter(|location| !location.is_expired_at(now))
+                .cloned()
+                .collect()
+        });
+        Ok(ActiveRegistrationSnapshot {
+            bindings: sort_locations_by_recency(bindings),
+            _local_lock: Some(lock),
+            ..Default::default()
+        })
     }
 
     /// Same identity scope as [`Self::has_active_bindings`], enumerated and
@@ -3173,6 +3217,38 @@ mod tests {
         )
         .await;
         assert!(offline.is_empty(), "UDP bindings cannot be judged here");
+    }
+
+    /// `lock_active_registrations` lists only the live bindings, newest
+    /// first, and pins the node's locator-event lock for the snapshot's
+    /// lifetime (the operation it authorizes must not race a close handler).
+    #[tokio::test]
+    async fn lock_active_registrations_pins_the_event_lock_and_lists_live_bindings() {
+        let locator = MemoryLocator::new();
+        let lock: LocatorEventLock = Arc::new(tokio::sync::Mutex::new(()));
+        // Distinct devices: the memory locator keys a binding by AoR unless
+        // the Contact carries an instance id.
+        let mut older = alice_binding(50679, Some(self_home_addr()));
+        older.instance_id = Some("urn:uuid:older".into());
+        let mut newer = alice_binding(50701, Some(self_home_addr()));
+        newer.instance_id = Some("urn:uuid:newer".into());
+        newer.last_modified = Some(Instant::now());
+        let mut expired = alice_binding(5060, Some(self_home_addr()));
+        expired.instance_id = Some("urn:uuid:expired".into());
+        expired.expires = 1;
+        expired.last_modified = Some(Instant::now() - Duration::from_secs(3600));
+        locator.register("alice", realm(), older).await.unwrap();
+        locator.register("alice", realm(), newer).await.unwrap();
+        locator.register("alice", realm(), expired).await.unwrap();
+
+        let snapshot = locator
+            .lock_active_registrations("alice", realm(), &lock)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.bindings.len(), 2, "only the live bindings");
+        assert!(lock.try_lock().is_err(), "held while the snapshot lives");
+        drop(snapshot);
+        assert!(lock.try_lock().is_ok(), "released with the snapshot");
     }
 
     /// The strict removal: with the connection provably dead, even a binding
