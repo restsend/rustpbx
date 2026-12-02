@@ -497,7 +497,7 @@ async fn trace_post_save(
     if let Some(metadata) = record.details.metadata.as_mut() {
         append_trace(metadata, event.clone());
     }
-    append_recording_trace_db(db, Some(&record.call_id), &[event]).await;
+    append_recording_trace_db(db, record.database_writeback_id(), &[event]).await;
 }
 
 /// One queued background S3 upload: the local file plus the canonical source
@@ -1613,17 +1613,19 @@ impl RecordingUploadHook {
             metadata,
         };
         // Finalization can run after the live metadata has been removed.
-        // The persisted CDR preserves the consult's business parent while
-        // call_id and the segment's unique_id still identify the child.
+        // The persisted CDR preserves the consult's business parent (or, for
+        // a split trunk episode, the root `session_id`) while call_id and
+        // the segment's unique_id still identify the child / episode.
         let mut event = crate::rwi::RwiEvent::from_spec(&event, None);
-        if let Some(parent) = record
+        if let Some(root) = record
             .details
             .metadata
             .as_ref()
             .and_then(|meta| meta.get("consult_parent_session_id"))
             .and_then(serde_json::Value::as_str)
+            .or(record.session_id.as_deref())
         {
-            event.payload["session_id"] = serde_json::json!(parent);
+            event.payload["session_id"] = serde_json::json!(root);
         }
         gw_ref.broadcast_event(&event);
     }
@@ -1963,7 +1965,7 @@ impl CallRecordHook for RecordingUploadHook {
                         .try_send(PendingRecordingUpload {
                             path: PathBuf::from(&path),
                             source_tag: source_tag.clone(),
-                            call_id: Some(record.call_id.clone()),
+                            call_id: record.database_writeback_id().map(str::to_owned),
                             call_start_time: Some(record.start_time),
                         }) {
                         Ok(()) => {
@@ -2181,14 +2183,16 @@ impl CallRecordHook for RecordingUploadHook {
                                 // The CDR row was persisted before this hook
                                 // ran and still points at the local file:
                                 // write the final URL back.
-                                if let Some(db) = self.db.as_ref() {
+                                if let (Some(db), Some(stored_call_id)) =
+                                    (self.db.as_ref(), record.database_writeback_id())
+                                {
                                     let duration_secs =
                                         (record.end_time - record.start_time).num_seconds().max(0)
                                             as i32;
                                     if let Err(err) =
                                         crate::models::call_record::update_recording_url(
                                             db,
-                                            &record.call_id,
+                                            stored_call_id,
                                             &url,
                                             duration_secs,
                                         )
@@ -2259,7 +2263,7 @@ impl CallRecordHook for RecordingUploadHook {
                                     &address,
                                     elapsed_ms,
                                     &err.to_string(),
-                                    Some(record.call_id.as_str()),
+                                    record.database_writeback_id(),
                                     Some(&source_tag),
                                 )
                                 .await

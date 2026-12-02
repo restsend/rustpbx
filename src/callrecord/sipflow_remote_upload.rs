@@ -105,13 +105,20 @@ impl CallRecordHook for SipFlowRemoteUploadHook {
             }
 
             // Explicit writer keys prevent different proxy nodes from overwriting one archive.
+            // A split episode uploads under its stored row id's media key.
+            let stored_call_id = record.database_writeback_id().unwrap_or(call_id);
             let req = SipFlowUploadRequest {
-                call_id: call_id.to_string(),
+                call_id: stored_call_id.to_string(),
                 signaling_call_ids: record.sip_leg_roles.keys().cloned().collect(),
                 start: start.timestamp(),
                 end: end.timestamp(),
                 upload: upload_config,
-                media_key: None,
+                media_key: (record.stored_call_id() != record.call_id).then(|| {
+                    crate::callrecord::sipflow_media_key_for(
+                        record.stored_call_id(),
+                        record.start_time,
+                    )
+                }),
                 signaling_key: Some(signaling_key),
                 signaling_file_name: Some(signaling_file_name),
             };
@@ -152,10 +159,12 @@ impl CallRecordHook for SipFlowRemoteUploadHook {
                 };
 
             if let Some(ref url) = resp.media_url {
-                if let Some(db) = &self.db {
+                if let (Some(db), Some(stored_call_id)) =
+                    (&self.db, record.database_writeback_id())
+                {
                     if let Err(e) = crate::models::call_record::update_recording_url(
                         db,
-                        call_id,
+                        stored_call_id,
                         url,
                         duration_secs,
                     )

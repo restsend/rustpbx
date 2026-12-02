@@ -1466,7 +1466,7 @@ impl SipSession {
         // this child then runs under its own control id (`generate()` on the
         // dispatching side) while correlating to that root.
         let mut peer_dispatch_id = None;
-        let (mut root_session_id, child_leg_role, dial_leg_role) = match mode {
+        let (root_session_id, child_leg_role, dial_leg_role) = match mode {
             ConstructMode::Uas { server_dialog } => {
                 let request = server_dialog.initial_request();
                 let cc_uui = crate::call::uui::extract_cc_uui(&request.headers);

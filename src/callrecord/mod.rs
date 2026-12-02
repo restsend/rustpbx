@@ -239,6 +239,29 @@ impl CallRecord {
 #[derive(Debug, Clone, Copy)]
 pub struct RecordEnqueuedAt(pub Instant);
 
+/// Built-in database row identity. The public call ID remains the one used by
+/// call control, capture and recording notifications.
+#[derive(Clone)]
+pub(crate) struct StoredCallRecordId(pub String);
+
+#[derive(Clone)]
+struct DatabaseSaveFailed;
+
+impl CallRecord {
+    pub(crate) fn stored_call_id(&self) -> &str {
+        self.extensions
+            .get::<StoredCallRecordId>()
+            .map_or(self.call_id.as_str(), |key| key.0.as_str())
+    }
+
+    pub(crate) fn database_writeback_id(&self) -> Option<&str> {
+        self.extensions
+            .get::<DatabaseSaveFailed>()
+            .is_none()
+            .then(|| self.stored_call_id())
+    }
+}
+
 /// Which session writes the `rustpbx_call_records` row of a logical call.
 ///
 /// One row per `call_id`, written by exactly one session: the one that
@@ -578,11 +601,11 @@ const SAVE_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 /// first attempt.
 async fn save_with_retry(
     saver: &dyn CallRecordSaver,
-    records: &[CallRecord],
+    records: &mut [CallRecord],
 ) -> Result<Vec<String>> {
     let mut attempt = 1;
     loop {
-        match saver.save(records).await {
+        match saver.save_batch(records).await {
             Err(error) if attempt < SAVE_MAX_ATTEMPTS && is_retryable_save_error(&error) => {
                 warn!(
                     attempt,
@@ -630,12 +653,17 @@ pub(crate) fn is_retryable_save_error(error: &anyhow::Error) -> bool {
         .filter_map(|cause| cause.downcast_ref::<DbErr>())
         .filter_map(sqlx_error)
         .filter_map(|inner| inner.as_database_error())
-        .filter_map(|database| database.code())
-        .any(|code| is_retryable_lock_code(&code))
+        .any(|database| {
+            if let Some(mysql) = database.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+                return matches!(mysql.number(), 1213 | 1205);
+            }
+            database.code().is_some_and(|code| is_retryable_lock_code(&code))
+        })
 }
 
-/// `code()` is the vendor's own error code: MySQL numbers, PostgreSQL
-/// SQLSTATEs, SQLite result codes.
+/// `code()` is the vendor's own error code: MySQL numbers (also checked
+/// through the typed error above), PostgreSQL SQLSTATEs and SQLite (extended)
+/// result codes.
 fn is_retryable_lock_code(code: &str) -> bool {
     if matches!(code, "1213" | "1205" | "40P01" | "40001") {
         return true;
@@ -649,6 +677,12 @@ fn is_retryable_lock_code(code: &str) -> bool {
 pub trait CallRecordSaver: Send + Sync {
     /// Persist a batch and return one storage path per input record, in order.
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>>;
+
+    /// Persist a batch that the saver may annotate in place (the built-in
+    /// database saver writes each record's stored row id back onto it).
+    async fn save_batch(&self, records: &mut [CallRecord]) -> Result<Vec<String>> {
+        self.save(records).await
+    }
 }
 
 pub fn default_cdr_file_name(record: &CallRecord) -> String {
@@ -1204,6 +1238,22 @@ impl CallRecordSaver for BuiltinDatabaseSaver {
             .map(|record| format!("rustpbx_call_records/{}", record.call_id))
             .collect())
     }
+
+    async fn save_batch(&self, records: &mut [CallRecord]) -> Result<Vec<String>> {
+        if let Err(error) = database::persist_call_record_batch(&self.db, records).await {
+            for record in records {
+                record.extensions.insert(DatabaseSaveFailed);
+            }
+            return Err(error);
+        }
+        for record in records.iter_mut() {
+            record.extensions.remove::<DatabaseSaveFailed>();
+        }
+        Ok(records
+            .iter()
+            .map(|record| format!("rustpbx_call_records/{}", record.stored_call_id()))
+            .collect())
+    }
 }
 
 /// Raw-SQL database saver: writes the full call-record schema to a
@@ -1686,7 +1736,7 @@ impl CallRecordManager {
                         }
                     }
 
-                    match save_with_retry(saver, &records).await {
+                    match save_with_retry(saver, &mut records).await {
                         Ok(file_names) => {
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {

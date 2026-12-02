@@ -571,15 +571,49 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     );
     alice3.hangup(&returned).await?;
     wait_for_owner_removal(owners, &r_root).await?;
-    // Both R->G->R episodes report the same logical root. (Their persistence as
-    // two physical CDR rows under one root - either order - is covered when the
-    // call-record single-writer / episode layer lands with 0.5.1 b07f8ee4 +
-    // bb8cf274's callrecord part; main's current upsert keeps one row per id.)
+    let mut episodes = Vec::new();
     for _ in 0..2 {
         let cdr = tokio::time::timeout(Duration::from_secs(5), cdrs.recv())
             .await?
             .expect("completed R→G→R CDR");
         assert_eq!(cdr.session_id.as_deref(), Some(r_root.as_str()));
+        episodes.push(cdr);
+    }
+    episodes.sort_by_key(|cdr| cdr.start_time);
+    for indexes in [[0, 1], [1, 0]] {
+        use rustpbx::models::call_record::{Column, Entity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        let db = rustpbx::models::create_db("sqlite::memory:", None).await?;
+        let cancel = CancellationToken::new();
+        let mut manager = rustpbx::callrecord::CallRecordManagerBuilder::new()
+            .with_main_db(db.clone())
+            .with_cancel_token(cancel.clone())
+            .with_batch_size(1)
+            .build()
+            .await?;
+        let persist = manager.sender.clone();
+        let task = tokio::spawn(async move { manager.serve().await });
+        for (offset, index) in indexes.into_iter().enumerate() {
+            persist.send(episodes[index].clone()).await?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let rows = Entity::find().filter(Column::SessionId.eq(&r_root)).all(&db).await?;
+                    if rows.len() > offset {
+                        return Ok::<_, sea_orm::DbErr>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("both physical CDRs must survive either persistence order")?;
+        }
+        let rows = Entity::find().filter(Column::SessionId.eq(&r_root)).all(&db).await?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.call_id == r_root), "primary CDR remains accessible by its root ID");
+        assert!(rows.iter().all(|row| row.recording_url.is_some()));
+        assert_ne!(rows[0].recording_url, rows[1].recording_url, "physical legs must have distinct recordings");
+        cancel.cancel();
+        drop(persist);
+        task.await?;
     }
     info!("correlated calls retained independent owners and CDRs");
     Ok(())

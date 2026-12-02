@@ -8,7 +8,7 @@ use rustpbx::proxy::registrar::RegistrarModule;
 use rustpbx::proxy::routing::TrunkConfig;
 use rustpbx::proxy::server::{SipServer, SipServerBuilder};
 use rustpbx::proxy::user::MemoryUserBackend;
-use rustpbx::proxy::{ProxyModule, locator_db::DbLocator};
+use rustpbx::proxy::locator_db::DbLocator;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use sea_orm_migration::MigratorTrait;
 use std::collections::HashMap;

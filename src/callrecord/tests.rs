@@ -2508,6 +2508,46 @@ async fn test_persist_call_records_skips_rows_owned_by_another_node() {
     assert_eq!(call_ids(&db).await, ["adopted-leg", "minted-node"]);
 }
 
+#[tokio::test]
+async fn test_builtin_save_batch_splits_only_owner_episodes() {
+    use rustpbx_models::call_record::Entity;
+    use sea_orm::EntityTrait;
+
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let saver = BuiltinDatabaseSaver { db: db.clone() };
+    let mut first = make_record();
+    first.session_id = Some(first.call_id.clone());
+    let mut later = first.clone();
+    later.start_time += chrono::Duration::hours(1);
+    later.end_time += chrono::Duration::hours(1);
+    let mut carried = later.clone();
+    carried.extensions.insert(CdrRowOwner(false));
+
+    save_with_retry(&saver, std::slice::from_mut(&mut first))
+        .await
+        .unwrap();
+    save_with_retry(&saver, std::slice::from_mut(&mut carried))
+        .await
+        .unwrap();
+    assert_eq!(
+        Entity::find().all(&db).await.unwrap().len(),
+        1,
+        "the carrying node must not manufacture a new episode"
+    );
+
+    save_with_retry(&saver, std::slice::from_mut(&mut later))
+        .await
+        .unwrap();
+    let episode = later.database_writeback_id().unwrap();
+    assert_ne!(episode, first.call_id);
+    let rows = Entity::find().all(&db).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.call_id == episode));
+}
+
 /// Both nodes process the same hangup at once; a leg this node only carries
 /// must not reach its post-save updates before the owner's row is there.
 #[tokio::test]
@@ -2813,8 +2853,8 @@ fn flaky(failures: u32, error: fn() -> anyhow::Error) -> FlakySaver {
 async fn test_save_retries_a_deadlock_until_it_succeeds() {
     use std::sync::atomic::Ordering;
     let saver = flaky(1, deadlock_error);
-    let records = [make_record()];
-    let paths = save_with_retry(&saver, &records).await.unwrap();
+    let mut records = [make_record()];
+    let paths = save_with_retry(&saver, &mut records).await.unwrap();
     assert_eq!(paths, ["fake/test-call-id"]);
     assert_eq!(saver.attempts.load(Ordering::SeqCst), 2, "one retry");
 }
@@ -2823,8 +2863,8 @@ async fn test_save_retries_a_deadlock_until_it_succeeds() {
 async fn test_save_gives_up_after_the_last_retry() {
     use std::sync::atomic::Ordering;
     let saver = flaky(u32::MAX, deadlock_error);
-    let records = [make_record()];
-    let error = save_with_retry(&saver, &records)
+    let mut records = [make_record()];
+    let error = save_with_retry(&saver, &mut records)
         .await
         .expect_err("a batch that keeps deadlocking is reported");
     assert!(error.to_string().contains("Deadlock"));
@@ -2838,12 +2878,12 @@ async fn test_save_gives_up_after_the_last_retry() {
 #[tokio::test]
 async fn test_save_does_not_retry_other_errors() {
     use std::sync::atomic::Ordering;
-    let records = [make_record()];
+    let mut records = [make_record()];
 
     let saver = flaky(1, || {
         database_error("1062", "Duplicate entry 'x' for key 'call_id'")
     });
-    assert!(save_with_retry(&saver, &records).await.is_err());
+    assert!(save_with_retry(&saver, &mut records).await.is_err());
     assert_eq!(
         saver.attempts.load(Ordering::SeqCst),
         1,
@@ -2853,7 +2893,7 @@ async fn test_save_does_not_retry_other_errors() {
     let saver = flaky(u32::MAX, || {
         anyhow::Error::msg("S3 upload failed: bucket is gone")
     });
-    assert!(save_with_retry(&saver, &records).await.is_err());
+    assert!(save_with_retry(&saver, &mut records).await.is_err());
     assert_eq!(
         saver.attempts.load(Ordering::SeqCst),
         1,
