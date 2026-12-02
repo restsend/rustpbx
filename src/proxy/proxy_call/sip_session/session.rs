@@ -1972,7 +1972,13 @@ impl SipSession {
         initial_request: rsipstack::sip::Request,
         original_callee: &str,
     ) -> bool {
-        if !session.owns_originating_seat() {
+        // Outbound only: an Internal agent-to-agent dial keeps `call_created`
+        // unattributed (the CC hook attributes it callee-side at ringing /
+        // connect) - pinned by agent_attribution_e2e. (0.5.1 bb8cf274 also
+        // seeded Internal A2A dials here; not absorbed.)
+        if session.context.dialplan.direction != DialDirection::Outbound
+            || !session.owns_originating_seat()
+        {
             return false;
         }
         let (Some(registry), Some(gw)) = (&server.agent_registry, &server.rwi_gateway) else {
@@ -2002,13 +2008,6 @@ impl SipSession {
             return false;
         }
         let dest_user = extract_sip_username(original_callee).unwrap_or_default();
-        let dest_is_agent = !dest_user.is_empty() && registry.get_agent(&dest_user).await.is_some();
-        // An extension-to-extension dial only pins the originating seat when
-        // the destination is an agent too (A2A): a plain internal call keeps
-        // its positional roles.
-        if session.context.dialplan.direction == DialDirection::Internal && !dest_is_agent {
-            return false;
-        }
 
         for cand in candidates {
             let Some(agent) = registry.get_agent(&cand).await else {
@@ -5376,7 +5375,24 @@ impl SipSession {
         // Resolve the wire form of the session id up front: a native short id
         // is appended to `headers` as a raw Session-ID header (rsipstack's
         // InviteOption.session_id validation only accepts 32 hex chars).
-        let outgoing_session_id = self.session_id_for_outgoing_leg();
+        // A peer-dispatched child sends the RESOLVED session id (its root)
+        // on new dialogs: the peer's Session-ID can be a dispatch id.
+        let peer_reentry = self
+            .extensions
+            .read()
+            .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+            .is_some();
+        let outgoing_session_id = if peer_reentry {
+            self.meta
+                .root_session_id
+                .as_deref()
+                .and_then(crate::call::session_id::normalize_inherited)
+        } else {
+            self.session_id_for_outgoing_leg()
+        };
+        if peer_reentry || outgoing_session_id.is_some() {
+            headers.retain(|header| !header.name().eq_ignore_ascii_case("Session-ID"));
+        }
         let dial_session_id =
             crate::call::session_id::build_wire_header(outgoing_session_id.as_deref());
         if let Some(header) = dial_session_id.1.clone() {
@@ -6220,8 +6236,14 @@ if self.meta.transferred
                             self.meta.hangup_reason = Some(CallRecordHangupReason::ByCaller);
                             self.meta.hangup_by_side = Some("local".to_string());
                             // On direct outbound UAS calls the remote UAC is
-                            // the originating seat when the caller leg owns that role.
-                            if self.context.dialplan.direction == DialDirection::Outbound
+                            // the originating seat when the caller leg owns that role;
+                            // an Internal A2A dial attributes the same way when the
+                            // remote really is an agent.
+                            let originating_agent_call = self.context.dialplan.direction
+                                == DialDirection::Outbound
+                                || (self.context.dialplan.direction == DialDirection::Internal
+                                    && self.leg_remote_is_agent(&LegId::from("callee")));
+                            if originating_agent_call
                                 && !self.primary_leg_uac
                                 && self
                                     .legs
@@ -11813,6 +11835,12 @@ if self.meta.transferred
 }
 
 impl SipSession {
+    async fn register_caller_dialog_owner(&mut self) {
+        if let Some(dialog) = &self.caller_dialog {
+            self.register_dialog_owner(&dialog.id().call_id).await;
+        }
+    }
+
     /// Publish the same dialog identity used by local CTI lookup before sending INVITE.
     async fn register_dialog_owner(&mut self, call_id: &str) {
         if call_id == self.id.0.as_str() || self.dialog_registry_guards.contains_key(call_id) {
@@ -11873,6 +11901,20 @@ impl SipSession {
         if self.session_registry_guard.is_some() {
             return;
         }
+        // The inbound trunk leg that won the root claim (node reservation +
+        // cluster claim) already holds its registry row: adopt that guard.
+        let claimed = self
+            .context
+            .dialplan
+            .extensions
+            .get::<std::sync::Arc<crate::proxy::call::TrunkPrimaryRegistration>>()
+            .filter(|registration| registration.call_id == self.id.0)
+            .and_then(|registration| registration.owner.lock().take());
+        if let Some((_local, guard)) = claimed {
+            self.session_registry_guard = Some(guard);
+            self.register_caller_dialog_owner().await;
+            return;
+        }
         let node_id = self
             .server
             .cluster_self_addr
@@ -11921,10 +11963,7 @@ impl SipSession {
         match result {
             Ok(guard) => {
                 self.session_registry_guard = Some(guard);
-                if self.caller_dialog.is_some() {
-                    let call_id = self.caller_dialog_id().call_id;
-                    self.register_dialog_owner(&call_id).await;
-                }
+                self.register_caller_dialog_owner().await;
             }
             Err(e) => {
                 crate::db_report::report_db_write_failure(
@@ -12536,6 +12575,18 @@ impl SipSession {
                     let mut seq = self.recording.seq;
                     let path = if config.path.trim().is_empty() {
                         let mut file_session_id = self.root_session_id_str();
+                        // A split trunk re-entry records its own episode: the
+                        // file carries the control id beside the root.
+                        if self
+                            .context
+                            .dialplan
+                            .extensions
+                            .get::<crate::proxy::call::TrunkReentryCorrelation>()
+                            .is_some()
+                        {
+                            file_session_id.push('_');
+                            file_session_id.push_str(&self.context.session_id);
+                        }
                         // Separate nodes cannot detect each other's files; supplied
                         // recording identities must also distinguish their artifacts.
                         if let Some(id) =
@@ -16065,19 +16116,48 @@ impl SipSession {
         // Diversion / History-Info for forwarded calls reaching dynamic legs
         // (queue agents, consult legs) through the enricher-supplied headers.
         self.append_diversion_headers(&mut headers, &callee_uri);
+        // An agent-facing leg dialed from a split trunk re-entry or a
+        // root-owning trunk leg toward a home-proxy peer: the peer gets a
+        // SEPARATE control id and the logical root declared on the CC UUI
+        // (reentry-root= + generated From marker). The dispatch id stays in
+        // the UUI data for older peers' CC binding.
+        let reentry = self
+            .context
+            .dialplan
+            .extensions
+            .get::<crate::proxy::call::TrunkReentryCorrelation>();
+        let split_peer_dispatch = is_agent_facing
+            && route_via_home_proxy
+            && (reentry.is_some()
+                || self
+                    .context
+                    .dialplan
+                    .extensions
+                    .get::<std::sync::Arc<crate::proxy::call::TrunkPrimaryRegistration>>()
+                    .is_some());
+        if split_peer_dispatch {
+            headers.retain(|header| !header.name().eq_ignore_ascii_case("Session-ID"));
+        }
+        // Keep the dispatch ID in CC UUI. Legacy peer relays may pass through
+        // an inbound Session-ID before appending the business root.
+        let wire_session_id = (!split_peer_dispatch)
+            .then(|| self.session_id_for_outgoing_leg())
+            .flatten();
         // Wire form of the session id for the INVITE below: native short ids
         // are appended here as a raw Session-ID header (rsipstack's
         // InviteOption.session_id validation only accepts 32 hex chars).
-        let leg_session_id = crate::call::session_id::build_wire_header(
-            self.session_id_for_outgoing_leg().as_deref(),
-        );
+        let leg_session_id =
+            crate::call::session_id::build_wire_header(wire_session_id.as_deref());
         if let Some(header) = leg_session_id.1.clone() {
             headers.push(header);
         }
         let bleg_call_id = if is_agent_facing {
-            let base = self
-                .session_id_for_outgoing_leg()
-                .unwrap_or_else(|| self.id.0.clone());
+            let base = if reentry.is_some() {
+                self.context.session_id.clone()
+            } else {
+                self.session_id_for_outgoing_leg()
+                    .unwrap_or_else(|| self.id.0.clone())
+            };
             let seq = self.meta.agent_leg_seq;
             self.meta.agent_leg_seq = seq.saturating_add(1);
             // Declare the dial intent on the wire (RFC 7433 UUI `leg=`): a
@@ -16092,15 +16172,62 @@ impl SipSession {
                 Some(crate::call::domain::LegPurpose::Agent) => "agent",
                 _ => "consult",
             };
-            // Preserve logical correlation without changing SIP dialog IDs.
-            let uui_root = self.meta.root_session_id.as_deref().unwrap_or(&base);
-            headers.push(crate::call::uui::build_uui_header(
-                uui_root,
-                None,
-                None,
-                None,
-                Some(role),
-            ));
+            // Older peers use the dispatch ID as their CC binding. New peers
+            // also preserve the logical root and choose a distinct control ID.
+            let uui = if split_peer_dispatch {
+                let mut uui_headers = vec![crate::call::uui::build_uui_header(
+                    self.context.session_id.as_str(),
+                    None,
+                    None,
+                    None,
+                    Some(role),
+                )];
+                crate::call::session_id::set_peer_reentry_root(
+                    &mut uui_headers,
+                    &self.root_session_id_str(),
+                );
+                let mut existing = None;
+                headers.retain(|header| {
+                    if !header.name().eq_ignore_ascii_case(crate::call::uui::UUI_HEADER_NAME) {
+                        return true;
+                    }
+                    let value = header.value();
+                    if crate::call::uui::parse_uui(&value).is_none() {
+                        return true;
+                    }
+                    if existing.is_none() {
+                        existing = Some(value.to_string());
+                    }
+                    false
+                });
+                if let Some(existing) = existing {
+                    // Carry any supplied CC metadata onto the dispatch-id UUI.
+                    let mut value = format!("{};leg={role}", self.context.session_id);
+                    for param in existing.split(';').skip(1) {
+                        let key = param.split('=').next().unwrap_or_default().trim();
+                        if !key.eq_ignore_ascii_case("leg")
+                            && !key.eq_ignore_ascii_case(crate::call::session_id::PEER_REENTRY_ROOT_PARAM)
+                        {
+                            value.push(';');
+                            value.push_str(param);
+                        }
+                    }
+                    uui_headers[0] = rsipstack::sip::Header::Other(
+                        crate::call::uui::UUI_HEADER_NAME.into(),
+                        value,
+                    );
+                    // Re-apply the root after the rewrite above.
+                    crate::call::session_id::set_peer_reentry_root(
+                        &mut uui_headers,
+                        &self.root_session_id_str(),
+                    );
+                }
+                uui_headers.remove(0)
+            } else {
+                let uui_root = self.meta.root_session_id.as_deref().unwrap_or(&base);
+                crate::call::uui::build_uui_header(uui_root, None, None, None, Some(role))
+            };
+            headers.push(uui);
             Self::agent_leg_call_id(&base, seq)
         } else {
             uuid::Uuid::new_v4().to_string()
@@ -16144,7 +16271,15 @@ impl SipSession {
             call_id: Some(bleg_call_id.clone()),
             // RFC 7989: queue/consult agent legs inherit the global session id.
             session_id: leg_session_id.0,
-            caller_params: join.into_iter().collect(),
+            caller_params: join
+                .into_iter()
+                .chain(split_peer_dispatch.then(|| {
+                    rsipstack::sip::Param::Other(
+                        crate::call::session_id::PEER_REENTRY_FROM_PARAM.into(),
+                        None,
+                    )
+                }))
+                .collect(),
             ..Default::default()
         };
         if crate::call::sip::ring_timeout_offer(
