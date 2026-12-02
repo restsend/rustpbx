@@ -477,6 +477,11 @@ pub struct QueueApp {
     caller: String,
     /// When the call entered the queue.
     pub(crate) enqueued_at: Option<Instant>,
+    /// Queue entry BEFORE candidate resolution (the session's queue
+    /// boundary) — the base of the CDR-trace wait durations, so the
+    /// timeline and `wait_secs` share one boundary. Falls back to
+    /// `enqueued_at` when absent.
+    trace_enqueued_at: Option<Instant>,
     /// Queue statistics.
     /// (agent_uri, call_id) for agents being dialed concurrently (parallel mode).
     /// When the first agent answers, the rest are cancelled via LegRemove.
@@ -626,6 +631,7 @@ impl QueueApp {
             call_id: String::new(),
             caller: String::new(),
             enqueued_at: None,
+            trace_enqueued_at: None,
             pending_agents: Vec::new(),
             timed_out_legs: HashSet::new(),
             ringing_agent_legs: HashSet::new(),
@@ -678,6 +684,21 @@ impl QueueApp {
     pub fn with_call_id(mut self, call_id: String) -> Self {
         self.call_id = call_id;
         self
+    }
+
+    /// Base the CDR-trace wait clock on the session's queue-entry instant
+    /// (recorded before candidate resolution).
+    pub(crate) fn with_trace_enqueued_at(mut self, joined_at: Option<Instant>) -> Self {
+        self.trace_enqueued_at = joined_at;
+        self
+    }
+
+    /// The caller's queue wait as of `at`, on the trace clock (queue entry
+    /// before candidate resolution, falling back to the app's enqueue).
+    fn trace_wait_at(&self, at: Instant) -> Option<Duration> {
+        self.trace_enqueued_at
+            .or(self.enqueued_at)
+            .map(|joined| at.saturating_duration_since(joined))
     }
 
     /// Attach the queue location enricher + per-call context. See
@@ -2472,9 +2493,9 @@ impl QueueApp {
         if !skill_group.is_empty() && skill_group != queue {
             detail["skill_group"] = serde_json::Value::String(skill_group);
         }
-        let wait_secs = self.enqueued_at.map(|t| t.elapsed().as_secs());
-        if let Some(secs) = wait_secs {
-            detail["wait_secs"] = serde_json::Value::from(secs);
+        let wait = self.trace_wait_at(Instant::now());
+        if let Some(wait) = wait {
+            detail["wait_secs"] = serde_json::Value::from(wait.as_secs());
         }
         let mut ev = crate::call_errors::TraceEvent::new(
             crate::call_errors::TraceKind::Queue,
@@ -2482,7 +2503,7 @@ impl QueueApp {
         )
         .severity(crate::call_errors::ErrSeverity::Info)
         .detail(detail);
-        ev.duration_ms = self.enqueued_at.map(|t| t.elapsed().as_millis() as i64);
+        ev.duration_ms = wait.map(|wait| wait.as_millis() as i64);
         ev
     }
 
@@ -2505,7 +2526,9 @@ impl QueueApp {
         )
         .severity(crate::call_errors::ErrSeverity::Warn)
         .detail(detail);
-        ev.duration_ms = self.enqueued_at.map(|t| t.elapsed().as_millis() as i64);
+        ev.duration_ms = self
+            .trace_wait_at(Instant::now())
+            .map(|wait| wait.as_millis() as i64);
         ev
     }
 

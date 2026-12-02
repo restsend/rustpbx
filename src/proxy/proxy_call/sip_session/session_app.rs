@@ -498,6 +498,33 @@ impl SipSession {
                 }
             }
         }
+        // Record entry BEFORE candidate lookup so the CDR timeline and the
+        // wait duration share one queue boundary.
+        let joined_at = Instant::now();
+        let primary_skill_group = skill_group_ids.first().cloned();
+        let queue_name = plan.queue_name.clone();
+        let queue_label = plan.label.clone().unwrap_or_default();
+        let skill_group = primary_skill_group.clone().unwrap_or_default();
+        let mut queue_detail = serde_json::json!({ "queue_name": queue_name });
+        if !queue_label.is_empty() && queue_label != queue_name {
+            queue_detail["queue_label"] = serde_json::Value::String(queue_label);
+        }
+        if !skill_group.is_empty() {
+            queue_detail["skill_group"] = serde_json::Value::String(skill_group);
+        }
+        self.record_trace(
+            crate::call_errors::TraceEvent::new(
+                crate::call_errors::TraceKind::Queue,
+                if queue_name.is_empty() {
+                    "Entered queue".to_string()
+                } else {
+                    format!("Entered queue '{}'", queue_name)
+                },
+            )
+            .severity(crate::call_errors::ErrSeverity::Info)
+            .detail(queue_detail),
+        );
+
         let joined_emitted = self.server.rwi_gateway.is_some();
         if joined_emitted {
             let gw = self.server.rwi_gateway.as_ref().unwrap().read();
@@ -515,10 +542,10 @@ impl SipSession {
             });
         }
 
-        // Resolve custom targets (skill-groups → specific agents). Capture the
-        // primary skill-group id BEFORE resolution rewrites the dial strategy —
-        // the queue app factory needs it to resolve the escalation plan.
-        let primary_skill_group = skill_group_ids.first().cloned();
+        // Resolve custom targets (skill-groups → specific agents). The
+        // primary skill-group id was captured above, BEFORE resolution
+        // rewrites the dial strategy — the queue app factory needs it to
+        // resolve the escalation plan.
         let resolved_agents = self
             .resolve_custom_targets_with_priority(agents, plan.priority)
             .await;
@@ -710,6 +737,7 @@ impl SipSession {
                 skill_group_id: primary_skill_group,
                 overflow_overrides,
                 joined_emitted,
+                joined_at: Some(joined_at),
                 queue_enricher: queue_enricher_setup,
             });
         }
@@ -758,33 +786,9 @@ impl SipSession {
             return Err(anyhow!("Failed to start queue app: {:?}", e));
         }
 
-        // The queue app now drives the session. Attribute the terminal phase to
-        // the queue and record the queue entry so the call trace shows the full
-        // timeline (IVR → … → Entered queue → caller abandoned → end) instead
-        // of jumping straight from "answered" to "queue.abandoned".
+        // The running app owns the terminal-phase attribution (the queue
+        // entry itself was traced above, before candidate resolution).
         self.meta.app_name = Some("queue".to_string());
-        let queue_name = plan.queue_name.clone();
-        let queue_label = self.meta.queue_label.clone().unwrap_or_default();
-        let skill_group = self.meta.skill_group_id.clone().unwrap_or_default();
-        let mut queue_detail = serde_json::json!({ "queue_name": queue_name });
-        if !queue_label.is_empty() && queue_label != queue_name {
-            queue_detail["queue_label"] = serde_json::Value::String(queue_label);
-        }
-        if !skill_group.is_empty() {
-            queue_detail["skill_group"] = serde_json::Value::String(skill_group);
-        }
-        self.record_trace(
-            crate::call_errors::TraceEvent::new(
-                crate::call_errors::TraceKind::Queue,
-                if queue_name.is_empty() {
-                    "Entered queue".to_string()
-                } else {
-                    format!("Entered queue '{}'", queue_name)
-                },
-            )
-            .severity(crate::call_errors::ErrSeverity::Info)
-            .detail(queue_detail),
-        );
 
         // Inject dial_next_agent to kick off sequential agent dialing
         // (parallel mode auto-dials in on_enter).

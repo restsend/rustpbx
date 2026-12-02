@@ -5681,8 +5681,14 @@ impl SipSession {
             let terminal_hop = relay_targets
                 .iter()
                 .any(|t| !self.legs.get(t).is_some_and(|leg| leg.remote_registered));
-            if phase == "merged" && terminal_hop {
-                self.note_local_three_way_merged();
+            if terminal_hop && !peer_commit {
+                if phase == "merged" {
+                    self.note_local_three_way_merged();
+                } else {
+                    // The `talk` edge downgrades the client-side 3-way to a
+                    // complete transfer: the synthesized room ends.
+                    self.end_local_three_way();
+                }
             }
 
             // A peer commit was already confirmed by this PBX above; the
@@ -11062,18 +11068,7 @@ if self.meta.transferred
         // synthesized conference before the session event closes the call.
         // Roles are the latch-time snapshot — the leg registry entries may
         // already be removed here.
-        if let Some(room) = self.local_three_way.lock().take() {
-            for (leg_id, leg_role) in room.members {
-                info!(session_id = %self.id, conf_id = %room.conf_id, %leg_id,
-                    "Local 3-way member left at session teardown");
-                self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberLeft {
-                    conf_id: room.conf_id.clone(),
-                    call_id: self.context.session_id.clone(),
-                    leg_id: Some(leg_id.to_string()),
-                    leg_role,
-                });
-            }
-        }
+        self.end_local_three_way();
 
         let hangup = crate::rwi::CallHangup {
             scope: if self.meta.child_leg_role.is_some() {
@@ -14570,6 +14565,50 @@ impl SipSession {
     /// `talk` edges are no-ops). Members are the legs live at the merge edge
     /// with their role snapshot; teardowns emit `conference_member_left` (see
     /// `emit_rwi_leg_hangup` / the session-teardown sweep).
+    /// A member leg of the synthesized client-side local 3-way left: emit
+    /// its `conference_member_left` and drop the room once the last member
+    /// is gone.
+    fn remove_local_three_way_member(&self, id: &LegId) {
+        let mut local_room = self.local_three_way.lock();
+        if let Some(room) = local_room.as_mut()
+            && let Some(position) = room.members.iter().position(|(member, _)| member == id)
+        {
+            let (leg_id, leg_role) = room.members.remove(position);
+            let conf_id = room.conf_id.clone();
+            if room.members.is_empty() {
+                *local_room = None;
+            }
+            drop(local_room);
+            info!(session_id = %self.id, %conf_id, %leg_id,
+                "Local 3-way member left the synthesized conference");
+            self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberLeft {
+                conf_id,
+                call_id: self.context.session_id.clone(),
+                leg_id: Some(leg_id.to_string()),
+                leg_role,
+            });
+        }
+    }
+
+    /// The synthesized client-side local 3-way ended (the `talk` edge downgrades
+    /// it to a complete transfer, or the session tears down): every member
+    /// still in the room leaves.
+    fn end_local_three_way(&self) {
+        let room = self.local_three_way.lock().take();
+        if let Some(room) = room {
+            for (leg_id, leg_role) in room.members {
+                info!(session_id = %self.id, conf_id = %room.conf_id, %leg_id,
+                    "Local 3-way member left");
+                self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberLeft {
+                    conf_id: room.conf_id.clone(),
+                    call_id: self.context.session_id.clone(),
+                    leg_id: Some(leg_id.to_string()),
+                    leg_role,
+                });
+            }
+        }
+    }
+
     fn note_local_three_way_merged(&mut self) {
         {
             // Already attached to a real PBX conference room — its own
@@ -14638,19 +14677,7 @@ impl SipSession {
         // `conference_member_left` (latched at the `consult-state=merged`
         // edge). Session teardown paths are handled by the cleanup sweep —
         // this early-return above deliberately defers to it.
-        if let Some(room) = self.local_three_way.lock().as_mut() {
-            if let Some(pos) = room.members.iter().position(|(m, _)| m == id) {
-                let (leg_id, leg_role) = room.members.remove(pos);
-                info!(session_id = %self.id, conf_id = %room.conf_id, %leg_id,
-                    "Local 3-way member left the synthesized conference");
-                self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberLeft {
-                    conf_id: room.conf_id.clone(),
-                    call_id: self.context.session_id.clone(),
-                    leg_id: Some(leg_id.to_string()),
-                    leg_role,
-                });
-            }
-        }
+        self.remove_local_three_way_member(id);
         let sip_status = reason
             .as_deref()
             .and_then(|r| r.strip_prefix("Rejected with "))
@@ -14878,6 +14905,44 @@ impl SipSession {
     /// dispatches — so the event's enrichment (agent attribution, queue,
     /// typed sections) is always coherent with the state that produced it.
     /// Emission sites never need a manual pre-sync.
+    /// Home-proxy mirror legs (the dispatcher hop toward a peer-registered
+    /// endpoint) never run the hold hooks or publish the webhook: the
+    /// dialog's registration node owns the leg-role-attributed stream (same
+    /// contract as `leg_role_of` / `cc_leg_teardowns`; prd 2026-11-23: a
+    /// three-way `call_held` was reported once per daisy-chain hop). The
+    /// transition is still visible to the LOCAL controlling WebSocket.
+    /// Returns whether the leg was a mirror (the caller then stops).
+    pub(crate) fn notify_mirror_hold_owner(&self, leg_id: &LegId, held: bool) -> bool {
+        if !self
+            .legs
+            .get(leg_id)
+            .is_some_and(|leg| leg.remote_registered)
+        {
+            return false;
+        }
+        debug!(session_id = %self.id, %leg_id, held,
+            "Mirror hold transition: local socket only, hooks/webhook stay with the registration node");
+        if let Some(gateway) = &self.server.rwi_gateway {
+            let gateway = gateway.read();
+            let call_id = self.context.session_id.clone();
+            let leg_id = leg_id.to_string();
+            if held {
+                gateway.send_to_owner_socket(&crate::rwi::CallHeld {
+                    call_id,
+                    leg_id,
+                    leg_role: None,
+                });
+            } else {
+                gateway.send_to_owner_socket(&crate::rwi::CallUnheld {
+                    call_id,
+                    leg_id,
+                    leg_role: None,
+                });
+            }
+        }
+        true
+    }
+
     pub(crate) fn emit_typed_rwi_event<E: crate::rwi::RwiEventSpec>(&self, event: &E) {
         if let Some(ref gw) = self.server.rwi_gateway {
             self.refresh_rwi_meta();
@@ -15705,6 +15770,7 @@ impl SipSession {
             }
         }
         if self.legs.remove(&leg_id).is_some() {
+            self.remove_local_three_way_member(&leg_id);
             info!(session_id = %self.id, %leg_id, "Leg removed");
             self.record_leg_event(
                 &leg_id.0,

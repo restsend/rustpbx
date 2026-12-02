@@ -1364,6 +1364,20 @@ impl RwiGateway {
         self.dispatch(&cid, &flat, DispatchTarget::Owner(&cid));
     }
 
+    /// Publish a mirror transition only to the controlling WebSocket
+    /// session: cached for resume, never sent to the webhook tap (the
+    /// registration node owns webhook publication and session hooks).
+    pub(crate) fn send_to_owner_socket<E: RwiEventSpec>(&self, event: &E) {
+        if let Some(call_id) = event.call_id()
+            && let Some(owner) = self.call_ownership.get(call_id)
+        {
+            let flat = RwiEvent::from_spec(event, None);
+            self.cache_event(&call_id.to_owned(), &flat);
+            let enriched = self.enrich_flat_event(flat);
+            self.send_flat_to_session(owner, &enriched);
+        }
+    }
+
     /// Dispatch an already-flat event to its own call owner (caches and
     /// forwards to the webhook/tap exactly like [`Self::send_to_owner`]).
     /// Used by callers that must mutate the flat payload before delivery

@@ -524,20 +524,9 @@ impl SipSession {
                 .severity(crate::call_errors::ErrSeverity::Info),
             );
         }
-        // Home-proxy mirror legs (the dispatcher hop toward a peer-registered
-        // endpoint) never surface hold events or hooks: the dialog's
-        // registration node owns the leg-role-attributed stream (same
-        // contract as `leg_role_of` / `cc_leg_teardowns`). Emitting here
-        // would double-report the same logical hold beside the peer
-        // session's authoritative event (prd 2026-11-23: three-way
-        // `call_held` reported once per daisy-chain hop).
-        if self
-            .legs
-            .get(&leg_id)
-            .is_some_and(|leg| leg.remote_registered)
-        {
-            debug!(session_id = %self.id, %leg_id, entered_hold,
-                "Suppressed hold transition events for home-proxy mirror leg");
+        // Mirror legs: the local controlling socket sees the transition, the
+        // registration node keeps the hooks and the webhook.
+        if self.notify_mirror_hold_owner(&leg_id, entered_hold) {
             return;
         }
         let ctx = self.session_hook_ctx();
