@@ -13665,7 +13665,22 @@ impl SipSession {
                         self.update_media_path().await;
                     } else {
                         let recipient = dial_source.unwrap_or_else(|| self.resolve_transfer_leg());
-                        if let Some(peer) = self.media_leg(&recipient) {
+                        // A bridged recipient gets its ringback through the
+                        // bridge (side-only play), so the route bookkeeping
+                        // sees the leg leave the relay and the next
+                        // route activation rebuilds instead of
+                        // short-circuiting on a stale "already bridged"
+                        // verdict. Legs outside the bridge play directly.
+                        let bridged = self
+                            .bridge()
+                            .and_then(|mb| mb.side_for_leg(&recipient))
+                            .is_some();
+                        let direct_peer = if bridged {
+                            None
+                        } else {
+                            self.media_leg(&recipient)
+                        };
+                        if bridged || direct_peer.is_some() {
                             let configured = self
                                 .context
                                 .dialplan
@@ -13680,10 +13695,23 @@ impl SipSession {
                                 .await
                                 {
                                     Ok(source) => {
-                                        if let Err(error) =
-                                            peer.play_media(Box::new(source), true).await
+                                        let playback = if bridged
+                                            && let Some((mb, side)) = self
+                                                .bridge_mut()
+                                                .and_then(|mb| mb.side_for_leg(&recipient).map(|side| (mb, side)))
                                         {
-                                            warn!(%recipient, %error, "Could not play dial ringback");
+                                            mb.play_side_only(side, Box::new(source), true)
+                                                .await
+                                                .map(|_| ())
+                                        } else if let Some(peer) = direct_peer {
+                                            peer.play_media(Box::new(source), true)
+                                                .await
+                                                .map(|_| ())
+                                        } else {
+                                            Ok(())
+                                        };
+                                        if let Err(error) = playback {
+                                            warn!(session_id = %self.id, leg = %recipient, %error, "Could not play dial ringback");
                                         }
                                     }
                                     Err(error) => {
