@@ -707,7 +707,14 @@ pub enum CallCommand {
     },
 
     #[serde(skip)]
-    ConferenceEnded { conference_id: String },
+    ConferenceEnded {
+        conference_id: String,
+        /// Whether the room ended because the attended transfer committed
+        /// (owner kept the room alive to the talk edge / explicit teardown).
+        /// `false` on an uncommitted end: the owning session rolls the room
+        /// back and restores the customer to their held pre-transfer state.
+        transfer_committed: bool,
+    },
 
     /// Ask the owning session to attach the peer of an established SIP dialog.
     #[serde(skip)]
@@ -725,6 +732,8 @@ pub enum CallCommand {
     BindTransferPartner {
         cmd_tx: CallCommandTx,
         partner_session: String,
+        root_session_id: String,
+        direction: crate::call::DialDirection,
         their_leg: LegId,
     },
 

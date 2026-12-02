@@ -50,6 +50,13 @@ pub struct CcUui {
     /// legs so the consulted side can render the customer, not the
     /// consulting extension.
     pub caller: Option<String>,
+    /// Verified business parent of a device-dialed consultation
+    /// (`consult-parent=<session id>`). Stamped only toward another
+    /// configured PBX (home-proxy routing); see
+    /// `call::session_id::extract_peer_consultation_ids`.
+    pub consult_parent: Option<String>,
+    /// Originator's consultation ID (`consult-session=<session id>`).
+    pub consult_session: Option<String>,
 }
 
 /// Leg roles the `leg=` UUI parameter may carry. Each maps to a dial intent
@@ -78,6 +85,8 @@ pub fn parse_uui(value: &str) -> Option<CcUui> {
     let mut skill_group = None;
     let mut leg = None;
     let mut caller = None;
+    let mut consult_parent = None;
+    let mut consult_session = None;
     for param in parts {
         let param = param.trim();
         let (k, v) = match param.split_once('=') {
@@ -97,6 +106,20 @@ pub fn parse_uui(value: &str) -> Option<CcUui> {
             "skill" => skill_group = Some(v.to_string()),
             "leg" if !v.is_empty() => leg = Some(v.to_string()),
             "caller" if !v.is_empty() => caller = Some(v.to_string()),
+            "consult-parent" if !v.is_empty() => {
+                consult_parent = Some(
+                    urlencoding::decode(v)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| v.to_string()),
+                )
+            }
+            "consult-session" if !v.is_empty() => {
+                consult_session = Some(
+                    urlencoding::decode(v)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| v.to_string()),
+                )
+            }
             _ => {}
         }
     }
@@ -111,6 +134,8 @@ pub fn parse_uui(value: &str) -> Option<CcUui> {
         skill_group,
         leg,
         caller,
+        consult_parent,
+        consult_session,
     })
 }
 
@@ -249,6 +274,37 @@ pub fn build_uui_header(
         UUI_HEADER_NAME.to_string(),
         build_uui_value(session_id, queue_id, queue_name, skill_group, leg),
     )
+}
+
+/// Stamp the additive consultation identity onto the CC UUI header
+/// (`consult-parent=` / `consult-session=` data segments, URL-encoded like
+/// `qn`). Merges into an existing CC UUI header, replacing any previous
+/// consult params; a request without a CC UUI header is left untouched —
+/// the consult chain then correlates through the Session-ID header alone,
+/// and inventing a UUI header here would fork the root-adoption channel.
+pub fn set_uui_consult_params(headers: &mut Vec<Header>, parent: &str, child: &str) {
+    let existing = headers.iter().position(|h| {
+        h.name().eq_ignore_ascii_case(UUI_HEADER_NAME) && parse_uui(&h.value()).is_some()
+    });
+    let Some(pos) = existing else {
+        return;
+    };
+    let encode = |v: &str| urlencoding::encode(v).into_owned();
+    let params = format!(
+        ";consult-parent={};consult-session={}",
+        encode(parent),
+        encode(child)
+    );
+    let stripped = headers[pos]
+        .value()
+        .split(';')
+        .filter(|p| {
+            let key = p.split('=').next().unwrap_or(p).trim().to_ascii_lowercase();
+            key != "consult-parent" && key != "consult-session"
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    headers[pos] = Header::Other(UUI_HEADER_NAME.to_string(), format!("{stripped}{params}"));
 }
 
 #[cfg(test)]

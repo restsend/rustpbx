@@ -30,6 +30,10 @@ pub struct EventCallContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callee_name: Option<String>,
@@ -79,6 +83,14 @@ pub struct EventCallContext {
 /// Type alias for RWI event sender (used by the cc addon's agent event fanout).
 pub type RwiEventTx = tokio::sync::mpsc::UnboundedSender<RwiEvent>;
 
+/// Identifies the original customer call after the consultation target takes it over.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RetainedTransfer {
+    pub root_session_id: String,
+    pub direction: String,
+    pub agent_id: String,
+}
+
 pub use crate::rwi::event::RwiEvent;
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -93,6 +105,11 @@ pub struct CallMeta {
     /// (inbound root Call-ID, generated root for originates, inherited by
     /// transfer/consult children). See `call::uui`.
     pub session_id: Option<String>,
+    /// Verified business parent of a device-dialed consultation (see
+    /// `proxy_call::call_meta::CallMeta`).
+    pub consult_parent_session_id: Option<String>,
+    /// Originator's consultation ID for business events on the receiving node.
+    pub consult_session_id: Option<String>,
     pub caller: Option<String>,
     pub callee: Option<String>,
     pub caller_name: Option<String>,
@@ -132,6 +149,8 @@ impl From<CallMeta> for EventCallContext {
     fn from(m: CallMeta) -> Self {
         EventCallContext {
             session_id: m.session_id,
+            consult_parent_session_id: m.consult_parent_session_id,
+            consult_session_id: m.consult_session_id,
             caller: m.caller,
             callee: m.callee,
             caller_name: m.caller_name,

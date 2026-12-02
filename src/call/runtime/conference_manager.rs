@@ -448,11 +448,19 @@ impl ConferenceManager {
         if let Some(token) = state.timeout_token.take() {
             token.cancel();
         }
+        // A room still owning a host leg ended as a live conference — the
+        // transfer committed (the owner held the room to the talk edge). A
+        // hostless room is an uncommitted transfer-room fallback: the owning
+        // session rolls its participant back to the pre-transfer state.
+        let transfer_committed = state.room.host_leg_id.is_some();
         for (leg_id, participant) in state.room.participants {
             self.leg_to_conference.remove(&leg_id);
             self.leg_attachments.remove(&leg_id);
             if let Some(commands) = participant.session_commands {
-                let command = CallCommand::ConferenceEnded { conference_id: conf_id.0.clone() };
+                let command = CallCommand::ConferenceEnded {
+                    conference_id: conf_id.0.clone(),
+                    transfer_committed,
+                };
                 // A room can be destroyed from an owning session's command handler.
                 // Never wait here for that same bounded queue to drain.
                 if let Err(mpsc::error::TrySendError::Full(command)) = commands.try_send(command) {
@@ -568,7 +576,10 @@ impl ConferenceManager {
         }
 
         if let Some(commands) = owner_commands {
-            let command = CallCommand::ConferenceEnded { conference_id: conf_id.0.clone() };
+            let command = CallCommand::ConferenceEnded {
+                conference_id: conf_id.0.clone(),
+                transfer_committed: true,
+            };
             if let Err(mpsc::error::TrySendError::Full(command)) = commands.try_send(command) {
                 crate::utils::spawn(async move { let _ = commands.send(command).await; });
             }
@@ -1503,6 +1514,7 @@ mod tests {
         assert!(manager.get_conference(&room).await.is_none());
         assert!(matches!(events.try_recv().unwrap(), CallCommand::ConferenceEnded {
             conference_id,
+            transfer_committed: false,
         } if conference_id == room.0));
     }
 
@@ -1527,6 +1539,7 @@ mod tests {
                 assert!(manager.get_conference(&room).await.is_some(), "owner ends its room");
                 assert!(matches!(a_events.try_recv().unwrap(), CallCommand::ConferenceEnded {
                     conference_id,
+                    transfer_committed: true,
                 } if conference_id == room.0));
             }
             manager.remove_participant(&room, &a).await.unwrap();
@@ -1534,6 +1547,7 @@ mod tests {
             if caller_leaves {
                 assert!(matches!(c_events.try_recv().unwrap(), CallCommand::ConferenceEnded {
                     conference_id,
+                    transfer_committed: true,
                 } if conference_id == room.0));
             }
         }

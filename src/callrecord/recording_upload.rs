@@ -1612,7 +1612,20 @@ impl RecordingUploadHook {
             call_id: record.call_id.clone(),
             metadata,
         };
-        gw_ref.broadcast_event(&crate::rwi::RwiEvent::from_spec(&event, None));
+        // Finalization can run after the live metadata has been removed.
+        // The persisted CDR preserves the consult's business parent while
+        // call_id and the segment's unique_id still identify the child.
+        let mut event = crate::rwi::RwiEvent::from_spec(&event, None);
+        if let Some(parent) = record
+            .details
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("consult_parent_session_id"))
+            .and_then(serde_json::Value::as_str)
+        {
+            event.payload["session_id"] = serde_json::json!(parent);
+        }
+        gw_ref.broadcast_event(&event);
     }
 }
 
@@ -1622,13 +1635,14 @@ impl RecordingUploadHook {
 /// the current segment's own extras), RTP quality stats (`media_quality`),
 /// node identity duplicated by the gateway-injected `node_ip` (`self_ip`),
 /// and the root session id duplicated by the event's `session_id` context
-/// field (`session_id`).
+/// field (`session_id`, `consult_parent_session_id`).
 const EVENT_METADATA_EXCLUDED_KEYS: &[&str] = &[
     "trace",
     "recording_segments",
     "self_ip",
     "media_quality",
     "session_id",
+    "consult_parent_session_id",
 ];
 
 /// Pure builder for per-segment `recording_metadata_available` payloads.

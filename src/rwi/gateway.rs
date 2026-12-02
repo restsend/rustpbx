@@ -64,6 +64,23 @@ pub struct EventCacheEntry {
     pub cached_at: DateTime<Utc>,
     pub call_id: CallId,
     pub event: RwiEvent,
+    #[serde(skip)]
+    pub(crate) delivery: Option<WebhookDelivery>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WebhookDelivery {
+    pub event_id: String,
+    pub wire_event_type: &'static str,
+    pub receipt: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
+}
+
+impl WebhookDelivery {
+    pub(crate) fn complete(&self, delivered: bool) {
+        if let Some(receipt) = self.receipt.lock().take() {
+            let _ = receipt.send(delivered);
+        }
+    }
 }
 
 /// Sender for pushing JSON-serialized events to a WebSocket session.
@@ -252,7 +269,7 @@ enum DispatchTarget<'a> {
     /// one session.
     FanOut(&'a str, Option<&'a SessionId>),
     /// Deliver to every online session (global events).
-    Broadcast,
+    Broadcast { webhook: bool },
 }
 
 impl RwiGateway {
@@ -556,7 +573,7 @@ impl RwiGateway {
     /// fan-out spine below; only the delivery target differs.
     fn dispatch(&self, dispatch_call_id: &CallId, event: &RwiEvent, target: DispatchTarget) {
         let event = self.snapshot_recording_identity(event);
-        let caches = !matches!(target, DispatchTarget::Broadcast);
+        let caches = !matches!(target, DispatchTarget::Broadcast { .. });
         if caches {
             if let DispatchTarget::Owner(owner_call_id) = &target
                 && event.kind.contains(EventKind::DTMF)
@@ -577,14 +594,22 @@ impl RwiGateway {
             call_id: match target {
                 // Broadcast entries key on the event's own call scope
                 // (empty for truly global events).
-                DispatchTarget::Broadcast => enriched.call_id.clone().unwrap_or_default(),
+                DispatchTarget::Broadcast { .. } => enriched.call_id.clone().unwrap_or_default(),
                 _ => dispatch_call_id.clone(),
             },
             event: enriched,
+            delivery: None,
         };
-        self.fanout_webhook_tap(&entry);
+        // Broadcast-without-webhook feeds the event tap only (cache/session
+        // mirrors below are unchanged): the committed-writer path publishes
+        // its own confirmed webhook and must not double-deliver.
+        if matches!(target, DispatchTarget::Broadcast { webhook: false }) {
+            let _ = self.event_tap.send(entry.clone());
+        } else {
+            self.fanout_webhook_tap(&entry);
+        }
         match target {
-            DispatchTarget::Broadcast => {
+            DispatchTarget::Broadcast { .. } => {
                 for session_id in self.session_event_senders.keys() {
                     self.send_flat_to_session(session_id, &entry.event);
                 }
@@ -884,6 +909,7 @@ impl RwiGateway {
             cached_at: now,
             call_id: call_id.clone(),
             event: event.clone(),
+            delivery: None,
         };
 
         cache_state.cache.push_back(entry);
@@ -946,7 +972,61 @@ impl RwiGateway {
     /// Call-scoped broadcasts are enriched with flat context (caller/callee/
     /// names/direction) from the `CallMetaStore` exactly like call_owner events.
     pub fn broadcast_event(&self, event: &RwiEvent) {
-        self.dispatch(&String::new(), event, DispatchTarget::Broadcast);
+        self.dispatch(&String::new(), event, DispatchTarget::Broadcast { webhook: true });
+    }
+
+    /// Broadcast without the webhook tap — the committed-writer path
+    /// publishes its own confirmed webhook for the same fact, so this mirrors
+    /// only the session fan-out and the event tap.
+    pub(crate) fn broadcast_event_without_webhook(&self, event: &RwiEvent) {
+        self.dispatch(&String::new(), event, DispatchTarget::Broadcast { webhook: false });
+    }
+
+    /// Whether any webhook consumer is attached (the outbox may be shared
+    /// with another node, so absence here does not prove absence everywhere).
+    pub(crate) fn has_webhook(&self) -> bool {
+        self.webhook_tx
+            .as_ref()
+            .is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    /// Enqueue an event with a caller-provided wire type and require an
+    /// application acknowledgement (see `WebhookDelivery`).
+    ///
+    /// Contract: the receiver resolves the returned oneshot with `true` only
+    /// after the event is durably applied (HTTP 2xx AND an event-specific
+    /// ACK naming `event_id`, gated by
+    /// `[rwi_webhook] require_event_ack`). When no webhook consumer is
+    /// attached on this node the receipt resolves `false` immediately — the
+    /// caller decides whether that is acceptable (another node sharing the
+    /// outbox may still deliver). Consumed by the committed agent-logout
+    /// writer (cc logout cluster).
+    pub(crate) fn enqueue_confirmed_webhook(
+        &self,
+        event: RwiEvent,
+        event_id: String,
+        wire_event_type: &'static str,
+        cached_at: DateTime<Utc>,
+    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<bool>> {
+        let (receipt, receiver) = tokio::sync::oneshot::channel();
+        if let Some(tx) = &self.webhook_tx {
+            let call_id = event.call_id.clone().unwrap_or_default();
+            tx.send(EventCacheEntry {
+                cached_at,
+                call_id,
+                event: self.enrich_flat_event(event),
+                delivery: Some(WebhookDelivery {
+                    event_id,
+                    wire_event_type,
+                    receipt: Arc::new(Mutex::new(Some(receipt))),
+                }),
+            })
+            .map_err(|_| anyhow::anyhow!("RWI webhook handler is closed"))?;
+        } else {
+            // Another node may share the outbox and still have webhook delivery.
+            let _ = receipt.send(false);
+        }
+        Ok(receiver)
     }
 
     /// Resume a session after disconnect.
@@ -978,6 +1058,7 @@ impl RwiGateway {
             cached_at: entry.cached_at,
             call_id: entry.call_id.clone(),
             event: self.enrich_flat_event(entry.event.clone()),
+            delivery: None,
         }
     }
 
@@ -1209,7 +1290,7 @@ impl RwiGateway {
 
     pub fn broadcast<E: RwiEventSpec>(&self, event: &E) {
         let flat = RwiEvent::from_spec(event, None);
-        self.dispatch(&String::new(), &flat, DispatchTarget::Broadcast);
+        self.dispatch(&String::new(), &flat, DispatchTarget::Broadcast { webhook: true });
     }
 
     pub fn send_to_owner<E: RwiEventSpec>(&self, event: &E) {
@@ -1219,6 +1300,16 @@ impl RwiGateway {
         };
         let flat = RwiEvent::from_spec(event, None);
         self.dispatch(&cid, &flat, DispatchTarget::Owner(&cid));
+    }
+
+    /// Dispatch an already-flat event to its own call owner (caches and
+    /// forwards to the webhook/tap exactly like [`Self::send_to_owner`]).
+    /// Used by callers that must mutate the flat payload before delivery
+    /// (e.g. the retained-transfer fact injection).
+    pub(crate) fn send_flat_to_owner(&self, event: &RwiEvent) {
+        if let Some(call_id) = event.call_id.as_ref() {
+            self.dispatch(call_id, event, DispatchTarget::Owner(call_id));
+        }
     }
 
     /// Deliver to the call owner AND to every RWI session subscribed to the

@@ -122,9 +122,12 @@ impl TransactionCookie {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalleeDisplayName(pub String);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CalleeOfflineMarker;
+
+/// Set only after a SIP authentication backend validates the request.
+#[derive(Clone)]
+pub(crate) struct AuthenticatedSipUser;
 
 /// This inbound INVITE is a CLUSTER CHILD leg of an existing logical call:
 /// the peer declared the root session id (CC UUI `leg=` intent) and the

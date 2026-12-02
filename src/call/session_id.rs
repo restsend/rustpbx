@@ -125,6 +125,18 @@ pub fn normalize_custom(candidate: &str) -> Option<String> {
     Some(v.to_string())
 }
 
+/// Additive consultation identity for cluster delivery — RFC 7433 UUI data
+/// segments (`consult-parent=` / `consult-session=` parameters on the CC
+/// UUI header, see `call::uui::set_uui_consult_params`). Callers must first
+/// verify the source is a cluster peer with a declared child-leg intent;
+/// the params are correlation hints, never hard constraints.
+pub(crate) fn extract_peer_consultation_ids(request: &Request) -> Option<(String, String)> {
+    let uui = crate::call::uui::extract_cc_uui(&request.headers)?;
+    let parent = normalize_custom(uui.consult_parent.as_deref()?)?;
+    let child = normalize_custom(uui.consult_session.as_deref()?)?;
+    (child != parent).then_some((parent, child))
+}
+
 /// Serialisation lock for settings-swapping tests: the generator settings
 /// are process-global, so tests in this crate that install their own
 /// settings hold this lock for the whole test — sibling swaps (negative

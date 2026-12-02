@@ -1623,6 +1623,14 @@ pub struct LocatorWebhookConfig {
     /// explicitly.
     #[serde(default)]
     pub track_queue_latency: Option<bool>,
+    /// Require a matching ACK for durable RWI events and use their confirmed
+    /// wire types: a confirmed delivery succeeds only on HTTP 2xx AND an
+    /// event-specific receipt — the receiver's JSON response body echoes the
+    /// envelope's `event_id` back as `{"event_ack": "<event_id>"}`. Enable
+    /// only on receivers that implement the receipt; defaults to plain HTTP
+    /// 2xx (legacy wire contract).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_event_ack: Option<bool>,
 }
 
 /// Global recovery for Step IVR when the external provider cannot continue.

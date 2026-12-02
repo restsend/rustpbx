@@ -16,6 +16,7 @@ struct RwiWebhookSender {
     client: reqwest::Client,
     retries: u32,
     track_queue_latency: bool,
+    require_event_ack: bool,
 }
 
 impl RwiWebhookSender {
@@ -29,6 +30,7 @@ impl RwiWebhookSender {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             retries: config.retries.unwrap_or(0),
             track_queue_latency: config.track_queue_latency.unwrap_or(false),
+            require_event_ack: config.require_event_ack.unwrap_or(false),
         }
     }
 
@@ -112,11 +114,25 @@ impl RwiWebhookSender {
             .await
             .map_err(|e| anyhow!("HTTP request failed: {}", e))?;
         let status_code = resp.status().as_u16();
-        // Drain the body (best-effort) so the connection can be reused.
-        let _ = resp.text().await;
+        // Event-specific receipt (standard-web contract): a receiver that
+        // durably applied the event echoes its id back in the JSON response
+        // body as `{"event_ack": "<event_id>"}`. Exactly one matching value
+        // counts; a body that is not JSON (or names another event) does not.
+        let ack_body = resp.text().await.unwrap_or_default();
+        let acknowledged = payload["event_id"].as_str().is_some_and(|event_id| {
+            serde_json::from_str::<serde_json::Value>(&ack_body)
+                .ok()
+                .and_then(|ack| {
+                    ack.get("event_ack")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .is_some_and(|ack| ack == event_id)
+        });
         Ok(WebhookCallRecord {
             url: self.url.clone(),
             status_code: Some(status_code),
+            acknowledged,
             latency_ms: start.elapsed().as_millis() as u64,
             body: body.to_string(),
         })
@@ -137,6 +153,11 @@ const PUSH_RETRY_BACKOFF_MS: u64 = 200;
 pub struct WebhookCallRecord {
     pub url: String,
     pub status_code: Option<u16>,
+    /// The receiver echoed this event's id back as `event_ack` in the JSON
+    /// response body (event-specific receipt). Meaningful only when the
+    /// delivery actually requires one (a `WebhookDelivery` on the entry and
+    /// `require_event_ack` enabled).
+    pub(crate) acknowledged: bool,
     pub latency_ms: u64,
     pub body: String,
 }
@@ -255,17 +276,34 @@ async fn run_rwi_webhook_handler(
 
         // Apply event type filter if configured.
         if !sender.accepts_event(event_type) {
+            if let Some(delivery) = &entry.delivery {
+                delivery.complete(false);
+            }
             continue;
         }
 
+        // The confirmed event name and ACK requirement are one receiver
+        // contract: only a `WebhookDelivery` entry under `require_event_ack`
+        // switches the wire type and demands the event-specific receipt.
+        let confirmed = entry
+            .delivery
+            .as_ref()
+            .filter(|_| sender.require_event_ack);
+        let wire_event_type = confirmed.map_or(event_type, |delivery| delivery.wire_event_type);
         let payload = json!({
             "rwi": "1.0",
             // Idempotency key: re-sent unchanged on every retry attempt so
-            // receivers can dedupe redeliveries.
-            "event_id": uuid::Uuid::new_v4().to_string(),
+            // receivers can dedupe redeliveries. A delivery pins the
+            // caller-provided event id regardless of the ACK gate — only
+            // the receipt DEMAND is gated by require_event_ack.
+            "event_id": entry
+                .delivery
+                .as_ref()
+                .map(|delivery| delivery.event_id.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             "timestamp": crate::utils::rfc3339_local(entry.cached_at),
             "call_id": entry.call_id,
-            "event_type": event_type,
+            "event_type": wire_event_type,
             "event": event_value,
         });
         // Serialize once and reuse the exact bytes for every attempt and log
@@ -275,10 +313,14 @@ async fn run_rwi_webhook_handler(
 
         match sender.send_payload(&payload, &body, event_type).await {
             Ok(record) => {
-                let success = record
+                let http_success = record
                     .status_code
                     .map(|c| (200..300).contains(&c))
                     .unwrap_or(false);
+                let success = http_success && (confirmed.is_none() || record.acknowledged);
+                if let Some(delivery) = &entry.delivery {
+                    delivery.complete(success);
+                }
                 let call_id = if entry.call_id.is_empty() {
                     "-"
                 } else {
@@ -300,6 +342,8 @@ async fn run_rwi_webhook_handler(
                         event_type,
                         call_id,
                         status_code = record.status_code.unwrap_or(0),
+                        ack_required = confirmed.is_some(),
+                        ack_matches = record.acknowledged,
                         latency_ms = record.latency_ms,
                         body = %record.body,
                         "RWI webhook delivered"
@@ -316,13 +360,18 @@ async fn run_rwi_webhook_handler(
                         event_type,
                         call_id,
                         status_code = record.status_code.unwrap_or(0),
+                        ack_required = confirmed.is_some(),
+                        ack_matches = record.acknowledged,
                         latency_ms = record.latency_ms,
                         body = %record.body,
-                        "RWI webhook returned non-success status, giving up"
+                        "RWI webhook delivery failed"
                     );
                 }
             }
             Err(e) => {
+                if let Some(delivery) = &entry.delivery {
+                    delivery.complete(false);
+                }
                 consecutive_send_failures += 1;
                 metrics::counter!(
                     "rwi_events_push_failed_total",
@@ -358,6 +407,7 @@ pub async fn send_test_event(
         timeout_ms: Some(5000),
         retries: Some(2),
         track_queue_latency: None,
+        require_event_ack: None,
     });
     let test_payload = json!({
         "rwi": "1.0",
@@ -435,10 +485,12 @@ mod tests {
             timeout_ms: Some(5000),
             retries: Some(2),
             track_queue_latency: None,
+            require_event_ack: None,
         };
         let tx = start_rwi_webhook_handler(config, WEBHOOK_CHANNEL_SIZE);
         tokio::time::sleep(Duration::from_millis(50)).await;
         let entry = EventCacheEntry {
+            delivery: None,
             cached_at: chrono::Utc::now(),
             call_id: "c1".into(),
             event: crate::rwi::event::RwiEvent::from_spec(
@@ -487,6 +539,7 @@ mod tests {
             timeout_ms: Some(5000),
             retries: None,
             track_queue_latency: None,
+            require_event_ack: None,
         };
 
         restart_rwi_webhook_handler(&gateway, Some(mk_config(server_a.url())));
@@ -537,6 +590,7 @@ mod tests {
             timeout_ms: Some(5000),
             retries: None,
             track_queue_latency: None,
+            require_event_ack: None,
         };
         let tx = start_rwi_webhook_handler(config, WEBHOOK_CHANNEL_SIZE);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -545,6 +599,7 @@ mod tests {
         // Three `ivr_step_trace` events for one call, same microsecond,
         // differing only in payload (as real flow-end traces do).
         let mk_trace = |trigger: &str| EventCacheEntry {
+            delivery: None,
             cached_at: ts,
             call_id: "burst-call".into(),
             event: crate::rwi::event::RwiEvent {
@@ -597,12 +652,14 @@ mod tests {
             timeout_ms: Some(5000),
             retries: None,
             track_queue_latency: None,
+            require_event_ack: None,
         };
         let tx = start_rwi_webhook_handler(config, WEBHOOK_CHANNEL_SIZE);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let ts = chrono::Utc::now();
         let mk = || EventCacheEntry {
+            delivery: None,
             cached_at: ts,
             call_id: "redelivery-call".into(),
             event: crate::rwi::event::RwiEvent::from_spec(
@@ -641,6 +698,7 @@ mod tests {
             timeout_ms: Some(5000),
             retries: Some(2),
             track_queue_latency: None,
+            require_event_ack: None,
         };
         let tx = start_rwi_webhook_handler(config, WEBHOOK_CHANNEL_SIZE);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -649,6 +707,7 @@ mod tests {
 
         // agent_state_changed: broadcast-style event (empty call_id).
         let agent_entry = EventCacheEntry {
+            delivery: None,
             cached_at: now,
             call_id: String::new(),
             event: crate::rwi::event::RwiEvent {
@@ -666,6 +725,7 @@ mod tests {
         };
         // recording_metadata_available: carries the download URL after upload.
         let rec_meta_entry = EventCacheEntry {
+            delivery: None,
             cached_at: now + chrono::Duration::milliseconds(1),
             call_id: "call-1".into(),
             event: crate::rwi::event::RwiEvent {
@@ -682,6 +742,7 @@ mod tests {
         };
         // record_end: recording finalization (url/duration/file_size).
         let record_end_entry = EventCacheEntry {
+            delivery: None,
             cached_at: now + chrono::Duration::milliseconds(2),
             call_id: "call-1".into(),
             event: crate::rwi::event::RwiEvent {
@@ -750,6 +811,7 @@ mod tests {
             timeout_ms: Some(5000),
             retries: Some(2),
             track_queue_latency: None,
+            require_event_ack: None,
         });
 
         let payload = json!({"event_type": "test", "call_id": "c1"});
@@ -780,6 +842,7 @@ mod tests {
             timeout_ms: Some(5000),
             retries: None,
             track_queue_latency: None,
+            require_event_ack: None,
         });
 
         // 1800 bytes of '请' (3 bytes each): byte 1024 falls inside a char,
@@ -819,6 +882,7 @@ mod tests {
             timeout_ms: Some(5000),
             retries: Some(2),
             track_queue_latency: None,
+            require_event_ack: None,
         });
 
         let payload = json!({"event_type": "test"});
@@ -882,6 +946,7 @@ mod tests {
 
     fn retry_test_entry(call_id: &str) -> EventCacheEntry {
         EventCacheEntry {
+            delivery: None,
             cached_at: chrono::Utc::now(),
             call_id: call_id.into(),
             event: crate::rwi::event::RwiEvent::from_spec(
@@ -908,6 +973,7 @@ mod tests {
             timeout_ms: Some(5000),
             retries: Some(3),
             track_queue_latency: None,
+            require_event_ack: None,
         };
         let tx = start_rwi_webhook_handler(config, WEBHOOK_CHANNEL_SIZE);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -945,6 +1011,7 @@ mod tests {
             timeout_ms: Some(5000),
             retries: Some(3),
             track_queue_latency: None,
+            require_event_ack: None,
         };
         let tx = start_rwi_webhook_handler(config, WEBHOOK_CHANNEL_SIZE);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -980,12 +1047,14 @@ mod tests {
             timeout_ms: Some(5000),
             retries: None,
             track_queue_latency: None,
+            require_event_ack: None,
         };
         let tx = start_rwi_webhook_handler(config, WEBHOOK_CHANNEL_SIZE);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let transcript = "请检查录音质量与通话摘要。".repeat(100);
         let entry = EventCacheEntry {
+            delivery: None,
             cached_at: chrono::Utc::now(),
             call_id: "call-cn".into(),
             event: crate::rwi::event::RwiEvent {
@@ -1008,5 +1077,114 @@ mod tests {
             body["event"]["metadata"]["transcript"], transcript,
             "payload must be delivered in full, without truncation"
         );
+    }
+
+    #[tokio::test]
+    async fn test_durable_webhook_requires_matching_event_acknowledgement() {
+        check_durable_webhook(true).await;
+    }
+
+    /// Legacy default: no ACK demanded, plain HTTP 2xx decides, and the wire
+    /// event type stays the gateway's own name.
+    #[tokio::test]
+    async fn test_durable_webhook_keeps_legacy_wire_contract_by_default() {
+        check_durable_webhook(false).await;
+    }
+
+    async fn check_durable_webhook(require_ack: bool) {
+        use axum::http::StatusCode;
+
+        let (outgoing, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    outgoing.send(body["event_type"].clone()).unwrap();
+                    let (status, acknowledgement) = match body["event_id"].as_str().unwrap_or("") {
+                        "plain-200" => (StatusCode::OK, None),
+                        "mismatched" => (StatusCode::OK, Some("another-event")),
+                        "failed" => (StatusCode::SERVICE_UNAVAILABLE, Some("failed")),
+                        "accepted" => (StatusCode::OK, Some("accepted")),
+                        // Legacy mode sends fresh UUID event ids — plain 2xx.
+                        _ => (StatusCode::OK, None),
+                    };
+                    // The event-specific receipt rides the JSON response
+                    // body: `{"event_ack": "<event_id>"}` — no custom header.
+                    let mut ack = serde_json::Map::new();
+                    if let Some(acknowledgement) = acknowledgement {
+                        ack.insert(
+                            "event_ack".into(),
+                            serde_json::Value::String(acknowledgement.to_string()),
+                        );
+                    }
+                    (status, axum::Json(serde_json::Value::Object(ack)))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut gateway = crate::rwi::RwiGateway::new();
+        gateway.set_webhook_tx(start_rwi_webhook_handler(
+            LocatorWebhookConfig {
+                url,
+                events: vec!["call_ringing".into()],
+                headers: None,
+                timeout_ms: Some(2000),
+                retries: None,
+                track_queue_latency: None,
+                require_event_ack: Some(require_ack),
+            },
+            WEBHOOK_CHANNEL_SIZE,
+        ));
+
+        // (event_id, expected receipt) — under require_event_ack only the
+        // exact event-specific receipt on a 2xx resolves true; legacy mode
+        // keeps plain 2xx semantics and never renames the wire type.
+        let cases: &[(&str, bool, &str)] = if require_ack {
+            &[
+                ("plain-200", false, "confirmed_call_ringing"),
+                ("mismatched", false, "confirmed_call_ringing"),
+                ("failed", false, "confirmed_call_ringing"),
+                ("accepted", true, "confirmed_call_ringing"),
+            ]
+        } else {
+            &[
+                ("plain-200", true, "call_ringing"),
+                ("mismatched", true, "call_ringing"),
+                ("failed", false, "call_ringing"),
+                ("accepted", true, "call_ringing"),
+            ]
+        };
+        for (event_id, accepted, wire_type) in cases {
+            let receipt = gateway
+                .enqueue_confirmed_webhook(
+                    crate::rwi::RwiEvent::from_spec(
+                        &crate::rwi::CallRinging {
+                            leg_id: None,
+                            call_id: "call-ack".into(),
+                            leg_role: None,
+                            agent_id: None,
+                            agent_name: None,
+                            early_media: false,
+                        },
+                        None,
+                    ),
+                    event_id.to_string(),
+                    "confirmed_call_ringing",
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(3), receipt)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                *accepted,
+                "unexpected receipt for {event_id}"
+            );
+            assert_eq!(incoming.try_recv().unwrap(), *wire_type);
+        }
+        server.abort();
     }
 }

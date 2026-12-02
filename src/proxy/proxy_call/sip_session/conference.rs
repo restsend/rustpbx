@@ -256,6 +256,7 @@ impl SipSession {
             )?;
             self.conference = Some(ConferenceAttachment {
                 leg_id: leg_id.clone(), conference_id: room.id,
+                pre_transfer_state: None,
             });
         }
         if self

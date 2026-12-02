@@ -737,11 +737,19 @@ impl SipSession {
     /// property of `hold_recording_*_without_private_speech` is preserved.
     pub(crate) fn apply_hold_recording_routes(&self) {
         let caller_id = LegId::from("caller");
+        // After an attended handoff the retained room leg IS the recorded
+        // peer — its hold lane must survive (the customer listens to MOH
+        // through it) instead of being muted like an ordinary held leg.
+        let retained_leg = self
+            .conference
+            .as_ref()
+            .filter(|_| self.transfer_partner.is_some())
+            .map(|room| &room.leg_id);
         for (id, leg) in self.legs.iter() {
             let Some(media) = self.media_leg(id) else {
                 continue;
             };
-            if leg.state == LegState::Hold {
+            if leg.state == LegState::Hold && retained_leg.is_none_or(|retained| retained == id) {
                 // Held party: drop their mic (ingress), keep the music they
                 // hear (egress) on their own lane so the recording timeline
                 // mirrors their experience (voice → MOH → voice).

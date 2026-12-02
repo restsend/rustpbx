@@ -1302,6 +1302,12 @@ impl SipSession {
                     );
                 }
             }
+            if let Some(parent) = self.meta.consult_parent_session_id.as_ref() {
+                meta.insert(
+                    "consult_parent_session_id".to_string(),
+                    serde_json::Value::String(parent.clone()),
+                );
+            }
             // Session user data (set via REST `PUT .../userdata` or the RWI
             // `call.set_userdata` command) rides into the CDR under a
             // namespaced `user_data` key so it cannot collide with the flat
@@ -1327,7 +1333,11 @@ impl SipSession {
             answer_time: self.meta.answer_time,
             hangup_time: self.meta.hangup_time,
             last_error: self.meta.last_error.clone(),
-            root_session_id: self.meta.root_session_id.clone(),
+            root_session_id: self
+                .meta
+                .consult_parent_session_id
+                .clone()
+                .or_else(|| self.meta.root_session_id.clone()),
             invite_final_status: self.meta.invite_final_status,
             hangup_reason: self.meta.hangup_reason.clone(),
             hangup_messages: self.recorded_hangup_messages(),
@@ -1359,21 +1369,30 @@ impl SipSession {
             .collect()
     }
 
-    /// Bridged audio is already in the caller's negotiated format. Disable
-    /// every other tap, including the previously selected transfer peer.
+    /// Capture bridged audio at the caller tap — or at the retained room leg
+    /// after an attended handoff (the customer-side recording identity rides
+    /// the room participant). Disable all other taps, including the
+    /// previously selected transfer peer.
     pub(crate) fn restore_recording_routes(&self) {
+        use crate::media::media_recorder::CaptureChannel::{Callee, Caller};
+        let recorded_leg = self
+            .conference
+            .as_ref()
+            .filter(|_| self.transfer_partner.is_some())
+            .map(|room| room.leg_id.clone())
+            .unwrap_or_else(|| LegId::from("caller"));
         for (id, _) in self.legs.iter() {
-            if id.as_str() != "caller"
-                && let Some(leg) = self.media_leg(id)
-            {
-                leg.ingress_tap().set_capture_route(None, None);
+            if let Some(media) = self.media_leg(id) {
+                // The recorded leg (caller, or the retained room leg after
+                // the handoff) captures the bridged audio on its own lanes;
+                // every other tap is disabled.
+                let (ingress, egress) = if *id == recorded_leg {
+                    (Some(Caller), Some(Callee))
+                } else {
+                    (None, None)
+                };
+                media.ingress_tap().set_capture_route(ingress, egress);
             }
-        }
-        if let Some(caller) = self.media_leg(&LegId::from("caller")) {
-            caller.ingress_tap().set_capture_route(
-                Some(crate::media::media_recorder::CaptureChannel::Caller),
-                Some(crate::media::media_recorder::CaptureChannel::Callee),
-            );
         }
     }
 }

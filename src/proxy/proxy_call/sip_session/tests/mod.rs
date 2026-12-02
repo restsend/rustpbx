@@ -13168,6 +13168,7 @@ async fn sip_consult_switch_events_follow_only_b_reinvite_transitions() {
             .then(|| ConferenceAttachment {
                 leg_id: LegId::from("callee"),
                 conference_id: "room".into(),
+                pre_transfer_state: None,
             });
         if scenario == "ordinary" {
             session.meta.root_session_id = None;
