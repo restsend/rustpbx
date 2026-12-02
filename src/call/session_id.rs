@@ -210,6 +210,37 @@ pub(crate) fn attended_commit_uui_value(
     crate::call::uui::append_uui_params("consult-state=talk", &params)
 }
 
+/// A From-header URI parameter (RFC 3261) by which a dispatching node opts
+/// its routed consultation leg into the DATA JOIN: the registration node
+/// then correlates the attended-transfer outcome with the selected peer
+/// dialog (`call_consultation_outcome`). A URI parameter — not a header —
+/// because older dispatchers copy custom headers from registrations and
+/// could not produce the matching outcome.
+pub(crate) const CONSULT_DATA_JOIN_PARAM: &str = "cc-consult-data-join-v1";
+
+/// Whether the peer's INVITE opted into the consultation data join: exactly
+/// one From header carrying the marker as a valueless parameter.
+pub(crate) fn peer_consultation_uses_data_join(request: &Request) -> bool {
+    use rsipstack::sip::{Param, ToTypedHeader};
+
+    let mut from_headers = request.headers.iter().filter(|header| {
+        header.name().eq_ignore_ascii_case("From") || header.name().eq_ignore_ascii_case("f")
+    });
+    let Some(rsipstack::sip::Header::From(from)) = from_headers.next() else {
+        return false;
+    };
+    if from_headers.next().is_some() {
+        return false;
+    }
+    let Ok(from) = from.typed() else {
+        return false;
+    };
+    let mut markers = from.params.iter().filter(|param| {
+        matches!(param, Param::Other(name, _) if name.value().eq_ignore_ascii_case(CONSULT_DATA_JOIN_PARAM))
+    });
+    matches!(markers.next(), Some(Param::Other(_, None))) && markers.next().is_none()
+}
+
 /// Serialisation lock for settings-swapping tests: the generator settings
 /// are process-global, so tests in this crate that install their own
 /// settings hold this lock for the whole test — sibling swaps (negative

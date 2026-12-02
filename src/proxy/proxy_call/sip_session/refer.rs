@@ -628,19 +628,36 @@ impl SipSession {
             } else { None };
             // An agent-home child owns only the departing seat. The
             // dispatcher retains the customer's independent hangup reason.
-            if self.meta.child_leg_role.as_deref() == Some("agent")
-                && transferor_leg.as_ref().is_some_and(|leg| leg.as_str() == "callee")
-            {
+            let owns_departing_seat = self.meta.child_leg_role.as_deref() == Some("agent")
+                && transferor_leg.as_ref().is_some_and(|leg| leg.as_str() == "callee");
+            if owns_departing_seat {
                 self.meta
                     .hangup_reason
                     .get_or_insert(crate::callrecord::CallRecordHangupReason::ByRefer);
             }
             self.stash_transfer_source(source.clone());
             self.mark_transferred_with(Some(serde_json::json!({"target": target_uri, "kind": "sip"})));
-            self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
+            let transfer = crate::rwi::CallTransferred {
                 call_id: self.context.session_id.clone(), transfer_target: Some(target_uri.to_string()),
                 transfer_target_type: Some("sip".into()), transfer_source: source,
-            });
+            };
+            if let Some(gateway) = self.server.rwi_gateway.as_ref() {
+                self.refresh_rwi_meta();
+                let mut event = crate::rwi::RwiEvent::from_spec(&transfer, None);
+                // Advertise the fallback only when this actor still owns the
+                // departing seat's corresponding REFER hangup: the companion
+                // hangup can take over the release.
+                if owns_departing_seat
+                    && matches!(self.meta.hangup_reason, Some(crate::callrecord::CallRecordHangupReason::ByRefer))
+                    && !self.child_role_hangup_reported()
+                    && transfer.transfer_source.as_ref().is_some_and(|source| {
+                        source.source_type == "agent" && source.agent_id.is_some()
+                    })
+                {
+                    event.payload["release_companion"] = serde_json::Value::Bool(true);
+                }
+                gateway.read().send_flat_to_owner(&event);
+            }
         }
         // Finish the REFER subscription before any cleanup can remove B's dialog.
         // Failure to deliver NOTIFY must not prevent teardown of a failed setup.
@@ -705,6 +722,11 @@ impl SipSession {
         manager.create_conference(room.clone(), Some(2)).await.map_err(|e| (500, e.to_string()))?;
         self.meta.transfer_in_progress = true;
         self.sync_rtp_timeout_pause();
+        // The REFER completes when the owner session has bound its side of
+        // the room; peer delivery of the commit UPDATE runs afterwards.
+        let binding_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(RELAYED_REFER_TIMEOUT_SECS);
+        let mut room_committed = false;
         let result: Result<()> = async {
             let local_leg = self.handle_join_conference_peer(room.0.clone(), source_dialog.clone()).await?;
             let (reply, completed) = tokio::sync::oneshot::channel();
@@ -748,6 +770,10 @@ impl SipSession {
                 .try_reserve_owned()
                 .map_err(|e| anyhow!("Failed to reserve transfer partner command: {e}"))?;
             manager.bind_transfer_owner(&room, &self.participant_leg(&local_leg), &remote_participant)?;
+            // From here the local room owns teardown: a binding error can no
+            // longer roll that ownership back safely.
+            room_committed = true;
+            let (completion, bound) = tokio::sync::oneshot::channel();
             permit.send(crate::call::domain::CallCommand::BindTransferPartner {
                 cmd_tx,
                 partner_session: self.id.to_string(),
@@ -756,12 +782,16 @@ impl SipSession {
                 transferor_agent,
                 original_parties,
                 their_leg: local_leg.clone(),
+                completion: Some(completion),
             });
             self.bind_transfer_partner(
                 partner_commands,
                 owner.session_id().to_string(),
                 remote_leg.clone(),
             );
+            tokio::time::timeout_at(binding_deadline, bound)
+                .await.map_err(|_| anyhow!("Local transfer partner binding did not complete"))??
+                .map_err(|error| anyhow!(error))?;
             info!(
                 session_id = %self.id,
                 peer_session = %owner.session_id(),
@@ -775,6 +805,14 @@ impl SipSession {
         self.meta.transfer_in_progress = false;
         self.sync_rtp_timeout_pause();
         if let Err(error) = &result {
+            if room_committed {
+                // The local room already owns teardown. A binding error
+                // cannot safely roll that ownership back: keep the
+                // established room and report the uncertainty.
+                warn!(session_id = %self.id, room = %room.0, %error,
+                    "Attended transfer local partner binding failed");
+                return Err((504, error.to_string()));
+            }
             // R2: roll back atomically — customer restored held with the
             // agent, both sessions stay up, no zombie room. The restore
             // target is the participant's PRE-TRANSFER state (held customer

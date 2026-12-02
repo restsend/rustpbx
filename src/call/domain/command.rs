@@ -741,6 +741,11 @@ pub enum CallCommand {
         /// the retained participant's registration node.
         original_parties: Option<crate::rwi::RootCallInfo>,
         their_leg: LegId,
+        /// Resolves once the owner session has bound its side (Ok) or can
+        /// no longer accept the binding (Err). The REFER waits on this —
+        /// the local room binding completes it; peer delivery of the commit
+        /// UPDATE runs on its own afterwards.
+        completion: Option<oneshot::Sender<Result<(), String>>>,
     },
 
     /// Join the caller leg into a conference room, waiting for the leg to be
