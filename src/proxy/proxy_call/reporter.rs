@@ -456,7 +456,15 @@ fn collect_recording_artifacts(
             if size == 0 {
                 continue;
             }
-            let mut extra = HashMap::new();
+            // Segment-start snapshot first (agent attribution as it was when
+            // THIS segment started), then the fixed identity keys — the
+            // segment's own values win over the call-level metadata so a
+            // later stage's agent never rewrites an earlier segment.
+            let mut extra: HashMap<String, serde_json::Value> = seg
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             extra.insert(
                 "session_id".to_string(),
                 serde_json::Value::String(root_session.to_string()),

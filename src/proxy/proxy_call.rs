@@ -18,7 +18,7 @@ pub mod error_catalog;
 pub mod ivr_exec_hook;
 pub(crate) mod leg_registry;
 pub(crate) mod media_state;
-pub(crate) mod reporter;
+pub mod reporter;
 pub mod session_hooks;
 pub(crate) mod session_timer;
 pub mod sip_session;
