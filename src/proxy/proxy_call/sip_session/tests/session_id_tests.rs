@@ -723,7 +723,7 @@ async fn dynamic_leg_wire_invite_stamps_root_correlation_header() {
         .legs
         .insert(leg.clone(), crate::call::domain::Leg::new(leg.clone()));
     session
-        .initiate_sip_leg(&leg, target, None)
+        .initiate_sip_leg(&leg, target, None, None)
         .await
         .expect("dynamic leg must start");
 

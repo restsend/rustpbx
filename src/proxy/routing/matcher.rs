@@ -560,6 +560,14 @@ async fn match_invite_impl(
                         .get_or_insert_with(DialplanHints::default)
                         .allow_codecs = Some(rule.codecs.clone());
                 }
+                // A caller rewrite (from.user / from.host) yields the URI the
+                // dial should present; transfer legs re-dial through the
+                // matched route and must keep it instead of the original.
+                if (rewrites.contains_key("from.user") || rewrites.contains_key("from.host"))
+                    && let Some(hints) = hints.as_mut()
+                {
+                    hints.rewritten_caller = Some(option.caller.clone());
+                }
                 attach_holds(&mut hints, std::mem::take(&mut concurrency_holds));
                 attach_concurrent_call_lease(
                     &mut hints,

@@ -295,6 +295,10 @@ pub struct SipSession {
 
     pub cancel_token: CancellationToken,
     pub pending_hangup: HashSet<DialogId>,
+    /// Transferor dialogs whose pending BYE carries the committed blind
+    /// transfer release (RFC 3326 Reason): the dialog id -> release facts.
+    /// Consumed by the hangup drain when the BYE goes out.
+    pub(super) blind_release_byes: HashMap<DialogId, crate::rwi::event::BlindTransferRelease>,
     /// Non-looping media plays currently in flight (incremented when
     /// `handle_play` starts the tracks, decremented by the completion task
     /// before the `AudioComplete`/`ResumeMedia` dispatch). A `ResumeMedia`
@@ -1626,6 +1630,7 @@ impl SipSession {
                 lr
             },
             pending_hangup: HashSet::new(),
+            blind_release_byes: HashMap::new(),
             pending_media_plays: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending_refers: HashMap::new(),
             pending_customer_transfer_release: None,
@@ -2325,6 +2330,9 @@ impl SipSession {
                 self.mark_call_ending();
             }
             for dialog_id in self.pending_hangup.drain() {
+                // The committed release only ever rides the BYE of the exact
+                // transferor dialog — never a prefix-alias fallback.
+                let blind_release = self.blind_release_byes.remove(&dialog_id);
                 let dialog = self
                     .server
                     .dialog_layer
@@ -2376,9 +2384,16 @@ impl SipSession {
                             })
                     });
                 if let Some(dialog) = dialog {
+                    // A fallback alias must never inherit another dialog's
+                    // release marker: only the exact transferor dialog BYEs
+                    // with the Reason header (RFC 3326).
+                    let headers = blind_release
+                        .filter(|_| dialog.id() == dialog_id)
+                        .and_then(|release| super::transfer::blind_release_reason_header(&release))
+                        .map(|header| vec![header]);
                     let dialog = dialog.clone();
                     hangup_futures.push(async move {
-                        let res = dialog.hangup().await;
+                        let res = dialog.hangup_with_headers(headers).await;
                         res.map(|_| dialog_id)
                     });
                 }
@@ -3711,7 +3726,8 @@ impl SipSession {
     /// dialog (`dialing` / `connected` / `released`).
     fn emit_consultation_origin(
         &self,
-        origin: &RoutedConsultationOrigin,
+        agent_id: &str,
+        root_session_id: &str,
         stage: &'static str,
         reason: Option<&str>,
         hangup_by: Option<&str>,
@@ -3731,11 +3747,11 @@ impl SipSession {
             call_id: physical,
             session_id: physical,
             consult_session_id: physical,
-            consult_parent_session_id: &origin.root_session_id,
+            consult_parent_session_id: root_session_id,
             leg_id: "caller",
             leg_role: "agent",
             direction: "outbound",
-            agent_id: &origin.agent_id,
+            agent_id,
             consultation_stage: stage,
             sip_headers,
             reason,
@@ -3745,7 +3761,7 @@ impl SipSession {
 
     fn release_consultation_origin(&mut self, reason: Option<&str>, hangup_by: Option<&str>) {
         if let Some(origin) = self.routed_consultation_origin.take() {
-            self.emit_consultation_origin(&origin, "released", reason, hangup_by);
+            self.emit_consultation_origin(&origin.agent_id, &origin.root_session_id, "released", reason, hangup_by);
         }
     }
 
@@ -3845,6 +3861,34 @@ impl SipSession {
                 },
             });
         }
+    }
+
+    /// The committed blind-transfer release carried by the transferor's BYE
+    /// (RFC 3326 Reason, see `transfer::blind_release_from_reason`). Only an
+    /// agent-home child leg trusts it, only from a cluster peer's actual
+    /// transport, exactly one marker, and the facts must name this session's
+    /// root and pinned agent — an ordinary BYE carries no release.
+    fn remote_blind_release(&self) -> Option<crate::rwi::event::BlindTransferRelease> {
+        if self.meta.child_leg_role.as_deref() != Some("agent") {
+            return None;
+        }
+        let (request, source) = self.caller_dialog.as_ref()?.remote_termination_request()?;
+        let source: std::net::IpAddr = source?.addr.host.try_into().ok()?;
+        if !self.server.cluster_peer_ips.contains(&source) {
+            return None;
+        }
+        let release = super::transfer::blind_release_from_reason(&request.headers)?;
+        let root = release.root.as_str();
+        let agent = self.pinned_agent_id()?;
+        if self.meta.root_session_id.as_deref() != Some(root)
+            || release.event["call_id"] != root
+            || release.event["session_id"] != root
+            || release.event["agent_id"] != agent
+            || release.event["transfer_source"]["agent_id"] != agent
+        {
+            return None;
+        }
+        Some(release)
     }
 
     /// A blind/REFER transfer handed the call to a NEW destination (IVR /
@@ -4172,7 +4216,7 @@ impl SipSession {
                     root_session_id: root.clone(),
                     connected: false,
                 };
-                self.emit_consultation_origin(&origin, "dialing", None, None);
+                self.emit_consultation_origin(&origin.agent_id, &origin.root_session_id, "dialing", None, None);
                 self.routed_consultation_origin = Some(origin);
             }
             if let Some(gw) = self.server.rwi_gateway.as_ref() {
@@ -5759,7 +5803,12 @@ if self
                     .detach_ended_conference_leg(&LegId::from("caller"))
                     .await
                 {
-                    if self.routed_consultation_origin.is_some() {
+                    let external_parent = self
+                        .extensions
+                        .read()
+                        .get::<crate::proxy::proxy_call::session_hooks::VerifiedConsultationParent>()
+                        .map(|parent| parent.root_session_id.clone());
+                    if self.routed_consultation_origin.is_some() || external_parent.is_some() {
                         // The room owner commits before handing its binding to
                         // this actor. A fast caller BYE may overtake that command.
                         let committed = self.transfer_partner.is_some()
@@ -5777,10 +5826,22 @@ if self
                             } else {
                                 false
                             };
-                        if committed {
-                            self.release_consultation_origin(Some("refer"), Some("transfer"));
+                        let (reason, hangup_by) = if committed {
+                            (Some("refer"), Some("transfer"))
                         } else {
-                            self.release_consultation_origin(Some("callee"), Some("agent"));
+                            (Some("callee"), Some("agent"))
+                        };
+                        if let Some(parent) = external_parent.as_deref()
+                            && let Some(agent) = self
+                                .legs
+                                .get(&LegId::from("caller"))
+                                .and_then(|leg| leg.agent_id.as_deref())
+                        {
+                            // The external call continues in the room without
+                            // A's leg, so final cleanup cannot release A.
+                            self.emit_consultation_origin(agent, parent, "released", reason, hangup_by);
+                        } else {
+                            self.release_consultation_origin(reason, hangup_by);
                         }
                     }
                     self.unschedule_timer(&dialog_id);
@@ -10777,6 +10838,15 @@ if self
                 hangup,
                 ivr_jump_result,
             });
+        } else if hangup.leg_role.as_deref() == Some("agent")
+            && let Some(blind_transfer_release) = self.remote_blind_release()
+        {
+            // The agent leg's BYE carried the committed blind release: the
+            // business release is the transfer, not an ordinary hangup.
+            self.emit_typed_rwi_event(&crate::rwi::event::BlindTransferLegHangup {
+                hangup,
+                blind_transfer_release,
+            });
         } else {
             self.emit_typed_rwi_event(&hangup);
         }
@@ -11739,7 +11809,7 @@ impl SipSession {
                                 && matches!(leg.state, LegState::Connected | LegState::Hold)
                         })
                     {
-                        self.emit_consultation_origin(origin, "connected", None, None);
+                        self.emit_consultation_origin(&origin.agent_id, &origin.root_session_id, "connected", None, None);
                         if let Some(origin) = self.routed_consultation_origin.as_mut() {
                             origin.connected = true;
                         }
@@ -14871,6 +14941,7 @@ impl SipSession {
         source_leg: Option<LegId>,
         agent_id: Option<String>,
         location: crate::call::Location,
+        caller_override: Option<rsipstack::sip::Uri>,
     ) -> Result<LegId> {
         let purpose = agent_id
             .as_ref()
@@ -14881,7 +14952,7 @@ impl SipSession {
             headers,
             source_leg,
             purpose,
-            Some((location, agent_id)),
+            Some((location, agent_id, caller_override)),
             None,
         )
         .await
@@ -14896,7 +14967,8 @@ impl SipSession {
         headers: Vec<rsipstack::sip::Header>,
         source_leg: Option<LegId>,
         purpose: Option<crate::call::domain::LegPurpose>,
-        pre_resolved: Option<(crate::call::Location, Option<String>)>,
+        pre_resolved:
+            Option<(crate::call::Location, Option<String>, Option<rsipstack::sip::Uri>)>,
         recovery_deadline: Option<tokio::time::Instant>,
     ) -> Result<LegId> {
         let new_leg_id =
@@ -14921,9 +14993,14 @@ impl SipSession {
 
         let routed_agent = pre_resolved
             .as_ref()
-            .and_then(|(_, agent_id)| agent_id.clone());
+            .and_then(|(_, agent_id, _)| agent_id.clone());
+        // A route-level caller rewrite (from.user / from.host) is the identity
+        // the leg must present; it outranks the source-leg chain below.
+        let caller_override = pre_resolved
+            .as_ref()
+            .and_then(|(_, _, caller_override)| caller_override.clone());
         let mut location = match pre_resolved {
-            Some((location, _)) => location,
+            Some((location, _, _)) => location,
             None => self.resolve_add_leg_location(&target).await?,
         };
 
@@ -15065,10 +15142,17 @@ impl SipSession {
 
         // Create peer and initiate INVITE in background
         let initiated = if recovery_deadline.is_some() {
-            self.initiate_sip_leg_with_deadline(&new_leg_id, location, purpose, recovery_deadline)
+            self.initiate_sip_leg_with_deadline(
+                &new_leg_id,
+                location,
+                purpose,
+                recovery_deadline,
+                caller_override,
+            )
                 .await
         } else {
-            self.initiate_sip_leg(&new_leg_id, location, purpose).await
+            self.initiate_sip_leg(&new_leg_id, location, purpose, caller_override)
+                .await
         };
         if let Err(e) = initiated {
             warn!(
@@ -15476,8 +15560,9 @@ impl SipSession {
         leg_id: &LegId,
         location: crate::call::Location,
         purpose: Option<crate::call::domain::LegPurpose>,
+        caller_override: Option<rsipstack::sip::Uri>,
     ) -> Result<()> {
-        self.initiate_sip_leg_with_deadline(leg_id, location, purpose, None)
+        self.initiate_sip_leg_with_deadline(leg_id, location, purpose, None, caller_override)
             .await
     }
 
@@ -15487,6 +15572,7 @@ impl SipSession {
         location: crate::call::Location,
         purpose: Option<crate::call::domain::LegPurpose>,
         recovery_deadline: Option<tokio::time::Instant>,
+        caller_override: Option<rsipstack::sip::Uri>,
     ) -> Result<()> {
 
         let callee_is_webrtc = Self::callee_supports_webrtc(&location);
@@ -15530,8 +15616,8 @@ impl SipSession {
         );
 
         // Build INVITE option
-        let caller = self
-            .legs
+        let caller = caller_override.or_else(|| {
+            self.legs
             .get(leg_id)
             .and_then(|leg| leg.source_leg.as_ref())
             .filter(|id| id.as_str() != "caller")
@@ -15542,7 +15628,8 @@ impl SipSession {
                     .or_else(|| self.legs.get(id)?.endpoint.as_ref()?.parse().ok())
             })
             .or_else(|| self.context.dialplan.caller.clone())
-            .unwrap_or_else(|| callee_uri.clone());
+        })
+        .unwrap_or_else(|| callee_uri.clone());
         let contact = self
             .server
             .contact_uri_for_location_with_sip_contact(

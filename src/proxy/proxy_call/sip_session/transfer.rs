@@ -15,6 +15,56 @@ use tracing::{info, warn};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+/// The committed blind-transfer release rides the transferor's BYE in a
+/// standard RFC 3326 `Reason` header — the release IS why the leg ends —
+/// as `<protocol>;text="<base64url(JSON BlindTransferRelease)>"`. A quoted
+/// string has no length limit, so the ~0.5 KB payload fits; the RFC 7433 UUI
+/// header cannot carry it (256-octet cap) and custom `X-*` headers are not
+/// allowed on the wire.
+pub(super) const BLIND_RELEASE_REASON_PROTOCOL: &str = "RustPBX-Blind-Release";
+
+/// Build the `Reason` header carrying `release` for the transferor's BYE.
+pub(super) fn blind_release_reason_header(
+    release: &crate::rwi::event::BlindTransferRelease,
+) -> Option<rsipstack::sip::Header> {
+    use base64::Engine as _;
+
+    let body = serde_json::to_vec(release).ok()?;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body);
+    Some(rsipstack::sip::Header::Reason(rsipstack::sip::Reason::new(
+        format!("{BLIND_RELEASE_REASON_PROTOCOL};text=\"{encoded}\""),
+    )))
+}
+
+/// Read the committed release from a BYE's `Reason` headers: exactly one
+/// header with our protocol token and a well-formed payload, else `None`.
+pub(super) fn blind_release_from_reason(
+    headers: &rsipstack::sip::Headers,
+) -> Option<crate::rwi::event::BlindTransferRelease> {
+    use base64::Engine as _;
+
+    let mut facts = headers.iter().filter_map(|header| match header {
+        rsipstack::sip::Header::Reason(reason)
+            if reason.value().trim_start().starts_with(BLIND_RELEASE_REASON_PROTOCOL) =>
+        {
+            let text = reason
+                .value()
+                .split_once("text=\"")
+                .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?;
+            Some(text.trim().to_string())
+        }
+        _ => None,
+    });
+    let encoded = facts.next()?;
+    if facts.next().is_some() {
+        return None;
+    }
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferDisposition {
     Detach,
@@ -1978,6 +2028,7 @@ impl SipSession {
                                 Some(customer_leg.clone()),
                                 None,
                                 location,
+                                None,
                             )
                             .await;
                         match dial {
@@ -2580,6 +2631,7 @@ impl SipSession {
                                 target,
                                 headers,
                                 registered_location,
+                                None,
                             )
                             .await;
                     }
@@ -2600,9 +2652,16 @@ impl SipSession {
         };
         match routed {
             Ok(BlindTransferRoute::Dial(routed, hints)) => {
+                // The matched route's caller rewrite (from.user / from.host)
+                // is the identity the transfer leg must present.
+                let caller = hints
+                    .as_ref()
+                    .and_then(|hints| hints.rewritten_caller.clone());
                 self.track_routed_leg_hints(hints);
-                self.dial_customer_transfer_leg(agent_leg, customer_leg, target, headers, routed)
-                    .await
+                self.dial_customer_transfer_leg(
+                    agent_leg, customer_leg, target, headers, routed, caller,
+                )
+                .await
             }
             Ok(BlindTransferRoute::Queue { queue, hints }) => {
                 self.track_routed_leg_hints(hints);
@@ -2671,6 +2730,7 @@ impl SipSession {
         target: &str,
         headers: &HashMap<String, String>,
         location: crate::call::Location,
+        caller_override: Option<rsipstack::sip::Uri>,
     ) -> Result<()> {
         let target_leg = LegId::new(format!("transfer-{}", uuid::Uuid::new_v4()));
         if let Err(error) = self.handle_unhold(customer_leg.clone()).await {
@@ -2733,6 +2793,7 @@ impl SipSession {
             Some(customer_leg.clone()),
             target_agent,
             location,
+            caller_override,
         )
         .await?;
         // The transferring agent is released when the target ANSWERS
@@ -2858,13 +2919,38 @@ impl SipSession {
             agent_leg = %pending.agent_leg,
             "customer blind transfer complete; releasing the transferor"
         );
-        self.release_api_transfer_agent_leg(&pending.agent_leg).await;
-        self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
+        // One committed release shared by both producers: the dispatcher's
+        // `call_transferred` and the transferor node's leg `call_hangup`.
+        // When the transferor's leg lives on another node, the release BYE
+        // carries the facts (RFC 3326 Reason) so that node publishes the same
+        // release instead of re-deriving it.
+        let transfer = crate::rwi::CallTransferred {
             call_id: self.context.session_id.to_string(),
             transfer_target: Some(pending.target_display),
             transfer_target_type: Some("sip".to_string()),
             transfer_source: pending.transfer_source,
-        });
+        };
+        let mut blind_release = None;
+        if self
+            .legs
+            .get(&pending.agent_leg)
+            .is_some_and(|leg| leg.remote_registered)
+            && let Some(dialog) = self.legs.get_dialog(&pending.agent_leg)
+            && let Some(gateway) = &self.server.rwi_gateway
+            && let Some(release) = gateway.read().blind_transfer_release(&transfer)
+        {
+            self.blind_release_byes.insert(dialog.id(), release.clone());
+            blind_release = Some(release);
+        }
+        self.release_api_transfer_agent_leg(&pending.agent_leg).await;
+        if let Some(blind_transfer_release) = blind_release {
+            self.emit_typed_rwi_event(&crate::rwi::event::BlindTransferDispatched {
+                transfer,
+                blind_transfer_release,
+            });
+        } else {
+            self.emit_typed_rwi_event(&transfer);
+        }
     }
 
     /// A routed IVR jump (`_ivr_resume` route-point jump) answered: bridge the

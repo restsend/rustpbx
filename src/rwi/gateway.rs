@@ -649,7 +649,11 @@ impl RwiGateway {
     /// when the lifecycle snapshot machinery below may actually mutate.
     fn snapshot_recording_identity<'e>(&self, event: &'e RwiEvent) -> std::borrow::Cow<'e, RwiEvent> {
         use std::borrow::Cow;
-        if !event.kind.contains(EventKind::LIFECYCLE) {
+        // The routed consultation's release carries the ORIGINATING agent's
+        // recording identity (the external call outlives their leg).
+        let consultation_released = event.event_type == crate::rwi::event::CallConsultationOrigin::TYPE
+            && event.payload["consultation_stage"] == "released";
+        if !event.kind.contains(EventKind::LIFECYCLE) && !consultation_released {
             return Cow::Borrowed(event);
         }
         let Some(call_id) = event.call_id.as_deref() else {
@@ -1243,6 +1247,58 @@ impl RwiGateway {
                 obj.entry(key.clone()).or_insert_with(|| val.clone());
             }
         }
+    }
+
+    /// Build the committed blind-transfer release for `transfer`: only an
+    /// agent / queue / refer source with a non-empty agent id qualifies, and
+    /// the event must still be rooted at the transfer's own call id. The
+    /// retained payload holds just the business fields needed to reconstruct
+    /// the release on the transferor's node (user data is already replicated
+    /// by the gateway; `sip_headers` never leaves the node).
+    pub(crate) fn blind_transfer_release(
+        &self,
+        transfer: &crate::rwi::CallTransferred,
+    ) -> Option<crate::rwi::event::BlindTransferRelease> {
+        let source = transfer.transfer_source.as_ref()?;
+        let agent = source.agent_id.as_deref()?.trim();
+        if agent.is_empty() || !matches!(source.source_type.as_str(), "agent" | "queue" | "refer") {
+            return None;
+        }
+        let flat_event = RwiEvent::from_spec(transfer, None);
+        let flat = self.snapshot_recording_identity(&flat_event);
+        let mut event = self.enrich_flat_event(flat.into_owned()).payload;
+        let root = transfer.call_id.as_str();
+        let fields = event.as_object_mut()?;
+        if fields.get("session_id").and_then(serde_json::Value::as_str) != Some(root) {
+            return None;
+        }
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "call_id"
+                    | "session_id"
+                    | "direction"
+                    | "agent_id"
+                    | "queue_id"
+                    | "root"
+                    | "caller"
+                    | "callee"
+                    | "caller_name"
+                    | "callee_name"
+                    | "transfer_source"
+                    | "transfer_target"
+                    | "transfer_target_type"
+                    | "node_ip"
+                    | "recording_id"
+            )
+        });
+        fields.insert("agent_id".into(), serde_json::json!(agent));
+        Some(crate::rwi::event::BlindTransferRelease {
+            id: uuid::Uuid::new_v4(),
+            at: Utc::now(),
+            root: root.to_owned(),
+            event,
+        })
     }
 
     /// Preserve only business data before asynchronous delivery; other fields stay dispatch-time values.
@@ -2864,5 +2920,46 @@ mod tests {
             Some("192.168.1.50"),
             "event's own client_ip must win"
         );
+    }
+
+    /// The committed blind release keeps the TRANSFEROR's recording identity
+    /// and only the business fields the transferor's node needs — never the
+    /// node-local SIP headers or user data (already replicated).
+    #[test]
+    fn blind_transfer_release_preserves_the_transferors_recording_identity() {
+        let mut gw = RwiGateway::new();
+        gw.set_recording_identity_lookup(Some(Arc::new(|call, agent, event| {
+            (call == "root" && agent == "2002" && event == "call_transferred")
+                .then(|| "recording-a".to_owned())
+        })));
+        gw.meta_store.insert("root".into(), crate::rwi::proto::CallMeta {
+            session_id: Some("root".into()),
+            agent_id: Some("2002".into()),
+            ..Default::default()
+        });
+        let transfer = crate::rwi::CallTransferred {
+            call_id: "root".into(),
+            transfer_target: Some("sip:1003@example.test".into()),
+            transfer_target_type: Some("sip".into()),
+            transfer_source: Some(crate::rwi::TransferSource {
+                source_type: "agent".into(),
+                agent_id: Some("2002".into()),
+                ..Default::default()
+            }),
+        };
+        let release = gw.blind_transfer_release(&transfer).unwrap();
+        assert_eq!(release.root, "root");
+        assert_eq!(release.event["recording_id"], "recording-a");
+        assert_eq!(release.event["agent_id"], "2002");
+        assert!(release.event.get("sip_headers").is_none());
+        assert!(release.event.get("user_data").is_none());
+        // No agent on the source: no release.
+        let anonymous = crate::rwi::CallTransferred {
+            transfer_target: None,
+            transfer_target_type: None,
+            transfer_source: None,
+            ..transfer
+        };
+        assert!(gw.blind_transfer_release(&anonymous).is_none());
     }
 }

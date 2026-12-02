@@ -659,6 +659,24 @@ pub struct CallHangup {
 }
 rwi_event!(CallHangup, "call_hangup", kind: lifecycle, fields: leg_id);
 
+/// Physical teardown of the agent leg whose business release belongs to the
+/// blind transfer (the BYE carried the committed release).
+#[derive(Serialize)]
+pub(crate) struct BlindTransferLegHangup {
+    #[serde(flatten)]
+    pub hangup: CallHangup,
+    pub blind_transfer_release: BlindTransferRelease,
+}
+
+impl RwiEventSpec for BlindTransferLegHangup {
+    const TYPE: &'static str = CallHangup::TYPE;
+    const KIND: EventKind = CallHangup::KIND;
+
+    fn call_id(&self) -> Option<&str> {
+        self.hangup.call_id()
+    }
+}
+
 /// A call leg was put on hold (re-INVITE with `sendonly`/`inactive`, or an
 /// explicit Hold command). Agent attribution (`agent_id` / `agent_name`) is
 /// injected via `EventCallContext` enrichment when a CC agent participates —
@@ -835,6 +853,36 @@ pub struct CallTransferred {
 }
 rwi_event!(CallTransferred, "call_transferred", kind: lifecycle | transfer, fields: transfer_target | transfer_source);
 
+/// The committed blind-transfer release, carried identically by every
+/// producer (the dispatcher's `call_transferred` and the transferor node's
+/// leg `call_hangup`) regardless of delivery order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BlindTransferRelease {
+    pub id: uuid::Uuid,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub root: String,
+    /// The enriched `call_transferred` payload fields needed to reconstruct
+    /// the release on the transferor's node.
+    pub event: serde_json::Value,
+}
+
+/// `call_transferred` carrying the committed blind release.
+#[derive(Serialize)]
+pub(crate) struct BlindTransferDispatched {
+    #[serde(flatten)]
+    pub transfer: CallTransferred,
+    pub blind_transfer_release: BlindTransferRelease,
+}
+
+impl RwiEventSpec for BlindTransferDispatched {
+    const TYPE: &'static str = CallTransferred::TYPE;
+    const KIND: EventKind = CallTransferred::KIND;
+
+    fn call_id(&self) -> Option<&str> {
+        self.transfer.call_id()
+    }
+}
+
 /// The retained agent now owns the customer conversation on this leg.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct CallTransferRetained {
@@ -875,6 +923,15 @@ impl RwiEventSpec for CallConsultationOrigin<'_> {
 
     fn call_id(&self) -> Option<&str> {
         Some(self.call_id)
+    }
+
+    /// The originating agent is the typed attribution the gateway's
+    /// recording-identity snapshot resolves (never a payload-key read).
+    fn event_meta(&self) -> EventMeta {
+        EventMeta {
+            agent_id: Some(self.agent_id.to_owned()),
+            ..Default::default()
+        }
     }
 }
 
