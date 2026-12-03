@@ -70,6 +70,9 @@ mod test_transcode_hold_resume_e2e;
 #[path = "proxy_e2e/test_cluster_reentry_adopts_root_e2e.rs"]
 mod test_cluster_reentry_adopts_root_e2e;
 
+#[path = "proxy_e2e/test_cluster_retained_commit_e2e.rs"]
+mod test_cluster_retained_commit_e2e;
+
 #[path = "proxy_e2e/test_cluster_session_registry.rs"]
 mod test_cluster_session_registry;
 
