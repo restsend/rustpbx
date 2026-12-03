@@ -2070,22 +2070,20 @@ impl CallRecordHook for RecordingUploadHook {
                     continue;
                 }
 
-                let data = match tokio::fs::read(&path).await {
-                    Ok(data) => data,
-                    Err(err) => {
-                        warn!(
-                            call_id = %record.call_id,
-                            track_id,
-                            path,
-                            "recording upload failed to read local media: {err}"
-                        );
-                        continue;
-                    }
-                };
-                let data_len = data.len();
-
                 match recording_type {
                     RecordingType::Local => {
+                        let data_len = match tokio::fs::metadata(&path).await {
+                            Ok(meta) => meta.len(),
+                            Err(err) => {
+                                warn!(
+                                    call_id = %record.call_id,
+                                    track_id,
+                                    path,
+                                    "recording upload failed to stat local media: {err}"
+                                );
+                                continue;
+                            }
+                        };
                         let dest =
                             local_archive_path(&root, Path::new(&path), subdir, record.start_time);
                         if let Some(parent) = dest.parent() {
@@ -2133,6 +2131,19 @@ impl CallRecordHook for RecordingUploadHook {
                         }
                     }
                     RecordingType::Http => {
+                        let data = match tokio::fs::read(&path).await {
+                            Ok(data) => data,
+                            Err(err) => {
+                                warn!(
+                                    call_id = %record.call_id,
+                                    track_id,
+                                    path,
+                                    "recording upload failed to read local media: {err}"
+                                );
+                                continue;
+                            }
+                        };
+                        let data_len = data.len();
                         let address = policy.url.clone().unwrap_or_else(|| "http".to_string());
                         let started = Instant::now();
                         let storage = targets
