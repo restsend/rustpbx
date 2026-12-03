@@ -8,6 +8,7 @@ use super::util::{
     parse_sipfrag_status, route_outbound_leg, sip_status_to_hangup_reason,
 };
 use super::{live_quality, transfer};
+use crate::call::app::park::ParkSignal;
 use crate::call::app::queue::QueueSignal;
 use crate::call::{DialDirection, OutboundTrunkContext, TrunkContext};
 use rsipstack::sip::{HeadersExt, ToTypedHeader};
@@ -9326,6 +9327,7 @@ if self
                     format!("<{}>;isfocus", focus.uri).into(),
                 ));
             }
+            let sdp_len = answer_sdp.len();
             if let Some(dialog) = self.caller_dialog.as_ref() {
                 if let Err(e) = dialog.accept(Some(headers), Some(answer_sdp.into_bytes())) {
                     if !self
@@ -9337,6 +9339,18 @@ if self
                     }
                 }
             }
+            info!(
+                session_id = %self.id,
+                sdp_len = sdp_len,
+                "caller leg answered: 200 OK sent"
+            );
+        } else {
+            // 静默失败的老坑：media 侧没给出 answer SDP 时，整段 200 发送会被跳过，
+            // 主叫一直停在 183，CCM/CCS 永远等不到 connected（2026-11-27 拨测）。
+            warn!(
+                session_id = %self.id,
+                "caller answer skipped: no answer SDP, 200 OK NOT sent (caller stays in 183)"
+            );
         }
 
         // A single-leg application does not arm the bridge RTP watchdog.
@@ -11907,6 +11921,24 @@ impl SipSession {
                 Self::ok_or_failure(self.handle_ring(leg_id, ringback).await)
             }
 
+            park_unpark @ CallCommand::Unpark { .. } => {
+                if self.in_park_context() {
+                    let payload = crate::call::app::ParkApp::unpark_event_payload(&park_unpark)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    self.app_event_bridge.send_app_event(
+                        crate::call::app::ControllerEvent::Custom(
+                            "park.unpark".to_string(),
+                            payload,
+                        ),
+                    );
+                    info!(session_id = %self.id, "park: unpark delivered to the running park app");
+                    CommandResult::success()
+                } else {
+                    warn!(session_id = %self.id, "park: unpark without a running park app");
+                    CommandResult::failure("no park app running")
+                }
+            }
+
             CallCommand::SendDtmf { leg_id, digits } => {
                 Self::ok_or_failure(self.handle_send_dtmf(leg_id, digits).await)
             }
@@ -12334,6 +12366,18 @@ impl SipSession {
                     self.app_event_bridge
                         .send_app_event(crate::call::app::ControllerEvent::Custom(name, data));
                 }
+                // Park app twin: agent leg ringing while a park holds the caller.
+                if self.in_park_context()
+                    && let Some(ref agent_uri) = agent_uri
+                {
+                    let signal = ParkSignal::AgentRinging {
+                        leg_id: leg_id.0.clone(),
+                        agent_uri: agent_uri.clone(),
+                    };
+                    let (name, data) = signal.to_custom();
+                    self.app_event_bridge
+                        .send_app_event(crate::call::app::ControllerEvent::Custom(name, data));
+                }
                 // Session-level ringing: agent context rides call-meta enrichment.
                 self.emit_call_ringing(None, false, None);
                 CommandResult::success()
@@ -12551,6 +12595,19 @@ impl SipSession {
                         leg_id: Some(leg_id.0.clone()),
                         agent_uri: agent_uri.clone(),
                         agent_id: resolved_agent_id,
+                    };
+                    let (name, data) = signal.to_custom();
+                    self.app_event_bridge
+                        .send_app_event(crate::call::app::ControllerEvent::Custom(name, data));
+                }
+                // Park app twin: the agent leg answered — media leg ready,
+                // caller still on park ringback.
+                if self.in_park_context() {
+                    let signal = ParkSignal::AgentConnected {
+                        leg_id: leg_id.0.clone(),
+                        agent_uri: agent_uri
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string()),
                     };
                     let (name, data) = signal.to_custom();
                     self.app_event_bridge
@@ -12883,6 +12940,18 @@ impl SipSession {
                                 crate::call::app::ControllerEvent::Custom(name, data),
                             );
                         }
+                        // Park app twin: the dialed agent leg failed — the
+                        // park app returns to Parked and the daemon may retry.
+                        if self.in_park_context() {
+                            let signal = ParkSignal::AgentFailed {
+                                leg_id: leg_id.0.clone(),
+                                reason: reason.clone(),
+                            };
+                            let (name, data) = signal.to_custom();
+                            self.app_event_bridge.send_app_event(
+                                crate::call::app::ControllerEvent::Custom(name, data),
+                            );
+                        }
 
                         // Surface agent rejection / no-answer in the call trace so
                         // operator-facing call records show *which* agent and *why*
@@ -13001,6 +13070,42 @@ impl SipSession {
             }
 
             CallCommand::AppExited { app_execution_id } => {
+                // Park teardown event: the park app's registry entry is gone
+                // by now (on_exit removed it) — emit `park_exited` so the
+                // daemon reconciles its parked-call bookkeeping.
+                //
+                // Gate on the persistent `park_identity` extension (set by the
+                // park app in on_enter, which survives app exit) — NOT on
+                // `in_park_context()`. The app-runtime clears its `running`
+                // slot BEFORE it sends AppExited, so `in_park_context()` is
+                // already false here and the old gate made this block
+                // unreachable (park_exited was never emitted).
+                //
+                // `take_park_identity` consumes it so the event fires exactly
+                // once: if the parked call is later transferred to another app,
+                // that app's AppExited must not re-emit park_exited.
+                if let Some((context, key)) = self.extensions.take_park_identity() {
+                    let reason = match self.meta.hangup_reason {
+                        Some(crate::callrecord::CallRecordHangupReason::ByCaller)
+                        | Some(crate::callrecord::CallRecordHangupReason::Abandoned) => {
+                            "caller_hangup"
+                        }
+                        Some(crate::callrecord::CallRecordHangupReason::BySystem)
+                        | Some(crate::callrecord::CallRecordHangupReason::Autohangup) => {
+                            "cancelled"
+                        }
+                        Some(crate::callrecord::CallRecordHangupReason::ByRefer) => {
+                            "transferred"
+                        }
+                        _ => "ended",
+                    };
+                    self.emit_typed_rwi_event(&crate::rwi::ParkExited {
+                        call_id: self.context.session_id.clone(),
+                        context,
+                        key,
+                        reason: reason.to_string(),
+                    });
+                }
                 self.handle_app_exited(Some(app_execution_id)).await
             }
 

@@ -258,6 +258,46 @@ impl RwiCommandProcessor {
         }
     }
 
+    /// Resolve the owning session of a parked call from the `call.unpark`
+    /// parameters: explicit `call_id` → park `key` → raw `X-cid` →
+    /// `cc_call_id`+`called` (doc §3.3 / daemon D2 fallback order).
+    fn resolve_park_session(
+        &self,
+        call_id: &str,
+        key: &str,
+        cc_call_id: &str,
+        called: &str,
+        x_cid: &str,
+    ) -> Option<String> {
+        use crate::call::app::park::{ParkKey, ParkLookup, park_registry};
+        let registry = park_registry();
+        if !call_id.is_empty() {
+            return Some(call_id.to_string());
+        }
+        if !key.is_empty()
+            && let Some(entry) =
+                registry.resolve(&ParkLookup::Key(ParkKey::Custom(key.to_string())))
+        {
+            return Some(entry.call_id);
+        }
+        if !x_cid.is_empty()
+            && let Some(entry) = registry.resolve(&ParkLookup::Xcid(x_cid.to_string()))
+        {
+            return Some(entry.call_id);
+        }
+        if !cc_call_id.is_empty()
+            && !called.is_empty()
+            && let Ok(id) = cc_call_id.trim().parse::<u64>()
+            && let Some(entry) = registry.resolve(&ParkLookup::CcCall {
+                cc_call_id: id,
+                called: called.to_string(),
+            })
+        {
+            return Some(entry.call_id);
+        }
+        None
+    }
+
     pub async fn process_command(
         &self,
         command: RwiCommandPayload,
@@ -486,6 +526,68 @@ impl RwiCommandProcessor {
                 return self
                     .handle_transfer_cancel(consultation_call_id.clone())
                     .await;
+            }
+            // ── Pocket park (doc §3.4) ────────────────────────────────────
+            RwiCommandPayload::Unpark {
+                call_id,
+                key,
+                cc_call_id,
+                called,
+                x_cid,
+                ..
+            } => {
+                let Some(session_id) =
+                    self.resolve_park_session(call_id, key, cc_call_id, called, x_cid)
+                else {
+                    return Err(CommandError::CommandFailed(
+                        "parked call not found for the given key / x_cid / cc_call_id+called"
+                            .to_string(),
+                    ));
+                };
+                match self.dispatch_unified_command(&session_id, command.clone()) {
+                    Some(Ok(result)) => return Ok(result),
+                    Some(Err(error)) => return Err(error),
+                    None => {
+                        return Ok(CommandResult::Success);
+                    }
+                }
+            }
+            RwiCommandPayload::ParkList { context, called, page } => {
+                let entries =
+                    crate::call::app::park::park_registry()
+                        .list(context.as_deref(), called.as_deref());
+                let total = entries.len();
+                const PAGE_SIZE: usize = 100;
+                let page = page.unwrap_or(1).max(1);
+                let start = (page as usize - 1) * PAGE_SIZE;
+                let items: Vec<serde_json::Value> = entries
+                    .iter()
+                    .skip(start)
+                    .take(PAGE_SIZE)
+                    .map(crate::call::app::park::park_entry_json)
+                    .collect();
+                return Ok(CommandResult::ParkList {
+                    items,
+                    total,
+                    page,
+                });
+            }
+            RwiCommandPayload::ParkInfo { call_id, key } => {
+                let lookup = if !key.is_empty() {
+                    crate::call::app::park::ParkLookup::Key(
+                        crate::call::app::park::ParkKey::Custom(key.clone()),
+                    )
+                } else if !call_id.is_empty() {
+                    crate::call::app::park::ParkLookup::SessionId(call_id.clone())
+                } else {
+                    return Err(CommandError::CommandFailed(
+                        "call.park.info requires call_id or key".to_string(),
+                    ));
+                };
+                let entry = crate::call::app::park::park_registry()
+                    .resolve(&lookup)
+                    .map(|e| crate::call::app::park::park_entry_json(&e));
+                return Ok(CommandResult::ParkInfo { entry });
             }
             _ => {}
         }
@@ -3788,6 +3890,16 @@ pub enum CommandResult {
         conf_id: String,
         call_id: String,
     },
+    /// Pocket park: `park.list` result (park-time ordered page).
+    ParkList {
+        items: Vec<serde_json::Value>,
+        total: usize,
+        page: u32,
+    },
+    /// Pocket park: `call.park.info` result (`None` = no matching entry).
+    ParkInfo {
+        entry: Option<serde_json::Value>,
+    },
     ConferenceMemberMuted {
         conf_id: String,
         call_id: String,
@@ -4068,6 +4180,81 @@ mod tests {
     use super::*;
     use crate::call::domain::{ReferNotifyEvent, ReferNotifyEventType};
     use crate::proxy::tests::common::create_test_server;
+
+    /// `resolve_park_session` priority order (doc §3.4 / daemon D2):
+    /// call_id → key → x_cid → cc_call_id+called, and `None` when nothing
+    /// matches. Exercises the real process-wide registry.
+    #[test]
+    fn resolve_park_session_priority_order() {
+        use crate::call::app::park::{ParkEntry, ParkKey, ParkState, park_registry};
+        let registry = park_registry();
+        registry.remove_by_key(&ParkKey::Custom("rk-1".into()));
+        registry.remove_by_key(&ParkKey::CcCallId(777));
+
+        let entry = |key: ParkKey, call_id: &str| ParkEntry {
+            key,
+            call_id: call_id.into(),
+            context: "pocket".into(),
+            caller: "13800000000".into(),
+            called: "980885001".into(),
+            progress: None,
+            state: ParkState::Parked,
+            parked_at: 0,
+            agent_destination: None,
+        };
+        registry
+            .register(entry(ParkKey::Custom("rk-1".into()), "s-key"), 100)
+            .unwrap();
+        registry
+            .register(entry(ParkKey::CcCallId(777), "s-cc"), 100)
+            .unwrap();
+
+        let processor = create_resolve_processor();
+
+        // 1. explicit call_id wins, registry untouched.
+        assert_eq!(
+            processor.resolve_park_session("s-direct", "", "", "", ""),
+            Some("s-direct".to_string())
+        );
+        // 2. key.
+        assert_eq!(
+            processor.resolve_park_session("", "rk-1", "", "", ""),
+            Some("s-key".to_string())
+        );
+        // 3. raw X-cid (kubeMedia shape).
+        assert_eq!(
+            processor.resolve_park_session("", "", "", "", "kubeMedia_777-980885001"),
+            Some("s-cc".to_string())
+        );
+        // 4. cc_call_id + called fallback.
+        assert_eq!(
+            processor.resolve_park_session("", "", "777", "980885001", ""),
+            Some("s-cc".to_string())
+        );
+        // 5. nothing matches.
+        assert_eq!(
+            processor.resolve_park_session("", "missing", "", "", ""),
+            None
+        );
+        // 6. malformed cc_call_id.
+        assert_eq!(
+            processor.resolve_park_session("", "", "abc", "980885001", ""),
+            None
+        );
+
+        registry.remove_by_key(&ParkKey::Custom("rk-1".into()));
+        registry.remove_by_key(&ParkKey::CcCallId(777));
+    }
+
+    /// Minimal processor for `resolve_park_session` — the method only reads
+    /// the park registry, so placeholder deps suffice.
+    fn create_resolve_processor() -> RwiCommandProcessor {
+        RwiCommandProcessor::new(
+            std::sync::Arc::new(crate::proxy::active_call_registry::ActiveProxyCallRegistry::new()),
+            std::sync::Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new())),
+            std::sync::Arc::new(crate::call::runtime::ConferenceManager::new()),
+        )
+    }
 
     #[tokio::test]
     async fn transfer_listener_drop_removes_own_sender_and_preserves_other_listeners() {
