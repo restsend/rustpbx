@@ -1730,13 +1730,18 @@ impl CallRecordManager {
                             .entry("hostname".to_string())
                             .or_insert_with(|| serde_json::Value::String(crate::utils::instance_id()));
                     }
+                    let enrich_started = Instant::now();
                     for hook in hooks {
                         if let Err(e) = hook.on_record_enrich(&mut records).await {
                             warn!(batch_size = records.len(), "CallRecordHook enrich failed: {}", e);
                         }
                     }
+                    let enrich_elapsed = enrich_started.elapsed();
 
-                    match save_with_retry(saver, &mut records).await {
+                    let save_started = Instant::now();
+                    let save_result = save_with_retry(saver, &mut records).await;
+                    let save_elapsed = save_started.elapsed();
+                    match save_result {
                         Ok(file_names) => {
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {
@@ -1751,6 +1756,8 @@ impl CallRecordManager {
                             }
                             info!(
                                 elapsed = ?started_at.elapsed(),
+                                enrich_ms = enrich_elapsed.as_millis() as u64,
+                                save_ms = save_elapsed.as_millis() as u64,
                                 batch_size = records.len(),
                                 "CallRecordManager saved batch"
                             );
@@ -1771,10 +1778,23 @@ impl CallRecordManager {
                         }
                     }
 
+                    let completed_started = Instant::now();
                     for hook in hooks {
                         if let Err(e) = hook.on_record_completed(&mut records).await {
                             warn!(batch_size = records.len(), "CallRecordHook failed: {}", e);
                         }
+                    }
+                    let completed_elapsed = completed_started.elapsed();
+                    let total_elapsed = started_at.elapsed();
+                    if total_elapsed >= Duration::from_millis(200) {
+                        warn!(
+                            batch_size = records.len(),
+                            total_ms = total_elapsed.as_millis() as u64,
+                            enrich_ms = enrich_elapsed.as_millis() as u64,
+                            save_ms = save_elapsed.as_millis() as u64,
+                            completed_ms = completed_elapsed.as_millis() as u64,
+                            "CallRecordManager slow batch breakdown"
+                        );
                     }
                 }
                 _ = gauge_interval.tick(), if !shutting_down => {

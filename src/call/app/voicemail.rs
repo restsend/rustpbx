@@ -94,18 +94,16 @@ impl CallApp for VoicemailApp {
     ) -> anyhow::Result<AppAction> {
         if self.state == VoicemailState::Greeting {
             self.state = VoicemailState::Recording;
-            let path = format!(
-                "/tmp/voicemail_{}_{}.wav",
-                self.extension, ctx.call_info.session_id
-            );
             info!(
-                path = %path,
+                extension = %self.extension,
                 session_id = %ctx.call_info.session_id,
                 "Starting voicemail recording"
             );
-            ctrl.start_recording_mono(&path, Some(Duration::from_secs(300)), true)
+            // Empty path lets SipSession place the recording in the configured
+            // `{recording_output_dir}/{session_id}_{seq:02}_{label}.wav` instead
+            // of `/tmp/`.
+            ctrl.start_recording_mono("", Some(Duration::from_secs(300)), true)
                 .await?;
-            self.recording_path = Some(path);
         }
         Ok(AppAction::Continue)
     }
@@ -138,6 +136,7 @@ impl CallApp for VoicemailApp {
         ctrl: &mut CallController,
         _ctx: &ApplicationContext,
     ) -> anyhow::Result<AppAction> {
+        self.recording_path = Some(info.path.clone());
         info!(
             path = %info.path,
             duration = ?info.duration,

@@ -24,7 +24,7 @@ use rsipstack::dialog::invitation::InviteOption;
 use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::transaction::key::TransactionRole;
 use rsipstack::transaction::transaction::Transaction;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -1596,111 +1596,19 @@ impl CallModule {
     }
 
     pub(crate) fn apply_recording_policy(&self, mut dialplan: Dialplan, caller: &SipUser) -> Dialplan {
-        let policy = match dialplan.recording_policy.as_ref() {
-            Some(overrides) => {
-                let mut merged = self
-                    .inner
-                    .server
-                    .proxy_config
-                    .load()
-                    .recording
-                    .as_ref()
-                    .cloned()
-                    .unwrap_or_else(|| overrides.clone());
-
-                if overrides.enabled.is_some() {
-                    merged.enabled = overrides.enabled;
-                }
-                if overrides.recording_type.is_some() {
-                    merged.recording_type = overrides.recording_type;
-                }
-                if !overrides.directions.is_empty() {
-                    merged.directions = overrides.directions.clone();
-                }
-                if !overrides.caller_allow.is_empty() {
-                    merged.caller_allow = overrides.caller_allow.clone();
-                }
-                if !overrides.caller_deny.is_empty() {
-                    merged.caller_deny = overrides.caller_deny.clone();
-                }
-                if !overrides.callee_allow.is_empty() {
-                    merged.callee_allow = overrides.callee_allow.clone();
-                }
-                if !overrides.callee_deny.is_empty() {
-                    merged.callee_deny = overrides.callee_deny.clone();
-                }
-                if overrides.auto_start.is_some() {
-                    merged.auto_start = overrides.auto_start;
-                }
-                if overrides.auto_start_at.is_some() {
-                    merged.auto_start_at = overrides.auto_start_at;
-                }
-                if !overrides.auto_start_except.is_empty() {
-                    merged.auto_start_except = overrides.auto_start_except.clone();
-                }
-                if overrides.discard_unanswered.is_some() {
-                    merged.discard_unanswered = overrides.discard_unanswered;
-                }
-                if overrides.filename_pattern.is_some() {
-                    merged.filename_pattern = overrides.filename_pattern.clone();
-                }
-                if overrides.samplerate.is_some() {
-                    merged.samplerate = overrides.samplerate;
-                }
-                if overrides.ptime.is_some() {
-                    merged.ptime = overrides.ptime;
-                }
-                if overrides.stereo_swap.is_some() {
-                    merged.stereo_swap = overrides.stereo_swap;
-                }
-                if overrides.stereo_mode.is_some() {
-                    merged.stereo_mode = overrides.stereo_mode;
-                }
-                if overrides.path.is_some() {
-                    merged.path = overrides.path.clone();
-                }
-                if overrides.url.is_some() {
-                    merged.url = overrides.url.clone();
-                }
-                if overrides.headers.is_some() {
-                    merged.headers = overrides.headers.clone();
-                }
-                if overrides.vendor.is_some() {
-                    merged.vendor = overrides.vendor.clone();
-                }
-                if overrides.bucket.is_some() {
-                    merged.bucket = overrides.bucket.clone();
-                }
-                if overrides.region.is_some() {
-                    merged.region = overrides.region.clone();
-                }
-                if overrides.access_key.is_some() {
-                    merged.access_key = overrides.access_key.clone();
-                }
-                if overrides.secret_key.is_some() {
-                    merged.secret_key = overrides.secret_key.clone();
-                }
-                if overrides.endpoint.is_some() {
-                    merged.endpoint = overrides.endpoint.clone();
-                }
-                if overrides.root.is_some() {
-                    merged.root = overrides.root.clone();
-                }
-                if overrides.recording_type.is_some() {
-                    merged.recording_type = overrides.recording_type;
-                }
-                // force_file is deprecated; still merged so
-                // effective_recording_type() can apply the migration hint.
-                if overrides.force_file.is_some() {
-                    merged.force_file = overrides.force_file;
-                }
-
-                merged
-            }
-            None => match self.inner.server.recording_policy.load().as_ref() {
-                Some(policy) => policy.clone(),
-                None => return dialplan,
-            },
+        let base_policy = self
+            .inner
+            .server
+            .recording_policy
+            .load()
+            .as_ref()
+            .clone()
+            .or_else(|| self.inner.server.proxy_config.load().recording.clone());
+        let policy = match (base_policy, dialplan.recording_policy.as_ref()) {
+            (Some(base), Some(overrides)) => base.merge_with(overrides),
+            (None, Some(overrides)) => overrides.clone(),
+            (Some(base), None) => base,
+            (None, None) => return dialplan,
         };
         if !policy.enabled.unwrap_or(false) {
             return dialplan;
@@ -1887,14 +1795,15 @@ impl CallModule {
             .as_ref()
             .cloned()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let root = policy.recorder_path();
+        let now = Utc::now();
+        let output_dir = policy.recording_output_dir(now);
         let pattern = policy.filename_pattern.as_deref().unwrap_or("{session_id}");
         let direction = dialplan.direction.to_string();
-        let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        let timestamp = now.format("%Y%m%d-%H%M%S").to_string();
         let rendered =
             Self::render_filename(pattern, &session_id, caller, callee, &direction, &timestamp);
         let sanitized = Self::sanitize_filename_component(&rendered, &session_id);
-        let mut path = PathBuf::from(root);
+        let mut path = output_dir;
         if sanitized.is_empty() {
             return None;
         }

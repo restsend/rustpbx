@@ -104,6 +104,15 @@ impl CallRecordHook for SipFlowRemoteUploadHook {
                 }
             }
 
+            // Match `preconstruct_signaling_url` and the collector's verbatim
+            // `req.signaling_key` contract by prepending S3 `root`.
+            let signaling_key = match &upload_config {
+                SipFlowUploadConfig::S3 { root, .. } => {
+                    crate::callrecord::sipflow_upload::join_root(root, &signaling_key)
+                }
+                SipFlowUploadConfig::Http { .. } => signaling_key,
+            };
+
             // Explicit writer keys prevent different proxy nodes from overwriting one archive.
             // A split episode uploads under its stored row id's media key.
             let stored_call_id = record.database_writeback_id().unwrap_or(call_id);

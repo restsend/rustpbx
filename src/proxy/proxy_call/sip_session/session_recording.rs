@@ -12,21 +12,18 @@ use crate::proxy::proxy_call::sip_session::util::format_duration_ms;
 // ===================================================================
 
 impl SipSession {
-    /// Effective `[recording.video]` options for this call: per-call
-    /// (dialplan) policy first, then the server-wide policy.
+    /// Effective recording policy for this call: global `[recording]` policy
+    /// merged with any higher-priority `dialplan.recording_policy` overrides
+    /// (`config -> trunk -> dialplan`).
     pub(crate) fn resolved_recording_policy(&self) -> Option<crate::config::RecordingPolicy> {
-        self.context
-            .dialplan
-            .recording_policy
-            .clone()
-            .or_else(|| {
-                self.server
-                    .recording_policy
-                    .load()
-                    .as_ref()
-                    .as_ref()
-                    .cloned()
-            })
+        let server_guard = self.server.recording_policy.load();
+        let server_policy = server_guard.as_ref().as_ref();
+        match (server_policy, self.context.dialplan.recording_policy.as_ref()) {
+            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
+            (None, Some(overrides)) => Some(overrides.clone()),
+            (Some(base), None) => Some(base.clone()),
+            (None, None) => None,
+        }
     }
 
     /// Video recording configuration for this call, when possible:
@@ -61,6 +58,11 @@ impl SipSession {
         max_duration: Option<Duration>,
         policy: Option<&crate::config::RecordingPolicy>,
     ) -> Result<()> {
+        if let Some(parent) = std::path::Path::new(&path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
         let video = self.video_recording_config(&profile, policy);
         match video {
             None => {
@@ -419,6 +421,19 @@ impl SipSession {
             .unwrap_or_else(|| "recordings".to_string())
     }
 
+    /// Output directory for new auto-generated recording segments:
+    /// `{root}/{YYYYMMDD}` (`daily`, default) or `{root}/{YYYYMMDD}/{HH}`
+    /// (`hourly`), derived from the call's start time and the unified merged
+    /// recording policy (`config -> trunk -> dialplan`).
+    pub(crate) fn recording_output_dir(&self) -> String {
+        let at = chrono::DateTime::parse_from_rfc3339(&self.context.created_at)
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        self.resolved_recording_policy()
+            .map(|p| p.recording_output_dir(at).to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.recording_root_dir())
+    }
+
     /// Resolve the file-name label for a recording segment: explicit
     /// `config.label` → resolved/known agent id → ivr name (session
     /// extensions) → `segment_type`. Extensions are populated by the routing
@@ -677,39 +692,12 @@ impl SipSession {
         unreachable!("recording stop attempt budget is positive")
     }
 
-    /// Address advertised for a finished local recording in RWI events. The
-    /// CDR pipeline archives pipeline-generated WAVs into
-    /// `{root}/{YYYYMMDD}[/{HH}]/` right after teardown (before the CDR row
-    /// is persisted), so events must carry the final archived location.
-    /// Mirrors `RecordingUploadHook::archive_local_artifacts`: same root and
-    /// daily/hourly layout, date from the call start time; custom paths
-    /// outside the root stay untouched. Falls back to the original path when
-    /// no policy is active, the media type never archives (`http`/`sipflow`),
-    /// or the start time is unknown — the renamer also leaves the file in
-    /// place in every fallback, so the address stays valid.
+    /// Address advertised for a finished local recording in RWI events.
+    /// Auto-generated recordings are written directly into
+    /// `{root}/{YYYYMMDD}[/{HH}]/` (for `Local`/`S3`) and explicit paths are
+    /// never renamed after the call, so the recorded path is already final.
     pub(crate) fn predicted_recording_event_path(&self, path: &str) -> String {
-        let policy_guard = self.server.recording_policy.load();
-        let Some(policy) = policy_guard.as_ref() else {
-            return path.to_string();
-        };
-        match policy.effective_recording_type() {
-            crate::config::RecordingType::Local | crate::config::RecordingType::S3 => {}
-            crate::config::RecordingType::Http | crate::config::RecordingType::Sipflow => {
-                return path.to_string();
-            }
-        }
-        let Ok(start) = chrono::DateTime::parse_from_rfc3339(&self.context.created_at)
-            .map(|t| t.with_timezone(&chrono::Utc))
-        else {
-            return path.to_string();
-        };
-        let subdir = crate::callrecord::RecordingSubdir::parse(policy.subdir.as_deref());
-        crate::callrecord::predicted_archive_path(
-            &policy.recorder_path(),
-            Path::new(path),
-            subdir,
-            start,
-        )
+        path.to_string()
     }
 
     /// Stop the active recorder and publish the completed segment (CDR +

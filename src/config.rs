@@ -372,8 +372,9 @@ pub struct RecordingPolicy {
     /// the legacy `stereo_swap`.
     #[serde(default)]
     pub stereo_mode: Option<crate::media::recorder::StereoChannelMode>,
-    /// Local archival layout when `type = "local"`: `daily` (default) or
-    /// `hourly`. Files are moved under `{path}/YYYYMMDD[/HH]/` after the call.
+    /// Local recording subdirectory layout: `daily` (default, `YYYYMMDD`) or
+    /// `hourly` (`YYYYMMDD/HH`). Auto-generated recordings are written directly
+    /// under `{path}/YYYYMMDD[/HH]/`.
     #[serde(default)]
     pub subdir: Option<String>,
     /// Lifetime in seconds of presigned download URLs generated on demand for
@@ -526,6 +527,117 @@ impl RecordingPolicy {
             .filter(|p| !p.is_empty())
             .map(|p| p.to_string())
             .unwrap_or_else(default_config_recorder_path)
+    }
+
+    /// Merge `overrides` on top of `self` (`self` = lower-priority base such as
+    /// global config, `overrides` = higher-priority layer such as trunk or
+    /// dialplan). Every `Some` / non-empty field in `overrides` wins.
+    pub fn merge_with(&self, overrides: &RecordingPolicy) -> RecordingPolicy {
+        let mut merged = self.clone();
+        if overrides.enabled.is_some() {
+            merged.enabled = overrides.enabled;
+        }
+        if overrides.recording_type.is_some() {
+            merged.recording_type = overrides.recording_type;
+        }
+        if !overrides.directions.is_empty() {
+            merged.directions = overrides.directions.clone();
+        }
+        if !overrides.caller_allow.is_empty() {
+            merged.caller_allow = overrides.caller_allow.clone();
+        }
+        if !overrides.caller_deny.is_empty() {
+            merged.caller_deny = overrides.caller_deny.clone();
+        }
+        if !overrides.callee_allow.is_empty() {
+            merged.callee_allow = overrides.callee_allow.clone();
+        }
+        if !overrides.callee_deny.is_empty() {
+            merged.callee_deny = overrides.callee_deny.clone();
+        }
+        if overrides.auto_start.is_some() {
+            merged.auto_start = overrides.auto_start;
+        }
+        if overrides.auto_start_at.is_some() {
+            merged.auto_start_at = overrides.auto_start_at;
+        }
+        if !overrides.auto_start_except.is_empty() {
+            merged.auto_start_except = overrides.auto_start_except.clone();
+        }
+        if overrides.discard_unanswered.is_some() {
+            merged.discard_unanswered = overrides.discard_unanswered;
+        }
+        if overrides.filename_pattern.is_some() {
+            merged.filename_pattern = overrides.filename_pattern.clone();
+        }
+        if overrides.samplerate.is_some() {
+            merged.samplerate = overrides.samplerate;
+        }
+        if overrides.ptime.is_some() {
+            merged.ptime = overrides.ptime;
+        }
+        if overrides
+            .path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            merged.path = overrides.path.clone();
+        }
+        if overrides
+            .subdir
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            merged.subdir = overrides.subdir.clone();
+        }
+        if overrides.stereo_swap.is_some() {
+            merged.stereo_swap = overrides.stereo_swap;
+        }
+        if overrides.stereo_mode.is_some() {
+            merged.stereo_mode = overrides.stereo_mode;
+        }
+        if overrides.url.is_some() {
+            merged.url = overrides.url.clone();
+        }
+        if overrides.headers.is_some() {
+            merged.headers = overrides.headers.clone();
+        }
+        if overrides.vendor.is_some() {
+            merged.vendor = overrides.vendor.clone();
+        }
+        if overrides.bucket.is_some() {
+            merged.bucket = overrides.bucket.clone();
+        }
+        if overrides.region.is_some() {
+            merged.region = overrides.region.clone();
+        }
+        if overrides.access_key.is_some() {
+            merged.access_key = overrides.access_key.clone();
+        }
+        if overrides.secret_key.is_some() {
+            merged.secret_key = overrides.secret_key.clone();
+        }
+        if overrides.endpoint.is_some() {
+            merged.endpoint = overrides.endpoint.clone();
+        }
+        if overrides.root.is_some() {
+            merged.root = overrides.root.clone();
+        }
+        if overrides.force_file.is_some() {
+            merged.force_file = overrides.force_file;
+        }
+        if overrides.video.is_some() {
+            merged.video = overrides.video.clone();
+        }
+        merged
+    }
+
+    /// Target directory for new auto-generated recordings:
+    /// `{path}/{YYYYMMDD}` (`daily`, default) or `{path}/{YYYYMMDD}/{HH}`
+    /// (`hourly`). Explicit paths passed by RWI/IVR bypass this helper.
+    pub fn recording_output_dir(&self, at: chrono::DateTime<chrono::Utc>) -> std::path::PathBuf {
+        let subdir = crate::callrecord::RecordingSubdir::parse(self.subdir.as_deref());
+        std::path::PathBuf::from(self.recorder_path()).join(subdir.relative_dir(at))
     }
 
     /// Build the generic HTTP upload config for `type = "http"`. Defaults
