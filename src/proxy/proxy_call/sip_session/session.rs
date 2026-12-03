@@ -2419,6 +2419,14 @@ impl SipSession {
         target: &Location,
         route_via_home_proxy: bool,
     ) -> rsipstack::sip::Uri {
+        tracing::debug!(
+            route_via_home_proxy,
+            registered_aor = ?target.registered_aor.as_ref().map(|u| u.to_string()),
+            home_proxy = ?target.home_proxy.as_ref().map(|h| h.to_string()),
+            destination = ?target.destination.as_ref().map(|d| d.to_string()),
+            callee_uri = %target.aor,
+            "resolve_outbound_callee_uri decision"
+        );
         if route_via_home_proxy && let Some(registered_aor) = target.registered_aor.as_ref() {
             let mut uri = registered_aor.clone();
             if let Some(home_proxy) = target.home_proxy.as_ref() {
