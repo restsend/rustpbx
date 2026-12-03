@@ -6,15 +6,29 @@ use rustpbx::call::domain::LegId;
 use rustpbx::call::runtime::ConferenceManager;
 use rustpbx::media::conference_mixer::AudioFrame;
 
-/// Once a room is live the mixer keeps emitting at the 20 ms cadence, so an
-/// output channel can hold silence frames ahead of the audio. Drain until an
-/// audible frame arrives (bounded) before asserting on content.
-fn recv_audible(rx: &mut tokio::sync::mpsc::Receiver<AudioFrame>) -> AudioFrame {
-    for _ in 0..16 {
-        match rx.try_recv() {
-            Ok(frame) if frame.samples.iter().any(|&s| s != 0) => return frame,
-            Ok(_) => continue,
-            Err(_) => break,
+/// Once a room is live the mixer keeps emitting at the 20 ms cadence into a
+/// 3-deep output channel that drops frames when full — a burst of silence
+/// ticks evicts audio if the receiver idles. Keep the speaker talking (the
+/// mixer consumes one input frame per tick) and drain continuously until an
+/// audible mixed frame arrives (bounded).
+async fn recv_audible(
+    rx: &mut tokio::sync::mpsc::Receiver<AudioFrame>,
+    keep_speaking: &tokio::sync::mpsc::Sender<AudioFrame>,
+    sample: i16,
+) -> AudioFrame {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        // One 20 ms frame per mixer tick keeps the voice active while we
+        // poll; without it a single frame is consumed once and later mixed
+        // frames are all silence.
+        let _ = keep_speaking
+            .send(AudioFrame::new(vec![sample; 160], 8000))
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        while let Ok(frame) = rx.try_recv() {
+            if frame.samples.iter().any(|&s| s != 0) {
+                return frame;
+            }
         }
     }
     panic!("expected an audible mixed frame");
@@ -65,11 +79,9 @@ async fn test_three_way_conference_audio_flow() {
     let samples = vec![1000i16; 160];
     tx_a.send(AudioFrame::new(samples, 8000)).await.unwrap();
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
     // 4. B and C should receive A's audio
-    let _ = recv_audible(&mut rx_b);
-    let _ = recv_audible(&mut rx_c);
+    let _ = recv_audible(&mut rx_b, &tx_a, 1000).await;
+    let _ = recv_audible(&mut rx_c, &tx_a, 1000).await;
 
     // 5. A should not receive its own audio (the mixer may emit a silence
     // frame once the room is live — cadence must not starve the egress).
@@ -91,12 +103,10 @@ async fn test_three_way_conference_audio_flow() {
         .await
         .unwrap();
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
     // 7. Each should hear the other two (non-zero mixed audio).
-    let frame_a = recv_audible(&mut rx_a);
-    let frame_b = recv_audible(&mut rx_b);
-    let frame_c = recv_audible(&mut rx_c);
+    let frame_a = recv_audible(&mut rx_a, &tx_a, 1000).await;
+    let frame_b = recv_audible(&mut rx_b, &tx_b, 2000).await;
+    let frame_c = recv_audible(&mut rx_c, &tx_c, 3000).await;
     assert!(frame_a.samples.iter().any(|&s| s != 0));
     assert!(frame_b.samples.iter().any(|&s| s != 0));
     assert!(frame_c.samples.iter().any(|&s| s != 0));
@@ -137,9 +147,8 @@ async fn test_conference_mix_bus_is_wideband() {
         ))
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
-    let frame = recv_audible(&mut rx_b);
+    let frame = recv_audible(&mut rx_b, &channels_a.input_tx, 1000).await;
     assert_eq!(
         frame.sample_rate,
         rustpbx::call::runtime::CONFERENCE_MIXER_SAMPLE_RATE,
@@ -182,10 +191,9 @@ async fn test_conference_participant_join_leave() {
     tx_a.send(AudioFrame::new(vec![1000i16; 160], 8000))
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // B should hear A
-    let _ = recv_audible(&mut rx_b);
+    let _ = recv_audible(&mut rx_b, &tx_a, 1000).await;
 
     // Add third participant C
     let channels_c = manager
@@ -206,11 +214,10 @@ async fn test_conference_participant_join_leave() {
     tx_c.send(AudioFrame::new(vec![2000i16; 160], 8000))
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // A and B should hear C
-    let _ = recv_audible(&mut rx_a);
-    let _ = recv_audible(&mut rx_b);
+    let _ = recv_audible(&mut rx_a, &tx_c, 2000).await;
+    let _ = recv_audible(&mut rx_b, &tx_c, 2000).await;
 
     // Remove B
     manager
@@ -222,10 +229,9 @@ async fn test_conference_participant_join_leave() {
     tx_a.send(AudioFrame::new(vec![1500i16; 160], 8000))
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // C should still hear A
-    let _ = recv_audible(&mut rx_c);
+    let _ = recv_audible(&mut rx_c, &tx_a, 1500).await;
 
     // Cleanup
     manager.destroy_conference(&"conf2".into()).await.unwrap();
@@ -281,10 +287,9 @@ async fn test_conference_mute_unmute() {
     tx_a.send(AudioFrame::new(vec![1000i16; 160], 8000))
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // B should now hear A
-    let _ = recv_audible(&mut rx_b);
+    let _ = recv_audible(&mut rx_b, &tx_a, 1000).await;
 
     // Cleanup
     manager.destroy_conference(&"conf3".into()).await.unwrap();

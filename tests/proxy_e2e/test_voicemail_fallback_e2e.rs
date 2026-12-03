@@ -4,6 +4,11 @@
 //! known local users that have voicemail on (it is off by default). Voicemail
 //! taking the call shows as the caller's INVITE being answered (200 OK)
 //! instead of failing.
+//!
+//! One deliberate exception: a ring timeout (408) — nobody answered — never
+//! greets voicemail (busy 486 likewise; no-answer ≠ leave-a-message unless
+//! the user opted in via their own call forwarding). The caller gets the
+//! failure tone + code; see the voicemail gate in `SipSession::process`.
 
 use crate::common::e2e_test_server::E2eTestServer;
 use crate::common::test_ua::TestUaEvent;
@@ -94,7 +99,7 @@ async fn declined_call_goes_to_voicemail() -> Result<()> {
 }
 
 #[tokio::test]
-async fn unanswered_call_goes_to_voicemail_at_ring_timeout() -> Result<()> {
+async fn unanswered_call_at_ring_timeout_rejects_with_408() -> Result<()> {
     let server = E2eTestServer::start_with_config(ProxyConfig {
         max_ring_time: Some(2),
         ..Default::default()
@@ -102,11 +107,16 @@ async fn unanswered_call_goes_to_voicemail_at_ring_timeout() -> Result<()> {
     .await?;
     add_voicemail_user(&server).await?;
     let alice = server.create_ua("alice").await?;
-    // dave registers but never answers.
+    // dave registers but never answers: the ring timeout rejects the caller
+    // with 408 — deliberately NOT the voicemail app (see the module docs).
     let _dave = server.create_ua(VOICEMAIL_USER).await?;
 
-    let dialog = alice.make_call(VOICEMAIL_USER, Some(caller_sdp())).await?;
-    alice.hangup(&dialog).await?;
+    let result = alice.make_call(VOICEMAIL_USER, Some(caller_sdp())).await;
+    let error = result.expect_err("ring timeout must reject the call, not greet voicemail");
+    assert!(
+        error.to_string().contains("408"),
+        "ring timeout must surface as 408 to the caller: {error}"
+    );
 
     server.stop();
     Ok(())

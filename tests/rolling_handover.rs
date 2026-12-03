@@ -657,34 +657,23 @@ async fn https_manual_accept_loop_serves_rolling_endpoints() -> Result<()> {
     let _serial = E2E_SERIALIZER.lock().await;
 
     // Self-signed cert via openssl (present on dev/CI images; the test
-    // degrades to a no-op if the tooling is missing).
     let dir = tempfile::Builder::new()
         .prefix("rolling-tls")
         .tempdir()
         .unwrap();
     let cert = dir.path().join("cert.pem");
     let key = dir.path().join("key.pem");
-    let gen_out = std::process::Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-keyout",
-            key.to_str().unwrap(),
-            "-out",
-            cert.to_str().unwrap(),
-            "-days",
-            "1",
-            "-nodes",
-            "-subj",
-            "/CN=localhost",
-        ])
-        .output()?;
-    if !gen_out.status.success() {
-        eprintln!("openssl unavailable — skipping TLS smoke test");
-        return Ok(());
-    }
+    // In-process rcgen self-signing: rustls 0.23 rejects the system
+    // LibreSSL's `req -x509` output ("UnsupportedCertVersion"), so shelling
+    // out to openssl silently degraded this smoke test on macOS.
+    let cert_key = rcgen::KeyPair::generate()?;
+    let mut cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()])?;
+    cert_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "localhost");
+    let certificate = cert_params.self_signed(&cert_key)?;
+    std::fs::write(&cert, certificate.pem())?;
+    std::fs::write(&key, cert_key.serialize_pem())?;
 
     let http_port = free_port();
     let https_port = free_port();
