@@ -1504,6 +1504,7 @@ impl RwiCommandProcessor {
             if let Some(hints) = routed_hints {
                 dialplan = dialplan.with_hints(hints);
             }
+            let call_created_at = chrono::Utc::now();
             let context = CallContext {
                 session_id: call_id.clone(),
                 dialplan: Arc::new(dialplan),
@@ -1512,7 +1513,7 @@ impl RwiCommandProcessor {
                 original_caller: caller_display.clone(),
                 original_callee: callee_display.clone(),
                 max_forwards: 70,
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at: call_created_at.to_rfc3339(),
                 metadata: if metadata.is_empty() {
                     None
                 } else {
@@ -1562,7 +1563,7 @@ impl RwiCommandProcessor {
 
             let originate_recording = record_on_media.as_ref().map(|rec| {
                 let path = if rec.storage.path.trim().is_empty() {
-                    default_originate_recorder_path(&server, &call_id)
+                    default_originate_recorder_path(&server, &call_id, call_created_at)
                 } else {
                     rec.storage.path.clone()
                 };
@@ -1654,6 +1655,7 @@ impl RwiCommandProcessor {
                         path: default_originate_recorder_path(
                             &server,
                             &format!("{call_id}-ringing"),
+                            call_created_at,
                         ),
                         max_duration_secs: None,
                         beep: false,
@@ -3818,18 +3820,22 @@ pub enum CommandResult {
 }
 
 /// Default recorder file for an originated call's `record` option:
-/// `<[recording].path>/<sanitized call_id>.wav` (mirrors
-/// `AppState::get_recorder_file`), creating the directory when needed.
-fn default_originate_recorder_path(server: &SipServerRef, call_id: &str) -> String {
+/// `<output_dir>/<sanitized call_id>.wav` (honoring `[recording].subdir`
+/// `daily`/`hourly` using the call's start timestamp `at`), creating the
+/// directory when needed.
+fn default_originate_recorder_path(
+    server: &SipServerRef,
+    call_id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> String {
     let policy_guard = server.recording_policy.load();
-    let root = policy_guard
+    let dir = policy_guard
         .as_ref()
         .as_ref()
-        .map(|policy| policy.recorder_path())
-        .unwrap_or_else(crate::config::default_config_recorder_path);
-    let root = std::path::Path::new(&root);
-    let _ = std::fs::create_dir_all(root);
-    let mut file = root.join(crate::utils::sanitize_id(call_id));
+        .map(|policy| policy.recording_output_dir(at))
+        .unwrap_or_else(|| std::path::PathBuf::from(crate::config::default_config_recorder_path()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut file = dir.join(crate::utils::sanitize_id(call_id));
     file.set_extension("wav");
     file.to_string_lossy().to_string()
 }

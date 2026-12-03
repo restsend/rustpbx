@@ -16,9 +16,7 @@ use super::recording_artifacts::upload_success_marker_path;
 
 use crate::{
     call_errors::{ErrSeverity, TraceEvent, TraceKind, append_trace},
-    callrecord::{
-        CallRecord, CallRecordHook, CallRecordMedia, UploadFailedMarker, is_direct_child_of_root,
-    },
+    callrecord::{CallRecord, CallRecordHook, CallRecordMedia, UploadFailedMarker},
     config::{RecordingPolicy, RecordingType},
     models::call_record::extract_sip_username,
     rwi::{RwiGatewayRef, proto::RecordingMetadata},
@@ -611,101 +609,6 @@ impl RecordingUploadHook {
     pub fn with_rwi_gateway(mut self, gw: RwiGatewayRef) -> Self {
         self.rwi_gateway = Some(gw);
         self
-    }
-
-    /// Rename local recording artifacts (wav + signaling jsonl sidecar) into
-    /// their daily/hourly archive subdirectory during enrichment, i.e.
-    /// BEFORE the CDR row is persisted, so `recording_url`, `sipflow_jsonl`
-    /// and `recording_segments` metadata reference the final on-disk layout.
-    /// Archiving only in `on_record_completed` left stale pre-archive paths
-    /// in the database (downloads then 404'd on the moved files).
-    async fn archive_local_artifacts(&self, policy: &RecordingPolicy, record: &mut CallRecord) {
-        use crate::callrecord::{RecordingSubdir, local_archive_path};
-
-        let subdir = RecordingSubdir::parse(policy.subdir.as_deref());
-        let root = policy.recorder_path();
-
-        let mut renames: HashMap<String, String> = HashMap::new();
-        let mut first_media_url: Option<String> = None;
-
-        for index in 0..record.recorder.len() {
-            let (track_id, path) = {
-                let media = &record.recorder[index];
-                (media.track_id.clone(), media.path.clone())
-            };
-            // Only archive artifacts this pipeline generated directly under
-            // the recorder root (segment WAVs + signaling sidecars). Files
-            // recorded to operator-supplied custom paths (e.g. an RWI
-            // `record` option pointing outside the root) keep their original
-            // location until the completed stage, matching historical
-            // behavior.
-            if !is_direct_child_of_root(&root, Path::new(&path)) {
-                continue;
-            }
-            let dest = local_archive_path(&root, Path::new(&path), subdir, record.start_time);
-            if dest.as_path() == Path::new(&path) {
-                continue;
-            }
-            if let Some(parent) = dest.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            match tokio::fs::rename(&path, &dest).await {
-                Ok(()) => {
-                    let archived = dest.to_string_lossy().into_owned();
-                    info!(
-                        call_id = %record.call_id,
-                        track_id,
-                        from = %path,
-                        to = %archived,
-                        "local recording archived"
-                    );
-                    if first_media_url.is_none() && track_id != "signaling" {
-                        first_media_url = Some(archived.clone());
-                    }
-                    if let Some(media) = record.recorder.get_mut(index) {
-                        media.path = archived.clone();
-                        let extra = media.extra.get_or_insert_with(HashMap::new);
-                        extra.insert("uploadUrl".to_string(), json!(archived.clone()));
-                    }
-                    renames.insert(path, archived);
-                }
-                Err(err) => {
-                    warn!(
-                        call_id = %record.call_id,
-                        from = %path,
-                        to = %dest.display(),
-                        %err,
-                        "local recording archive failed; keeping original path"
-                    );
-                }
-            }
-        }
-
-        if renames.is_empty() {
-            return;
-        }
-
-        if let Some(url) = first_media_url {
-            record.details.recording_url = Some(url);
-        }
-
-        if let Some(metadata) = record.details.metadata.as_mut() {
-            if let Some(serde_json::Value::String(jsonl)) = metadata.get_mut("sipflow_jsonl")
-                && let Some(archived) = renames.get(jsonl)
-            {
-                *jsonl = archived.clone();
-            }
-            if let Some(serde_json::Value::Array(segments)) = metadata.get_mut("recording_segments")
-            {
-                for segment in segments.iter_mut() {
-                    if let Some(serde_json::Value::String(path)) = segment.get_mut("path")
-                        && let Some(archived) = renames.get(path)
-                    {
-                        *path = archived.clone();
-                    }
-                }
-            }
-        }
     }
 
     fn required(value: &Option<String>, name: &str) -> Result<String> {
@@ -1764,25 +1667,19 @@ impl CallRecordHook for RecordingUploadHook {
             }
         };
         let (policy, targets) = resolved.expect("resolved checked above");
-        for record in records {
-            match policy.effective_recording_type() {
-                RecordingType::Local => self.archive_local_artifacts(&policy, record).await,
-                RecordingType::S3 => {
-                    // Move generated artifacts into their final dated layout first,
-                    // then persist the remote URL before the asynchronous upload.
-                    self.archive_local_artifacts(&policy, record).await;
-                    Self::preconstruct_s3_urls(&policy, &targets, record)?;
-                }
-                RecordingType::Http | RecordingType::Sipflow => {}
+        if policy.effective_recording_type() == RecordingType::S3 {
+            // Auto-generated recordings are already written into their dated
+            // layout `{root}/{YYYYMMDD}[/{HH}]/`; preconstruct remote URLs in
+            // memory before the CDR row is persisted and uploaded asynchronously.
+            for record in records {
+                Self::preconstruct_s3_urls(&policy, &targets, record)?;
             }
         }
         Ok(())
     }
 
     async fn on_record_completed(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
-        use crate::callrecord::{
-            RecordingSubdir, local_archive_path, write_upload_failed_marker_ex,
-        };
+        use crate::callrecord::write_upload_failed_marker_ex;
         use std::time::Instant;
 
         // Runs AFTER `CallRecordSaver::save`: the in-memory trace append keeps
@@ -1863,9 +1760,6 @@ impl CallRecordHook for RecordingUploadHook {
                 "recording http upload is not configured (missing url?)"
             ));
         }
-        let subdir = RecordingSubdir::parse(policy.subdir.as_deref());
-        let root = policy.recorder_path();
-
         for record in records {
             // File entries are finalized recording artifacts (wav + optional jsonl).
             let mut first_uploaded_url = None;
@@ -1880,31 +1774,43 @@ impl CallRecordHook for RecordingUploadHook {
                         media_source_tag(media),
                     )
                 };
-                if !Path::new(&path).exists() {
-                    warn!(
-                        call_id = %record.call_id,
-                        track_id,
-                        path,
-                        "recording upload skipped missing local media"
-                    );
-                    trace_post_save(
-                        record,
-                        self.db.as_ref(),
-                        recording_trace_event(
-                            ErrSeverity::Error,
-                            recording_trace_codes::MEDIA_MISSING,
-                            "recording upload skipped missing local media",
-                            Some(record.start_time),
-                            serde_json::json!({
-                                "stage": "completed",
-                                "path": path,
-                                "track_id": track_id,
-                            }),
-                        ),
-                    )
-                    .await;
-                    continue;
-                }
+                let data_len = match std::fs::metadata(&path) {
+                    Ok(meta) => meta.len(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        warn!(
+                            call_id = %record.call_id,
+                            track_id,
+                            path,
+                            "recording upload skipped missing local media"
+                        );
+                        trace_post_save(
+                            record,
+                            self.db.as_ref(),
+                            recording_trace_event(
+                                ErrSeverity::Error,
+                                recording_trace_codes::MEDIA_MISSING,
+                                "recording upload skipped missing local media",
+                                Some(record.start_time),
+                                serde_json::json!({
+                                    "stage": "completed",
+                                    "path": path,
+                                    "track_id": track_id,
+                                }),
+                            ),
+                        )
+                        .await;
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!(
+                            call_id = %record.call_id,
+                            track_id,
+                            path,
+                            "recording upload failed to stat local media: {err}"
+                        );
+                        continue;
+                    }
+                };
 
                 if recording_type == RecordingType::S3 {
                     // Route this entry to its own target: the source tag's
@@ -2056,40 +1962,7 @@ impl CallRecordHook for RecordingUploadHook {
 
                 match recording_type {
                     RecordingType::Local => {
-                        let data_len = match tokio::fs::metadata(&path).await {
-                            Ok(meta) => meta.len(),
-                            Err(err) => {
-                                warn!(
-                                    call_id = %record.call_id,
-                                    track_id,
-                                    path,
-                                    "recording upload failed to stat local media: {err}"
-                                );
-                                continue;
-                            }
-                        };
-                        let dest =
-                            local_archive_path(&root, Path::new(&path), subdir, record.start_time);
-                        if let Some(parent) = dest.parent() {
-                            let _ = tokio::fs::create_dir_all(parent).await;
-                        }
-                        let archived = if dest.as_path() != Path::new(&path) {
-                            match tokio::fs::rename(&path, &dest).await {
-                                Ok(()) => dest.to_string_lossy().into_owned(),
-                                Err(err) => {
-                                    warn!(
-                                        call_id = %record.call_id,
-                                        from = %path,
-                                        to = %dest.display(),
-                                        %err,
-                                        "local recording archive failed; keeping original path"
-                                    );
-                                    path.clone()
-                                }
-                            }
-                        } else {
-                            path.clone()
-                        };
+                        let archived = path.clone();
                         info!(
                             call_id = %record.call_id,
                             track_id,
@@ -2687,13 +2560,6 @@ mod tests {
     async fn s3_enrich_preconstructs_recording_url() {
         let dir = tempfile::tempdir().expect("tempdir");
         let recorder_root = dir.path().join("recorders");
-        tokio::fs::create_dir_all(&recorder_root)
-            .await
-            .expect("create recorder root");
-        let recording = recorder_root.join("call.wav");
-        tokio::fs::write(&recording, b"wav")
-            .await
-            .expect("write recording");
         let policy = RecordingPolicy {
             enabled: Some(true),
             recording_type: Some(RecordingType::S3),
@@ -2707,8 +2573,16 @@ mod tests {
             root: Some("recordings".into()),
             ..Default::default()
         };
-        let (hook, _upload_manager, _) = RecordingUploadHook::new(policy).expect("recording hook");
         let now = chrono::Utc::now();
+        let output_dir = policy.recording_output_dir(now);
+        tokio::fs::create_dir_all(&output_dir)
+            .await
+            .expect("create recorder output dir");
+        let recording = output_dir.join("call.wav");
+        tokio::fs::write(&recording, b"wav")
+            .await
+            .expect("write recording");
+        let (hook, _upload_manager, _) = RecordingUploadHook::new(policy).expect("recording hook");
         let mut record = CallRecord {
             call_id: "preconstructed-url".into(),
             start_time: now,
@@ -2743,8 +2617,7 @@ mod tests {
                 .and_then(|url| url.as_str()),
             Some(expected.as_str())
         );
-        assert!(Path::new(&record.recorder[0].path).exists());
-        assert!(!recording.exists());
+        assert!(recording.exists(), "recording stays in place; enrich does not move files");
     }
 
     #[tokio::test]
@@ -3176,12 +3049,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_type_archives_into_daily_subdir() {
+    async fn local_type_keeps_daily_output_path_in_place() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_string_lossy().into_owned();
-        let path = dir.path().join("sess.wav");
-        tokio::fs::write(&path, b"wav").await.expect("write");
-        let path_str = path.to_string_lossy().into_owned();
         let policy = RecordingPolicy {
             enabled: Some(true),
             recording_type: Some(RecordingType::Local),
@@ -3189,17 +3059,24 @@ mod tests {
             subdir: Some("daily".into()),
             ..Default::default()
         };
-        let (hook, _upload_manager, _) = RecordingUploadHook::new(policy).expect("hook");
         let now = chrono::Utc::now();
+        let output_dir = policy.recording_output_dir(now);
+        tokio::fs::create_dir_all(&output_dir)
+            .await
+            .expect("mkdir daily");
+        let path = output_dir.join("sess.wav");
+        tokio::fs::write(&path, b"wav").await.expect("write");
+        let path_str = path.to_string_lossy().into_owned();
+        let (hook, _upload_manager, _) = RecordingUploadHook::new(policy).expect("hook");
         let mut record = CallRecord {
-            call_id: "local-archive".into(),
+            call_id: "local-daily".into(),
             start_time: now,
             answer_time: Some(now),
             end_time: now,
             recorder: vec![CallRecordMedia {
                 unique_id: None,
                 track_id: "mixed".into(),
-                path: path_str,
+                path: path_str.clone(),
                 size: 3,
                 extra: None,
             }],
@@ -3208,23 +3085,20 @@ mod tests {
         };
         hook.on_record_completed(std::slice::from_mut(&mut record))
             .await
-            .expect("archive");
+            .expect("completed");
         let day = now.format("%Y%m%d").to_string();
-        let archived = Path::new(&root).join(&day).join("sess.wav");
-        assert!(archived.exists(), "archived under daily subdir");
+        let expected = Path::new(&root).join(&day).join("sess.wav");
+        assert!(expected.exists(), "written directly under daily subdir");
         assert_eq!(
             record.details.recording_url.as_deref(),
-            Some(archived.to_string_lossy().as_ref())
+            Some(expected.to_string_lossy().as_ref())
         );
     }
 
     #[tokio::test]
-    async fn local_type_archives_into_hourly_subdir() {
+    async fn local_type_keeps_hourly_output_path_in_place() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_string_lossy().into_owned();
-        let path = dir.path().join("sess.wav");
-        tokio::fs::write(&path, b"wav").await.expect("write");
-        let path_str = path.to_string_lossy().into_owned();
         let policy = RecordingPolicy {
             enabled: Some(true),
             recording_type: Some(RecordingType::Local),
@@ -3232,8 +3106,15 @@ mod tests {
             subdir: Some("hourly".into()),
             ..Default::default()
         };
-        let (hook, _upload_manager, _) = RecordingUploadHook::new(policy).expect("hook");
         let now = chrono::Utc::now();
+        let output_dir = policy.recording_output_dir(now);
+        tokio::fs::create_dir_all(&output_dir)
+            .await
+            .expect("mkdir hourly");
+        let path = output_dir.join("sess.wav");
+        tokio::fs::write(&path, b"wav").await.expect("write");
+        let path_str = path.to_string_lossy().into_owned();
+        let (hook, _upload_manager, _) = RecordingUploadHook::new(policy).expect("hook");
         let mut record = CallRecord {
             call_id: "local-hourly".into(),
             start_time: now,
@@ -3251,11 +3132,15 @@ mod tests {
         };
         hook.on_record_completed(std::slice::from_mut(&mut record))
             .await
-            .expect("archive");
+            .expect("completed");
         let day = now.format("%Y%m%d").to_string();
         let hour = now.format("%H").to_string();
-        let archived = Path::new(&root).join(&day).join(&hour).join("sess.wav");
-        assert!(archived.exists(), "archived under hourly subdir");
+        let expected = Path::new(&root).join(&day).join(&hour).join("sess.wav");
+        assert!(expected.exists(), "written directly under hourly subdir");
+        assert_eq!(
+            record.details.recording_url.as_deref(),
+            Some(expected.to_string_lossy().as_ref())
+        );
     }
 
     #[tokio::test]
@@ -3341,111 +3226,9 @@ mod tests {
     /// `recording_segments` metadata reference the final daily layout —
     /// archiving only in `on_record_completed` left stale pre-archive paths
     /// in the database and downloads 404'd.
-    #[tokio::test]
-    async fn enrich_archives_into_daily_subdir_and_rewrites_paths() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().to_string_lossy().into_owned();
-        let wav = dir.path().join("sess.wav");
-        let jsonl = dir.path().join("sess.jsonl");
-        tokio::fs::write(&wav, b"wav").await.expect("write wav");
-        tokio::fs::write(&jsonl, b"{}\n")
-            .await
-            .expect("write jsonl");
-        let wav_s = wav.to_string_lossy().into_owned();
-        let jsonl_s = jsonl.to_string_lossy().into_owned();
-
-        let policy = RecordingPolicy {
-            enabled: Some(true),
-            recording_type: Some(RecordingType::Local),
-            path: Some(root.clone()),
-            subdir: Some("daily".into()),
-            ..Default::default()
-        };
-        let (hook, _upload_manager, _) = RecordingUploadHook::new(policy).expect("hook");
-        let now = chrono::Utc::now();
-        let mut record = CallRecord {
-            call_id: "enrich-archive".into(),
-            start_time: now,
-            answer_time: Some(now),
-            end_time: now,
-            recorder: vec![
-                CallRecordMedia {
-                    unique_id: None,
-                    track_id: "segment:full:1".into(),
-                    path: wav_s,
-                    size: 3,
-                    extra: None,
-                },
-                CallRecordMedia {
-                    unique_id: None,
-                    track_id: "signaling".into(),
-                    path: jsonl_s,
-                    size: 2,
-                    extra: None,
-                },
-            ],
-            details: CallDetails {
-                metadata: Some(HashMap::from([
-                    (
-                        "sipflow_jsonl".to_string(),
-                        json!(jsonl.to_string_lossy().into_owned()),
-                    ),
-                    (
-                        "recording_segments".to_string(),
-                        json!([{ "path": wav.to_string_lossy().into_owned() }]),
-                    ),
-                ])),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        hook.on_record_enrich(std::slice::from_mut(&mut record))
-            .await
-            .expect("enrich");
-
-        let day = now.format("%Y%m%d").to_string();
-        let archived_wav = Path::new(&root).join(&day).join("sess.wav");
-        let archived_jsonl = Path::new(&root).join(&day).join("sess.jsonl");
-        assert!(archived_wav.exists(), "wav archived under daily subdir");
-        assert!(archived_jsonl.exists(), "jsonl archived under daily subdir");
-        assert!(!wav.exists() && !jsonl.exists(), "originals moved");
-
-        assert_eq!(
-            record.recorder[0].path,
-            archived_wav.to_string_lossy().into_owned()
-        );
-        assert_eq!(
-            record.details.recording_url.as_deref(),
-            Some(archived_wav.to_string_lossy().as_ref()),
-            "recording_url must reference the archived path before the DB save"
-        );
-        let meta = record.details.metadata.as_ref().expect("metadata kept");
-        assert_eq!(
-            meta.get("sipflow_jsonl"),
-            Some(&json!(archived_jsonl.to_string_lossy().into_owned()))
-        );
-        assert_eq!(
-            meta.get("recording_segments")
-                .and_then(|s| s.get(0))
-                .and_then(|s| s.get("path")),
-            Some(&json!(archived_wav.to_string_lossy().into_owned()))
-        );
-
-        // completed after enrich is idempotent: no second move, URL stable.
-        hook.on_record_completed(std::slice::from_mut(&mut record))
-            .await
-            .expect("completed");
-        assert!(archived_wav.exists() && archived_jsonl.exists());
-        assert_eq!(
-            record.details.recording_url.as_deref(),
-            Some(archived_wav.to_string_lossy().as_ref())
-        );
-    }
-
     /// Files recorded to operator-supplied paths outside the recorder root
-    /// (e.g. an RWI `record` option) must not be moved during enrichment —
-    /// they keep the historical completed-stage behavior.
+    /// (e.g. an RWI `record` option) must not be moved during enrichment or
+    /// completion.
     #[tokio::test]
     async fn enrich_keeps_custom_path_recordings_in_place() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4461,5 +4244,142 @@ mod tests {
             .expect("trace array");
         let entry = trace_entry(trace, "recording.policy_missing");
         assert_eq!(entry["severity"], "warn");
+    }
+
+    #[test]
+    fn recording_output_dir_honors_daily_hourly_and_recording_type() {
+        use chrono::TimeZone;
+        let at = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 9, 15, 0).unwrap();
+
+        let local_default = RecordingPolicy {
+            path: Some("/rec".into()),
+            recording_type: Some(RecordingType::Local),
+            subdir: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            local_default.recording_output_dir(at),
+            PathBuf::from("/rec/20261203")
+        );
+
+        let local_hourly = RecordingPolicy {
+            path: Some("/rec".into()),
+            recording_type: Some(RecordingType::Local),
+            subdir: Some("hourly".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            local_hourly.recording_output_dir(at),
+            PathBuf::from("/rec/20261203/09")
+        );
+
+        let s3_hourly = RecordingPolicy {
+            path: Some("/rec".into()),
+            recording_type: Some(RecordingType::S3),
+            subdir: Some("hourly".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            s3_hourly.recording_output_dir(at),
+            PathBuf::from("/rec/20261203/09")
+        );
+
+        let http_hourly = RecordingPolicy {
+            path: Some("/rec".into()),
+            recording_type: Some(RecordingType::Http),
+            subdir: Some("hourly".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            http_hourly.recording_output_dir(at),
+            PathBuf::from("/rec/20261203/09")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_batch_keeps_direct_and_explicit_paths_in_place() {
+        use chrono::TimeZone;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().to_string();
+        let at = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 9, 15, 0).unwrap();
+
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            path: Some(root.clone()),
+            recording_type: Some(RecordingType::Local),
+            subdir: Some("hourly".into()),
+            ..Default::default()
+        };
+        let (hook, _, _) =
+            RecordingUploadHook::with_runtime(Arc::new(RecordingUploadRuntime::for_policy(Some(
+                policy.clone(),
+            ))))
+            .expect("hook");
+
+        // Record 1: auto-generated recording written directly into `{root}/20261203/09/`.
+        let hourly_dir = policy.recording_output_dir(at);
+        std::fs::create_dir_all(&hourly_dir).expect("mkdir hourly");
+        let direct_file = hourly_dir.join("call-direct.wav");
+        std::fs::write(&direct_file, b"direct-wav-bytes").expect("write direct");
+
+        // Record 2: explicit RWI/IVR path directly under `{root}/` — must NOT be moved.
+        let explicit_file = dir.path().join("call-explicit.wav");
+        std::fs::write(&explicit_file, b"explicit-wav").expect("write explicit");
+
+        let mut records = vec![
+            CallRecord {
+                call_id: "call-direct".into(),
+                start_time: at,
+                end_time: at,
+                recorder: vec![CallRecordMedia {
+                    unique_id: None,
+                    track_id: "mixed".into(),
+                    path: direct_file.to_string_lossy().into_owned(),
+                    size: 16,
+                    extra: None,
+                }],
+                details: CallDetails {
+                    recording_url: Some(direct_file.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            CallRecord {
+                call_id: "call-explicit".into(),
+                start_time: at,
+                end_time: at,
+                recorder: vec![CallRecordMedia {
+                    unique_id: None,
+                    track_id: "mixed".into(),
+                    path: explicit_file.to_string_lossy().into_owned(),
+                    size: 12,
+                    extra: None,
+                }],
+                details: CallDetails {
+                    recording_url: Some(explicit_file.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        hook.on_record_enrich(&mut records).await.expect("enrich");
+        hook.on_record_completed(&mut records)
+            .await
+            .expect("completed");
+
+        assert_eq!(
+            records[0].details.recording_url.as_deref(),
+            Some(direct_file.to_string_lossy().as_ref()),
+            "directly written hourly recording stays in place"
+        );
+        assert_eq!(
+            records[1].details.recording_url.as_deref(),
+            Some(explicit_file.to_string_lossy().as_ref()),
+            "explicit RWI/IVR recording path must stay in place"
+        );
+        assert!(direct_file.exists());
+        assert!(explicit_file.exists());
     }
 }

@@ -11325,7 +11325,7 @@ impl SipSession {
                             file_session_id.push_str(id);
                         }
                         let (resolved_seq, resolved_path) = crate::callrecord::segmented_wav_path(
-                            &self.recording_root_dir(),
+                            &self.recording_output_dir(),
                             &file_session_id,
                             seq,
                             &label,

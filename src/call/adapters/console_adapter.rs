@@ -112,7 +112,10 @@ pub fn console_to_call_command(
             config: RecordConfig {
                 unique_id: None,
                 discard: None,
-                path: path.unwrap_or_else(|| "recordings/console-recording.wav".to_string()),
+                // Empty path delegates to SipSession so manual console recordings
+                // land in `{recording_output_dir}/{session_id}_{seq:02}_{label}.wav`
+                // instead of overwriting a shared hardcoded file.
+                path: path.unwrap_or_default(),
                 max_duration_secs: None,
                 beep: true,
                 format,
@@ -257,6 +260,22 @@ mod tests {
         if let CallCommand::StartRecording { config } = start {
             assert_eq!(config.path, "/tmp/a.wav");
             assert_eq!(config.format.as_deref(), Some("wav"));
+        } else {
+            panic!("Expected StartRecording command");
+        }
+
+        // Omitted path leaves config.path empty so SipSession generates the
+        // session-scoped path under the configured recording output dir.
+        let default_start = console_to_call_command(
+            CallCommandPayload::StartRecording {
+                path: None,
+                format: None,
+            },
+            "session-123",
+        )
+        .unwrap();
+        if let CallCommand::StartRecording { config } = default_start {
+            assert!(config.path.is_empty());
         } else {
             panic!("Expected StartRecording command");
         }

@@ -778,15 +778,11 @@ pub async fn execute_action(
                     ctrl.play_audio(a, false).await?;
                 }
             }
-            let recording_path = format!(
-                "recordings/{}/{}.wav",
-                sess.variables
-                    .get("session_id")
-                    .unwrap_or(&"unknown".into()),
-                chrono::Utc::now().format("%Y%m%d_%H%M%S")
-            );
+            // Empty path delegates path generation to SipSession so torecord
+            // uses the unified `{recording_output_dir}/{session_id}_{seq}_{label}.wav`
+            // layout instead of a hardcoded relative directory.
             ctrl.start_recording(
-                recording_path,
+                String::new(),
                 max_duration_secs.map(|s| Duration::from_secs(s as u64)),
                 *beep,
             )

@@ -4,7 +4,7 @@ use crate::call::{
     TrunkContext, build_sip_uri,
 };
 use crate::config::{
-    DialplanHints, HttpRouterConfig, MediaProxyMode, RecordingAutoStartAt, RecordingPolicy, RtpConfig,
+    DialplanHints, HttpRouterConfig, MediaProxyMode, RecordingAutoStartAt, RtpConfig,
 };
 use crate::proxy::call::{CallRouter, RouteError, apply_allowed_codecs};
 use crate::proxy::data::ProxyDataContext;
@@ -561,6 +561,22 @@ impl CallRouter for HttpCallRouter {
                     }
                 }
 
+                // Extract trunk-level recording policy from the resolved attempt
+                // hints (arrival trunk → target trunk) before `attempts` moves
+                // into `strategy`, so HTTP route overrides layer cleanly as
+                // `config -> trunk -> dialplan`.
+                let trunk_recording_policy = attempts
+                    .iter()
+                    .find_map(|attempt| {
+                        let hints = attempt.hints.as_deref()?;
+                        let mut policy = hints.recording.clone();
+                        if let Some(enabled) = hints.enable_recording {
+                            policy.get_or_insert_with(Default::default).enabled = Some(enabled);
+                        }
+                        policy
+                    })
+                    .or_else(|| arrival_trunk.as_ref().and_then(|t| t.recording.clone()));
+
                 // A single timed target can use the sequential dialer's attempt timer.
                 let has_single_attempt_timeout = matches!(
                     attempts.as_slice(),
@@ -660,15 +676,21 @@ impl CallRouter for HttpCallRouter {
 
                 dialplan = dialplan.with_targets(strategy);
 
+                if let Some(trunk_policy) = trunk_recording_policy {
+                    dialplan.recording = trunk_policy.new_recording_config();
+                    dialplan.recording_policy = Some(trunk_policy);
+                }
+
                 if result.record.is_some() {
                     if let Some(record) = result.record {
                         dialplan.recording.enabled = record;
                     }
-                    dialplan.recording_policy = Some(RecordingPolicy {
-                        enabled: result.record,
-                        auto_start_at: result.record_start_at,
-                        ..Default::default()
-                    });
+                    let mut policy = dialplan.recording_policy.take().unwrap_or_default();
+                    policy.enabled = result.record;
+                    if result.record_start_at.is_some() {
+                        policy.auto_start_at = result.record_start_at;
+                    }
+                    dialplan.recording_policy = Some(policy);
                 }
 
                 if let Some(mode) = result.media_proxy {

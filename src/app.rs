@@ -37,7 +37,6 @@ use sea_orm::DatabaseConnection;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::{
-    path::Path,
     sync::atomic::{AtomicBool, AtomicU64},
     time::Duration,
 };
@@ -205,23 +204,27 @@ impl AppStateInner {
 
     pub fn get_recorder_file(&self, session_id: &str) -> String {
         let sanitized_id = crate::utils::sanitize_id(session_id);
-        let recorder_root = self.config().recorder_path();
-        let root = Path::new(&recorder_root);
-        if !root.exists() {
-            match std::fs::create_dir_all(root) {
+        let dir = self
+            .config()
+            .recording
+            .as_ref()
+            .map(|policy| policy.recording_output_dir(chrono::Utc::now()))
+            .unwrap_or_else(|| std::path::PathBuf::from(self.config().recorder_path()));
+        if !dir.exists() {
+            match std::fs::create_dir_all(&dir) {
                 Ok(_) => {
-                    info!("created recorder root: {}", root.to_string_lossy());
+                    info!("created recorder dir: {}", dir.to_string_lossy());
                 }
                 Err(e) => {
                     warn!(
-                        "Failed to create recorder root: {} {}",
+                        "Failed to create recorder dir: {} {}",
                         e,
-                        root.to_string_lossy()
+                        dir.to_string_lossy()
                     );
                 }
             }
         }
-        let mut recorder_file = root.join(sanitized_id);
+        let mut recorder_file = dir.join(sanitized_id);
         recorder_file.set_extension("wav");
         recorder_file.to_string_lossy().to_string()
     }
