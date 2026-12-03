@@ -18737,3 +18737,263 @@ async fn failed_replaced_record_cannot_clear_a_live_successors_gateway_state() {
     );
     drop(successor);
 }
+
+/// Vendor G (P1, cross-node consultation transfer) regression: when the peer
+/// refuses the commit, the already-published retained outcome must be closed
+/// with a terminal outcome.
+///
+/// `run_retained_commit`'s cross-node branch reports
+/// `call_consultation_outcome {retained}` synchronously, ahead of the UPDATE
+/// (the success path's event order is unchanged). When the registration node
+/// answers 409/481 to a commit that carries a valid header (any failed
+/// `accept_attended_commit` gate), it never arms the handoff fact; the
+/// delivery task reports the refusal back to the actor, which closes the
+/// promise with the join it kept — otherwise the consumer waits forever for
+/// a handoff fact that never comes.
+///
+/// Response matrix: 409 / 481 → the promise closes; no promise (the commit
+/// header cannot be armed) → a refusal produces no command; a replayed
+/// refusal → idempotent.
+#[tokio::test]
+async fn retained_commit_refused_by_the_peer_closes_the_promised_outcome() {
+    use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+    use crate::rwi::gateway::EventCacheEntry;
+    use crate::proxy::server::SipServerInner;
+    use rsipstack::dialog::invitation::InviteOption;
+    use rsipstack::sip::{SipMessage, StatusCode};
+    use rsipstack::transport::udp::UdpConnection;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
+
+    /// One dispatcher-side session whose retained leg lives on a remote
+    /// registration node (a real UDP peer dialog), the data join stamped for
+    /// that dialog, the commit duty armed with `transferor`.
+    struct Rig {
+        session: SipSession,
+        server: Arc<SipServerInner>,
+        peer: UdpSocket,
+        retained: LegId,
+        commands: mpsc::Receiver<CallCommand>,
+        events: tokio::sync::broadcast::Receiver<EventCacheEntry>,
+        serving: tokio::task::JoinHandle<()>,
+    }
+
+    async fn armed_commit_rig(transferor: &str) -> Rig {
+        let gateway = crate::rwi::RwiGateway::new();
+        let events = gateway.subscribe_events();
+        let (server, _) = create_test_server_with_rwi_gateway(
+            Default::default(), Arc::new(parking_lot::RwLock::new(gateway)),
+        )
+        .await;
+        let request = create_test_request(
+            rsipstack::sip::Method::Invite, "transferor", None, "example.test", None,
+        );
+        let dialplan = crate::call::Dialplan::new(
+            "consult-call".into(), request, crate::call::DialDirection::Outbound,
+        );
+        let (mut session, _handle, commands) =
+            build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+        session.meta.consult_parent_session_id = Some("root-call".into());
+        session.meta.consult_session_id = Some("consult-call".into());
+        session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+            agent_id: transferor.into(), root_session_id: "root-call".into(), connected: true,
+        });
+        let mut headers = Vec::new();
+        let selected_call_id = "consult-call-r1";
+        assert!(session.stamp_agent_consultation_data_join(
+            &mut headers, true, Some(crate::call::domain::LegPurpose::Agent), selected_call_id,
+        ).is_some());
+
+        // A real peer dialog for the retained leg so the commit UPDATE goes
+        // out on the wire and can be answered.
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let endpoint = server.endpoint.inner.clone();
+        for addr in endpoint.transport_layer.get_addrs() {
+            endpoint.transport_layer.del_transport(&addr);
+        }
+        let transport = UdpConnection::create_connection("127.0.0.1:0".parse().unwrap(), None, None)
+            .await
+            .unwrap();
+        let local_addr = transport.get_addr().addr.to_string();
+        endpoint.transport_layer.add_transport(transport.into());
+        let serving_endpoint = endpoint.clone();
+        let serving = tokio::spawn(async move { serving_endpoint.serve().await.unwrap() });
+        let target: rsipstack::sip::Uri = format!("sip:peer@{peer_addr}").parse().unwrap();
+        let origin: rsipstack::sip::Uri = format!("sip:dispatcher@{local_addr}").parse().unwrap();
+        let (dialog_tx, mut dialog_rx) = mpsc::unbounded_channel();
+        let dial = server.dialog_layer.do_invite(
+            InviteOption {
+                caller: origin,
+                callee: target.clone(),
+                contact: target.clone(),
+                call_id: Some(selected_call_id.into()),
+                ..Default::default()
+            },
+            dialog_tx,
+        );
+        let mut packet = [0; 8192];
+        let answer = async {
+            let (size, source) = peer.recv_from(&mut packet).await.unwrap();
+            let SipMessage::Request(invite) = SipMessage::try_from(&packet[..size]).unwrap() else {
+                panic!("expected an INVITE on the peer transport");
+            };
+            let mut response = endpoint.make_response(&invite, StatusCode::OK, None);
+            response.headers.retain(|header| !matches!(header, rsipstack::sip::Header::To(_)));
+            response.headers.push(rsipstack::sip::Header::To(format!("<{target}>;tag=peer").into()));
+            response.headers.push(rsipstack::sip::Header::Contact(format!("<{target}>").into()));
+            peer.send_to(response.to_string().as_bytes(), source).await.unwrap();
+        };
+        let (accepted, ()) = timeout(Duration::from_secs(3), async { tokio::join!(dial, answer) })
+            .await
+            .expect("peer SIP dialog must establish");
+        let (dialog, response) = accepted.unwrap();
+        assert_eq!(response.unwrap().status_code, StatusCode::OK);
+        while dialog_rx.try_recv().is_ok() {}
+
+        let retained = LegId::from("target-agent");
+        let mut leg = Leg::new(retained.clone());
+        leg.agent_id = Some("agent-b".into());
+        leg.state = LegState::Connected;
+        // The retained leg lives on another cluster node → cross-node branch.
+        leg.remote_registered = true;
+        session.legs.insert(retained.clone(), leg);
+        session.callee_dialogs.insert(dialog.id(), ());
+        session.legs.set_dialog(retained.clone(), Dialog::Invite(dialog));
+        session.caller_dialog = None;
+        session.conference = Some(ConferenceAttachment {
+            leg_id: retained.clone(),
+            conference_id: "transfer-room".into(),
+            pre_transfer_state: Some(LegState::Connected),
+        });
+        let mut events = events;
+        while events.try_recv().is_ok() {}
+        Rig { session, server, peer, retained, commands, events, serving }
+    }
+
+    /// Wait for the commit UPDATE on the wire and answer it with `status`.
+    async fn answer_commit(
+        rig: &mut Rig,
+        status: StatusCode,
+        armed: bool,
+    ) -> rsipstack::sip::Request {
+        let endpoint = rig.server.endpoint.inner.clone();
+        let mut packet = [0; 8192];
+        let update = timeout(Duration::from_secs(3), async {
+            loop {
+                let (size, source) = rig.peer.recv_from(&mut packet).await.unwrap();
+                if let SipMessage::Request(request) = SipMessage::try_from(&packet[..size]).unwrap()
+                    && request.method == rsipstack::sip::Method::Update
+                {
+                    let response = endpoint.make_response(&request, status, None);
+                    rig.peer.send_to(response.to_string().as_bytes(), source).await.unwrap();
+                    break request;
+                }
+            }
+        })
+        .await
+        .expect("the commit UPDATE must go out");
+        // main rides the RFC 7433 UUI header (consult-state=talk), not an
+        // X-* commit header (协议红线). The bare presentation marker has no
+        // commit facts; an armed commit carries commit-root=<root>.
+        assert_eq!(
+            update.headers.iter().any(|header| header
+                .name()
+                .eq_ignore_ascii_case("User-to-User")
+                && format!("{}", header.value()).contains("commit-root")),
+            armed,
+            "commit facts presence must match arming"
+        );
+        update
+    }
+
+    fn consultation_events(
+        events: &mut tokio::sync::broadcast::Receiver<EventCacheEntry>,
+    ) -> Vec<crate::rwi::proto::RwiEvent> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .map(|entry| entry.event)
+            .filter(|event| {
+                matches!(
+                    event.event_type,
+                    "call_consultation_outcome" | "call_transfer_retained"
+                )
+            })
+            .collect()
+    }
+
+    // Response matrix: every explicit refusal closes the promise.
+    for status in [StatusCode::Conflict, StatusCode::CallTransactionDoesNotExist] {
+        let mut rig = armed_commit_rig("agent-a").await;
+        rig.session.run_retained_commit(
+            &rig.retained, "root-call".into(), crate::call::DialDirection::Inbound,
+            Some("agent-a".into()), None,
+        );
+
+        // The promise goes out first — the success path is unchanged.
+        let published = consultation_events(&mut rig.events);
+        assert_eq!(published.len(), 1, "{status}: one outcome, ahead of the UPDATE");
+        assert_eq!(published[0].event_type, "call_consultation_outcome");
+        assert_eq!(published[0].payload["consultation_outcome"], "retained");
+
+        // The registration node refuses the commit.
+        answer_commit(&mut rig, status.clone(), true).await;
+
+        // The delivery task reports the refusal back to the actor (the
+        // session's own command channel), which closes the promise.
+        let command = timeout(Duration::from_secs(3), rig.commands.recv())
+            .await
+            .expect("a refusal is reported back to the actor")
+            .expect("command channel open");
+        let CallCommand::RetainedCommitRejected { leg } = command else {
+            panic!("{status}: unexpected command after a refused commit")
+        };
+        assert_eq!(leg, rig.retained);
+        let result = rig
+            .session
+            .execute_command(CallCommand::RetainedCommitRejected { leg }, None)
+            .await;
+        assert!(result.success);
+
+        let closed = consultation_events(&mut rig.events);
+        assert_eq!(closed.len(), 1, "{status}: the promise is closed exactly once: {closed:?}");
+        assert_eq!(closed[0].event_type, "call_consultation_outcome");
+        assert_eq!(closed[0].payload["consultation_outcome"], "closed");
+        assert_eq!(closed[0].payload["consult_session_id"], "consult-call");
+        assert_eq!(closed[0].payload["consult_parent_session_id"], "root-call");
+        assert!(closed[0].payload.get("retained_transfer").is_none());
+
+        // Idempotent: a replayed rejection publishes nothing more, and no
+        // handoff fact ever appears for a refused commit.
+        let replay = rig
+            .session
+            .execute_command(CallCommand::RetainedCommitRejected { leg: rig.retained.clone() }, None)
+            .await;
+        assert!(replay.success);
+        assert!(consultation_events(&mut rig.events).is_empty(), "{status}: replay is a no-op");
+
+        rig.server.endpoint.shutdown();
+        rig.serving.abort();
+    }
+
+    // No promise, nothing to close: an unarmable commit (presentation marker
+    // only) that gets refused must not produce a rejection command.
+    {
+        let bad_transferor = "x".repeat(121);
+        let mut rig = armed_commit_rig(&bad_transferor).await;
+        rig.session.run_retained_commit(
+            &rig.retained, "root-call".into(), crate::call::DialDirection::Inbound,
+            Some(bad_transferor), None,
+        );
+        assert!(consultation_events(&mut rig.events).is_empty(), "unarmed: no outcome");
+        answer_commit(&mut rig, StatusCode::Conflict, false).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            rig.commands.try_recv().is_err(),
+            "a refused marker without a promise reports nothing back"
+        );
+        assert!(consultation_events(&mut rig.events).is_empty());
+        rig.server.endpoint.shutdown();
+        rig.serving.abort();
+    }
+}

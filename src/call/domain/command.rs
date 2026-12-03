@@ -167,6 +167,17 @@ pub enum CallCommand {
         request: crate::call::app::QueueDiagnosticRequest,
     },
 
+    /// Internal self-command: the retained-commit UPDATE the session sent to
+    /// the registration node came back refused (any failed
+    /// `accept_attended_commit` gate → 409/481). The actor closes the
+    /// retained outcome promise it kept when reporting (the consumer of the
+    /// `retained` outcome would otherwise wait for the never-armed handoff
+    /// fact until the session ends). Never serialized onto the wire.
+    #[serde(skip)]
+    RetainedCommitRejected {
+        leg: crate::call::domain::LegId,
+    },
+
     /// Recovery-only origination, revalidated by the session when actually executed.
     #[serde(skip)]
     QueueRecoveryDial {
