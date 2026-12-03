@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
     QuerySelect, Set, TransactionTrait,
@@ -14,32 +16,166 @@ use std::time::Duration;
 /// If the referent table cannot be queried (DB hiccup / table missing), keep
 /// the id — the FK would not be enforceable anyway, and we must not lose the
 /// call record because of a verification query.
-macro_rules! fk_id_or_none {
-    ($db:expr, $entity:path, $id:expr) => {{
-        let result: Result<Option<i64>, sea_orm::DbErr> = match $id {
-            Some(id) if id > 0 => {
-                match <$entity>::find_by_id(id).one($db).await {
-                    Ok(Some(_)) => Ok(Some(id)),
-                    Ok(None) => Ok(None),
-                    Err(e) => {
-                        tracing::debug!(
-                            error = %e,
-                            "call record FK referent lookup failed; keeping id {id}"
-                        );
-                        Ok(Some(id))
-                    }
-                }
-            }
-            _ => Ok(None),
-        };
-        result
-    }};
+/// Validated positive FK IDs present in the database for a single batch of
+/// call records.
+///
+/// Nulling out stale FK IDs (e.g. an auto-created trunk / extension that was
+/// never persisted, or was deleted before the CDR landed) prevents the INSERT
+/// from failing with a `FOREIGN KEY constraint failed` error and losing the
+/// call record.
+///
+/// Collecting distinct IDs across the whole batch and querying each referent
+/// table once with `SELECT id ... WHERE id IN (...)` avoids up to
+/// `4 * batch_size` sequential `SELECT` round-trips before every batch INSERT.
+struct ValidatedFkIds {
+    departments: HashSet<i64>,
+    extensions: HashSet<i64>,
+    sip_trunks: HashSet<i64>,
+    routes: HashSet<i64>,
 }
 
-async fn build_active_model(
+impl ValidatedFkIds {
+    async fn resolve(db: &DatabaseConnection, records: &[CallRecord]) -> Self {
+        let mut department_ids = HashSet::new();
+        let mut extension_ids = HashSet::new();
+        let mut sip_trunk_ids = HashSet::new();
+        let mut route_ids = HashSet::new();
+
+        for record in records {
+            let details = &record.details;
+            if let Some(id) = details.department_id.filter(|&id| id > 0) {
+                department_ids.insert(id);
+            }
+            if let Some(id) = details.extension_id.filter(|&id| id > 0) {
+                extension_ids.insert(id);
+            }
+            if let Some(id) = details.sip_trunk_id.filter(|&id| id > 0) {
+                sip_trunk_ids.insert(id);
+            }
+            if let Some(id) = details.route_id.filter(|&id| id > 0) {
+                route_ids.insert(id);
+            }
+        }
+
+        let (departments, extensions, sip_trunks, routes) = tokio::join!(
+            filter_existing_ids::<rustpbx_models::department::Entity>(
+                db,
+                rustpbx_models::department::Column::Id,
+                department_ids,
+            ),
+            filter_existing_ids::<rustpbx_models::extension::Entity>(
+                db,
+                rustpbx_models::extension::Column::Id,
+                extension_ids,
+            ),
+            filter_existing_ids::<rustpbx_models::sip_trunk::Entity>(
+                db,
+                rustpbx_models::sip_trunk::Column::Id,
+                sip_trunk_ids,
+            ),
+            filter_existing_ids::<rustpbx_models::routing::Entity>(
+                db,
+                rustpbx_models::routing::Column::Id,
+                route_ids,
+            ),
+        );
+
+        Self {
+            departments,
+            extensions,
+            sip_trunks,
+            routes,
+        }
+    }
+
+    fn department(&self, id: Option<i64>) -> Option<i64> {
+        id.filter(|id| *id > 0 && self.departments.contains(id))
+    }
+
+    fn extension(&self, id: Option<i64>) -> Option<i64> {
+        id.filter(|id| *id > 0 && self.extensions.contains(id))
+    }
+
+    fn sip_trunk(&self, id: Option<i64>) -> Option<i64> {
+        id.filter(|id| *id > 0 && self.sip_trunks.contains(id))
+    }
+
+    fn route(&self, id: Option<i64>) -> Option<i64> {
+        id.filter(|id| *id > 0 && self.routes.contains(id))
+    }
+}
+
+/// Return the subset of `ids` that exist in `E`.
+///
+/// If the referent table cannot be queried (DB hiccup / table missing), keep
+/// all `ids` — the FK would not be enforceable anyway, and we must not lose
+/// the call record because of a verification query.
+async fn filter_existing_ids<E>(
     db: &DatabaseConnection,
+    id_col: E::Column,
+    ids: HashSet<i64>,
+) -> HashSet<i64>
+where
+    E: EntityTrait,
+    E::Column: ColumnTrait,
+{
+    if ids.is_empty() {
+        return ids;
+    }
+    let lookup: Vec<i64> = ids.iter().copied().collect();
+    match E::find()
+        .select_only()
+        .column(id_col)
+        .filter(id_col.is_in(lookup))
+        .into_tuple::<i64>()
+        .all(db)
+        .await
+    {
+        Ok(found) => found.into_iter().collect(),
+        Err(e) => {
+            tracing::debug!(
+                error = %e,
+                table = %E::default().table_name(),
+                count = ids.len(),
+                "call record batch FK referent lookup failed; keeping ids"
+            );
+            ids
+        }
+    }
+}
+
+fn is_foreign_key_violation(error: &anyhow::Error) -> bool {
+    use sea_orm::{DbErr, RuntimeErr::SqlxError};
+
+    let Some(DbErr::Exec(SqlxError(error)) | DbErr::Query(SqlxError(error))) =
+        error.downcast_ref::<DbErr>()
+    else {
+        return false;
+    };
+    error
+        .as_database_error()
+        .map(|e| {
+            // SQLite: FOREIGN KEY constraint failed; MySQL: a foreign key
+            // constraint fails (insert child row / delete parent row).
+            e.code().as_deref() == Some("787") || e.code().as_deref() == Some("1452")
+        })
+        .unwrap_or(false)
+}
+
+fn has_any_fk_id(records: &[CallRecord]) -> bool {
+    records.iter().any(|record| {
+        let details = &record.details;
+        details.department_id.is_some()
+            || details.extension_id.is_some()
+            || details.sip_trunk_id.is_some()
+            || details.route_id.is_some()
+    })
+}
+
+fn build_active_model(
     record: &CallRecord,
-) -> anyhow::Result<rustpbx_models::call_record::ActiveModel> {
+    valid_fks: Option<&ValidatedFkIds>,
+) -> rustpbx_models::call_record::ActiveModel {
     use rustpbx_models::call_record::ActiveModel;
 
     let details = &record.details;
@@ -51,16 +187,24 @@ async fn build_active_model(
     let caller_name = details.caller_name.clone();
     let agent_name = details.agent_name.clone();
     let queue = details.queue.clone();
-    // Validate FK referents before insert so stale in-memory ids cannot fail
-    // the write (see `fk_id_or_none`).
-    let department_id = fk_id_or_none!(
-        db,
-        rustpbx_models::department::Entity,
-        details.department_id
-    )?;
-    let extension_id = fk_id_or_none!(db, rustpbx_models::extension::Entity, details.extension_id)?;
-    let sip_trunk_id = fk_id_or_none!(db, rustpbx_models::sip_trunk::Entity, details.sip_trunk_id)?;
-    let route_id = fk_id_or_none!(db, rustpbx_models::routing::Entity, details.route_id)?;
+    // Optimistic insert: FK referents are validated ONLY after a FK-violation
+    // retry (see `persist_call_records`) — the happy path pays no per-record
+    // SELECT round-trips (the old `fk_id_or_none!` walk cost up to 4 queries
+    // per record before every batch insert).
+    let (department_id, extension_id, sip_trunk_id, route_id) = match valid_fks {
+        Some(valid) => (
+            valid.department(details.department_id),
+            valid.extension(details.extension_id),
+            valid.sip_trunk(details.sip_trunk_id),
+            valid.route(details.route_id),
+        ),
+        None => (
+            details.department_id,
+            details.extension_id,
+            details.sip_trunk_id,
+            details.route_id,
+        ),
+    };
     let sip_gateway = details.sip_gateway.clone();
 
     let rewrite_original_from = if !details.rewrite.caller_original.is_empty() {
@@ -183,7 +327,7 @@ async fn build_active_model(
         ..Default::default()
     };
 
-    Ok(active)
+    active
 }
 
 /// How long a node that only carries a leg waits for the row's owner to write
@@ -364,7 +508,7 @@ async fn persist_records(
                 roots.push(owned.len());
             }
             owned.push(index);
-            models.push(build_active_model(db, record).await?);
+            models.push(build_active_model(record, None));
         } else {
             carried.push(record);
         }
@@ -378,10 +522,48 @@ async fn persist_records(
         crate::metrics::cdr::skipped_non_owner(carried.len() as u64);
     }
     let episode_ids = if roots.is_empty() {
-        upsert_call_record_models(db, models).await?;
-        Vec::new()
+        match upsert_call_record_models(db, models).await {
+            Ok(()) => Vec::new(),
+            // Optimistic insert hit a stale FK id: validate the batch's
+            // referents (4 batched IN-queries, not 4*N) and retry ONCE with
+            // the stale ids nulled. A second violation is a real error.
+            Err(e) if is_foreign_key_violation(&e) && has_any_fk_id(records) => {
+                tracing::warn!(
+                    batch_size = records.len(),
+                    error = %e,
+                    "call record batch hit FK violation; validating FK referents and retrying"
+                );
+                let valid_fks = ValidatedFkIds::resolve(db, records).await;
+                let retry_models: Vec<_> = records
+                    .iter()
+                    .filter(|record| record.owns_cdr_row())
+                    .map(|record| build_active_model(record, Some(&valid_fks)))
+                    .collect();
+                upsert_call_record_models(db, retry_models).await?;
+                Vec::new()
+            }
+            Err(e) => return Err(e.into()),
+        }
     } else {
-        persist_owned_episodes(db, records, &owned, models, roots).await?
+        match persist_owned_episodes(db, records, &owned, models, roots).await {
+            Ok(ids) => ids,
+            Err(e) if is_foreign_key_violation(&e) && has_any_fk_id(records) => {
+                tracing::warn!(
+                    batch_size = records.len(),
+                    error = %e,
+                    "call record episode batch hit FK violation; validating FK referents and retrying"
+                );
+                let valid_fks = ValidatedFkIds::resolve(db, records).await;
+                let retry_models: Vec<_> = records
+                    .iter()
+                    .filter(|record| record.owns_cdr_row())
+                    .map(|record| build_active_model(record, Some(&valid_fks)))
+                    .collect();
+                upsert_call_record_models(db, retry_models).await?;
+                Vec::new()
+            }
+            Err(e) => return Err(e.into()),
+        }
     };
     wait_for_owner_rows(db, &carried, owner_wait).await;
     Ok(episode_ids)
