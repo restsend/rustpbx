@@ -153,7 +153,9 @@ use sea_orm::sea_query::ExprTrait;
 
 // ── Metadata extraction ─────────────────────────────────────────────────
 
-fn sanitize(raw: &str, max: usize) -> String {
+/// Control-character-safe trim+truncate, shared with the release rollout
+/// handlers (device ids ride the same sanitization rules).
+pub(crate) fn sanitize(raw: &str, max: usize) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -596,6 +598,11 @@ pub async fn record_update_check(
         "env": params.get("env").map(|v| sanitize(v, 16)),
         "build_time": params.get("build_time").map(|v| sanitize(v, 32)),
         "git_commit": params.get("git_commit").map(|v| sanitize(v, 64)),
+        // Device id (REGISTER Contact `;did=` source value, sent by the
+        // client since it gates the value). Written for per-row drill-down
+        // only — rollout queries never parse JSON; they read the scalar
+        // `rollout:{version}` ledger rows instead.
+        "did": params.get("did").map(|v| sanitize(v, 64)),
         "user_agent": headers
             .get(axum::http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
