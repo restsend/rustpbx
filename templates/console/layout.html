@@ -27,6 +27,29 @@
             return perms.indexOf(perm) !== -1;
         };
         window.can = window.hasPermission;
+        // Format a backend UTC timestamp (RFC 3339, offset suffix or bare — a
+        // bare string is treated as UTC) in the viewer's local time. Falls
+        // back to the raw string when unparsable.
+        window.appLocalTime = function (v) {
+            if (v == null || v === '') return '';
+            var s = String(v);
+            var hasZone = /(?:z|[+-]\d{2}:?\d{2})$/i.test(s);
+            var d = new Date(hasZone ? s : s + 'Z');
+            if (isNaN(d.getTime())) return s;
+            var p = function (n) { return String(n).padStart(2, '0'); };
+            return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' '
+                + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+        };
+        // Server-rendered timestamps are UTC; tag the element with
+        // [data-utc-time] and its text is converted to local time on load.
+        // Re-run applyUtcTimeEls(root) after dynamically replacing markup.
+        window.applyUtcTimeEls = function (root) {
+            (root || document).querySelectorAll('[data-utc-time]').forEach(function (el) {
+                var local = window.appLocalTime((el.textContent || '').trim());
+                if (local) el.textContent = local;
+            });
+        };
+        document.addEventListener('DOMContentLoaded', function () { window.applyUtcTimeEls(document); });
         // Client-side i18n lookup for use in JS/Alpine contexts.
         window.t = function (key) {
             const parts = key.split('.');

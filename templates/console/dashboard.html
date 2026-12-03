@@ -198,7 +198,7 @@
                                     {{ call.status }}
                                 </span>
                             </td>
-                            <td class="px-3 py-2 text-slate-500">{{ call.started_at }}</td>
+                            <td class="px-3 py-2 text-slate-500" data-utc-time>{{ call.started_at }}</td>
                             <td class="px-3 py-2 text-slate-500">{{ call.duration }}</td>
                             <td class="px-3 py-2 text-slate-500">
                                 <button onclick="hangupCall('{{ call.session_id }}')"
@@ -565,7 +565,7 @@
                     <td class="px-3 py-2 font-medium text-slate-700">${call.caller}</td>
                     <td class="px-3 py-2 text-slate-600">${call.callee}</td>
                     <td class="px-3 py-2"><span class="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-1 text-xs font-medium text-slate-600"><span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>${call.status}</span></td>
-                    <td class="px-3 py-2 text-slate-500">${call.started_at}</td>
+                    <td class="px-3 py-2 text-slate-500">${window.appLocalTime(call.started_at)}</td>
                     <td class="px-3 py-2 text-slate-500">${call.duration}</td>
                     <td class="px-3 py-2 text-slate-500">
                         <button onclick="hangupCall('${call.session_id}')" class="rounded bg-red-50 px-2 py-1 text-xs font-medium text-red-600 hover:bg-red-100">
