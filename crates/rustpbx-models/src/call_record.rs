@@ -43,8 +43,8 @@ pub async fn update_recording_url(
 ///
 /// The database appends atomically so concurrent uploads cannot replace each
 /// other's trace events or signaling fragments.
-pub async fn append_call_trace(
-    db: &DatabaseConnection,
+pub async fn append_call_trace<C: sea_orm::ConnectionTrait>(
+    db: &C,
     call_id: &str,
     events: Vec<serde_json::Value>,
 ) -> anyhow::Result<()> {
@@ -96,6 +96,103 @@ pub async fn append_call_trace(
         .exec(db)
         .await?;
     Ok(())
+}
+
+/// Batch version of [`append_call_trace`]: appends trace events for multiple
+/// `call_id`s in a single database round-trip on Postgres (one `UPDATE ... FROM
+/// (VALUES ...)` statement) or a single transaction on SQLite/MySQL.
+///
+/// Duplicate `call_id` entries in `entries` are merged in order so a call with
+/// multiple segments is updated once.
+pub async fn append_call_trace_batch(
+    db: &DatabaseConnection,
+    entries: Vec<(String, Vec<serde_json::Value>)>,
+) -> anyhow::Result<()> {
+    use sea_orm::{Statement, TransactionTrait};
+
+    let mut grouped: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+        std::collections::BTreeMap::new();
+    for (call_id, events) in entries {
+        if !events.is_empty() {
+            grouped.entry(call_id).or_default().extend(events);
+        }
+    }
+    if grouped.is_empty() {
+        return Ok(());
+    }
+    if grouped.len() == 1 {
+        let (call_id, events) = grouped.into_iter().next().unwrap();
+        return append_call_trace(db, &call_id, events).await;
+    }
+
+    let backend = db.get_database_backend();
+    match backend {
+        DbBackend::Postgres => {
+            let now = chrono::Utc::now();
+            let mut values: Vec<sea_orm::Value> = Vec::with_capacity(1 + grouped.len() * 2);
+            values.push(now.into());
+            let mut placeholders = Vec::with_capacity(grouped.len());
+            for (call_id, events) in grouped {
+                let id_idx = values.len() + 1;
+                let ev_idx = values.len() + 2;
+                values.push(call_id.into());
+                values.push(Json::Array(events).into());
+                placeholders.push(format!("(CAST(${id_idx} AS text), CAST(${ev_idx} AS jsonb))"));
+            }
+            let obj = "CASE WHEN jsonb_typeof(CAST(t.metadata AS jsonb)) = 'object' THEN CAST(t.metadata AS jsonb) ELSE '{}'::jsonb END";
+            let sql = format!(
+                "UPDATE rustpbx_call_records AS t \
+                 SET metadata = CASE \
+                     WHEN ({obj})->'trace' IS NULL OR jsonb_typeof(({obj})->'trace') = 'array' \
+                     THEN jsonb_set({obj}, '{{trace}}', COALESCE(({obj})->'trace', '[]'::jsonb) || v.events) \
+                     ELSE {obj} \
+                 END, \
+                 updated_at = $1 \
+                 FROM (VALUES {}) AS v(call_id, events) \
+                 WHERE t.call_id = v.call_id",
+                placeholders.join(", ")
+            );
+            db.execute_raw(Statement::from_sql_and_values(backend, sql, values))
+                .await?;
+            Ok(())
+        }
+        DbBackend::MySql => {
+            let now = chrono::Utc::now();
+            let mut values: Vec<sea_orm::Value> = Vec::with_capacity(grouped.len() * 2 + 1);
+            let mut selects = Vec::with_capacity(grouped.len());
+            for (call_id, events) in grouped {
+                values.push(call_id.into());
+                values.push(Json::Array(events).into());
+                selects.push("SELECT ? AS call_id, CAST(? AS JSON) AS events");
+            }
+            values.push(now.into());
+            let obj = "CASE WHEN JSON_TYPE(t.metadata) = 'OBJECT' THEN t.metadata ELSE JSON_OBJECT() END";
+            let sql = format!(
+                "UPDATE rustpbx_call_records AS t \
+                 JOIN ({}) AS v ON t.call_id = v.call_id \
+                 SET t.metadata = CASE \
+                     WHEN JSON_EXTRACT({obj}, '$.trace') IS NULL \
+                          OR JSON_TYPE(JSON_EXTRACT({obj}, '$.trace')) = 'ARRAY' \
+                     THEN JSON_SET({obj}, '$.trace', JSON_MERGE_PRESERVE(COALESCE(JSON_EXTRACT({obj}, '$.trace'), JSON_ARRAY()), v.events)) \
+                     ELSE {obj} \
+                 END, \
+                 t.updated_at = ?",
+                selects.join(" UNION ALL ")
+            );
+            db.execute_raw(Statement::from_sql_and_values(backend, sql, values))
+                .await?;
+            Ok(())
+        }
+        DbBackend::Sqlite => {
+            let txn = db.begin().await?;
+            for (call_id, events) in grouped {
+                append_call_trace(&txn, &call_id, events).await?;
+            }
+            txn.commit().await?;
+            Ok(())
+        }
+        _ => unreachable!("unsupported call-record database backend"),
+    }
 }
 
 /// Overwrite only the recording URL of a call record after it has been

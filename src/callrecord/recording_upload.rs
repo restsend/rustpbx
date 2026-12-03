@@ -484,18 +484,46 @@ async fn append_recording_trace_db(
     }
 }
 
-/// Post-save trace for one record: append in-memory when metadata already
-/// exists (keeps direct-call tests consistent) and patch the persisted row,
-/// because `on_record_completed` runs *after* `CallRecordSaver::save`.
-async fn trace_post_save(
-    record: &mut CallRecord,
-    db: Option<&sea_orm::DatabaseConnection>,
-    event: TraceEvent,
-) {
-    if let Some(metadata) = record.details.metadata.as_mut() {
-        append_trace(metadata, event.clone());
+/// Collector for post-save trace events across a CDR batch: appends to each
+/// record's in-memory metadata immediately (keeping direct-call tests
+/// consistent) and flushes all database patches in one
+/// `append_call_trace_batch` round-trip instead of N sequential SQL `UPDATE`s.
+#[derive(Default)]
+struct PendingTraceBatch {
+    entries: Vec<(String, serde_json::Value)>,
+}
+
+impl PendingTraceBatch {
+    fn push(&mut self, record: &mut CallRecord, event: TraceEvent) {
+        if let Some(metadata) = record.details.metadata.as_mut() {
+            append_trace(metadata, event.clone());
+        }
+        if let Ok(value) = serde_json::to_value(&event) {
+            self.entries.push((record.call_id.clone(), value));
+        }
     }
-    append_recording_trace_db(db, Some(&record.call_id), &[event]).await;
+
+    async fn flush(&mut self, db: Option<&sea_orm::DatabaseConnection>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        let Some(db) = db else {
+            return;
+        };
+        let batch: Vec<(String, Vec<serde_json::Value>)> = entries
+            .into_iter()
+            .map(|(call_id, value)| (call_id, vec![value]))
+            .collect();
+        let count = batch.len();
+        if let Err(err) = crate::models::call_record::append_call_trace_batch(db, batch).await {
+            warn!(
+                count,
+                %err,
+                "failed to append recording trace batch to call records"
+            );
+        }
+    }
 }
 
 /// One queued background S3 upload: the local file plus the canonical source
@@ -1682,9 +1710,9 @@ impl CallRecordHook for RecordingUploadHook {
         use crate::callrecord::write_upload_failed_marker_ex;
         use std::time::Instant;
 
-        // Runs AFTER `CallRecordSaver::save`: the in-memory trace append keeps
-        // the record consistent for direct callers, and `trace_post_save`
-        // additionally patches the persisted database row.
+        // Runs AFTER `CallRecordSaver::save`: buffer post-save trace events
+        // across the batch and flush them in a single DB round-trip.
+        let mut pending_traces = PendingTraceBatch::default();
         let (policy, targets) = match self.runtime.resolve_targets() {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
@@ -1692,9 +1720,8 @@ impl CallRecordHook for RecordingUploadHook {
                     if !has_recorded_media(record) {
                         continue;
                     }
-                    trace_post_save(
+                    pending_traces.push(
                         record,
-                        self.db.as_ref(),
                         recording_trace_event(
                             ErrSeverity::Warn,
                             recording_trace_codes::POLICY_MISSING,
@@ -1702,9 +1729,9 @@ impl CallRecordHook for RecordingUploadHook {
                             Some(record.start_time),
                             serde_json::json!({ "stage": "completed" }),
                         ),
-                    )
-                    .await;
+                    );
                 }
+                pending_traces.flush(self.db.as_ref()).await;
                 return Ok(());
             }
             Err(err) => {
@@ -1712,9 +1739,8 @@ impl CallRecordHook for RecordingUploadHook {
                     if !has_recorded_media(record) {
                         continue;
                     }
-                    trace_post_save(
+                    pending_traces.push(
                         record,
-                        self.db.as_ref(),
                         recording_trace_event(
                             ErrSeverity::Error,
                             recording_trace_codes::STORAGE_UNAVAILABLE,
@@ -1725,9 +1751,9 @@ impl CallRecordHook for RecordingUploadHook {
                                 "error": err.to_string(),
                             }),
                         ),
-                    )
-                    .await;
+                    );
                 }
+                pending_traces.flush(self.db.as_ref()).await;
                 return Err(err);
             }
         };
@@ -1743,9 +1769,8 @@ impl CallRecordHook for RecordingUploadHook {
                 if !has_recorded_media(record) {
                     continue;
                 }
-                trace_post_save(
+                pending_traces.push(
                     record,
-                    self.db.as_ref(),
                     recording_trace_event(
                         ErrSeverity::Error,
                         recording_trace_codes::STORAGE_UNAVAILABLE,
@@ -1753,9 +1778,9 @@ impl CallRecordHook for RecordingUploadHook {
                         Some(record.start_time),
                         serde_json::json!({ "stage": "completed" }),
                     ),
-                )
-                .await;
+                );
             }
+            pending_traces.flush(self.db.as_ref()).await;
             return Err(anyhow!(
                 "recording http upload is not configured (missing url?)"
             ));
@@ -1783,9 +1808,8 @@ impl CallRecordHook for RecordingUploadHook {
                             path,
                             "recording upload skipped missing local media"
                         );
-                        trace_post_save(
+                        pending_traces.push(
                             record,
-                            self.db.as_ref(),
                             recording_trace_event(
                                 ErrSeverity::Error,
                                 recording_trace_codes::MEDIA_MISSING,
@@ -1797,8 +1821,7 @@ impl CallRecordHook for RecordingUploadHook {
                                     "track_id": track_id,
                                 }),
                             ),
-                        )
-                        .await;
+                        );
                         continue;
                     }
                     Err(err) => {
@@ -1823,9 +1846,8 @@ impl CallRecordHook for RecordingUploadHook {
                             path,
                             "recording upload skipped: no S3 target available"
                         );
-                        trace_post_save(
+                        pending_traces.push(
                             record,
-                            self.db.as_ref(),
                             recording_trace_event(
                                 ErrSeverity::Error,
                                 recording_trace_codes::STORAGE_UNAVAILABLE,
@@ -1838,8 +1860,7 @@ impl CallRecordHook for RecordingUploadHook {
                                     "source": source_tag,
                                 }),
                             ),
-                        )
-                        .await;
+                        );
                         continue;
                     };
                     let key = Self::storage_key_with_prefix(
@@ -1872,9 +1893,8 @@ impl CallRecordHook for RecordingUploadHook {
                             // when the process dies / restarts before the
                             // background manager uploads it, the CDR still
                             // shows "queued" with no matching "uploaded".
-                            trace_post_save(
+                            pending_traces.push(
                                 record,
-                                self.db.as_ref(),
                                 recording_trace_event(
                                     ErrSeverity::Info,
                                     recording_trace_codes::QUEUED,
@@ -1889,8 +1909,7 @@ impl CallRecordHook for RecordingUploadHook {
                                         "source": source_tag,
                                     }),
                                 ),
-                            )
-                            .await;
+                            );
                         }
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                             warn!(
@@ -1899,9 +1918,8 @@ impl CallRecordHook for RecordingUploadHook {
                                 path,
                                 "recording upload channel full; local file retained"
                             );
-                            trace_post_save(
+                            pending_traces.push(
                                 record,
-                                self.db.as_ref(),
                                 recording_trace_event(
                                     ErrSeverity::Warn,
                                     recording_trace_codes::CHANNEL_FULL,
@@ -1915,8 +1933,7 @@ impl CallRecordHook for RecordingUploadHook {
                                         "bucket": spec.bucket,
                                     }),
                                 ),
-                            )
-                            .await;
+                            );
                         }
                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                             warn!(
@@ -1925,9 +1942,8 @@ impl CallRecordHook for RecordingUploadHook {
                                 path,
                                 "recording uploader stopped; local file retained"
                             );
-                            trace_post_save(
+                            pending_traces.push(
                                 record,
-                                self.db.as_ref(),
                                 recording_trace_event(
                                     ErrSeverity::Error,
                                     recording_trace_codes::UPLOADER_STOPPED,
@@ -1941,8 +1957,7 @@ impl CallRecordHook for RecordingUploadHook {
                                         "bucket": spec.bucket,
                                     }),
                                 ),
-                            )
-                            .await;
+                            );
                         }
                     }
                     if first_uploaded_url.is_none() && track_id != "signaling" {
@@ -2003,11 +2018,9 @@ impl CallRecordHook for RecordingUploadHook {
                         let data_len = data.len();
                         let address = policy.url.clone().unwrap_or_else(|| "http".to_string());
                         let started = Instant::now();
-                        let storage = targets
-                            .http_storage()
-                            .ok_or_else(|| {
-                                anyhow!("recording http upload is not configured (missing url?)")
-                            })?;
+                        let storage = targets.http_storage().ok_or_else(|| {
+                            anyhow!("recording http upload is not configured (missing url?)")
+                        })?;
                         let upload = self
                             .upload_http(storage, &policy, record, &track_id, &path, data)
                             .await;
@@ -2029,9 +2042,8 @@ impl CallRecordHook for RecordingUploadHook {
                                         crate::metrics::recording::upload_sla_breach("http");
                                     }
                                 }
-                                trace_post_save(
+                                pending_traces.push(
                                     record,
-                                    self.db.as_ref(),
                                     recording_trace_event(
                                         ErrSeverity::Info,
                                         recording_trace_codes::UPLOADED,
@@ -2046,8 +2058,7 @@ impl CallRecordHook for RecordingUploadHook {
                                             "duration_ms": elapsed_ms as i64,
                                         }),
                                     ),
-                                )
-                                .await;
+                                );
                                 // The CDR row was persisted before this hook
                                 // ran and still points at the local file:
                                 // write the final URL back.
@@ -2105,9 +2116,8 @@ impl CallRecordHook for RecordingUploadHook {
                                     "recording upload failed: {err}"
                                 );
                                 crate::metrics::recording::upload_failure("http");
-                                trace_post_save(
+                                pending_traces.push(
                                     record,
-                                    self.db.as_ref(),
                                     recording_trace_event(
                                         ErrSeverity::Error,
                                         recording_trace_codes::UPLOAD_FAILED,
@@ -2122,8 +2132,7 @@ impl CallRecordHook for RecordingUploadHook {
                                             "duration_ms": elapsed_ms as i64,
                                         }),
                                     ),
-                                )
-                                .await;
+                                );
                                 if let Err(write_err) = write_upload_failed_marker_ex(
                                     Path::new(&path),
                                     &address,
@@ -2229,6 +2238,7 @@ impl CallRecordHook for RecordingUploadHook {
             }
         }
 
+        pending_traces.flush(self.db.as_ref()).await;
         Ok(())
     }
 }
@@ -3833,6 +3843,66 @@ mod tests {
         )
         .await
         .expect("no-op for missing row");
+    }
+
+    #[tokio::test]
+    async fn append_call_trace_batch_merges_multiple_calls_and_duplicate_call_ids() {
+        let db = trace_test_db("batch-a").await;
+        // Insert a second row into the same SQLite DB.
+        let now = chrono::Utc::now();
+        let row_b = rustpbx_models::call_record::ActiveModel {
+            call_id: sea_orm::Set("batch-b".to_string()),
+            direction: sea_orm::Set("outbound".to_string()),
+            status: sea_orm::Set("completed".to_string()),
+            started_at: sea_orm::Set(now),
+            ended_at: sea_orm::Set(Some(now)),
+            duration_secs: sea_orm::Set(1),
+            from_number: sea_orm::Set(Some("1001".to_string())),
+            to_number: sea_orm::Set(Some("1002".to_string())),
+            has_transcript: sea_orm::Set(false),
+            transcript_status: sea_orm::Set("none".to_string()),
+            metadata: sea_orm::Set(Some(serde_json::json!({ "existing": true }))),
+            created_at: sea_orm::Set(now),
+            updated_at: sea_orm::Set(now),
+            ..Default::default()
+        };
+        sea_orm::EntityTrait::insert(row_b)
+            .exec(&db)
+            .await
+            .expect("insert batch-b");
+
+        crate::models::call_record::append_call_trace_batch(
+            &db,
+            vec![
+                (
+                    "batch-a".to_string(),
+                    vec![serde_json::json!({"code": "recording.queued", "seg": 1})],
+                ),
+                (
+                    "batch-b".to_string(),
+                    vec![serde_json::json!({"code": "recording.queued", "seg": 1})],
+                ),
+                (
+                    "batch-a".to_string(),
+                    vec![serde_json::json!({"code": "recording.queued", "seg": 2})],
+                ),
+                (
+                    "no-such-row".to_string(),
+                    vec![serde_json::json!({"code": "ignored"})],
+                ),
+            ],
+        )
+        .await
+        .expect("batch append");
+
+        let trace_a = stored_trace(&db, "batch-a").await;
+        assert_eq!(trace_a.len(), 2, "duplicate call_ids merged in order");
+        assert_eq!(trace_a[0]["seg"], 1);
+        assert_eq!(trace_a[1]["seg"], 2);
+
+        let trace_b = stored_trace(&db, "batch-b").await;
+        assert_eq!(trace_b.len(), 1);
+        assert_eq!(trace_b[0]["code"], "recording.queued");
     }
 
     #[tokio::test]
