@@ -307,6 +307,10 @@ pub struct SipSession {
 
     pub cancel_token: CancellationToken,
     pub pending_hangup: HashSet<DialogId>,
+    /// Commands received during dial setup that require an established leg
+    /// (e.g. Hold, Transfer, caller-preserving Hangup) and are replayed at the
+    /// start of `run_main_loop`.
+    deferred_setup_commands: std::collections::VecDeque<CallCommand>,
     /// Transferor dialogs whose pending BYE carries the committed blind
     /// transfer release (RFC 3326 Reason): the dialog id -> release facts.
     /// Consumed by the hangup drain when the BYE goes out.
@@ -1847,6 +1851,7 @@ impl SipSession {
                 lr
             },
             pending_hangup: HashSet::new(),
+            deferred_setup_commands: std::collections::VecDeque::new(),
             blind_release_byes: HashMap::new(),
             pending_media_plays: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending_refers: HashMap::new(),
@@ -2132,7 +2137,10 @@ impl SipSession {
             use_media_proxy,
         );
 
-        let dialog_guard = ServerDialogGuard::new(server.dialog_layer.clone(), server_dialog.id());
+        let dialog_guard = Arc::new(ServerDialogGuard::new(
+            server.dialog_layer.clone(),
+            server_dialog.id(),
+        ));
         if let Some(ref gateway) = server.rwi_gateway
             && let Some(data) = session
                 .context
@@ -2266,8 +2274,10 @@ impl SipSession {
         let setup_dialog = server_dialog.clone();
         let setup_cancel = cancel_token.clone();
         let setup_session_id = session_id.clone();
+        let process_dialog_guard = dialog_guard.clone();
         crate::utils::spawn(async move {
-            let processing = session.process(state_rx, callee_state_rx, cmd_rx, dialog_guard);
+            let processing =
+                session.process(state_rx, callee_state_rx, cmd_rx, process_dialog_guard);
             tokio::pin!(processing);
             tokio::select! {
                 result = &mut processing => result,
@@ -2300,51 +2310,76 @@ impl SipSession {
             None => futures::future::pending().boxed(),
         };
         let mut session_cancelled = false;
+        let mut waiting_ack_backstop = false;
+        let wait_ack_backstop = tx.endpoint_inner.option.t1x64 + Duration::from_secs(3);
 
-        loop {
-            tokio::select! {
-                r = server_dialog_clone.handle(tx) => {
-                    debug!(session_id = %session_id, "Server dialog handle returned");
-                    if let Err(ref e) = r {
-                        warn!(session_id = %session_id, error = %e, "Server dialog handle returned error");
-                        cancel_token.cancel();
-                    } else if server_dialog_clone.state().is_terminated() {
-                        cancel_token.cancel();
-                    }
-                    break;
-                }
-                _ = cancel_token.cancelled(), if !session_cancelled => {
-                    debug!(session_id = %session_id, "Call cancelled via token");
-                    if matches!(
-                        server_dialog_clone.state(),
-                        DialogState::Terminated(_, TerminatedReason::UasDecline)
-                    ) {
-                        session_cancelled = true;
-                        timeout = tokio::time::sleep(Self::CALLER_REJECTION_ACK_TIMEOUT).boxed();
-                        continue;
-                    }
-                    // Keyed on the INVITE, not the dialog: a caller BYE on the
-                    // early dialog terminates it before any final response, and
-                    // that INVITE still needs its 487 (RFC 3261 §15.1.2).
-                    if Self::invite_unanswered(tx) {
-                        if let Err(e) = tx.reply(rsipstack::sip::StatusCode::RequestTerminated).await {
-                            warn!(session_id = %session_id, error = %e, "Failed to reply 487 on cancel");
+        let reply_487 = {
+            // Pin `handle(tx)` across loop iterations so `continue` on
+            // `UasDecline` or `WaitAck` never drops an in-flight response
+            // socket write before rsipstack transitions to `Accepted` and
+            // starts Timer L.
+            let handle_fut = server_dialog_clone.handle(tx);
+            tokio::pin!(handle_fut);
+            loop {
+                tokio::select! {
+                    r = &mut handle_fut => {
+                        debug!(session_id = %session_id, "Server dialog handle returned");
+                        if let Err(ref e) = r {
+                            warn!(session_id = %session_id, error = %e, "Server dialog handle returned error");
+                            cancel_token.cancel();
+                        } else if server_dialog.state().is_terminated() {
+                            cancel_token.cancel();
                         }
+                        break false;
                     }
-                    break;
-                }
-                _ = &mut timeout => {
-                    warn!(session_id = %session_id, "Call setup timed out");
-                    cancel_token.cancel();
-                    if Self::invite_unanswered(tx) {
-                        if let Err(e) = tx.reply(rsipstack::sip::StatusCode::RequestTerminated).await {
-                            warn!(session_id = %session_id, error = %e, "Failed to reply 487 on setup timeout");
+                    _ = cancel_token.cancelled(), if !session_cancelled => {
+                        debug!(session_id = %session_id, "Call cancelled via token");
+                        if matches!(
+                            server_dialog.state(),
+                            DialogState::Terminated(_, TerminatedReason::UasDecline)
+                        ) {
+                            session_cancelled = true;
+                            timeout = tokio::time::sleep(Self::CALLER_REJECTION_ACK_TIMEOUT).boxed();
+                            continue;
                         }
+                        // RFC 3261 §15: once a 2xx is in flight (`WaitAck`), keep the
+                        // caller's INVITE transaction running and defer BYE until the
+                        // caller's ACK arrives (after which dropping the shared
+                        // `ServerDialogGuard` sends BYE) or Timer L (64*T1) expires
+                        // (where rsipstack's `end_session_without_ack` sends BYE).
+                        // Keep a >64*T1 backstop in case the 2xx socket write itself
+                        // failed before Timer L armed.
+                        if server_dialog.state().waiting_ack() {
+                            session_cancelled = true;
+                            waiting_ack_backstop = true;
+                            timeout = tokio::time::sleep(wait_ack_backstop).boxed();
+                            continue;
+                        }
+                        break true;
                     }
-                    break;
+                    _ = &mut timeout => {
+                        warn!(session_id = %session_id, "Call setup timed out");
+                        cancel_token.cancel();
+                        if !waiting_ack_backstop && server_dialog.state().waiting_ack() {
+                            session_cancelled = true;
+                            waiting_ack_backstop = true;
+                            timeout = tokio::time::sleep(wait_ack_backstop).boxed();
+                            continue;
+                        }
+                        break true;
+                    }
                 }
             }
+        };
+        // Keyed on the INVITE, not the dialog: a caller BYE on the early dialog
+        // terminates it before any final response, and that INVITE still needs
+        // its 487 (RFC 3261 §15.1.2).
+        if reply_487 && Self::invite_unanswered(tx) {
+            if let Err(e) = tx.reply(rsipstack::sip::StatusCode::RequestTerminated).await {
+                warn!(session_id = %session_id, error = %e, "Failed to reply 487 on cancel/timeout");
+            }
         }
+        drop(dialog_guard);
 
         Ok(())
     }
@@ -2544,6 +2579,18 @@ impl SipSession {
         // Event-loop heartbeat for the CC stuck-binding watchdog.
         let mut heartbeat_tick = tokio::time::interval(std::time::Duration::from_secs(10));
         heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        // Replay commands deferred during dial setup now that the callee leg
+        // is attached.
+        while let Some(cmd) = self.deferred_setup_commands.pop_front() {
+            if self.cancel_token.is_cancelled() {
+                break;
+            }
+            let result = Box::pin(self.execute_command(cmd, Some(inbox.callee_rx()))).await;
+            if !result.success {
+                warn!(session_id = %self.id, error = ?result.message, "Deferred setup command failed");
+            }
+        }
 
         loop {
             self.server
@@ -2772,8 +2819,8 @@ impl SipSession {
         &mut self,
         state_rx: mpsc::UnboundedReceiver<DialogState>,
         mut callee_state_rx: mpsc::UnboundedReceiver<DialogState>,
-        cmd_rx: mpsc::Receiver<CallCommand>,
-        _dialog_guard: ServerDialogGuard,
+        mut cmd_rx: mpsc::Receiver<CallCommand>,
+        _dialog_guard: Arc<ServerDialogGuard>,
     ) -> Result<()> {
         let _cancel_guard = self.cancel_token.clone().drop_guard();
         let initial_plan = Self::initial_plan(&self.server, &self.context);
@@ -2814,7 +2861,9 @@ impl SipSession {
                 if self.context.dialplan.is_empty() {
                     Ok(())
                 } else {
-                    self.execute_dialplan(&mut callee_state_rx).await
+                    let flow = self.context.dialplan.flow.clone();
+                    self.execute_flow(&flow, &mut callee_state_rx, Some(&mut cmd_rx))
+                        .await
                 }
             };
             tokio::pin!(setup);
@@ -2851,29 +2900,12 @@ impl SipSession {
         if let Some((status_code, text, reason)) = setup_error.as_ref() {
             warn!(session_id = %self.context.session_id, ?status_code, ?text, ?reason, "Dialplan execution failed");
 
-            let caller_cancelled = self.caller_dialog.as_ref().is_some_and(|dialog| {
-                matches!(
-                    dialog.state(),
-                    DialogState::Terminated(_, TerminatedReason::UacCancel)
+            if self
+                .finish_if_caller_terminated_during_setup(
+                    "Caller cancelled during setup; skipping rejection and failure tone",
                 )
-            });
-
-            if caller_cancelled {
-                info!(
-                    session_id = %self.context.session_id,
-                    "Caller cancelled during setup; skipping rejection and failure tone"
-                );
-                self.meta.error_code =
-                    Some(&crate::proxy::proxy_call::error_catalog::DIAL_CALLER_CANCELLED);
-                self.meta.last_error = Some((
-                    StatusCode::RequestTerminated,
-                    Some("Caller cancelled".to_string()),
-                ));
-                // Terminal (caller cancelled): the authoritative outcome —
-                // overwrite (see the dialplan-failure note above).
-                self.meta.invite_final_status = Some(487);
-                self.meta.hangup_reason = Some(CallRecordHangupReason::Canceled);
-                self.cleanup().await;
+                .await
+            {
                 return Ok(());
             }
         }
@@ -2886,7 +2918,13 @@ impl SipSession {
             .is_some_and(|(code, _, _)| *code == StatusCode::BusyHere.code())
             && let Some(plan) = self.context.dialplan.busy_wait.clone()
         {
-            match self.busy_wait_and_redial(plan, &mut callee_state_rx).await {
+            match Box::pin(self.busy_wait_and_redial(
+                plan,
+                &mut callee_state_rx,
+                Some(&mut cmd_rx),
+            ))
+            .await
+            {
                 Ok(()) => {
                     info!(
                         session_id = %self.id,
@@ -2897,29 +2935,12 @@ impl SipSession {
                     setup_error = None;
                 }
                 Err(err) => {
-                    // The caller may have hung up while camping on the busy
-                    // target — mirror the caller-cancelled path instead of
-                    // rejecting a dead dialog.
-                    let caller_gone = self
-                        .caller_dialog
-                        .as_ref()
-                        .is_none_or(|d| d.state().is_terminated());
-                    if caller_gone {
-                        info!(
-                            session_id = %self.context.session_id,
-                            "Caller gone during busy_wait; skipping rejection"
-                        );
-                        self.meta.error_code =
-                            Some(&crate::proxy::proxy_call::error_catalog::DIAL_CALLER_CANCELLED);
-                        self.meta.last_error = Some((
-                            StatusCode::RequestTerminated,
-                            Some("Caller cancelled".to_string()),
-                        ));
-                        self.meta
-                            .invite_final_status
-                            .get_or_insert(StatusCode::RequestTerminated.code());
-                        self.meta.hangup_reason = Some(CallRecordHangupReason::Canceled);
-                        self.cleanup().await;
+                    if self
+                        .finish_if_caller_terminated_during_setup(
+                            "Caller gone during busy_wait; skipping rejection",
+                        )
+                        .await
+                    {
                         return Ok(());
                     }
                     setup_error = Some(err);
@@ -2937,9 +2958,10 @@ impl SipSession {
             && let Some(forward_timeout) = self.call_forwarding_on_failure(*status_code).await
         {
             self.reset_callee_for_retry().await;
+            let flow = self.context.dialplan.flow.clone();
             let forwarded = tokio::time::timeout(
                 forward_timeout,
-                self.execute_dialplan(&mut callee_state_rx),
+                self.execute_flow(&flow, &mut callee_state_rx, Some(&mut cmd_rx)),
             )
             .await;
             match forwarded {
@@ -3038,7 +3060,7 @@ impl SipSession {
             return Err(anyhow!("Dialplan failed: {} {:?}", status_code, reason));
         }
 
-        self.run_main_loop(Some(state_rx), callee_state_rx, cmd_rx)
+        Box::pin(self.run_main_loop(Some(state_rx), callee_state_rx, cmd_rx))
             .await?;
 
         self.cleanup().await;
@@ -3062,7 +3084,7 @@ impl SipSession {
     ) -> Result<()> {
         let _cancel_guard = self.cancel_token.clone().drop_guard();
 
-        self.run_main_loop(Some(caller_state_rx), callee_state_rx, cmd_rx)
+        Box::pin(self.run_main_loop(Some(caller_state_rx), callee_state_rx, cmd_rx))
             .await?;
 
         self.cleanup().await;
@@ -8182,7 +8204,183 @@ if self.meta.transferred
         callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
     ) -> Result<(), CalleeError> {
         let flow = self.context.dialplan.flow.clone();
-        self.execute_flow(&flow, callee_state_rx).await
+        self.execute_flow(&flow, callee_state_rx, None).await
+    }
+
+    /// Commands that are safe to run pre-answer in RWI `originate()` (before
+    /// `caller_dialog` is attached). Other originate commands stay deferred
+    /// until `200 OK`.
+    pub(crate) fn is_pre_answer_command(command: &CallCommand) -> bool {
+        match command {
+            CallCommand::Hangup(_)
+            | CallCommand::Reject { .. }
+            | CallCommand::Trace { .. }
+            | CallCommand::QualitySwitchSides { .. }
+            | CallCommand::StartQualityCheck
+            | CallCommand::StopQualityCheck
+            | CallCommand::MuteTrack { .. }
+            | CallCommand::UnmuteTrack { .. }
+            | CallCommand::StartRecording { .. }
+            | CallCommand::PauseRecording
+            | CallCommand::ResumeRecording
+            | CallCommand::StopRecording
+            | CallCommand::QueryRecorderStatus { .. } => true,
+            CallCommand::FromApplication { command } => Self::is_pre_answer_command(command),
+            _ => false,
+        }
+    }
+
+    async fn recv_setup_command(
+        cmd_rx: &mut Option<&mut mpsc::Receiver<CallCommand>>,
+    ) -> CallCommand {
+        match cmd_rx.as_mut() {
+            Some(rx) => match rx.recv().await {
+                Some(command) => command,
+                None => std::future::pending().await,
+            },
+            None => std::future::pending().await,
+        }
+    }
+
+    fn hangup_ends_caller(cmd: &HangupCommand) -> bool {
+        match &cmd.cascade {
+            HangupCascade::All | HangupCascade::Other => true,
+            HangupCascade::AllExcept(exclude) => !exclude.iter().any(|id| id.0 == "caller"),
+            HangupCascade::None => false,
+        }
+    }
+
+    /// Commands safe to execute immediately during inbound dial setup (none
+    /// wait on remote SIP responses or require an attached callee dialog).
+    /// All other commands are queued in `deferred_setup_commands` and replayed
+    /// at the start of `run_main_loop`.
+    fn is_setup_command(command: &CallCommand) -> bool {
+        match command {
+            CallCommand::Hangup(cmd) => Self::hangup_ends_caller(cmd),
+            CallCommand::Reject { leg_id, .. }
+            | CallCommand::Answer { leg_id }
+            | CallCommand::Ring { leg_id, .. } => leg_id.0 == "caller",
+            CallCommand::FromApplication { command } => Self::is_setup_command(command),
+            other => Self::is_pre_answer_command(other),
+        }
+    }
+
+    /// Execute a command received while dialing. Commands that require an
+    /// established callee leg are deferred (bounded to `CMD_CHANNEL_CAPACITY`)
+    /// and replayed in `run_main_loop`'s event loop. Terminating commands
+    /// (`Hangup` / `Reject`) return `Some(CalleeError)` immediately without
+    /// awaiting caller BYE so the pending callee dial drops first and caller
+    /// teardown runs after dialing exits.
+    async fn execute_setup_command(
+        &mut self,
+        command: CallCommand,
+        callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+    ) -> Option<CalleeError> {
+        if !Self::is_setup_command(&command) {
+            if self.deferred_setup_commands.len() >= CMD_CHANNEL_CAPACITY {
+                warn!(
+                    session_id = %self.context.session_id,
+                    capacity = CMD_CHANNEL_CAPACITY,
+                    ?command,
+                    "Dropping deferred setup command: queue full"
+                );
+            } else {
+                debug!(
+                    session_id = %self.context.session_id,
+                    ?command,
+                    "Deferring non-setup command until call is established"
+                );
+                self.deferred_setup_commands.push_back(command);
+            }
+            return None;
+        }
+        let is_reject = match &command {
+            CallCommand::Reject { .. } => true,
+            CallCommand::FromApplication { command } => {
+                matches!(command.as_ref(), CallCommand::Reject { .. })
+            }
+            _ => false,
+        };
+        let result = Box::pin(self.execute_command(command, Some(callee_state_rx))).await;
+        if !result.success {
+            warn!(
+                session_id = %self.id,
+                error = ?result.message,
+                "Command failed during dial setup"
+            );
+        }
+        if self.cancel_token.is_cancelled()
+            || (is_reject && result.success)
+            || self
+                .caller_dialog
+                .as_ref()
+                .is_some_and(|d| d.state().is_terminated())
+        {
+            let status = self
+                .meta
+                .invite_final_status
+                .map(StatusCode::from)
+                .unwrap_or(StatusCode::RequestTerminated);
+            info!(
+                session_id = %self.context.session_id,
+                status_code = status.code(),
+                "Call terminated by command during setup; cancelling pending callee and skipping fallbacks"
+            );
+            self.meta.invite_final_status.get_or_insert(status.code());
+            self.meta.last_error.get_or_insert_with(|| {
+                (status.clone(), Some("Cancelled by command".to_string()))
+            });
+            if self.meta.hangup_reason.is_none() {
+                self.meta.hangup_reason = Some(CallRecordHangupReason::Canceled);
+            }
+            return Some(into_callee_err(
+                &status,
+                Some("Cancelled by command".to_string()),
+            ));
+        }
+        None
+    }
+
+    async fn finish_if_caller_terminated_during_setup(&mut self, cancel_log: &str) -> bool {
+        let Some(dialog) = self.caller_dialog.clone() else {
+            self.cleanup().await;
+            return true;
+        };
+        let state = dialog.state();
+        if !state.is_terminated() {
+            if self.cancel_token.is_cancelled()
+                && (state.is_confirmed()
+                    || state.waiting_ack()
+                    || self.meta.invite_final_status.is_some())
+            {
+                // Confirmed caller dialogs are hung up in `cleanup()`; WaitAck
+                // caller dialogs stay alive until ACK/Timer L in the INVITE
+                // server transaction loop (RFC 3261 §15); unanswered callers
+                // terminated by setup Hangup receive 487 via `cancel_token`.
+                self.cleanup().await;
+                return true;
+            }
+            return false;
+        }
+        let caller_cancelled = matches!(
+            state,
+            DialogState::Terminated(_, TerminatedReason::UacCancel)
+        );
+        if caller_cancelled || self.meta.invite_final_status.is_none() {
+            info!(session_id = %self.context.session_id, "{cancel_log}");
+            self.meta.error_code =
+                Some(&crate::proxy::proxy_call::error_catalog::DIAL_CALLER_CANCELLED);
+            self.meta.last_error = Some((
+                StatusCode::RequestTerminated,
+                Some("Caller cancelled".to_string()),
+            ));
+            self.meta
+                .invite_final_status
+                .get_or_insert(StatusCode::RequestTerminated.code());
+            self.meta.hangup_reason = Some(CallRecordHangupReason::Canceled);
+        }
+        self.cleanup().await;
+        true
     }
 
     /// Prepare caller media for queue/app audio playback.
@@ -8217,6 +8415,7 @@ if self.meta.transferred
         &'a mut self,
         flow: &'a crate::call::DialplanFlow,
         callee_state_rx: &'a mut mpsc::UnboundedReceiver<DialogState>,
+        cmd_rx: Option<&'a mut mpsc::Receiver<CallCommand>>,
     ) -> futures::future::BoxFuture<'a, Result<(), CalleeError>> {
         use crate::call::DialplanFlow;
         use futures::FutureExt;
@@ -8224,7 +8423,7 @@ if self.meta.transferred
         async move {
             match flow {
                 DialplanFlow::Targets(strategy) => {
-                    self.run_targets(strategy, callee_state_rx).await
+                    self.run_targets(strategy, callee_state_rx, cmd_rx).await
                 }
 
                 DialplanFlow::Queue { plan, next } => {
@@ -8233,20 +8432,20 @@ if self.meta.transferred
                         Some(strategy) => strategy.locations(),
                         None => {
                             warn!(session_id = %self.id, "No dial strategy in queue plan");
-                            return self.execute_flow(next, callee_state_rx).await;
+                            return self.execute_flow(next, callee_state_rx, cmd_rx).await;
                         }
                     };
 
                     if agents.is_empty() {
                         warn!(session_id = %self.id, "No agents configured in queue plan");
-                        return self.execute_flow(next, callee_state_rx).await;
+                        return self.execute_flow(next, callee_state_rx, cmd_rx).await;
                     }
 
                     match self.start_queue_app(plan.clone(), None).await {
                         Ok(()) => Ok(()),
                         Err(e) => {
                             warn!(session_id = %self.id, error = %e, "Queue: failed to start queue app, trying next flow");
-                            self.execute_flow(next, callee_state_rx).await
+                            self.execute_flow(next, callee_state_rx, cmd_rx).await
                         }
                     }
                 }
@@ -8387,14 +8586,18 @@ if self.meta.transferred
         &mut self,
         strategy: &crate::call::DialStrategy,
         callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+        cmd_rx: Option<&mut mpsc::Receiver<CallCommand>>,
     ) -> Result<(), CalleeError> {
         use crate::call::DialStrategy;
 
         match strategy {
             DialStrategy::Sequential(targets) => {
-                self.dial_sequential(targets, callee_state_rx).await
+                self.dial_sequential_with_cmd(targets, callee_state_rx, cmd_rx)
+                    .await
             }
-            DialStrategy::Parallel(targets) => self.dial_parallel(targets, callee_state_rx).await,
+            DialStrategy::Parallel(targets) => {
+                self.dial_parallel(targets, callee_state_rx, cmd_rx).await
+            }
         }
     }
 
@@ -8518,10 +8721,21 @@ if self.meta.transferred
             || self.caller_dialog.as_ref().is_some_and(|dialog| dialog.state().is_terminated())
     }
 
+    #[cfg(test)]
     async fn dial_sequential(
         &mut self,
         targets: &[crate::call::DialAttempt],
         callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+    ) -> Result<(), CalleeError> {
+        self.dial_sequential_with_cmd(targets, callee_state_rx, None)
+            .await
+    }
+
+    async fn dial_sequential_with_cmd(
+        &mut self,
+        targets: &[crate::call::DialAttempt],
+        callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+        mut cmd_rx: Option<&mut mpsc::Receiver<CallCommand>>,
     ) -> Result<(), CalleeError> {
         self.record_trace(
             crate::call_errors::TraceEvent::new(
@@ -8572,7 +8786,18 @@ if self.meta.transferred
                 .detail(detail),
             );
 
-            match self.try_single_target(&attempt.location, callee_state_rx, None, attempt_timeout, None, None).await {
+            match self
+                .try_single_target_with_cmd(
+                    &attempt.location,
+                    callee_state_rx,
+                    cmd_rx.as_deref_mut(),
+                    None,
+                    attempt_timeout,
+                    None,
+                    None,
+                )
+                .await
+            {
                 Ok(()) => {
                     info!(session_id = %self.id, index = idx, "Sequential target succeeded");
                     return Ok(());
@@ -8647,6 +8872,7 @@ if self.meta.transferred
         &mut self,
         targets: &[crate::call::Location],
         callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+        cmd_rx: Option<&mut mpsc::Receiver<CallCommand>>,
     ) -> Result<(), CalleeError> {
         if targets.is_empty() {
             self.meta.error_code = Some(&crate::proxy::proxy_call::error_catalog::DIAL_NO_TARGETS);
@@ -8660,7 +8886,8 @@ if self.meta.transferred
             info!(target = %target.aor, "dial_parallel: target");
         }
 
-        self.fork_targets_parallel(targets, callee_state_rx).await
+        self.fork_targets_parallel(targets, callee_state_rx, cmd_rx)
+            .await
     }
 
     /// Fork INVITEs to all targets concurrently and bridge with the first
@@ -8671,7 +8898,8 @@ if self.meta.transferred
     async fn fork_targets_parallel(
         &mut self,
         targets: &[crate::call::Location],
-        _callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+        callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+        mut cmd_rx: Option<&mut mpsc::Receiver<CallCommand>>,
     ) -> Result<(), CalleeError> {
         use futures::StreamExt;
         use futures::stream::FuturesUnordered;
@@ -8719,7 +8947,6 @@ if self.meta.transferred
 
         // Build INVITE options for every target
         let dialog_layer = self.server.dialog_layer.clone();
-        let fork_cancel = CancellationToken::new();
         let mut fork_set = FuturesUnordered::new();
         let state_tx = self.callee_event_tx.clone().ok_or_else(|| {
             into_callee_err(
@@ -8729,10 +8956,6 @@ if self.meta.transferred
         })?;
 
         for (idx, target) in targets.iter().enumerate() {
-            if fork_cancel.is_cancelled() {
-                break;
-            }
-
             let leg_id_str = format!("fork-{idx}");
             let (invite_option, callee_uri, _callee_call_id, _routed_via_home_proxy) = match self
                 .build_target_invite_option(target, Some(&leg_id_str), None)
@@ -8747,21 +8970,10 @@ if self.meta.transferred
 
             let fork_tx = state_tx.clone();
             let dlg = dialog_layer.clone();
-            let ct = fork_cancel.clone();
-
-            let join = crate::utils::spawn(async move {
-                tokio::select! {
-                    biased;
-                    result = dlg.do_invite(invite_option, fork_tx) => {
-                        Some((idx, result, callee_uri))
-                    }
-                    _ = ct.cancelled() => {
-                        None
-                    }
-                }
+            fork_set.push(async move {
+                let result = dlg.do_invite(invite_option, fork_tx).await;
+                (idx, result, callee_uri)
             });
-
-            fork_set.push(join);
         }
 
         // If the caller hasn't confirmed yet, send 180 Ringing before forking
@@ -8796,19 +9008,16 @@ if self.meta.transferred
             &StatusCode::TemporarilyUnavailable,
             Some("All targets failed".to_string()),
         );
-        let total = targets.len() as u32;
         let mut caller_end_check = tokio::time::interval(Duration::from_millis(100));
 
         while !fork_set.is_empty() {
-            let join_result = tokio::select! {
+            let outcome = tokio::select! {
                 _ = caller_end_check.tick() => {
                     if self.caller_dialog.as_ref().is_none_or(|d| d.state().is_terminated()) {
                         info!(session_id = %self.id,
                             session_id = %self.context.session_id,
                             "Caller dialog terminated while parallel callee INVITEs were pending"
                         );
-                        fork_cancel.cancel();
-                        self.cleanup_loser_fork_dialogs(&mut fork_set).await;
                         self.cancel_token.cancel();
                         return Err(into_callee_err(
                             &StatusCode::RequestTerminated,
@@ -8818,18 +9027,25 @@ if self.meta.transferred
                     continue;
                 }
                 _ = self.cancel_token.cancelled() => {
-                    fork_cancel.cancel();
-                    self.cleanup_loser_fork_dialogs(&mut fork_set).await;
                     return Err(into_callee_err(
                         &StatusCode::RequestTerminated,
                         Some("Caller cancelled".to_string()),
                     ));
                 }
-                Some(join_result) = fork_set.next() => join_result,
+                command = Self::recv_setup_command(&mut cmd_rx) => {
+                    if let Some(err) = Box::pin(self.execute_setup_command(command, callee_state_rx)).await {
+                        return Err(err);
+                    }
+                    continue;
+                }
+                outcome = fork_set.next() => match outcome {
+                    Some(outcome) => outcome,
+                    None => break,
+                },
             };
 
-            match join_result {
-                Ok(Some((winner_idx, Ok((dialog, response)), callee_uri))) => {
+            match outcome {
+                (winner_idx, Ok((dialog, response)), callee_uri) => {
                     if let Some(ref resp) = response {
                         if resp.status_code.kind() == StatusCodeKind::Successful {
                             info!(session_id = %self.id,
@@ -8851,19 +9067,16 @@ if self.meta.transferred
                                 .unwrap_or_else(|| callee_uri.to_string());
                             self.meta.routed_callee = Some(winner_aor);
 
-                            // Cancel all remaining forks
-                            fork_cancel.cancel();
-
-                            // Drain the loser forks: any that already got a 2xx
-                            // have their confirmed dialog registered in
-                            // dialog_layer by `do_invite`, but no
-                            // ClientDialogGuard is created for them — the old
-                            // cleanup only removed the leg from LegRegistry,
-                            // leaking the dialog entry. Remove + hang up each
-                            // confirmed loser.
-                            self.cleanup_loser_fork_dialogs(&mut fork_set).await;
+                            // Drop all remaining `do_invite` futures so rsipstack
+                            // sends CANCEL (or finishes ACK + BYE if a 2xx already
+                            // arrived on a loser branch).
+                            drop(fork_set);
 
                             let dialog_id = dialog.id();
+                            let callee_guard = ClientDialogGuard::new(
+                                self.server.dialog_layer.clone(),
+                                dialog_id.clone(),
+                            );
 
                             // Clean up leftover fork legs
                             for cleanup_idx in 0..targets.len() {
@@ -8936,6 +9149,7 @@ if self.meta.transferred
                             return self
                                 .finalize_callee_connection(
                                     dialog_id,
+                                    callee_guard,
                                     response,
                                     callee_uri,
                                     &InviteOption::default(),
@@ -8962,7 +9176,7 @@ if self.meta.transferred
                     failures += 1;
                     last_error = (code, text, None);
                 }
-                Ok(Some((_idx, Err(e), _callee_uri))) => {
+                (_idx, Err(e), _callee_uri) => {
                     warn!(session_id = %self.id,
                         fork = _idx,
                         error = %e,
@@ -8974,23 +9188,10 @@ if self.meta.transferred
                         Some(format!("Target fork failed: {e}")),
                     );
                 }
-                Ok(None) => {
-                    // Fork was cancelled by fork_cancel (another fork won)
-                    debug!(session_id = %self.id, "fork_targets_parallel: fork cancelled (another answered)");
-                    failures += 1;
-                }
-                Err(e) => {
-                    warn!(session_id = %self.id, error = %e, "fork_targets_parallel: join error");
-                    failures += 1;
-                    last_error = into_callee_err(
-                        &StatusCode::ServerInternalError,
-                        Some(format!("Fork join error: {e}")),
-                    );
-                }
             }
 
             // If all forks completed and none succeeded, we're done
-            if failures >= total {
+            if fork_set.is_empty() {
                 info!(session_id = %self.id, failures, "fork_targets_parallel: all targets failed");
                 return Err(last_error);
             }
@@ -8998,52 +9199,6 @@ if self.meta.transferred
 
         Err(last_error)
     }
-
-    /// Drain the remaining parallel-fork results after a fork race has been
-    /// decided (winner chosen or all cancelled).
-    ///
-    /// A losing fork that already received a 2xx has its confirmed dialog
-    /// registered in `dialog_layer` by rsipstack's `do_invite` (under the
-    /// confirmed dialog id) and no `ClientDialogGuard` is created for it —
-    /// removing only the leg from `LegRegistry` would leak the dialog entry.
-    /// This removes and hangs up each confirmed loser so the
-    /// dialog layer returns to empty once the call drains.
-    async fn cleanup_loser_fork_dialogs(
-        &self,
-        fork_set: &mut futures::stream::FuturesUnordered<
-            tokio::task::JoinHandle<
-                Option<(
-                    usize,
-                    rsipstack::Result<(InviteDialog, Option<rsipstack::sip::Response>)>,
-                    rsipstack::sip::Uri,
-                )>,
-            >,
-        >,
-    ) {
-        use futures::StreamExt;
-        use rsipstack::sip::StatusCodeKind;
-        while let Some(join_result) = fork_set.next().await {
-            if let Ok(Some((_loser_idx, Ok((loser_dialog, loser_resp)), _loser_uri))) = join_result
-            {
-                let confirmed = loser_resp
-                    .as_ref()
-                    .is_some_and(|r| r.status_code.kind() == StatusCodeKind::Successful);
-                if confirmed {
-                    let loser_id = loser_dialog.id();
-                    self.server.dialog_layer.remove_dialog(&loser_id);
-                    let dlg = loser_dialog.clone();
-                    crate::utils::spawn(async move {
-                        if let Err(e) = dlg.hangup().await {
-                            warn!(id = %dlg.id(), error = %e, "fork loser hangup failed");
-                        }
-                    });
-                }
-            }
-        }
-    }
-
-
-
 
     /// Natural playback duration of a failure-tone spec: the tone:// duration
     /// (with the minimum floor), or the audio file's estimated length. Used to
@@ -9221,6 +9376,7 @@ if self.meta.transferred
         &mut self,
         plan: crate::call::BusyWaitPlan,
         callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+        mut cmd_rx: Option<&mut mpsc::Receiver<CallCommand>>,
     ) -> Result<(), CalleeError> {
         let targets: Vec<crate::call::Location> = self
             .context
@@ -9262,13 +9418,25 @@ if self.meta.transferred
         let mut last_busy = into_callee_err(&StatusCode::BusyHere, Some("Busy Here".to_string()));
 
         loop {
-            tokio::select! {
-                _ = tokio::time::sleep(plan.retry_interval) => {}
-                _ = self.cancel_token.cancelled() => {
-                    return Err(into_callee_err(
-                        &StatusCode::RequestTerminated,
-                        Some("Caller cancelled".to_string()),
-                    ));
+            let sleep = tokio::time::sleep(plan.retry_interval);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => break,
+                    _ = self.cancel_token.cancelled() => {
+                        return Err(into_callee_err(
+                            &StatusCode::RequestTerminated,
+                            Some("Caller cancelled".to_string()),
+                        ));
+                    }
+                    command = Self::recv_setup_command(&mut cmd_rx) => {
+                        if let Some(err) = Box::pin(self.execute_setup_command(command, callee_state_rx)).await {
+                            if let Some(peer) = self.media_leg(&LegId::from("caller")) {
+                                peer.stop_playback().await.ok();
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
             }
 
@@ -9303,23 +9471,35 @@ if self.meta.transferred
             let mut saw_busy = false;
             for target in &targets {
                 match self
-                    .try_single_target(&target, callee_state_rx, None, None, None, None)
+                    .try_single_target_with_cmd(
+                        &target,
+                        callee_state_rx,
+                        cmd_rx.as_deref_mut(),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
                     .await
                 {
                     Ok(()) => return Ok(()),
-                    Err(err @ (code, _, _)) if code == StatusCode::BusyHere.code() => {
+                    Err(err @ (code, _, _))
+                        if code == StatusCode::BusyHere.code() && !self.caller_gone() =>
+                    {
                         saw_busy = true;
                         last_busy = err;
                     }
                     Err(other) => {
                         // Non-busy failure (offline / no-answer / error …) —
                         // stop camping and let the caller be rejected.
-                        warn!(
-                            session_id = %self.context.session_id,
-                            target = %target.aor,
-                            error = ?other,
-                            "Non-busy failure during busy_wait; giving up"
-                        );
+                        if !self.caller_gone() {
+                            warn!(
+                                session_id = %self.context.session_id,
+                                target = %target.aor,
+                                error = ?other,
+                                "Non-busy failure during busy_wait; giving up"
+                            );
+                        }
                         if let Some(peer) = self.media_leg(&LegId::from("caller")) {
                             peer.stop_playback().await.ok();
                         }
@@ -9603,6 +9783,29 @@ if self.meta.transferred
         caller: Option<rsipstack::sip::Uri>,
         transfer_headers: Option<&HashMap<String, String>>,
     ) -> Result<(), CalleeError> {
+        Box::pin(self.try_single_target_with_cmd(
+            target,
+            callee_state_rx,
+            None,
+            no_trying_timeout,
+            attempt_timeout,
+            caller,
+            transfer_headers,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_single_target_with_cmd(
+        &mut self,
+        target: &crate::call::Location,
+        callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+        mut cmd_rx: Option<&mut mpsc::Receiver<CallCommand>>,
+        no_trying_timeout: Option<std::time::Duration>,
+        attempt_timeout: Option<std::time::Duration>,
+        caller: Option<rsipstack::sip::Uri>,
+        transfer_headers: Option<&HashMap<String, String>>,
+    ) -> Result<(), CalleeError> {
         use rsipstack::dialog::dialog::DialogState;
 
         if self.context.dialplan.caller.is_none() {
@@ -9724,6 +9927,11 @@ if self.meta.transferred
                         &StatusCode::RequestTerminated,
                         Some("Caller cancelled".to_string()),
                     ));
+                }
+                command = Self::recv_setup_command(&mut cmd_rx) => {
+                    if let Some(err) = Box::pin(self.execute_setup_command(command, callee_state_rx)).await {
+                        break Err(err);
+                    }
                 }
                 res = &mut invitation => {
                     break match res {
@@ -9953,8 +10161,11 @@ if self.meta.transferred
                 response.body.clear();
             }
         }
+        let callee_guard =
+            ClientDialogGuard::new(self.server.dialog_layer.clone(), dialog_id.clone());
         self.finalize_callee_connection(
             dialog_id,
+            callee_guard,
             response,
             callee_uri,
             &invite_option,
@@ -9969,6 +10180,7 @@ if self.meta.transferred
     async fn finalize_callee_connection(
         &mut self,
         dialog_id: rsipstack::dialog::DialogId,
+        callee_guard: ClientDialogGuard,
         response: Option<rsipstack::sip::Response>,
         callee_uri: rsipstack::sip::Uri,
         invite_option: &rsipstack::dialog::invitation::InviteOption,
@@ -9990,8 +10202,17 @@ if self.meta.transferred
         // Connecting the media peers replaces early-media playback directly;
         // do not switch the caller to silence before selecting the new source.
 
-        let callee_guard =
-            ClientDialogGuard::new(self.server.dialog_layer.clone(), dialog_id.clone());
+        if self.caller_gone() {
+            info!(
+                session_id = %self.context.session_id,
+                %dialog_id,
+                "Caller already terminated when callee 200 OK arrived; sending BYE to callee"
+            );
+            return Err(into_callee_err(
+                &StatusCode::RequestTerminated,
+                Some("Caller cancelled".to_string()),
+            ));
+        }
 
         // Ensure callee leg exists in the MediaBridge.
         // For originate (UAC) path, the INVITE SDP was generated by RtpTrackBuilder,
@@ -10082,7 +10303,6 @@ if self.meta.transferred
         if let Some(handle) = registry.get_handle(&self.context.session_id) {
             registry.register_dialog_identity(&dialog_id, handle);
         }
-        self.callee_guards.push(callee_guard);
 
         let relayed_headers = response
             .as_ref()
@@ -10098,6 +10318,8 @@ if self.meta.transferred
                 );
                 super::session_media::classify_media_setup_error(&e)
             })?;
+
+        self.callee_guards.push(callee_guard);
 
         // Register callee dialog in unified map
         if let Some(dlg) = self.server.dialog_layer.get_dialog(&dialog_id) {
@@ -10990,8 +11212,6 @@ if self.meta.transferred
             }
         }
 
-        self.callee_guards.clear();
-
         self.callee_event_tx = None;
 
         // Collect ALL active dialog IDs to hang up: pending set + caller dialog + callee dialogs.
@@ -11009,16 +11229,34 @@ if self.meta.transferred
         }
 
         if !dialogs_to_hangup.is_empty() {
+            let caller_id = self.caller_dialog_id();
+            let has_uas_caller = self.caller_dialog.is_some();
             let hangup_dialogs = dialogs_to_hangup
                 .into_iter()
                 .filter_map(|dialog_id| self.server.dialog_layer.get_dialog(&dialog_id))
-                .filter(|dialog| !dialog.state().is_terminated())
+                .filter(|dialog| {
+                    let state = dialog.state();
+                    // Skip terminated dialogs, WaitAck caller dialogs (RFC 3261
+                    // §15 defers BYE until ACK/Timer H in the INVITE server
+                    // loop), and unanswered UAS caller dialogs (ended via reject).
+                    !state.is_terminated()
+                        && !state.waiting_ack()
+                        && !(has_uas_caller && dialog.id() == caller_id && dialog.can_cancel())
+                })
                 .collect::<Vec<_>>();
+            // Remove each dialog before spawning its BYE so dropping
+            // `callee_guards` / `ServerDialogGuard` after a 2s timeout cannot
+            // send a duplicate BYE with a new CSeq.
+            for dialog in &hangup_dialogs {
+                self.server.dialog_layer.remove_dialog(&dialog.id());
+            }
             let hangups: FuturesUnordered<_> = hangup_dialogs
-                .iter()
+                .into_iter()
                 .map(|dialog| {
-                    #[allow(clippy::result_large_err)]
-                    dialog.hangup().map(|result| result.map(|_| dialog.id()))
+                    crate::utils::spawn(async move {
+                        let id = dialog.id();
+                        dialog.hangup().await.map(|_| id)
+                    })
                 })
                 .collect();
 
@@ -11033,6 +11271,7 @@ if self.meta.transferred
             }
         }
 
+        self.callee_guards.clear();
         self.callee_dialogs.clear();
         self.meta.connected_callee_dialog_id = None;
         self.session_timers.clear_all();
@@ -16528,6 +16767,7 @@ impl SipSession {
                                                 Self::accept_leg_answer(&peer, sdp).await
                                             {
                                                 warn!(session_id = %session_id, %leg_id, %error, "Failed to apply answered SIP leg SDP");
+                                                let _ = dialog.hangup().await;
                                                 let _ = cmd_tx.send(CallCommand::LegFailed {
                                                     leg_id: leg_id.clone(),
                                                     reason: format!("Failed to apply leg SDP: {error}"),
@@ -17134,9 +17374,23 @@ impl SipSession {
         };
 
         if let Some(dialog) = self.caller_dialog.as_ref() {
-            if let Err(e) = dialog.reject(Some(status_code), reason_phrase) {
+            let state = dialog.state();
+            if state.is_confirmed() || state.waiting_ack() {
+                // Do not await caller BYE inline: during dialing that would
+                // leave the callee ringing until the caller replies to BYE, and
+                // in WaitAck RFC 3261 §15 defers BYE until ACK/Timer L. Queue
+                // the BYE for teardown and cancel so pending dials drop first.
+                if state.is_confirmed() {
+                    self.pending_hangup.insert(dialog.id());
+                }
+                self.cancel_token.cancel();
+            } else if let Err(e) = dialog.reject(Some(status_code.clone()), reason_phrase) {
                 warn!(session_id = %self.id, %leg_id, error = %e, "Failed to send reject response");
                 return Err(anyhow!("Failed to send reject response: {}", e));
+            } else {
+                self.meta
+                    .invite_final_status
+                    .get_or_insert(status_code.code());
             }
         }
 
