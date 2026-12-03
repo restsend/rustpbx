@@ -135,6 +135,10 @@ pub struct ClusterLocatorMessage {
     contact_raw: Option<String>,
     expires: u32,
     destination: Option<String>,
+    /// The registering node's cluster identity (`"udp host:port"`). Relayed
+    /// so a peer's same-realm lookup can cluster-hop to the home node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home_proxy: Option<String>,
     /// Why the binding disappeared — `"offline"` (transport closed) or
     /// `"expired"` (REGISTER TTL lapsed). Only meaningful for
     /// unregistered/offline events; absent on older peers and on explicit
@@ -181,12 +185,31 @@ impl ClusterLocatorMessage {
                     addr,
                 })
         });
+        // home_proxy rides the wire in the same form as `destination`
+        // (`"TRANSPORT host:port"`); without it the peer's mirrored location
+        // loses its home node and same-realm lookups never cluster-hop.
+        let home_proxy = self.home_proxy.as_deref().and_then(|value| {
+            let (transport, hostport) = match value.split_once(' ') {
+                Some((token, rest)) => match token.parse::<rsipstack::sip::Transport>() {
+                    Ok(transport) => (Some(transport), rest),
+                    Err(_) => (None, value),
+                },
+                None => (None, value),
+            };
+            rsipstack::sip::HostWithPort::try_from(hostport)
+                .ok()
+                .map(|addr| rsipstack::transport::SipAddr {
+                    r#type: transport,
+                    addr,
+                })
+        });
         let loc = Location {
             aor,
             expires: self.expires,
             registered_aor,
             contact_raw: self.contact_raw.clone(),
             destination,
+            home_proxy,
             ..Default::default()
         };
         match self.event.as_str() {
@@ -261,6 +284,7 @@ impl From<&LocatorEvent> for ClusterLocatorMessage {
                     contact_raw: loc.contact_raw.clone(),
                     expires: loc.expires,
                     destination: loc.destination.as_ref().map(|d| d.to_string()),
+                    home_proxy: loc.home_proxy.as_ref().map(|h| h.to_string()),
                     reason: None,
                 }
             }
@@ -276,6 +300,7 @@ impl From<&LocatorEvent> for ClusterLocatorMessage {
                     contact_raw: loc.contact_raw.clone(),
                     expires: loc.expires,
                     destination: loc.destination.as_ref().map(|d| d.to_string()),
+                    home_proxy: loc.home_proxy.as_ref().map(|h| h.to_string()),
                     reason: Some(reason.as_str().to_string()),
                 }
             }
@@ -699,6 +724,7 @@ mod tests {
     #[test]
     fn test_locator_message_round_trip_registered() {
         let msg = ClusterLocatorMessage {
+            home_proxy: None,
             event: "registered".to_string(),
             aor: "sip:1001@pbx.local".to_string(),
             registered_aor: Some("sip:1001@pbx.local".to_string()),
@@ -742,6 +768,7 @@ mod tests {
         for transport in ["UDP", "WSS"] {
             let wire_value = format!("{transport} 192.0.2.1:51200");
             let msg = ClusterLocatorMessage {
+            home_proxy: None,
                 event: "registered".to_string(),
                 aor: "sip:1001@pbx.local".to_string(),
                 registered_aor: Some("sip:1001@pbx.local".to_string()),
@@ -798,6 +825,7 @@ mod tests {
 
         // Absent destination (older peer / no socket) stays `None`.
         let bare = ClusterLocatorMessage {
+            home_proxy: None,
             event: "registered".to_string(),
             aor: "sip:1001@pbx.local".to_string(),
             registered_aor: None,
@@ -817,6 +845,7 @@ mod tests {
     #[test]
     fn test_locator_message_round_trip_unregistered() {
         let msg = ClusterLocatorMessage {
+            home_proxy: None,
             event: "unregistered".to_string(),
             aor: "sip:2001@pbx.local".to_string(),
             registered_aor: None,
@@ -847,6 +876,7 @@ mod tests {
     #[test]
     fn test_locator_message_json_has_type_field() {
         let msg = ClusterLocatorMessage {
+            home_proxy: None,
             event: "registered".to_string(),
             aor: "sip:test@x".to_string(),
             registered_aor: None,
@@ -865,6 +895,7 @@ mod tests {
     #[test]
     fn test_locator_message_to_event_registered() {
         let msg = ClusterLocatorMessage {
+            home_proxy: None,
             event: "registered".to_string(),
             aor: "sip:1001@pbx.local".to_string(),
             registered_aor: Some("sip:1001@pbx.local".to_string()),
@@ -895,6 +926,7 @@ mod tests {
     #[test]
     fn test_locator_message_to_event_unregistered() {
         let msg = ClusterLocatorMessage {
+            home_proxy: None,
             event: "unregistered".to_string(),
             aor: "sip:2001@pbx.local".to_string(),
             registered_aor: None,
@@ -911,6 +943,7 @@ mod tests {
     #[test]
     fn test_locator_message_to_event_invalid_event_type() {
         let msg = ClusterLocatorMessage {
+            home_proxy: None,
             event: "unknown_event".to_string(),
             aor: "sip:test@x".to_string(),
             registered_aor: None,
@@ -1674,6 +1707,7 @@ mod tests {
     #[test]
     fn test_locator_message_empty_strings() {
         let msg = ClusterLocatorMessage {
+            home_proxy: None,
             event: String::new(),
             aor: String::new(),
             registered_aor: None,
