@@ -992,7 +992,7 @@ impl RwiGateway {
     /// with another node, so absence here does not prove absence everywhere).
     // Wired by the cc committed agent-logout writer (cc Phase D cluster).
     #[allow(dead_code)]
-    pub(crate) fn has_webhook(&self) -> bool {
+    pub fn has_webhook(&self) -> bool {
         self.webhook_tx
             .as_ref()
             .is_some_and(|tx| tx.receiver_count() > 0)
@@ -1011,7 +1011,7 @@ impl RwiGateway {
     /// writer (cc logout cluster).
     // Wired by the cc committed agent-logout writer (cc Phase D cluster).
     #[allow(dead_code)]
-    pub(crate) fn enqueue_confirmed_webhook(
+    pub fn enqueue_confirmed_webhook(
         &self,
         event: RwiEvent,
         event_id: String,

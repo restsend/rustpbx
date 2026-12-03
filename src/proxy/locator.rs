@@ -450,7 +450,7 @@ pub async fn locations_without_active_bindings_with_stream_liveness(
 /// Peer-homed bindings, UDP bindings and unanswerable liveness queries all
 /// count as alive (fail open); a locally-homed stream binding counts only
 /// while a live connection holds its address.
-pub(crate) fn binding_counts_as_alive(
+pub fn binding_counts_as_alive(
     binding: &Location,
     liveness: &StreamBindingLiveness,
     self_home: Option<&SipAddr>,
