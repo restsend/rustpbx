@@ -2064,6 +2064,15 @@ impl CallModule {
                                     if target.transport.is_none() {
                                         target.transport = loc.transport;
                                     }
+                                    // F5: carry the registration's cluster identity
+                                    // onto the target. Without `registered_aor`/
+                                    // `home_proxy` the home-hop never triggers and
+                                    // the B-leg INVITE dials the realm domain
+                                    // directly — a blackhole whenever the
+                                    // registration lives on another cluster node
+                                    // (2026-12-03 dev finding, F5).
+                                    target.registered_aor = loc.registered_aor.clone();
+                                    target.home_proxy = loc.home_proxy.clone();
                                 }
                             }
                         }

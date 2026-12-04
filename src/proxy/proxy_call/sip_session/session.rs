@@ -5134,6 +5134,23 @@ impl SipSession {
         // Replaces and runs the takeover locally.
         let route_via_home_proxy = Self::route_via_home_proxy(target, cluster_enabled, self_ident.as_ref())
             && (!refer_replaces_takeover || delegate_hop);
+        if route_via_home_proxy && target.registered_aor.is_none() {
+            // A home-hop dials `registered_aor` retargeted at the home node.
+            // Without the registered AoR there is nothing to retarget, and
+            // falling back to `target.aor` would dial the realm domain — a
+            // blackhole that burns Timer B. Fail the attempt explicitly so
+            // the caller gets a real SIP error instead of a 408 (F5 guard).
+            warn!(session_id = %self.context.session_id,
+                session_id = %self.id,
+                target = %target.aor,
+                home_proxy = ?target.home_proxy.as_ref().map(|h| h.to_string()),
+                "home-hop target resolved without registered_aor; failing the attempt instead of dialing the realm blackhole"
+            );
+            return Err(into_callee_err(
+                &rsipstack::sip::StatusCode::TemporarilyUnavailable,
+                Some("home-hop target missing registered_aor".to_string()),
+            ));
+        }
         let callee_uri = Self::resolve_outbound_callee_uri(target, route_via_home_proxy);
 
         let mut headers: Vec<rsipstack::sip::Header> =

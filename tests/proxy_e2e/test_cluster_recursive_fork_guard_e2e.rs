@@ -366,3 +366,89 @@ async fn test_canonical_fork_reaches_both_nodes_without_loop_e2e() -> Result<()>
     teardown(&nodes, &[&bp, &alice_a, &alice_b]).await;
     Ok(())
 }
+
+/// F5 regression (dev finding 2026-12-03): the callee is registered ONLY on
+/// node B; `bp` (on A) dials the canonical `sip:bob@127.0.0.1`. The
+/// same-realm locator enrichment in `build_dialplan` must carry the
+/// registration's `registered_aor` + `home_proxy` onto the dialplan target,
+/// or the home hop never triggers. Pre-fix the hop never fired and the
+/// B-leg INVITE was sent to the target AoR realm directly — on real
+/// topologies (WS registrations / domain realm) that is a blackhole that
+/// burns Timer B into a 408. In this loopback topology the pre-fix INVITE
+/// reaches bob's client socket directly and BYPASSES node B, which the
+/// `counter_b == 0` discriminator catches.
+#[tokio::test]
+async fn home_hop_delivers_callee_registered_only_on_peer() -> Result<()> {
+    let temp_db = NamedTempFile::new()?;
+    let db_url = format!("sqlite:{}", temp_db.path().to_string_lossy());
+
+    let port_a = portpicker::pick_unused_port().unwrap_or(16072);
+    let port_b = portpicker::pick_unused_port().unwrap_or(16073);
+
+    let counter_a = InviteCounter::default();
+    let counter_b = InviteCounter::default();
+    let server_a = start_node(&db_url, port_a, port_b, counter_a.clone()).await?;
+    let server_b = start_node(&db_url, port_b, port_a, counter_b.clone()).await?;
+    sleep(Duration::from_millis(250)).await;
+
+    let proxy_a: SocketAddr = format!("127.0.0.1:{}", port_a).parse()?;
+    let proxy_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse()?;
+
+    let bp = create_ua("bp", proxy_a, 26475).await?;
+    let bob = create_ua("bob", proxy_b, 26476).await?;
+    sleep(Duration::from_millis(250)).await;
+
+    let nodes = ClusterNodes {
+        server_a,
+        server_b,
+        proxy_a,
+        counter_a,
+        counter_b,
+        _db_file: temp_db,
+    };
+
+    // Canonical-realm dial: same-realm lookup resolves bob's ONLY binding
+    // (homed on node B) and must home-hop.
+    let caller = tokio::spawn({
+        let bp = bp.clone();
+        async move { bp.make_call_to_uri("sip:bob@127.0.0.1", Some(MINIMAL_SDP.to_string())).await }
+    });
+
+    // bob answers the hop INVITE relayed by node B.
+    let mut bob_dialog = None;
+    for _ in 0..50 {
+        for event in bob.process_dialog_events().await? {
+            if let TestUaEvent::IncomingCall(id, _) = event {
+                bob.answer_call(&id, Some(MINIMAL_SDP.to_string())).await?;
+                bob_dialog = Some(id);
+                break;
+            }
+        }
+        if bob_dialog.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        bob_dialog.is_some(),
+        "bob must receive the hop INVITE via node B's server"
+    );
+
+    let caller_dialog = tokio::time::timeout(Duration::from_secs(8), caller)
+        .await
+        .map_err(|_| anyhow::anyhow!("caller timed out waiting for the hop 200"))?
+        .map_err(|e| anyhow::anyhow!("caller task join failed: {e}"))?
+        .map_err(|e| anyhow::anyhow!("caller failed: {e}"))?;
+    let _ = caller_dialog;
+
+    // THE discriminator: the INVITE must have entered node B's server
+    // (home hop), not been sent to bob's client socket behind its back.
+    assert!(
+        nodes.counter_b.count() >= 1,
+        "home-hop INVITE must arrive at node B's server (counter_b={})",
+        nodes.counter_b.count()
+    );
+
+    teardown(&nodes, &[&bp, &bob]).await;
+    Ok(())
+}
