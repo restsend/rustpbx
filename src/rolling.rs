@@ -197,6 +197,9 @@ pub struct RollingRuntime {
     /// successor side: in-dialog datagrams captured before the first
     /// manifest arrived.
     pending: std::sync::Mutex<Vec<PendingForward>>,
+    /// successor side: when the public listeners were taken over (ms epoch).
+    /// Gates the takeover grace window — see `in_takeover_grace`.
+    bind_ms: AtomicI64,
     /// successor side: wired by the builder once the SIP server exists (the
     /// ingress inspector needs local-dialog checks). Released by the
     /// successor's stream-listener repair once the predecessor is gone —
@@ -253,6 +256,7 @@ impl RollingRuntime {
             old_calls: std::sync::RwLock::new(HashSet::new()),
             udp_sockets: std::sync::Mutex::new(Vec::new()),
             pending: std::sync::Mutex::new(Vec::new()),
+            bind_ms: AtomicI64::new(0),
             sip: std::sync::Mutex::new(None),
             udp_relays: std::sync::Mutex::new(Vec::new()),
             real_closes: dashmap::DashMap::new(),
@@ -381,6 +385,7 @@ impl RollingRuntime {
     /// Successor took over the public listeners — stop hello-pinging.
     pub fn mark_bound(&self) {
         if !self.bind_done.swap(true, Ordering::SeqCst) {
+            self.bind_ms.store(Self::now_ms(), Ordering::SeqCst);
             info!("rolling: successor owns the public listeners — takeover complete");
         }
     }
@@ -473,6 +478,24 @@ impl RollingRuntime {
                 return;
             }
         });
+    }
+
+    /// True while the successor has taken over but the predecessor's call
+    /// inventory (manifest) has not been proven present-or-dead yet.
+    ///
+    /// In this window an in-dialog request the node does not know locally is
+    /// the PREDECESSOR's — the manifest simply has not landed. Treating it
+    /// as unknown and answering locally silently kills the predecessor's
+    /// dialog: the 2xx-ACK is absorbed by the endpoint (ACKs are never
+    /// answered), the dialog stays in WaitAck forever, and every later
+    /// in-dialog request (INFO/UPDATE) hits rsipstack's non-confirmed
+    /// silent-drop branch (dev finding F1, 2026-12-03; reproduced in the
+    /// in-process rolling e2e).
+    fn in_takeover_grace(&self) -> bool {
+        let bind_ms = self.bind_ms.load(Ordering::SeqCst);
+        bind_ms > 0
+            && Self::now_ms() - bind_ms
+                <= self.config.manifest_fresh_window().as_millis() as i64
     }
 
     /// The token that closes the PUBLIC http/https accept loops at handover
@@ -1501,7 +1524,9 @@ impl RollingRuntime {
             let to_tag = has_to_tag(msg);
             let old_owned = self.old_call_known(&call_id);
             let in_dialog_for_predecessor =
-                (to_tag || (req.method == Method::Cancel && old_owned)) && !known_locally;
+                (to_tag || (req.method == Method::Cancel && old_owned))
+                    && !known_locally
+                    && (old_owned || self.in_takeover_grace());
             if in_dialog_for_predecessor {
                 let raw = msg.to_bytes();
                 if self.predecessor_alive() {

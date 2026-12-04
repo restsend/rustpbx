@@ -302,6 +302,36 @@ async fn rolling_handover_relays_live_call_and_serves_new_traffic() -> Result<()
     // process-global draining flag (two processes each own their own).
     rustpbx::shutdown::reset_for_tests();
 
+    // ── in-dialog INFO crosses the relay mid-window (F1) ──────────────────
+    // A handed-over call must keep working as a SIP dialog, not just carry
+    // media: in-dialog requests arrive at the SUCCESSOR and are relayed to
+    // the PREDECESSOR, which owns the call state. DTMF-via-INFO is the
+    // canonical carrier-traffic case (dev finding F1: 0/2 delivered there).
+    alice
+        .send_dtmf_info(&alice_dialog, "5")
+        .await
+        .expect("alice must be able to send INFO on the handed-over call");
+    let mut info_seen = false;
+    for _ in 0..50 {
+        for event in bob.process_dialog_events().await? {
+            // DTMF-relay INFO surfaces as DtmfInfo(id, digit); raw INFO as
+            // InfoReceived(id, content_type, body).
+            match event {
+                TestUaEvent::DtmfInfo(_, digit) if digit == "5" => info_seen = true,
+                TestUaEvent::InfoReceived(_, _, body) if body == b"Signal=5\n" => info_seen = true,
+                _ => {}
+            }
+        }
+        if info_seen {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        info_seen,
+        "in-dialog INFO must cross the rolling relay and reach the callee (F1)"
+    );
+
     // ── BYE for the OLD call lands on the SUCCESSOR and is relayed ────────
     alice
         .hangup(&alice_dialog)

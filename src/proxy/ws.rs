@@ -5,8 +5,6 @@ use rsipstack::sip::{
     SipMessage,
     prelude::HeadersExt,
     headers::Via as UntypedVia,
-    param::Received,
-    Param,
     ToTypedHeader,
 };
 use rsipstack::{
