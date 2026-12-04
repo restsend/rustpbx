@@ -1,5 +1,6 @@
 //! Worker selection for media owned by the PBX process. Standalone users can
 //! supply their own PeerConnection handle or use their current Tokio runtime.
+use std::future::Future;
 use std::sync::OnceLock;
 use tokio::runtime::Handle;
 
@@ -22,6 +23,21 @@ pub fn configured() -> Option<&'static Handle> {
 /// else the caller's current runtime (standalone / test use).
 pub fn media_runtime_handle() -> Option<Handle> {
     configured().cloned().or_else(|| Handle::try_current().ok())
+}
+
+/// Spawn a task on the configured media runtime; falls back to the ambient
+/// Tokio runtime when no media runtime is configured. 0.5.1 main's
+/// media_runtime::media_spawn — both namespaces share this cell.
+pub fn media_spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    if let Some(handle) = configured() {
+        handle.spawn(future)
+    } else {
+        tokio::spawn(future)
+    }
 }
 
 /// Set the handle used by rustrtc's later socket/sender/receiver spawns.
