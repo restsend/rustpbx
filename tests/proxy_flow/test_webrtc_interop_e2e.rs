@@ -1889,3 +1889,1160 @@ async fn test_webrtc_external_ip_srflx_preserves_lan_ice_and_bidir_audio_impl() 
     server.stop();
     Ok(())
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Single-IP, NO-profile, WebSocket-registered WebRTC agent E2E verification
+//
+// Exercises authentic RFC 7118 SIP-over-WebSocket (`ws://<nic_ip>:<port>/ws`
+// bridged via `rustpbx::proxy::ws::sip_ws_handler`, `ws_port: None`,
+// `Contact: <sip:user@xxxx.invalid;transport=ws;ob>`, `is_support_webrtc: false`
+// in user DB) on a single-IP server with NO explicit `[[network_profile]]`:
+//   1. `external_ip = None` (unset), default ports
+//   2. `external_ip = Some(<nic_ip>)` (same as single host NIC IP — verifies
+//      no duplicate host+srflx candidate on the same IP:port)
+//   3. `external_ip = Some("203.0.113.10")` (1:1 NAT public IP mapped to single
+//      private NIC IP) + custom `webrtc_start_port..=webrtc_end_port`
+//   Both directions verified with real ICE + DTLS-SRTP + bidirectional PCMU RTP:
+//     - Outbound A-leg: WS-registered WebRTC agent -> plain RTP UA
+//     - Inbound  B-leg: plain RTP UA -> WS-registered WebRTC agent
+//     - WS-to-WS:       WS-registered WebRTC agent -> WS-registered WebRTC agent
+// ─────────────────────────────────────────────────────────────────────────────
+
+mod single_ip_ws_harness {
+    use super::*;
+    use futures::{SinkExt, StreamExt};
+    use rsipstack::sip::services::DigestGenerator;
+    use rsipstack::sip::{Header, Method, SipMessage, StatusCode, prelude::*};
+    use rustpbx::call::user::SipUser;
+    use rustpbx::config::{Config, ProxyConfig};
+    use rustpbx::proxy::{
+        auth::AuthModule, call::CallModule, locator::MemoryLocator, registrar::RegistrarModule,
+        server::SipServerBuilder, user::MemoryUserBackend,
+    };
+    use std::net::{IpAddr, SocketAddr};
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    pub struct SingleIpWsServer {
+        pub nic_ip: IpAddr,
+        pub sip_addr: SocketAddr,
+        pub ws_url: String,
+        cancel: CancellationToken,
+        server_handle: tokio::task::JoinHandle<()>,
+        ws_handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl SingleIpWsServer {
+        pub async fn start(
+            mode: MediaProxyMode,
+            external_ip: Option<String>,
+            webrtc_ports: Option<(u16, u16)>,
+            use_synthetic_default_profile: bool,
+        ) -> Result<Self> {
+            let nic_ip = local_ip_address::local_ip()
+                .map_err(|e| anyhow::anyhow!("failed to detect host NIC IP: {e}"))?;
+            anyhow::ensure!(
+                !nic_ip.is_loopback(),
+                "expected non-loopback host NIC IP, got {nic_ip}"
+            );
+
+            let sip_port = portpicker::pick_unused_port().unwrap_or(25060);
+            let sip_addr = SocketAddr::new(nic_ip, sip_port);
+
+            let mut top_cfg = Config::default();
+            top_cfg.proxy = ProxyConfig {
+                addr: nic_ip.to_string(),
+                udp_port: Some(sip_port),
+                tcp_port: None,
+                tls_port: None,
+                ws_port: None,
+                ws_handler: Some("/ws".to_string()),
+                realms: Some(vec![nic_ip.to_string()]),
+                media_proxy: mode,
+                ensure_user: Some(false),
+                enable_latching: true,
+                modules: Some(vec![
+                    "auth".to_string(),
+                    "registrar".to_string(),
+                    "call".to_string(),
+                ]),
+                ..Default::default()
+            };
+            top_cfg.external_ip = external_ip;
+            if let Some((start, end)) = webrtc_ports {
+                top_cfg.webrtc_port_start = Some(start);
+                top_cfg.webrtc_port_end = Some(end);
+            }
+            // Explicitly NO user-configured [[network_profile]] entries!
+            assert!(top_cfg.network_profiles.is_empty());
+
+            let user_backend = MemoryUserBackend::new(None);
+            for (id, username, password) in [
+                (1, "wsagent", "wspass123"),
+                (2, "wspeer", "wspass456"),
+                (3, "bob", "password456"),
+            ] {
+                user_backend
+                    .create_user(SipUser {
+                        id,
+                        username: username.to_string(),
+                        password: Some(password.to_string()),
+                        enabled: true,
+                        realm: Some(nic_ip.to_string()),
+                        // CRITICAL: `is_support_webrtc` is FALSE on all users so
+                        // WebRTC capability MUST come solely from WS registration!
+                        is_support_webrtc: false,
+                        voicemail_disabled: true,
+                        ..Default::default()
+                    })
+                    .await?;
+            }
+
+            let cancel = CancellationToken::new();
+            let mut builder = SipServerBuilder::new(Arc::new(top_cfg.proxy.clone()))
+                .with_rtp_config(top_cfg.rtp_config())
+                .with_sip_contact_config(top_cfg.sip_contact_config())
+                .with_user_backend(Box::new(user_backend))
+                .with_locator(Box::new(MemoryLocator::new()))
+                .with_cancel_token(cancel.clone())
+                .register_module("registrar", RegistrarModule::create)
+                .register_module("auth", AuthModule::create)
+                .register_module("call", CallModule::create);
+
+            if use_synthetic_default_profile {
+                builder = builder.with_network_profiles(
+                    top_cfg.effective_network_profiles(),
+                    top_cfg.default_network_profile_id(),
+                );
+            } else {
+                builder = builder.with_network_profiles(Vec::new(), "default".to_string());
+            }
+
+            let server = Arc::new(builder.build().await?);
+            let server_ref = server.get_inner();
+
+            let ws_listener = tokio::net::TcpListener::bind(SocketAddr::new(nic_ip, 0)).await?;
+            let ws_port = ws_listener.local_addr()?.port();
+            let ws_url = format!("ws://{nic_ip}:{ws_port}/ws");
+
+            let endpoint = server_ref.endpoint.inner.clone();
+            let ws_cancel = cancel.clone();
+            let ws_router = axum::Router::new().route(
+                "/ws",
+                axum::routing::get(
+                    async move |client: rustpbx::handler::middleware::clientaddr::ClientAddr,
+                                upgrade: axum::extract::WebSocketUpgrade| {
+                        upgrade.protocols(["sip"]).on_upgrade(async move |socket| {
+                            rustpbx::proxy::ws::sip_ws_handler(
+                                ws_cancel, client, socket, endpoint, None,
+                            )
+                            .await;
+                        })
+                    },
+                ),
+            );
+            let ws_handle = tokio::spawn(async move {
+                let _ = axum::serve(
+                    ws_listener,
+                    ws_router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await;
+            });
+
+            let server_clone = server.clone();
+            let cancel_clone = cancel.clone();
+            let server_handle = tokio::spawn(async move {
+                tokio::select! {
+                    _ = cancel_clone.cancelled() => {}
+                    _ = server_clone.serve() => {}
+                }
+            });
+
+            sleep(Duration::from_millis(100)).await;
+
+            Ok(Self {
+                nic_ip,
+                sip_addr,
+                ws_url,
+                cancel,
+                server_handle,
+                ws_handle,
+            })
+        }
+
+        pub fn stop(&self) {
+            self.cancel.cancel();
+            self.server_handle.abort();
+            self.ws_handle.abort();
+        }
+    }
+
+    fn extract_digest_param(header_val: &str, key: &str) -> Option<String> {
+        let needle = format!("{key}=");
+        let rest = header_val.split(&needle).nth(1)?;
+        if let Some(quoted) = rest.strip_prefix('"') {
+            Some(quoted.split('"').next()?.to_string())
+        } else {
+            Some(rest.split([',', ' ']).next()?.trim().to_string())
+        }
+    }
+
+    fn build_digest_auth_header(
+        resp: &rsipstack::sip::Response,
+        username: &str,
+        password: &str,
+        method: &Method,
+        uri_str: &str,
+    ) -> Result<(String, String)> {
+        for h in resp.headers.iter() {
+            let (hdr_name, challenge_str) = match h {
+                Header::WwwAuthenticate(w) => ("Authorization", w.value().to_string()),
+                Header::ProxyAuthenticate(p) => ("Proxy-Authorization", p.value().to_string()),
+                _ => continue,
+            };
+            let realm = extract_digest_param(&challenge_str, "realm")
+                .ok_or_else(|| anyhow::anyhow!("missing realm in {challenge_str}"))?;
+            let nonce = extract_digest_param(&challenge_str, "nonce")
+                .ok_or_else(|| anyhow::anyhow!("missing nonce in {challenge_str}"))?;
+            let uri: rsipstack::sip::Uri = uri_str
+                .try_into()
+                .map_err(|e| anyhow::anyhow!("bad auth uri {uri_str}: {e:?}"))?;
+            let digest = DigestGenerator {
+                username,
+                password,
+                algorithm: rsipstack::sip::headers::auth::Algorithm::Md5,
+                nonce: &nonce,
+                method,
+                uri: &uri,
+                realm: &realm,
+                qop: None,
+            };
+            let val = format!(
+                "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri_str}\", response=\"{}\", algorithm=MD5",
+                digest.compute()
+            );
+            return Ok((hdr_name.to_string(), val));
+        }
+        Err(anyhow::anyhow!(
+            "no WWW-Authenticate / Proxy-Authenticate in 401/407"
+        ))
+    }
+
+    pub struct WsWebRtcClient {
+        pub username: String,
+        pub password: String,
+        pub realm: String,
+        pub invalid_host: String,
+        pub ws: WsStream,
+        pub pc: Arc<rustrtc::PeerConnection>,
+        pub rx_tap: Arc<crate::common::test_ua::WebRtcRxTap>,
+        cseq: u32,
+    }
+
+    impl WsWebRtcClient {
+        pub async fn connect_and_register(
+            ws_url: &str,
+            username: &str,
+            password: &str,
+            realm: &str,
+        ) -> Result<Self> {
+            let mut req = ws_url.into_client_request()?;
+            req.headers_mut()
+                .insert("sec-websocket-protocol", "sip".parse()?);
+            let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+
+            let mut rtc_cfg = rustpbx::media::TransportMode::WebRtc.rtc_configuration(false);
+            let mut media_caps = rustrtc::MediaCapabilities::default();
+            media_caps.audio = vec![
+                rustrtc::config::AudioCapability::pcmu(),
+                rustrtc::config::AudioCapability::telephone_event(),
+            ];
+            rtc_cfg.media_capabilities = Some(media_caps);
+            let pc = Arc::new(rustrtc::PeerConnection::new(rtc_cfg));
+            pc.add_transceiver(
+                rustrtc::MediaKind::Audio,
+                rustrtc::TransceiverDirection::SendRecv,
+            );
+            let rx_tap = Arc::new(crate::common::test_ua::WebRtcRxTap::new(4096));
+
+            let mut client = Self {
+                username: username.to_string(),
+                password: password.to_string(),
+                realm: realm.to_string(),
+                invalid_host: format!("{username}-7k9p2m.invalid"),
+                ws,
+                pc,
+                rx_tap,
+                cseq: 1,
+            };
+            client.register().await?;
+            Ok(client)
+        }
+
+        pub fn contact_uri(&self) -> String {
+            format!(
+                "sip:{}@{};transport=ws;ob",
+                self.username, self.invalid_host
+            )
+        }
+
+        async fn recv_sip(&mut self) -> Result<SipMessage> {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let msg = tokio::time::timeout_at(deadline, self.ws.next())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("WS recv timeout for {}", self.username))?
+                    .ok_or_else(|| anyhow::anyhow!("WS closed for {}", self.username))??;
+                match msg {
+                    Message::Text(t) => {
+                        return SipMessage::try_from(t.as_bytes())
+                            .map_err(|e| anyhow::anyhow!("SIP parse error: {e:?}\n{t}"));
+                    }
+                    Message::Ping(payload) => {
+                        self.ws.send(Message::Pong(payload)).await?;
+                    }
+                    Message::Pong(_) => {}
+                    other => return Err(anyhow::anyhow!("unexpected WS frame: {other:?}")),
+                }
+            }
+        }
+
+        pub async fn register(&mut self) -> Result<()> {
+            let reg_uri = format!("sip:{}", self.realm);
+            let call_id = format!("reg-{}-{}", self.username, uuid::Uuid::new_v4());
+            let from_tag = "regtag1";
+            let cseq1 = self.cseq;
+            self.cseq += 1;
+            let b1 = uuid::Uuid::new_v4().simple();
+            let raw1 = format!(
+                "REGISTER {reg_uri} SIP/2.0\r\n\
+                 Via: SIP/2.0/WS {};branch=z9hG4bK-reg-{b1}\r\n\
+                 Max-Forwards: 70\r\n\
+                 To: <sip:{}@{}>\r\n\
+                 From: <sip:{}@{}>;tag={from_tag}\r\n\
+                 Call-ID: {call_id}\r\n\
+                 CSeq: {cseq1} REGISTER\r\n\
+                 Contact: <{}>\r\n\
+                 Expires: 300\r\n\
+                 Content-Length: 0\r\n\r\n",
+                self.invalid_host,
+                self.username,
+                self.realm,
+                self.username,
+                self.realm,
+                self.contact_uri(),
+            );
+            self.ws.send(Message::Text(raw1.into())).await?;
+
+            let SipMessage::Response(resp1) = self.recv_sip().await? else {
+                return Err(anyhow::anyhow!("expected REGISTER response"));
+            };
+            if resp1.status_code == StatusCode::OK {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                resp1.status_code == StatusCode::Unauthorized,
+                "expected 401 on REGISTER, got {}",
+                resp1.status_code
+            );
+            let (auth_hdr, auth_val) = build_digest_auth_header(
+                &resp1,
+                &self.username,
+                &self.password,
+                &Method::Register,
+                &reg_uri,
+            )?;
+
+            let cseq2 = self.cseq;
+            self.cseq += 1;
+            let b2 = uuid::Uuid::new_v4().simple();
+            let raw2 = format!(
+                "REGISTER {reg_uri} SIP/2.0\r\n\
+                 Via: SIP/2.0/WS {};branch=z9hG4bK-reg-{b2}\r\n\
+                 Max-Forwards: 70\r\n\
+                 To: <sip:{}@{}>\r\n\
+                 From: <sip:{}@{}>;tag={from_tag}\r\n\
+                 Call-ID: {call_id}\r\n\
+                 CSeq: {cseq2} REGISTER\r\n\
+                 {auth_hdr}: {auth_val}\r\n\
+                 Contact: <{}>\r\n\
+                 Expires: 300\r\n\
+                 Content-Length: 0\r\n\r\n",
+                self.invalid_host,
+                self.username,
+                self.realm,
+                self.username,
+                self.realm,
+                self.contact_uri(),
+            );
+            self.ws.send(Message::Text(raw2.into())).await?;
+            let SipMessage::Response(resp2) = self.recv_sip().await? else {
+                return Err(anyhow::anyhow!("expected authenticated REGISTER response"));
+            };
+            anyhow::ensure!(
+                resp2.status_code == StatusCode::OK,
+                "authenticated REGISTER failed: {}",
+                resp2.status_code
+            );
+            Ok(())
+        }
+
+        /// Place an outbound WebRTC INVITE over WebSocket, handle 401/407 Digest
+        /// challenge, apply 200 OK SDP answer to `self.pc`, send ACK over WS,
+        /// and return `(call_id, from_tag, to_header_with_tag, remote_contact, answer_sdp)`.
+        pub async fn call_outbound(
+            &mut self,
+            callee_user: &str,
+        ) -> Result<(String, String, String, String, String)> {
+            let _ = self
+                .pc
+                .create_offer()
+                .await
+                .map_err(|e| anyhow::anyhow!("pc create_offer: {e}"))?;
+            self.pc.wait_for_gathering_complete().await;
+            let mut offer = self
+                .pc
+                .create_offer()
+                .await
+                .map_err(|e| anyhow::anyhow!("pc gathered create_offer: {e}"))?;
+            offer.sdp_type = rustrtc::SdpType::Offer;
+            let offer_sdp = offer.to_sdp_string();
+            self.pc
+                .set_local_description(offer)
+                .map_err(|e| anyhow::anyhow!("pc set_local_description(offer): {e}"))?;
+
+            let req_uri = format!("sip:{}@{}", callee_user, self.realm);
+            let call_id = format!("ws-out-{}", uuid::Uuid::new_v4());
+            let from_tag = format!("ftag-{}", uuid::Uuid::new_v4().simple());
+            let mut auth_line: Option<String> = None;
+
+            for attempt in 0..2 {
+                let cseq = self.cseq;
+                self.cseq += 1;
+                let inv_branch = format!("z9hG4bK-inv-{}", uuid::Uuid::new_v4().simple());
+                let extra_auth = auth_line
+                    .as_ref()
+                    .map(|l| format!("{l}\r\n"))
+                    .unwrap_or_default();
+                let inv = format!(
+                    "INVITE {req_uri} SIP/2.0\r\n\
+                     Via: SIP/2.0/WS {};branch={inv_branch}\r\n\
+                     Max-Forwards: 70\r\n\
+                     To: <{req_uri}>\r\n\
+                     From: <sip:{}@{}>;tag={from_tag}\r\n\
+                     Call-ID: {call_id}\r\n\
+                     CSeq: {cseq} INVITE\r\n\
+                     {extra_auth}\
+                     Contact: <{}>\r\n\
+                     Content-Type: application/sdp\r\n\
+                     Content-Length: {}\r\n\r\n\
+                     {offer_sdp}",
+                    self.invalid_host,
+                    self.username,
+                    self.realm,
+                    self.contact_uri(),
+                    offer_sdp.len(),
+                );
+                self.ws.send(Message::Text(inv.into())).await?;
+
+                loop {
+                    let SipMessage::Response(resp) = self.recv_sip().await? else {
+                        continue;
+                    };
+                    let code = resp.status_code.code();
+                    if code < 200 {
+                        continue;
+                    }
+                    if (code == 401 || code == 407) && attempt == 0 {
+                        let to_hdr = resp.to_header()?.value().to_string();
+                        let ack = format!(
+                            "ACK {req_uri} SIP/2.0\r\n\
+                             Via: SIP/2.0/WS {};branch={inv_branch}\r\n\
+                             Max-Forwards: 70\r\n\
+                             To: {to_hdr}\r\n\
+                             From: <sip:{}@{}>;tag={from_tag}\r\n\
+                             Call-ID: {call_id}\r\n\
+                             CSeq: {cseq} ACK\r\n\
+                             Content-Length: 0\r\n\r\n",
+                            self.invalid_host, self.username, self.realm,
+                        );
+                        self.ws.send(Message::Text(ack.into())).await?;
+                        let (hdr, val) = build_digest_auth_header(
+                            &resp,
+                            &self.username,
+                            &self.password,
+                            &Method::Invite,
+                            &req_uri,
+                        )?;
+                        auth_line = Some(format!("{hdr}: {val}"));
+                        break;
+                    }
+                    anyhow::ensure!(
+                        resp.status_code == StatusCode::OK,
+                        "outbound WS INVITE failed with {}:\n{}",
+                        resp.status_code,
+                        resp
+                    );
+                    let answer_sdp = String::from_utf8_lossy(resp.body()).to_string();
+                    let to_hdr = resp.to_header()?.value().to_string();
+                    let remote_contact = resp
+                        .contact_header()
+                        .map(|c| {
+                            c.value()
+                                .trim()
+                                .trim_start_matches('<')
+                                .split('>')
+                                .next()
+                                .unwrap_or("")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|_| req_uri.clone());
+
+                    let ack_cseq = cseq;
+                    let ack_branch = format!("z9hG4bK-ack-{}", uuid::Uuid::new_v4().simple());
+                    let ack = format!(
+                        "ACK {remote_contact} SIP/2.0\r\n\
+                         Via: SIP/2.0/WS {};branch={ack_branch}\r\n\
+                         Max-Forwards: 70\r\n\
+                         To: {to_hdr}\r\n\
+                         From: <sip:{}@{}>;tag={from_tag}\r\n\
+                         Call-ID: {call_id}\r\n\
+                         CSeq: {ack_cseq} ACK\r\n\
+                         Content-Length: 0\r\n\r\n",
+                        self.invalid_host, self.username, self.realm,
+                    );
+                    self.ws.send(Message::Text(ack.into())).await?;
+
+                    let parsed = rustrtc::SessionDescription::parse(
+                        rustrtc::SdpType::Answer,
+                        &answer_sdp,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!("failed to parse 200 OK SDP answer as WebRTC Answer: {e}\nSDP:\n{answer_sdp}")
+                    })?;
+                    self.pc.set_remote_description(parsed).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "set_remote_description(answer) failed: {e}\nSDP:\n{answer_sdp}"
+                        )
+                    })?;
+
+                    return Ok((call_id, from_tag, to_hdr, remote_contact, answer_sdp));
+                }
+            }
+            Err(anyhow::anyhow!(
+                "outbound WS INVITE exhausted auth attempts"
+            ))
+        }
+
+        /// Wait for an incoming INVITE on the WebSocket, verify Request-URI,
+        /// generate a real DTLS-SRTP WebRTC SDP answer, send 200 OK over WS,
+        /// wait for ACK, and return `(call_id, local_to_tag, from_hdr, remote_contact, offer_sdp)`.
+        pub async fn accept_inbound(&mut self) -> Result<(String, String, String, String, String)> {
+            let invite = loop {
+                match self.recv_sip().await? {
+                    SipMessage::Request(req) if req.method == Method::Invite => break req,
+                    _ => continue,
+                }
+            };
+            let req_uri = invite.uri.to_string();
+            anyhow::ensure!(
+                req_uri.contains(&self.invalid_host),
+                "incoming WS INVITE Request-URI should target registered .invalid Contact, got {req_uri}"
+            );
+            let offer_sdp = String::from_utf8_lossy(invite.body()).to_string();
+            let desc = rustrtc::SessionDescription::parse(rustrtc::SdpType::Offer, &offer_sdp)
+                .map_err(|e| anyhow::anyhow!("parse inbound offer failed: {e}\n{offer_sdp}"))?;
+            self.pc.set_remote_description(desc).await.map_err(|e| {
+                anyhow::anyhow!("set_remote_description(offer) failed: {e}\n{offer_sdp}")
+            })?;
+            let _ = self
+                .pc
+                .create_answer()
+                .await
+                .map_err(|e| anyhow::anyhow!("create_answer: {e}"))?;
+            self.pc.wait_for_gathering_complete().await;
+            let mut answer = self
+                .pc
+                .create_answer()
+                .await
+                .map_err(|e| anyhow::anyhow!("gathered create_answer: {e}"))?;
+            answer.sdp_type = rustrtc::SdpType::Answer;
+            let answer_sdp = answer.to_sdp_string();
+            self.pc
+                .set_local_description(answer)
+                .map_err(|e| anyhow::anyhow!("set_local_description(answer): {e}"))?;
+
+            let vias: String = invite
+                .headers
+                .iter()
+                .filter_map(|h| match h {
+                    Header::Via(v) => Some(format!("Via: {}\r\n", v.value())),
+                    _ => None,
+                })
+                .collect();
+            let from_hdr = invite.from_header()?.value().to_string();
+            let to_raw = invite.to_header()?.value().to_string();
+            let to_tag = format!("wstotag-{}", uuid::Uuid::new_v4().simple());
+            let to_with_tag = if to_raw.contains(";tag=") {
+                to_raw
+            } else {
+                format!("{to_raw};tag={to_tag}")
+            };
+            let call_id = invite.call_id_header()?.value().to_string();
+            let cseq_hdr = invite.cseq_header()?.value().to_string();
+            let remote_contact = invite
+                .contact_header()
+                .map(|c| {
+                    c.value()
+                        .trim()
+                        .trim_start_matches('<')
+                        .split('>')
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .unwrap_or_default();
+
+            let ok_resp = format!(
+                "SIP/2.0 200 OK\r\n\
+                 {vias}\
+                 From: {from_hdr}\r\n\
+                 To: {to_with_tag}\r\n\
+                 Call-ID: {call_id}\r\n\
+                 CSeq: {cseq_hdr}\r\n\
+                 Contact: <{}>\r\n\
+                 Content-Type: application/sdp\r\n\
+                 Content-Length: {}\r\n\r\n\
+                 {answer_sdp}",
+                self.contact_uri(),
+                answer_sdp.len(),
+            );
+            self.ws.send(Message::Text(ok_resp.into())).await?;
+
+            // Wait for ACK on WS
+            loop {
+                match self.recv_sip().await? {
+                    SipMessage::Request(req) if req.method == Method::Ack => break,
+                    _ => continue,
+                }
+            }
+
+            Ok((call_id, to_with_tag, from_hdr, remote_contact, offer_sdp))
+        }
+
+        pub async fn send_bye(
+            &mut self,
+            remote_target: &str,
+            call_id: &str,
+            local_from: &str,
+            remote_to: &str,
+        ) -> Result<()> {
+            let cseq = self.cseq;
+            self.cseq += 1;
+            let bye_branch = format!("z9hG4bK-bye-{}", uuid::Uuid::new_v4().simple());
+            let bye = format!(
+                "BYE {remote_target} SIP/2.0\r\n\
+                 Via: SIP/2.0/WS {};branch={bye_branch}\r\n\
+                 Max-Forwards: 70\r\n\
+                 To: {remote_to}\r\n\
+                 From: {local_from}\r\n\
+                 Call-ID: {call_id}\r\n\
+                 CSeq: {cseq} BYE\r\n\
+                 Content-Length: 0\r\n\r\n",
+                self.invalid_host,
+            );
+            self.ws.send(Message::Text(bye.into())).await?;
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.recv_sip()).await;
+            Ok(())
+        }
+
+        pub async fn wait_connected_and_tap(&self) -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(15), self.pc.wait_for_connected())
+                .await
+                .map_err(|_| anyhow::anyhow!("WS WebRTC ICE/DTLS timeout"))?
+                .map_err(|e| anyhow::anyhow!("WS WebRTC connect failed: {e:?}"))?;
+            self.pc
+                .wait_for_rtp_transport_ready(Duration::from_secs(10))
+                .await
+                .map_err(|e| anyhow::anyhow!("WS WebRTC RTP transport not ready: {e:?}"))?;
+            self.pc.add_observer(self.rx_tap.clone());
+            Ok(())
+        }
+
+        pub fn sender_ssrc(&self) -> u32 {
+            self.pc
+                .get_transceivers()
+                .into_iter()
+                .find(|t| t.kind() == rustrtc::MediaKind::Audio)
+                .and_then(|t| t.sender_ssrc())
+                .unwrap_or(0x7A7A7A7A)
+        }
+
+        pub async fn send_pcmu_burst(
+            &self,
+            payloads: &[Vec<u8>],
+            base_seq: u16,
+            base_ts: u32,
+        ) -> Result<()> {
+            let ssrc = self.sender_ssrc();
+            for (i, payload) in payloads.iter().enumerate() {
+                let mut hdr = rustrtc::rtp::RtpHeader::new(
+                    0,
+                    base_seq.wrapping_add(i as u16),
+                    base_ts + (i as u32) * 160,
+                    ssrc,
+                );
+                hdr.marker = i == 0;
+                let pkt = rustrtc::rtp::RtpPacket::new(hdr, payload.clone());
+                self.pc
+                    .send_raw_rtp(pkt)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("send_raw_rtp failed: {e:?}"))?;
+                sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        }
+
+        pub fn stop(self) {
+            self.pc.close();
+        }
+    }
+}
+
+/// Bind a UDP RTP media endpoint on a specific IP (e.g. the host's single NIC IP).
+async fn bind_rtp_endpoint_on(
+    ip: std::net::IpAddr,
+) -> Result<(
+    Arc<tokio::net::UdpSocket>,
+    Arc<std::sync::Mutex<Vec<RtpPacket>>>,
+    tokio_util::sync::CancellationToken,
+)> {
+    let socket = Arc::new(tokio::net::UdpSocket::bind(std::net::SocketAddr::new(ip, 0)).await?);
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let s_clone = socket.clone();
+    let r_clone = received.clone();
+    let c_clone = cancel.clone();
+    rustpbx::utils::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        loop {
+            tokio::select! {
+                _ = c_clone.cancelled() => break,
+                res = s_clone.recv_from(&mut buf) => match res {
+                    Ok((len, _)) => {
+                        if let Ok(pkt) = RtpPacket::decode(&buf[..len]) {
+                            r_clone.lock().unwrap().push(pkt);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    Ok((socket, received, cancel))
+}
+
+fn rtp_pcmu_sdp_at(ip: std::net::IpAddr, port: u16) -> String {
+    format!(
+        "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
+         m=audio {port} RTP/AVP 0 101\r\n\
+         a=rtpmap:0 PCMU/8000\r\n\
+         a=rtpmap:101 telephone-event/8000\r\n\
+         a=sendrecv\r\n"
+    )
+}
+
+#[test]
+fn test_single_ip_no_profile_ws_webrtc_agent_matrix() {
+    run_with_big_stack(test_single_ip_no_profile_ws_webrtc_agent_matrix_impl());
+}
+
+async fn test_single_ip_no_profile_ws_webrtc_agent_matrix_impl() -> Result<()> {
+    use crate::common::test_ua::TestUaConfig;
+    use single_ip_ws_harness::{SingleIpWsServer, WsWebRtcClient};
+
+    let _ = tracing_subscriber::fmt().try_init();
+    let host_nic_ip = local_ip_address::local_ip()?;
+
+    #[derive(Clone, Copy)]
+    enum ExtCase {
+        Unset,
+        SameAsHostNic,
+        PublicNatWithPortRange,
+    }
+
+    for case in [
+        ExtCase::Unset,
+        ExtCase::SameAsHostNic,
+        ExtCase::PublicNatWithPortRange,
+    ] {
+        let (ext_ip, webrtc_ports, use_synthetic_default) = match case {
+            ExtCase::Unset => (None, None, false),
+            ExtCase::SameAsHostNic => (Some(host_nic_ip.to_string()), None, true),
+            ExtCase::PublicNatWithPortRange => (
+                Some("203.0.113.10".to_string()),
+                Some((34200u16, 34298u16)),
+                true,
+            ),
+        };
+
+        let srv = SingleIpWsServer::start(
+            MediaProxyMode::All,
+            ext_ip.clone(),
+            webrtc_ports,
+            use_synthetic_default,
+        )
+        .await?;
+
+        let check_pbx_webrtc_sdp = |label: &str, sdp: &str| -> Result<()> {
+            let cands: Vec<&str> = sdp
+                .lines()
+                .filter(|l| l.starts_with("a=candidate:"))
+                .collect();
+            let host_ip_token = format!(" {} ", srv.nic_ip);
+            anyhow::ensure!(
+                cands
+                    .iter()
+                    .any(|l| l.contains(&host_ip_token) && l.contains(" typ host")),
+                "{label}: missing host NIC ({}) typ host candidate in:\n{sdp}",
+                srv.nic_ip
+            );
+            anyhow::ensure!(
+                !cands.iter().any(|l| l.contains(" 127.0.0.1 ")),
+                "{label}: must not advertise loopback candidate in:\n{sdp}"
+            );
+            match case {
+                ExtCase::Unset => {
+                    anyhow::ensure!(
+                        !cands.iter().any(|l| l.contains(" typ srflx")),
+                        "{label}: unset external_ip must not emit srflx in:\n{sdp}"
+                    );
+                }
+                ExtCase::SameAsHostNic => {
+                    // When external_ip == single host NIC IP, push_candidate
+                    // deduplicates identical SocketAddr so no duplicate srflx
+                    // is emitted for that bound socket.
+                    let host_ports: Vec<&str> = cands
+                        .iter()
+                        .filter(|l| l.contains(&host_ip_token) && l.contains(" typ host"))
+                        .filter_map(|l| l.split_whitespace().nth(5))
+                        .collect();
+                    for port in host_ports {
+                        let dup_srflx = cands
+                            .iter()
+                            .any(|l| l.contains(&format!(" {} {} typ srflx", srv.nic_ip, port)));
+                        anyhow::ensure!(
+                            !dup_srflx,
+                            "{label}: duplicate host+srflx emitted on same {}:{}:\n{sdp}",
+                            srv.nic_ip,
+                            port
+                        );
+                    }
+                }
+                ExtCase::PublicNatWithPortRange => {
+                    let expected_raddr = format!("raddr {} rport ", srv.nic_ip);
+                    let srflx = cands
+                        .iter()
+                        .find(|l| {
+                            l.contains(" 203.0.113.10 ")
+                                && l.contains(" typ srflx ")
+                                && l.contains(&expected_raddr)
+                        })
+                        .copied();
+                    anyhow::ensure!(
+                        srflx.is_some(),
+                        "{label}: expected 203.0.113.10 typ srflx with {expected_raddr}<port> in:\n{sdp}"
+                    );
+                    for l in &cands {
+                        if let Some(port_str) = l.split_whitespace().nth(5)
+                            && l.split_whitespace().nth(2) == Some("udp")
+                            && let Ok(p) = port_str.parse::<u16>()
+                        {
+                            anyhow::ensure!(
+                                (34200..=34298).contains(&p),
+                                "{label}: UDP candidate port {p} outside webrtc_port range 34200..=34298:\n{sdp}"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        // Start plain-RTP UA `bob`
+        let mut bob = TestUa::new(TestUaConfig {
+            username: "bob".to_string(),
+            password: "password456".to_string(),
+            realm: srv.nic_ip.to_string(),
+            local_port: portpicker::pick_unused_port().unwrap_or(26200),
+            proxy_addr: srv.sip_addr,
+            webrtc: false,
+        });
+        bob.start().await?;
+        bob.register().await?;
+
+        // ── Leg Direction 1: Outbound (WS WebRTC agent -> plain RTP bob) ──
+        {
+            let mut ws_agent = WsWebRtcClient::connect_and_register(
+                &srv.ws_url,
+                "wsagent",
+                "wspass123",
+                &srv.nic_ip.to_string(),
+            )
+            .await?;
+            let (bob_sock, bob_rx, bob_cancel) = bind_rtp_endpoint_on(srv.nic_ip).await?;
+            let bob_port = bob_sock.local_addr()?.port();
+            let bob_sdp = rtp_pcmu_sdp_at(srv.nic_ip, bob_port);
+
+            let bob_answer_task = tokio::spawn({
+                let bob_clone = bob.clone();
+                async move {
+                    for _ in 0..400 {
+                        let events = bob_clone.process_dialog_events().await?;
+                        for ev in events {
+                            if let TestUaEvent::IncomingCall(id, offer) = ev {
+                                bob_clone.answer_call(&id, Some(bob_sdp)).await?;
+                                return Ok::<_, anyhow::Error>((id, offer.unwrap_or_default()));
+                            }
+                        }
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(anyhow::anyhow!("bob never got incoming call from wsagent"))
+                }
+            });
+
+            let (call_id, from_tag, to_hdr, remote_contact, answer_sdp) =
+                ws_agent.call_outbound("bob").await?;
+            let (_bob_dlg, offer_to_bob) = bob_answer_task.await??;
+
+            check_pbx_webrtc_sdp("outbound caller answer", &answer_sdp)?;
+            ws_agent.wait_connected_and_tap().await?;
+
+            // WS WebRTC -> RTP
+            let ws_sent = patterned_pcmu_payloads(80, 0x20);
+            ws_agent.send_pcmu_burst(&ws_sent, 1000, 16000).await?;
+            crate::common::wait::wait_until(Duration::from_secs(5), || async {
+                let rx = bob_rx.lock().unwrap().clone();
+                count_payload_matches(&rx, 0, &ws_sent).0 >= 30
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("outbound WS->RTP media failed after {e:?}"))?;
+
+            // RTP -> WS WebRTC
+            let pbx_rtp_addr = crate::common::rtp_utils::extract_media_endpoint(&offer_to_bob)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("missing media endpoint in offer_to_bob:\n{offer_to_bob}")
+                })?;
+            let bob_sent = patterned_pcmu_payloads(80, 0x60);
+            for (i, p) in bob_sent.iter().enumerate() {
+                let pkt = RtpPacket::new(
+                    0,
+                    2000 + i as u16,
+                    32000 + (i as u32) * 160,
+                    0x12345678,
+                    p.clone(),
+                );
+                bob_sock.send_to(&pkt.encode(), pbx_rtp_addr).await?;
+                sleep(Duration::from_millis(20)).await;
+            }
+            let bob_sent_set: std::collections::HashSet<&Vec<u8>> = bob_sent.iter().collect();
+            crate::common::wait::wait_until(Duration::from_secs(5), || async {
+                ws_agent
+                    .rx_tap
+                    .snapshot()
+                    .iter()
+                    .filter(|p| p.payload_type == 0 && bob_sent_set.contains(&p.payload))
+                    .count()
+                    >= 30
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("outbound RTP->WS media failed after {e:?}"))?;
+
+            let local_from = format!("<sip:wsagent@{}>;tag={from_tag}", srv.nic_ip);
+            ws_agent
+                .send_bye(&remote_contact, &call_id, &local_from, &to_hdr)
+                .await?;
+            bob_cancel.cancel();
+            ws_agent.stop();
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        // ── Leg Direction 2: Inbound (plain RTP bob -> WS-registered WebRTC agent) ──
+        {
+            let mut ws_agent = WsWebRtcClient::connect_and_register(
+                &srv.ws_url,
+                "wsagent",
+                "wspass123",
+                &srv.nic_ip.to_string(),
+            )
+            .await?;
+            let (bob_sock, bob_rx, bob_cancel) = bind_rtp_endpoint_on(srv.nic_ip).await?;
+            let bob_port = bob_sock.local_addr()?.port();
+            let bob_offer_sdp = rtp_pcmu_sdp_at(srv.nic_ip, bob_port);
+
+            let bob_call_task = tokio::spawn({
+                let bob_clone = bob.clone();
+                let target_uri = format!("sip:wsagent@{}", srv.nic_ip);
+                async move {
+                    bob_clone
+                        .make_call_to_uri(&target_uri, Some(bob_offer_sdp))
+                        .await
+                }
+            });
+
+            let (ws_call_id, ws_to_hdr, ws_from_hdr, ws_remote_contact, offer_to_ws) =
+                ws_agent.accept_inbound().await?;
+            let expected_contact_host = ext_ip.clone().unwrap_or_else(|| srv.nic_ip.to_string());
+            anyhow::ensure!(
+                ws_remote_contact.contains(&srv.nic_ip.to_string())
+                    || ws_remote_contact.contains(&expected_contact_host),
+                "unexpected PBX Contact to WS callee: {ws_remote_contact}"
+            );
+            check_pbx_webrtc_sdp("inbound callee offer", &offer_to_ws)?;
+
+            let bob_dlg_id = tokio::time::timeout(Duration::from_secs(15), bob_call_task)
+                .await
+                .map_err(|_| anyhow::anyhow!("bob call timeout"))???;
+            let bob_answer_sdp = bob
+                .get_negotiated_answer_sdp(&bob_dlg_id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing negotiated answer SDP on bob"))?;
+            let pbx_rtp_addr = crate::common::rtp_utils::extract_media_endpoint(&bob_answer_sdp)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("missing media endpoint in bob_answer_sdp:\n{bob_answer_sdp}")
+                })?;
+
+            ws_agent.wait_connected_and_tap().await?;
+
+            // WS WebRTC -> RTP
+            let ws_sent = patterned_pcmu_payloads(80, 0x40);
+            ws_agent.send_pcmu_burst(&ws_sent, 4000, 64000).await?;
+            crate::common::wait::wait_until(Duration::from_secs(5), || async {
+                let rx = bob_rx.lock().unwrap().clone();
+                count_payload_matches(&rx, 0, &ws_sent).0 >= 30
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("inbound WS->RTP media failed after {e:?}"))?;
+
+            // RTP -> WS WebRTC
+            let bob_sent = patterned_pcmu_payloads(80, 0x80);
+            for (i, p) in bob_sent.iter().enumerate() {
+                let pkt = RtpPacket::new(
+                    0,
+                    5000 + i as u16,
+                    80000 + (i as u32) * 160,
+                    0x87654321,
+                    p.clone(),
+                );
+                bob_sock.send_to(&pkt.encode(), pbx_rtp_addr).await?;
+                sleep(Duration::from_millis(20)).await;
+            }
+            let bob_sent_set: std::collections::HashSet<&Vec<u8>> = bob_sent.iter().collect();
+            crate::common::wait::wait_until(Duration::from_secs(5), || async {
+                ws_agent
+                    .rx_tap
+                    .snapshot()
+                    .iter()
+                    .filter(|p| p.payload_type == 0 && bob_sent_set.contains(&p.payload))
+                    .count()
+                    >= 30
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("inbound RTP->WS media failed after {e:?}"))?;
+
+            if matches!(case, ExtCase::PublicNatWithPortRange) {
+                // Verify WS callee-initiated BYE works even when PBX Contact
+                // advertises external_ip (`203.0.113.10`).
+                ws_agent
+                    .send_bye(&ws_remote_contact, &ws_call_id, &ws_to_hdr, &ws_from_hdr)
+                    .await?;
+            } else {
+                bob.hangup(&bob_dlg_id).await.ok();
+            }
+            bob_cancel.cancel();
+            ws_agent.stop();
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        // ── Leg Direction 3 (on PublicNatWithPortRange): WS WebRTC -> WS WebRTC ──
+        if matches!(case, ExtCase::PublicNatWithPortRange) {
+            let mut ws_caller = WsWebRtcClient::connect_and_register(
+                &srv.ws_url,
+                "wsagent",
+                "wspass123",
+                &srv.nic_ip.to_string(),
+            )
+            .await?;
+            let mut ws_callee = WsWebRtcClient::connect_and_register(
+                &srv.ws_url,
+                "wspeer",
+                "wspass456",
+                &srv.nic_ip.to_string(),
+            )
+            .await?;
+
+            let callee_task = tokio::spawn(async move {
+                let res = ws_callee.accept_inbound().await?;
+                Ok::<_, anyhow::Error>((ws_callee, res))
+            });
+
+            let (call_id, from_tag, to_hdr, remote_contact, caller_answer_sdp) =
+                ws_caller.call_outbound("wspeer").await?;
+            let (ws_callee, (_, _, _, _, callee_offer_sdp)) = callee_task.await??;
+
+            check_pbx_webrtc_sdp("ws2ws callee offer", &callee_offer_sdp)?;
+            check_pbx_webrtc_sdp("ws2ws caller answer", &caller_answer_sdp)?;
+
+            ws_caller.wait_connected_and_tap().await?;
+            ws_callee.wait_connected_and_tap().await?;
+
+            let a_sent = patterned_pcmu_payloads(80, 0x15);
+            ws_caller.send_pcmu_burst(&a_sent, 6000, 96000).await?;
+            let a_set: std::collections::HashSet<&Vec<u8>> = a_sent.iter().collect();
+            crate::common::wait::wait_until(Duration::from_secs(5), || async {
+                ws_callee
+                    .rx_tap
+                    .snapshot()
+                    .iter()
+                    .filter(|p| p.payload_type == 0 && a_set.contains(&p.payload))
+                    .count()
+                    >= 30
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("ws2ws A->B media failed after {e:?}"))?;
+
+            let b_sent = patterned_pcmu_payloads(80, 0x55);
+            ws_callee.send_pcmu_burst(&b_sent, 7000, 112000).await?;
+            let b_set: std::collections::HashSet<&Vec<u8>> = b_sent.iter().collect();
+            crate::common::wait::wait_until(Duration::from_secs(5), || async {
+                ws_caller
+                    .rx_tap
+                    .snapshot()
+                    .iter()
+                    .filter(|p| p.payload_type == 0 && b_set.contains(&p.payload))
+                    .count()
+                    >= 30
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("ws2ws B->A media failed after {e:?}"))?;
+
+            let local_from = format!("<sip:wsagent@{}>;tag={from_tag}", srv.nic_ip);
+            ws_caller
+                .send_bye(&remote_contact, &call_id, &local_from, &to_hdr)
+                .await?;
+            ws_caller.stop();
+            ws_callee.stop();
+        }
+
+        bob.stop();
+        srv.stop();
+    }
+
+    Ok(())
+}
