@@ -771,13 +771,14 @@ impl Recorder {
             return pos;
         }
         run.compacting = true;
-        let shift_wanted = (excess / samples_per_block) * samples_per_block;
+        let floor = run.floor_pos.max(next_flush_ts);
+        let max_shift = pos.saturating_sub(floor);
+        let shift_wanted = (excess.min(max_shift) / samples_per_block) * samples_per_block;
         if shift_wanted == 0 {
             anchor.reanchor_run = Some(run);
             return pos;
         }
 
-        let floor = run.floor_pos.max(next_flush_ts);
         let avail = run.run_start_pos.saturating_sub(floor);
         let pullback = shift_wanted.min(avail);
         let drop_front = shift_wanted - pullback;
@@ -867,12 +868,13 @@ impl Recorder {
             PacketPlacement::ReanchorWallclock => {
                 let floor_pos = self.leg_end_ts(leg);
                 let pos = self.wallclock_position(leg, capture_ts);
-                let reanchor_run = (had_anchor && capture_ts.is_some() && pos >= floor_pos)
-                    .then_some(ReanchorRun {
-                        floor_pos,
-                        run_start_pos: pos,
-                        compacting: false,
-                    });
+                let reanchor_run =
+                    (had_anchor && capture_ts.is_some_and(|ts| ts >= floor_pos) && pos >= floor_pos)
+                        .then_some(ReanchorRun {
+                            floor_pos,
+                            run_start_pos: pos,
+                            compacting: false,
+                        });
                 *self.rtp_anchor_mut(leg) =
                     Some(RtpAnchor::new(timing, pos, capture_ts, reanchor_run));
                 self.insert_audio_block(leg, pos, encoded);

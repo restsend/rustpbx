@@ -3224,6 +3224,80 @@ mod tests {
     }
 
 
+
+    #[tokio::test]
+    async fn file_output_burst_reanchor_preserves_all_segments_when_capture_ts_trails_floor() {
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("burst-reanchor-preserve.wav");
+        let mut enc = create_encoder(CodecType::PCMU);
+        let seg1 = enc.encode(&vec![-4_000; 160]);
+        let seg2 = enc.encode(&vec![-9_000; 160]);
+        let seg3 = enc.encode(&vec![-12_000; 160]);
+        let base_us = 1_000_000u64;
+
+        let negotiated = profile();
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(path.to_string_lossy().into_owned()),
+            negotiated,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+
+        // Phase 0: 10 packets (200 ms) arriving in a tight burst at base_us.
+        for i in 0..10u16 {
+            let pkt = RtpPacket::new(RtpHeader::new(0, i, u32::from(i) * 160, 0xAAAA), seg1.clone());
+            recorder
+                .write_rtp(CaptureChannel::Caller, &pkt, base_us, None)
+                .await
+                .unwrap();
+        }
+        // Phase 1: mid-stream RTP timestamp jump while capture_ts (8 samples @ 1 ms)
+        // is still behind floor_pos (1600 samples). Must re-anchor at floor_pos without
+        // arming ReanchorRun compaction that drops/overwrites frames.
+        for i in 0..10u16 {
+            let seq = 50 + i;
+            let pkt = RtpPacket::new(
+                RtpHeader::new(0, seq, u32::from(seq) * 160, 0xAAAA),
+                seg2.clone(),
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &pkt, base_us + 1_000, None)
+                .await
+                .unwrap();
+        }
+        // Phase 2: 10 more packets continuing past the jump at base_us + 2 ms.
+        for i in 0..10u16 {
+            let seq = 60 + i;
+            let pkt = RtpPacket::new(
+                RtpHeader::new(0, seq, u32::from(seq) * 160, 0xAAAA),
+                seg3.clone(),
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &pkt, base_us + 2_000, None)
+                .await
+                .unwrap();
+        }
+
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        assert!(
+            result.duration_secs >= 0.59,
+            "all three 200 ms segments must be preserved, got {:.4}s",
+            result.duration_secs
+        );
+        let wav = std::fs::read(&path).unwrap();
+        let samples = create_decoder(CodecType::PCMU).decode(&wav[44..]);
+        let left: Vec<i16> = samples.iter().step_by(2).copied().collect();
+        let count_near = |level: i16| {
+            left.iter()
+                .filter(|sample| (i32::from(**sample) - i32::from(level)).abs() < 500)
+                .count()
+        };
+        assert_eq!(count_near(-4_000), 1600, "phase 0 audio lost or overwritten");
+        assert_eq!(count_near(-9_000), 1600, "phase 1 audio lost or overwritten");
+        assert_eq!(count_near(-12_000), 1600, "phase 2 audio lost or overwritten");
+    }
 }
 
 /// Session-owned recording control, independent of a selected media pair.
