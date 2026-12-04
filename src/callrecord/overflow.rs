@@ -1,13 +1,13 @@
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::warn;
 
-use crate::callrecord::{
-    CallRecord, CallRecordSender, RecordEnqueuedAt, format_call_record, format_file_name,
-};
+use crate::callrecord::{CallRecord, CallRecordSender, RecordEnqueuedAt, format_call_record};
 use crate::config::CallRecordConfig;
+use crate::utils::sanitize_id;
 
 /// Pluggable sink for CDRs rejected when the primary bounded
 /// `CallRecordManager` channel is full or closed.
@@ -18,6 +18,11 @@ use crate::config::CallRecordConfig;
 /// (e.g. with a dedicated single-thread buffered JSONL writer).
 pub trait CallRecordOverflowHandler: Send + Sync {
     fn on_overflow(&self, record: CallRecord);
+
+    /// Flush any buffered overflow records to durable storage (called on
+    /// `CallRecordManager` shutdown). Default is a no-op for handlers that
+    /// write synchronously on every `on_overflow`.
+    fn flush(&self) {}
 }
 
 /// Default core overflow handler: writes each rejected [`CallRecord`] directly
@@ -43,12 +48,42 @@ impl LocalFileOverflowHandler {
     }
 }
 
+/// Build a safe filename stem (without `.json`) for a local overflow CDR file.
+///
+/// - Applies `sanitize_id` and strips NUL bytes.
+/// - Falls back to `"unknown"` when empty/whitespace-only.
+/// - Truncates on a UTF-8 char boundary to at most 200 bytes so appending
+///   `_{n}.json` on conflict never exceeds `NAME_MAX` (255 bytes).
+fn overflow_file_stem(call_id: &str) -> String {
+    const MAX_STEM_BYTES: usize = 200;
+    let sanitized: String = sanitize_id(call_id)
+        .chars()
+        .map(|c| if c == '\0' { '_' } else { c })
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_string();
+    }
+    if trimmed.len() <= MAX_STEM_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = MAX_STEM_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = trimmed[..end].trim();
+    if truncated.is_empty() {
+        "unknown".to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
 impl CallRecordOverflowHandler for LocalFileOverflowHandler {
     fn on_overflow(&self, mut record: CallRecord) {
         // Drop non-serializable extensions (e.g. `RwiCallRecordGuard`) before writing.
         record.extensions.clear();
 
-        let file_name = format_file_name(&self.root, &record);
         let content = match format_call_record(&record) {
             Ok(c) => c,
             Err(err) => {
@@ -62,13 +97,19 @@ impl CallRecordOverflowHandler for LocalFileOverflowHandler {
             }
         };
 
-        let path = Path::new(&file_name);
-        if let Some(parent) = path.parent() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
+        let trimmed_root = self.root.trim_end_matches('/');
+        let date_dir = if trimmed_root.is_empty() {
+            PathBuf::new()
+        } else {
+            PathBuf::from(trimmed_root).join(record.start_time.format("%Y%m%d").to_string())
+        };
+
+        if !date_dir.as_os_str().is_empty() {
+            if let Err(err) = std::fs::create_dir_all(&date_dir) {
                 crate::metrics::cdr::fallback_failed(1, "write_error");
                 warn!(
                     call_id = %record.call_id,
-                    path = %file_name,
+                    path = %date_dir.display(),
                     error = %err,
                     "CDR overflow failed to create directory"
                 );
@@ -76,13 +117,56 @@ impl CallRecordOverflowHandler for LocalFileOverflowHandler {
             }
         }
 
-        match std::fs::write(path, content.as_bytes()) {
+        const MAX_CONFLICT_ATTEMPTS: u32 = 10_000;
+        let stem = overflow_file_stem(&record.call_id);
+        let mut opened = None;
+        for attempt in 0..=MAX_CONFLICT_ATTEMPTS {
+            let file_name = if attempt == 0 {
+                format!("{stem}.json")
+            } else {
+                format!("{stem}_{attempt}.json")
+            };
+            let path = date_dir.join(file_name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    opened = Some((file, path));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    crate::metrics::cdr::fallback_failed(1, "write_error");
+                    warn!(
+                        call_id = %record.call_id,
+                        path = %path.display(),
+                        error = %err,
+                        "CDR overflow failed to create local file"
+                    );
+                    return;
+                }
+            }
+        }
+
+        let Some((mut file, path)) = opened else {
+            crate::metrics::cdr::fallback_failed(1, "write_error");
+            warn!(
+                call_id = %record.call_id,
+                stem = %stem,
+                "CDR overflow exhausted filename conflict retries"
+            );
+            return;
+        };
+
+        match file.write_all(content.as_bytes()) {
             Ok(()) => crate::metrics::cdr::fallback_written(1),
             Err(err) => {
                 crate::metrics::cdr::fallback_failed(1, "write_error");
                 warn!(
                     call_id = %record.call_id,
-                    path = %file_name,
+                    path = %path.display(),
                     error = %err,
                     "CDR overflow failed to write local file"
                 );
@@ -199,5 +283,207 @@ mod tests {
         send_call_record(&tx, Some(&handler), rec);
 
         assert_eq!(*handler.0.lock().unwrap(), vec![42]);
+    }
+
+    #[test]
+    fn filename_conflict_appends_numeric_suffix_without_overwrite() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handler = LocalFileOverflowHandler::new(tmp.path().to_path_buf());
+        let (tx, _rx) = tokio::sync::mpsc::channel::<CallRecord>(1);
+        tx.try_send(sample_record("queued-1")).unwrap();
+
+        // "call:1", "call/1", and "call.1" all sanitize to "call_1".
+        send_call_record(&tx, Some(handler.as_ref()), sample_record("call:1"));
+        send_call_record(&tx, Some(handler.as_ref()), sample_record("call/1"));
+        send_call_record(&tx, Some(handler.as_ref()), sample_record("call.1"));
+
+        let dir = tmp.path().join("20261202");
+        let p0: CallRecord =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("call_1.json")).unwrap())
+                .unwrap();
+        let p1: CallRecord =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("call_1_1.json")).unwrap())
+                .unwrap();
+        let p2: CallRecord =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("call_1_2.json")).unwrap())
+                .unwrap();
+
+        assert_eq!(p0.call_id, "call:1");
+        assert_eq!(p1.call_id, "call/1");
+        assert_eq!(p2.call_id, "call.1");
+    }
+
+    #[test]
+    fn empty_and_overlong_call_ids_are_handled_safely() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handler = LocalFileOverflowHandler::new(tmp.path().to_path_buf());
+        let (tx, _rx) = tokio::sync::mpsc::channel::<CallRecord>(1);
+        tx.try_send(sample_record("queued-1")).unwrap();
+
+        // Empty and whitespace-only call_ids fall back to "unknown" with conflict suffixing.
+        send_call_record(&tx, Some(handler.as_ref()), sample_record(""));
+        send_call_record(&tx, Some(handler.as_ref()), sample_record("   "));
+
+        let dir = tmp.path().join("20261202");
+        let u0: CallRecord =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("unknown.json")).unwrap())
+                .unwrap();
+        let u1: CallRecord =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("unknown_1.json")).unwrap())
+                .unwrap();
+        assert_eq!(u0.call_id, "");
+        assert_eq!(u1.call_id, "   ");
+
+        // >255-byte ASCII call_id is truncated safely (no ENAMETOOLONG), JSON preserves full call_id.
+        let long_ascii = "x".repeat(300);
+        send_call_record(&tx, Some(handler.as_ref()), sample_record(&long_ascii));
+        let ascii_path = dir.join(format!("{}.json", "x".repeat(200)));
+        let parsed_ascii: CallRecord =
+            serde_json::from_str(&std::fs::read_to_string(&ascii_path).unwrap()).unwrap();
+        assert_eq!(parsed_ascii.call_id, long_ascii);
+
+        // >255-byte multi-byte UTF-8 call_id truncates on a valid char boundary.
+        let long_utf8 = "电".repeat(100); // 300 bytes (3 bytes/char)
+        send_call_record(&tx, Some(handler.as_ref()), sample_record(&long_utf8));
+        let expected_utf8_stem = "电".repeat(66); // 198 bytes <= 200
+        let utf8_path = dir.join(format!("{expected_utf8_stem}.json"));
+        let parsed_utf8: CallRecord =
+            serde_json::from_str(&std::fs::read_to_string(&utf8_path).unwrap()).unwrap();
+        assert_eq!(parsed_utf8.call_id, long_utf8);
+    }
+
+    #[tokio::test]
+    async fn concurrent_filename_collisions_preserve_all_records() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handler = LocalFileOverflowHandler::new(tmp.path().to_path_buf());
+        let (tx, _rx) = tokio::sync::mpsc::channel::<CallRecord>(1);
+        tx.try_send(sample_record("queued-1")).unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let tx = tx.clone();
+            let handler = handler.clone();
+            handles.push(tokio::spawn(async move {
+                send_call_record(&tx, Some(handler.as_ref()), sample_record("same-id"));
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let dir = tmp.path().join("20261202");
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 8);
+        for path in files {
+            let parsed: CallRecord =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(parsed.call_id, "same-id");
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_timeout_drains_remaining_queued_records_to_overflow_and_flushes() {
+        use crate::callrecord::{CallRecordHook, CallRecordManagerBuilder};
+        use crate::config::{CallRecordConfig, CallRecordStorageConfig};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        struct SlowHook;
+        #[async_trait::async_trait]
+        impl CallRecordHook for SlowHook {
+            async fn on_record_enrich(&self, _records: &mut [CallRecord]) -> anyhow::Result<()> {
+                tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
+                Ok(())
+            }
+        }
+
+        struct RecordingOverflow {
+            records: Mutex<Vec<String>>,
+            flushes: AtomicUsize,
+        }
+        impl CallRecordOverflowHandler for RecordingOverflow {
+            fn on_overflow(&self, record: CallRecord) {
+                self.records.lock().unwrap().push(record.call_id);
+            }
+            fn flush(&self) {
+                self.flushes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let primary_dir = tmp.path().join("primary");
+        let cancel = CancellationToken::new();
+        let overflow = Arc::new(RecordingOverflow {
+            records: Mutex::new(Vec::new()),
+            flushes: AtomicUsize::new(0),
+        });
+
+        let mut manager = CallRecordManagerBuilder::new()
+            .with_cancel_token(cancel.clone())
+            .with_config(CallRecordConfig {
+                channel_capacity: 4,
+                batch_size: 1,
+                track_queue_latency: false,
+                fallback_dir: None,
+                storage: CallRecordStorageConfig::Local {
+                    root: primary_dir.to_string_lossy().into_owned(),
+                },
+            })
+            .with_hook(Box::new(SlowHook))
+            .with_overflow_handler(overflow.clone())
+            .build()
+            .await
+            .unwrap();
+
+        let sender = manager.sender.clone();
+        let serve_handle = tokio::spawn(async move {
+            manager.serve().await;
+        });
+
+        // Trigger shutdown first so the 5s shutdown_timeout timer begins.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cancel.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let all_ids = ["sd-1", "sd-2", "sd-3", "sd-4"];
+        for id in all_ids {
+            send_call_record(&sender, Some(overflow.as_ref()), sample_record(id));
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), serve_handle)
+            .await
+            .expect("serve did not exit after shutdown timeout")
+            .unwrap();
+        drop(sender);
+
+        let primary_ids: Vec<&str> = all_ids
+            .iter()
+            .copied()
+            .filter(|id| primary_dir.join(format!("20261202/{id}.json")).exists())
+            .collect();
+        let overflow_ids = overflow.records.lock().unwrap().clone();
+
+        assert!(
+            primary_ids.len() < all_ids.len(),
+            "expected shutdown timeout before draining all records, got primary={primary_ids:?}"
+        );
+        assert!(
+            !overflow_ids.is_empty(),
+            "expected remaining queued records to drain to overflow on shutdown timeout"
+        );
+        assert_eq!(
+            primary_ids.len() + overflow_ids.len(),
+            all_ids.len(),
+            "no records should be lost: primary={primary_ids:?}, overflow={overflow_ids:?}"
+        );
+        assert_eq!(
+            overflow.flushes.load(Ordering::SeqCst),
+            1,
+            "overflow.flush() must be called once before serve() exits"
+        );
     }
 }

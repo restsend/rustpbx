@@ -1676,6 +1676,21 @@ impl CallRecordManager {
                 }
             }
         }
+        receiver.close();
+        if let Some(ref overflow) = self.overflow {
+            let mut drained = 0usize;
+            while let Ok(record) = receiver.try_recv() {
+                overflow.on_overflow(record);
+                drained += 1;
+            }
+            if drained > 0 {
+                warn!(
+                    drained,
+                    "CallRecordManager drained remaining queued records to overflow handler on exit"
+                );
+            }
+            overflow.flush();
+        }
         info!(pending = receiver.len(), "CallRecordManager exiting");
     }
 }
