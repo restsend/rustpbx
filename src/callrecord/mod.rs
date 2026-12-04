@@ -1037,8 +1037,10 @@ impl CallRecordRow {
 
         let caller_uri = crate::models::call_record::normalize_endpoint_uri(&record.caller);
         let callee_uri = crate::models::call_record::normalize_endpoint_uri(&record.callee);
-        let media_quality =
-            crate::callrecord::extract_trunk_media_quality(metadata.as_ref(), &direction);
+        let media_quality = crate::callrecord::extract_trunk_media_quality(
+            metadata.as_ref().and_then(|m| m.get("media_quality")),
+            &direction,
+        );
 
         Self {
             call_id: record.call_id.clone(),
@@ -1513,6 +1515,23 @@ pub fn derive_daily_url(base_url: &str, date: &str) -> String {
     format!("{}{}", prefix, full.display())
 }
 
+/// Stamp this node's `self_ip` and `hostname` into `record.details.metadata`
+/// (if not already present) using the process-wide cached helpers so
+/// overflowed records carry the same node identity as records processed by
+/// [`CallRecordManager::serve`].
+pub(crate) fn stamp_node_identity(record: &mut CallRecord) {
+    let metadata = record.details.metadata.get_or_insert_with(Default::default);
+    metadata.entry("self_ip".to_string()).or_insert_with(|| {
+        let self_ip = crate::proxy::sip_contact::pick_local_interface_ip()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        serde_json::Value::String(self_ip)
+    });
+    metadata
+        .entry("hostname".to_string())
+        .or_insert_with(|| serde_json::Value::String(crate::utils::instance_id()));
+}
+
 impl CallRecordManager {
     pub async fn serve(&mut self) {
         let token = self.cancel_token.clone();
@@ -1531,14 +1550,7 @@ impl CallRecordManager {
         let receiver = &mut self.receiver;
         let saver = self.saver.as_ref();
         let hooks = &self.hooks;
-        // Identity of the node processing this call — stamped into every
-        // record's metadata so the console can tell which machine handled a
-        // CDR in multi-node deployments. Reuses the Contact-advertising
-        // address resolved once per process at startup.
-        let self_ip = crate::proxy::sip_contact::pick_local_interface_ip()
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        let hostname = crate::utils::instance_id();
+        let overflow = self.overflow.as_deref();
         let mut records = Vec::with_capacity(batch_size);
         let mut receiver_closed = false;
         let mut shutting_down = false;
@@ -1570,13 +1582,7 @@ impl CallRecordManager {
 
                     let started_at = Instant::now();
                     for record in records.iter_mut() {
-                        let metadata = record.details.metadata.get_or_insert_with(Default::default);
-                        metadata
-                            .entry("self_ip".to_string())
-                            .or_insert_with(|| serde_json::Value::String(self_ip.clone()));
-                        metadata
-                            .entry("hostname".to_string())
-                            .or_insert_with(|| serde_json::Value::String(hostname.clone()));
+                        stamp_node_identity(record);
                     }
                     let enrich_started = Instant::now();
                     for hook in hooks {
@@ -1589,7 +1595,7 @@ impl CallRecordManager {
                     let save_started = Instant::now();
                     let save_result = saver.save(&records).await;
                     let save_elapsed = save_started.elapsed();
-                    match save_result {
+                    let save_succeeded = match save_result {
                         Ok(file_names) => {
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {
@@ -1609,6 +1615,7 @@ impl CallRecordManager {
                                 batch_size = records.len(),
                                 "CallRecordManager saved batch"
                             );
+                            true
                         }
                         Err(err) => {
                             crate::metrics::cdr::push_failed(records.len() as u64);
@@ -1637,7 +1644,24 @@ impl CallRecordManager {
                                 Some(detail),
                                 crate::db_report::THROTTLE_COOLDOWN,
                             );
+                            if let Some(overflow) = overflow {
+                                let count = records.len();
+                                for mut record in records.drain(..) {
+                                    stamp_node_identity(&mut record);
+                                    overflow.on_overflow(record);
+                                }
+                                warn!(
+                                    batch_size = count,
+                                    reason = "save_failed",
+                                    "CallRecordManager routed failed batch to overflow handler"
+                                );
+                            }
+                            false
                         }
+                    };
+
+                    if !save_succeeded {
+                        continue;
                     }
 
                     let completed_started = Instant::now();
@@ -1677,9 +1701,10 @@ impl CallRecordManager {
             }
         }
         receiver.close();
-        if let Some(ref overflow) = self.overflow {
+        if let Some(overflow) = overflow {
             let mut drained = 0usize;
-            while let Ok(record) = receiver.try_recv() {
+            while let Ok(mut record) = receiver.try_recv() {
+                stamp_node_identity(&mut record);
                 overflow.on_overflow(record);
                 drained += 1;
             }

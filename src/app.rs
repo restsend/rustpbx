@@ -109,6 +109,10 @@ pub struct AppStateInner {
     /// `Some` in both the successor (waiting) and predecessor (draining)
     /// generations; see `crate::rolling`.
     pub rolling: Option<Arc<crate::rolling::RollingRuntime>>,
+    /// Background `CallRecordManager::serve` task handle, awaited during
+    /// shutdown before `addon_registry.shutdown_all()` so queued CDRs finish
+    /// draining and overflow handlers flush before addons tear down.
+    pub(crate) callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 pub type AppState = Arc<AppStateInner>;
@@ -730,6 +734,7 @@ impl AppStateBuilder {
                 .as_ref()
                 .filter(|c| c.enabled)
                 .map(|c| Arc::new(tokio::sync::Semaphore::new(c.max_concurrent.max(1)))),
+            callrecord_handle: tokio::sync::Mutex::new(None),
         });
 
         // Register SIP TLS reloader if TLS is enabled
@@ -755,9 +760,10 @@ impl AppStateBuilder {
         }
 
         if let Some(mut manager) = callrecord_manager {
-            crate::utils::spawn(async move {
+            let handle = crate::utils::spawn(async move {
                 manager.serve().await;
             });
+            *app_state.callrecord_handle.lock().await = Some(handle);
         }
 
         // Start RWI webhook handler if configured.
@@ -1342,6 +1348,23 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
             _ = token.cancelled() => {
                 info!("Application shutting down due to cancellation");
             }
+        }
+    }
+
+    // Ensure cancellation is signalled before waiting on background tasks so
+    // `CallRecordManager::serve` enters its shutdown drain even if the main
+    // select! exited due to HTTP/SIP server termination.
+    token.cancel();
+
+    // Wait for CallRecordManager to finish draining queued CDRs and flushing
+    // overflow before shutting down addons (which may own the overflow handler).
+    if let Some(handle) = state.callrecord_handle.lock().await.take()
+        && let Err(err) = handle.await
+    {
+        if err.is_cancelled() {
+            warn!("CallRecordManager task was cancelled during shutdown");
+        } else {
+            tracing::error!(error = %err, "CallRecordManager task failed during shutdown");
         }
     }
 

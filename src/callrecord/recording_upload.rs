@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::{Attribute, Attributes, PutOptions};
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::recording_artifacts::upload_success_marker_path;
 
@@ -1997,7 +1997,7 @@ impl CallRecordHook for RecordingUploadHook {
                 match recording_type {
                     RecordingType::Local => {
                         let archived = path.clone();
-                        info!(
+                        debug!(
                             call_id = %record.call_id,
                             track_id,
                             path = %archived,
