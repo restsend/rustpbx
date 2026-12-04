@@ -2052,11 +2052,31 @@ impl SipServerInner {
         sip_contact: Option<&SipContactConfig>,
         rtp_external_ip: Option<&str>,
     ) -> Option<rsipstack::sip::Uri> {
-        let transport = target
-            .destination
-            .as_ref()
-            .and_then(|d| d.r#type)
-            .unwrap_or(Transport::Udp);
+        self.contact_uri_for_location_with_network_for_hop(
+            target,
+            false,
+            sip_contact,
+            rtp_external_ip,
+        )
+    }
+
+    pub fn contact_uri_for_location_with_network_for_hop(
+        &self,
+        target: &crate::call::Location,
+        route_via_home_proxy: bool,
+        sip_contact: Option<&SipContactConfig>,
+        rtp_external_ip: Option<&str>,
+    ) -> Option<rsipstack::sip::Uri> {
+        let transport = if route_via_home_proxy {
+            target
+                .home_proxy
+                .as_ref()
+                .and_then(|hp| hp.r#type)
+                .or_else(|| target.destination.as_ref().and_then(|d| d.r#type))
+        } else {
+            target.destination.as_ref().and_then(|d| d.r#type)
+        }
+        .unwrap_or(Transport::Udp);
         // The HTTP WebSocket adapter uses the default UDP listener Contact.
         // This does not change the destination or the WebSocket connection.
         let transport = if matches!(transport, Transport::Ws | Transport::Wss)
@@ -2066,7 +2086,8 @@ impl SipServerInner {
         } else {
             transport
         };
-        let destination = super::sip_contact::destination_ip_from_location(target, false);
+        let destination =
+            super::sip_contact::destination_ip_from_location(target, route_via_home_proxy);
         self.contact_uri_for_transport_with_network(
             transport,
             destination,

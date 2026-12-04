@@ -1757,9 +1757,63 @@ impl SipSession {
         false
     }
 
+    /// Resolve the inbound caller (A-leg) media network and SIP Contact policy
+    /// from the incoming transaction's peer IP when no explicit inbound trunk
+    /// network override pins the caller leg.
+    pub(crate) fn resolve_caller_network_for_transaction(
+        server: &SipServerRef,
+        context: &mut CallContext,
+        tx: &rsipstack::transaction::transaction::Transaction,
+    ) -> Option<crate::config::SipContactConfig> {
+        let caller_trunk = context
+            .cookie
+            .get_extension::<crate::call::TrunkContext>()
+            .and_then(|ctx| server.data_context.get_trunk(&ctx.name));
+        let caller_has_explicit_trunk_network = caller_trunk.as_ref().is_some_and(|trunk| {
+            trunk.profile.is_some() || trunk.external_ip.is_some() || trunk.bind_ip.is_some()
+        });
+        if caller_has_explicit_trunk_network {
+            return caller_trunk
+                .and_then(|trunk| trunk.profile)
+                .and_then(|id| server.network_profile(&id))
+                .map(|profile| profile.sip_contact_config());
+        }
+
+        let caller_peer_ip = tx
+            .connection
+            .as_ref()
+            .filter(|conn| !matches!(conn, rsipstack::transport::SipConnection::Channel(_)))
+            .and_then(|conn| conn.get_remote_addr())
+            .and_then(|addr| {
+                crate::proxy::sip_contact::ip_from_sip_host(&addr.addr.host.to_string())
+            });
+        let peer_ip = caller_peer_ip?;
+
+        let baseline = server.default_media_config();
+        let resolved = server.resolve_rtp_media_network_for_peer(peer_ip, &baseline);
+        debug!(
+            session_id = %context.session_id,
+            caller_peer_ip = %peer_ip,
+            bind_ip = ?resolved.bind_ip,
+            external_ip = ?resolved.external_ip,
+            "resolved per-leg RTP media network for caller"
+        );
+        if let Some(dp) = Arc::get_mut(&mut context.dialplan) {
+            dp.caller_media_network = resolved;
+        } else {
+            let mut dp = context.dialplan.fork_for_target();
+            dp.caller_media_network = resolved;
+            context.dialplan = Arc::new(dp);
+        }
+
+        server
+            .network_profile_for_peer(peer_ip)
+            .map(|profile| profile.sip_contact_config())
+    }
+
     pub async fn serve(
         server: SipServerRef,
-        context: CallContext,
+        mut context: CallContext,
         tx: &mut rsipstack::transaction::transaction::Transaction,
         cancel_token: CancellationToken,
         call_record_sender: Option<CallRecordSender>,
@@ -1781,13 +1835,8 @@ impl SipSession {
             .filter(|s| !s.trim().is_empty());
         let max_ring_time = Self::effective_ring_timeout(&context.dialplan, &server);
 
-        let caller_sip_contact = context
-            .cookie
-            .get_extension::<crate::call::TrunkContext>()
-            .and_then(|ctx| server.data_context.get_trunk(&ctx.name))
-            .and_then(|trunk| trunk.profile)
-            .and_then(|id| server.network_profile(&id))
-            .map(|profile| profile.sip_contact_config());
+        let caller_sip_contact =
+            Self::resolve_caller_network_for_transaction(&server, &mut context, tx);
         let local_contact = context
             .dialplan
             .extensions
@@ -4558,8 +4607,9 @@ impl SipSession {
         };
         let contact_uri = self
             .server
-            .contact_uri_for_location_with_network(
+            .contact_uri_for_location_with_network_for_hop(
                 target,
+                route_via_home_proxy,
                 contact_sip_cfg.as_ref(),
                 contact_ext_ip.as_deref(),
             )
@@ -14691,8 +14741,9 @@ impl SipSession {
         };
         let contact = self
             .server
-            .contact_uri_for_location_with_network(
+            .contact_uri_for_location_with_network_for_hop(
                 &location,
+                route_via_home_proxy,
                 leg_sip_contact.as_ref(),
                 leg_external_ip.as_deref(),
             )

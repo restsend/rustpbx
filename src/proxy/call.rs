@@ -1256,6 +1256,9 @@ impl CallModule {
         // `with_media` already seeded `caller_media_network` from the global /
         // default-profile baseline; apply explicit inbound-trunk overrides on top
         // before destination hints modify `dialplan.media` for the callee leg.
+        // Non-trunk callers (and inbound trunks without explicit network
+        // overrides) resolve their per-peer A-leg RTP/Contact network from the
+        // inbound transaction's peer IP in `SipSession::serve`.
         if let Some(trunk) = cookie
             .get_extension::<TrunkContext>()
             .and_then(|ctx| self.inner.server.data_context.get_trunk(&ctx.name))

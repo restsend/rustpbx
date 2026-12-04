@@ -17070,20 +17070,50 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
         assert!(offer.contains("c=IN IP4 192.168.130.252"), "{offer}");
 
         // Direct SIP URI dial where Location.destination is None (literal IP in AOR):
-        // Contact must also pick the LAN address, not WAN.
+        // build_target_invite_option must pick the LAN profile for BOTH SDP and Contact.
         let uri_only_lan = Location {
             aor: "sip:8001@192.168.110.65:5060".try_into().unwrap(),
             destination: None,
             ..Default::default()
         };
-        let uri_contact = server
-            .contact_uri_for_location_with_network(
-                &uri_only_lan,
-                server.network_profile("lan").map(|p| p.sip_contact_config()).as_ref(),
-                Some("192.168.130.252"),
+        session.media.callee_offer = None;
+        let (uri_invite_opt, _, _, _) = session
+            .build_target_invite_option(&uri_only_lan, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            uri_invite_opt.contact.host_with_port.to_string(),
+            "192.168.130.252:5656"
+        );
+        let uri_offer = String::from_utf8(uri_invite_opt.offer.unwrap()).unwrap();
+        assert!(uri_offer.contains("c=IN IP4 192.168.130.252"), "{uri_offer}");
+
+        // Cluster home-proxy hop: when route_via_home_proxy is true, Contact
+        // must use home_proxy's IP (LAN) rather than destination's IP (WAN).
+        let home_proxy_target = Location {
+            aor: "sip:8001@198.51.100.88:5060".try_into().unwrap(),
+            destination: Some(rsipstack::transport::SipAddr {
+                r#type: Some(rsipstack::sip::Transport::Udp),
+                addr: "198.51.100.88:5060".try_into().unwrap(),
+            }),
+            home_proxy: Some(rsipstack::transport::SipAddr {
+                r#type: Some(rsipstack::sip::Transport::Udp),
+                addr: "192.168.110.65:5060".try_into().unwrap(),
+            }),
+            ..Default::default()
+        };
+        let lan_sip_contact = server
+            .network_profile("lan")
+            .map(|p| p.sip_contact_config());
+        let hop_contact = server
+            .contact_uri_for_location_with_network_for_hop(
+                &home_proxy_target,
+                true,
+                lan_sip_contact.as_ref(),
+                Some("198.51.100.77"),
             )
             .unwrap();
-        assert_eq!(uri_contact.host_with_port.to_string(), "192.168.130.252:5656");
+        assert_eq!(hop_contact.host_with_port.to_string(), "192.168.130.252:5656");
     }
 
     // RWI independent dynamic leg with hostname-only target (peer_ip == None)
@@ -17412,4 +17442,217 @@ async fn media_setup_separates_resource_negotiation_and_recording_errors() {
         );
         drop(occupied);
     }
+}
+
+#[tokio::test]
+async fn non_trunk_caller_resolves_per_peer_rtp_and_contact_while_trunk_override_wins()
+-> anyhow::Result<()> {
+    use crate::call::Dialplan;
+    use crate::config::{NetworkProfile, ProxyConfig};
+    use crate::proxy::tests::common::{create_test_request, create_test_server_with_config};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+    use rsipstack::transaction::key::{TransactionKey, TransactionRole};
+    use rsipstack::transaction::transaction::Transaction;
+    use rsipstack::transport::{
+        TransportEvent,
+        udp::{UdpConnection, UdpInner},
+    };
+    use std::sync::Arc;
+
+    // Bind a real loopback UDP socket to produce a realistic inbound transaction
+    // whose remote peer IP is 127.0.0.1 (matching the `inner` network profile).
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let local = socket.local_addr()?;
+    let udp_port = local.port();
+    let connection = UdpConnection::attach(
+        UdpInner {
+            conn: Arc::new(socket),
+            addr: local.into(),
+        },
+        None,
+        None,
+    )
+    .await;
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let request = create_test_request(rsipstack::sip::Method::Invite, "1001", None, "rustpbx.com", None);
+    peer.send_to(
+        request.to_string().as_bytes(),
+        std::net::SocketAddr::from(([127, 0, 0, 1], udp_port)),
+    )
+    .await?;
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let event = tokio::select! {
+        result = connection.serve_loop(sender) => panic!("UDP receive loop stopped: {result:?}"),
+        event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv()) => event?.unwrap(),
+    };
+    let TransportEvent::Incoming(rsipstack::sip::SipMessage::Request(inbound_req), conn, _) = event
+    else {
+        panic!("expected incoming UDP INVITE");
+    };
+
+    let (server, _) = create_test_server_with_config(ProxyConfig {
+        addr: "0.0.0.0".into(),
+        udp_port: Some(udp_port),
+        ..Default::default()
+    })
+    .await;
+    let profiles: Vec<NetworkProfile> = serde_json::from_value(serde_json::json!([
+        {
+            "id": "default",
+            "external_ip": "192.168.1.222",
+            "bind_ip": "192.168.1.222",
+            "local_networks": ["192.168.1.0/24"],
+            "rtp_start_port": 21000,
+            "rtp_end_port": 21098
+        },
+        {
+            "id": "inner",
+            "external_ip": "127.0.0.1",
+            "bind_ip": "127.0.0.1",
+            "local_networks": ["127.0.0.0/8"],
+            "rtp_start_port": 22000,
+            "rtp_end_port": 22098
+        }
+    ]))?;
+    server.network_profiles.store(Arc::new(profiles));
+    server
+        .default_network_profile_id
+        .store(Arc::new("default".into()));
+    // Seed an explicit outbound trunk on `default` (mirrors Scenario 2a:
+    // registered non-trunk UA on inner 127.0.0.1 calling outbound trunk on default).
+    server.data_context.trunks.insert(
+        "peer_trunk".into(),
+        crate::proxy::routing::TrunkConfig {
+            dest: "sip:192.168.1.222:16102".into(),
+            profile: Some("default".into()),
+            ..Default::default()
+        },
+    );
+
+    let key = TransactionKey::from_request(&inbound_req, TransactionRole::Server)?;
+    let tx = Transaction::new_server(
+        key,
+        inbound_req.clone(),
+        server.endpoint.inner.clone(),
+        Some(conn),
+    );
+
+    // 1. Non-trunk caller on 127.0.0.1 calling outbound trunk on `default`:
+    //    A-leg must resolve to `inner` (127.0.0.1, ports 22000-22098) and
+    //    advertise Contact 127.0.0.1:<udp_port>, while B-leg stays on `default`.
+    let mut plan = Dialplan::new(
+        "non-trunk-inner-caller".into(),
+        inbound_req.clone(),
+        crate::call::DialDirection::Outbound,
+    )
+    .with_media(server.default_media_config());
+    plan.media.explicit_network = true; // e.g. outbound trunk pinned B-leg to `default`
+    let mut ctx = crate::proxy::proxy_call::CallContext {
+        session_id: "non-trunk-inner-caller".into(),
+        dialplan: Arc::new(plan),
+        cookie: crate::proxy::TransactionCookie::default(),
+        start_time: std::time::Instant::now(),
+        original_caller: "sip:1001@rustpbx.com".into(),
+        original_callee: "sip:2001@rustpbx.com".into(),
+        max_forwards: 70,
+        created_at: String::new(),
+        metadata: None,
+    };
+    let caller_sip_contact =
+        SipSession::resolve_caller_network_for_transaction(&server, &mut ctx, &tx);
+    assert!(
+        caller_sip_contact.is_some(),
+        "CIDR-matched inner profile should provide caller SipContactConfig"
+    );
+    assert_eq!(ctx.dialplan.caller_media_network.bind_ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(ctx.dialplan.caller_media_network.external_ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(ctx.dialplan.caller_media_network.rtp_start_port, Some(22000));
+    assert_eq!(ctx.dialplan.caller_media_network.rtp_end_port, Some(22098));
+
+    let contact = server
+        .contact_uri_for_transaction_with_network(
+            &tx,
+            caller_sip_contact.as_ref(),
+            ctx.dialplan.caller_media_network.external_ip.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(
+        contact.host_with_port.to_string(),
+        format!("127.0.0.1:{udp_port}")
+    );
+
+    let (session, _h, _c) = build_session_with_cmd_rx_on(
+        server.clone(),
+        Arc::try_unwrap(ctx.dialplan).ok().expect("unique dialplan"),
+    )
+    .await;
+    let caller_cfg = session.build_leg_config(
+        &LegId::from("caller"),
+        crate::media::TransportMode::Rtp,
+        vec![],
+        vec![],
+    );
+    assert_eq!(
+        caller_cfg.bind_ips,
+        vec!["127.0.0.1".parse::<std::net::IpAddr>()?]
+    );
+    assert_eq!(
+        caller_cfg.external_ips,
+        vec!["127.0.0.1".parse::<std::net::IpAddr>()?]
+    );
+    assert_eq!(caller_cfg.rtp_port_range, Some((22000, 22098)));
+
+    let callee_cfg = session.build_leg_config(
+        &LegId::from("callee"),
+        crate::media::TransportMode::Rtp,
+        vec![],
+        vec![],
+    );
+    assert_eq!(
+        callee_cfg.bind_ips,
+        vec!["192.168.1.222".parse::<std::net::IpAddr>()?]
+    );
+    assert_eq!(
+        callee_cfg.external_ips,
+        vec!["192.168.1.222".parse::<std::net::IpAddr>()?]
+    );
+    assert_eq!(callee_cfg.rtp_port_range, Some((21000, 21098)));
+
+    // 2. Inbound trunk with explicit `profile = "default"` must NOT be overridden
+    //    by CIDR match even if the packet arrives from 127.0.0.1.
+    let trunk_cookie = crate::proxy::TransactionCookie::default();
+    trunk_cookie.insert_extension(crate::call::TrunkContext {
+        name: "peer_trunk".into(),
+        id: None,
+        did_numbers: vec![],
+    });
+    let trunk_plan = Dialplan::new(
+        "explicit-trunk-caller".into(),
+        inbound_req,
+        crate::call::DialDirection::Inbound,
+    )
+    .with_media(server.default_media_config());
+    let mut trunk_ctx = crate::proxy::proxy_call::CallContext {
+        session_id: "explicit-trunk-caller".into(),
+        dialplan: Arc::new(trunk_plan),
+        cookie: trunk_cookie,
+        start_time: std::time::Instant::now(),
+        original_caller: "sip:2001@192.168.1.222".into(),
+        original_callee: "sip:1001@rustpbx.com".into(),
+        max_forwards: 70,
+        created_at: String::new(),
+        metadata: None,
+    };
+    let _ = SipSession::resolve_caller_network_for_transaction(&server, &mut trunk_ctx, &tx);
+    assert_eq!(
+        trunk_ctx.dialplan.caller_media_network.bind_ip.as_deref(),
+        Some("192.168.1.222")
+    );
+    assert_eq!(
+        trunk_ctx.dialplan.caller_media_network.external_ip.as_deref(),
+        Some("192.168.1.222")
+    );
+    assert_eq!(trunk_ctx.dialplan.caller_media_network.rtp_start_port, Some(21000));
+
+    Ok(())
 }
