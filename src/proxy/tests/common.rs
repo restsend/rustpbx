@@ -157,6 +157,7 @@ async fn create_test_server_with_dependencies(
         call_router: None,
         locator,
         callrecord_sender: None,
+        callrecord_overflow: None,
         endpoint,
         // Test harness builds the server directly (no builder snapshot):
         // empty listen list keeps `is_same_realm` on its user_backend

@@ -270,6 +270,16 @@ pub trait Addon: Send + Sync {
         None
     }
 
+    /// Optional override for handling CDRs that overflow a full/closed channel.
+    /// When an enabled addon returns `Some`, `CallRecordManager` uses it
+    /// instead of core's default `LocalJsonlOverflowHandler`.
+    fn call_record_overflow_handler(
+        &self,
+        _config: &crate::config::Config,
+    ) -> Option<Arc<dyn crate::callrecord::CallRecordOverflowHandler>> {
+        None
+    }
+
     /// Return a hook for proxy server builder
     fn proxy_server_hook(
         &self,

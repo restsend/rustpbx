@@ -9,7 +9,7 @@ use crate::{
     auto_external_ip,
     call::{MediaConfig, TransactionCookie, policy::FrequencyLimiter},
     callrecord::{
-        CallRecordSender,
+        CallRecordOverflowHandler, CallRecordSender,
         sipflow::{SipFlow, SipFlowBuilder},
     },
     config::{
@@ -91,6 +91,7 @@ pub struct SipServerInner {
     >,
     pub locator: Arc<Box<dyn Locator>>,
     pub callrecord_sender: Option<CallRecordSender>,
+    pub callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     pub endpoint: Endpoint,
     /// Startup-only snapshot of this node's listener addresses (host
     /// pre-formatted, port as `u16`), captured after every transport is bound
@@ -221,6 +222,7 @@ pub struct SipServerBuilder {
     module_fns: HashMap<String, FnCreateProxyModule>,
     locator: Option<Box<dyn Locator>>,
     callrecord_sender: Option<CallRecordSender>,
+    callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     message_inspectors: Vec<Box<dyn MessageInspector>>,
     dialplan_inspectors: Vec<Arc<crate::proxy::routing::inspector_stack::OrderedDialplanInspector>>,
     create_route_invites: Vec<FnCreateRouteInvite>,
@@ -288,6 +290,7 @@ impl SipServerBuilder {
             module_fns: HashMap::new(),
             locator: None,
             callrecord_sender: None,
+            callrecord_overflow: None,
             message_inspectors: Vec::new(),
             dialplan_inspectors: Vec::new(),
             create_route_invites: Vec::new(),
@@ -454,6 +457,14 @@ impl SipServerBuilder {
 
     pub fn with_callrecord_sender(mut self, callrecord_sender: Option<CallRecordSender>) -> Self {
         self.callrecord_sender = callrecord_sender;
+        self
+    }
+
+    pub fn with_callrecord_overflow(
+        mut self,
+        callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
+    ) -> Self {
+        self.callrecord_overflow = callrecord_overflow;
         self
     }
 
@@ -1374,6 +1385,7 @@ impl SipServerBuilder {
             call_router,
             locator: locator.clone(),
             callrecord_sender: self.callrecord_sender,
+            callrecord_overflow: self.callrecord_overflow,
             endpoint,
             local_listen_addrs: endpoint_local_addrs
                 .iter()

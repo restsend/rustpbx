@@ -36,12 +36,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 pub mod database;
+pub mod overflow;
 pub mod recording_artifacts;
 pub mod recording_upload;
 pub mod sipflow;
 pub mod sipflow_remote_upload;
 pub mod sipflow_upload;
 pub mod storage;
+pub use overflow::{CallRecordOverflowHandler, LocalFileOverflowHandler, send_call_record};
 #[cfg(test)]
 mod tests;
 
@@ -581,6 +583,7 @@ pub fn format_sipflow_signaling_file_name(record: &CallRecord) -> String {
 pub struct CallRecordManager {
     pub batch_size: usize,
     pub sender: CallRecordSender,
+    pub overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     pub stats: Arc<CallRecordStats>,
     channel_capacity: usize,
     track_queue_latency: bool,
@@ -596,6 +599,7 @@ pub struct CallRecordManagerBuilder {
     pub channel_capacity: Option<usize>,
     pub batch_size: Option<usize>,
     hooks: Vec<Box<dyn CallRecordHook>>,
+    overflow_handler: Option<Arc<dyn CallRecordOverflowHandler>>,
     main_db: Option<DatabaseConnection>,
     pool_config: Option<DatabasePoolConfig>,
 }
@@ -614,6 +618,7 @@ impl CallRecordManagerBuilder {
             channel_capacity: None,
             batch_size: None,
             hooks: Vec::new(),
+            overflow_handler: None,
             main_db: None,
             pool_config: None,
         }
@@ -644,6 +649,14 @@ impl CallRecordManagerBuilder {
         self
     }
 
+    pub fn with_overflow_handler(
+        mut self,
+        handler: Arc<dyn CallRecordOverflowHandler>,
+    ) -> Self {
+        self.overflow_handler = Some(handler);
+        self
+    }
+
     pub fn with_channel_capacity(mut self, channel_capacity: usize) -> Self {
         self.channel_capacity = Some(channel_capacity.max(1));
         self
@@ -661,6 +674,7 @@ impl CallRecordManagerBuilder {
             channel_capacity,
             batch_size,
             hooks,
+            overflow_handler,
             main_db,
             pool_config,
         } = self;
@@ -675,6 +689,12 @@ impl CallRecordManagerBuilder {
             .max(1);
         let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
         let track_queue_latency = config.as_ref().is_some_and(|c| c.track_queue_latency);
+        let overflow: Option<Arc<dyn CallRecordOverflowHandler>> = overflow_handler.or_else(|| {
+            config
+                .as_ref()
+                .and_then(LocalFileOverflowHandler::from_config)
+                .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
+        });
         let saver: Box<dyn CallRecordSaver> = match config.map(|c| c.storage) {
             // No [callrecord] section → default: database → rustpbx_call_records
             None => {
@@ -816,6 +836,7 @@ impl CallRecordManagerBuilder {
             track_queue_latency,
             cancel_token,
             sender,
+            overflow,
             receiver,
             saver,
             hooks,

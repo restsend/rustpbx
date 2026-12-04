@@ -513,6 +513,7 @@ async fn test_guest_call_allowed_extension() {
         call_router: None,
         locator,
         callrecord_sender: None,
+        callrecord_overflow: None,
         endpoint,
         // Direct construction (no builder snapshot): empty listen list keeps
         // `is_same_realm` on its user_backend fallback.
