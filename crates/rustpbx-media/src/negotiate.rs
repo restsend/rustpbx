@@ -1462,6 +1462,24 @@ impl MediaNegotiator {
         let mut result = audio;
         let has_dtmf = !extracted.dtmf.is_empty();
         Self::append_telephone_events_for_audio(&mut result, &extracted.dtmf, false);
+        // An endpoint may clock its telephone-event at a different rate than
+        // its audio codec (e.g. a WebRTC offer with Opus/48000 +
+        // telephone-event/8000). The strict clock match above then drops the
+        // event codec from the answer, the remote's RFC 4733 events become
+        // unanswerable, and DTMF dies silently on every post-answer relay
+        // (the egress maps the offered PT/rate via build_dtmf_frame, but only
+        // when the answer carried the event codec at all). Echo the offered
+        // event codec as a fallback; the egress converts rates on relay.
+        if !result.iter().any(|codec| codec.codec == CodecType::TelephoneEvent) {
+            if let Some(offered) = extracted.dtmf.first() {
+                tracing::debug!(
+                    offered_pt = offered.payload_type,
+                    offered_clock = offered.clock_rate,
+                    "answer echoes offered telephone-event whose clock differs from the audio codec"
+                );
+                result.push(offered.clone());
+            }
+        }
         if !has_dtmf {
             tracing::debug!(
                 dtmf_in_offer = false,

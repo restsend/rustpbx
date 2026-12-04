@@ -78,6 +78,10 @@ pub struct MediaBridge {
     dtmf_bus: broadcast::Sender<(crate::leg_id::LegId, DtmfEvent)>,
     /// Root cancel token for all spawned sub-tasks (DTMF forwarders).
     root_cancel: CancellationToken,
+    /// Cancellation for the transcode-mode DTMF crossing task (regenerated
+    /// per `bridge()`; cancelled when the route re-arms as a wire relay or
+    /// unbridges — the relay passthrough owns DTMF delivery there).
+    dtmf_crossing_cancel: Option<CancellationToken>,
     /// Per-leg cancel tokens for the `wire_leg` monitoring tasks. Cancelled
     /// when the leg is replaced (`replace_leg`) or the bridge is closed, so
     /// old monitoring tasks never leak across transfers / REFERs.
@@ -169,6 +173,7 @@ impl MediaBridge {
             detached_for_playback: false,
             dtmf_bus,
             root_cancel: cancel,
+            dtmf_crossing_cancel: None,
             leg_wire_cancels: HashMap::new(),
             rtcp_cancel: None,
             rtcp_forwarder_count: Arc::new(AtomicUsize::new(0)),
@@ -626,6 +631,9 @@ impl MediaBridge {
             if let Some(old) = self.rtcp_cancel.replace(rtcp_cancel.clone()) {
                 old.cancel();
             }
+            if let Some(old) = self.dtmf_crossing_cancel.take() {
+                old.cancel();
+            }
             // Video PLI/FIR forwarding needs the peer's real ingress SSRC even
             // for RTP↔RTP. Audio-only RTP↔RTP can still skip this per-packet map.
             let needs_ssrc_pt_tracking = video_match.is_some() || has_webrtc_leg;
@@ -684,6 +692,41 @@ impl MediaBridge {
             // disable tracking to skip the per-packet DashMap write.
             la.ingress_tap().set_track_ingress_ssrc_pts(false);
             lb.ingress_tap().set_track_ingress_ssrc_pts(false);
+
+            // ── transcode DTMF crossing ──
+            // The receiver track decodes audio payloads only: RFC 4733
+            // telephone-event packets never surface as MediaSamples, so the
+            // transcode pull loop's DTMF branch cannot fire. The leg taps DO
+            // see the events — regenerate each completed digit on the opposite
+            // leg's negotiated telephone-event codec (rate conversion happens
+            // in `build_dtmf_frame`). Relay-mode bridges rely on the wire
+            // passthrough (the rewrite rules remap the event PT) and must not
+            // double-deliver, hence this transcode-only crossing.
+            let crossing_cancel = self.root_cancel.child_token();
+            if let Some(old) = self.dtmf_crossing_cancel.replace(crossing_cancel.clone()) {
+                old.cancel();
+            }
+            let la_x = la.clone();
+            let lb_x = lb.clone();
+            tokio::spawn(async move {
+                let mut rx_a = la_x.subscribe_dtmf();
+                let mut rx_b = lb_x.subscribe_dtmf();
+                loop {
+                    tokio::select! {
+                        _ = crossing_cancel.cancelled() => break,
+                        ev = rx_a.recv() => if let Ok(ev) = ev {
+                            if ev.direction == PacketDirection::Ingress {
+                                let _ = lb_x.send_dtmf(&ev.digit.to_string()).await;
+                            }
+                        },
+                        ev = rx_b.recv() => if let Ok(ev) = ev {
+                            if ev.direction == PacketDirection::Ingress {
+                                let _ = la_x.send_dtmf(&ev.digit.to_string()).await;
+                            }
+                        },
+                    }
+                }
+            });
         }
 
         self.route_active = true;
