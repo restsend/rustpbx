@@ -59,6 +59,11 @@ impl CodecWavWriter {
         Ok(())
     }
 
+    /// Total WAV file size in bytes (44-byte RIFF header + encoded audio bytes).
+    pub fn file_size(&self) -> u64 {
+        44 + u64::from(self.written_bytes)
+    }
+
     pub async fn finalize(&mut self) -> Result<()> {
         self.file.seek(SeekFrom::Start(0)).await?;
         self.write_header().await?;

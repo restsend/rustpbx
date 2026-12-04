@@ -639,7 +639,7 @@ mod tests {
     #[tokio::test]
     async fn video_packets_forwarded_only_while_capture_enabled() {
         use std::sync::atomic::Ordering;
-        let (handle, sender, _finished) = crate::media_recorder::RecorderHandle::new(None);
+        let (handle, sender, _finished) = crate::media_recorder::RecorderHandle::new();
         let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
         let tap = IngressTap::new(8, vec![0], Some(sender));
         tap.set_recording_profile(video_profile(96));
@@ -673,7 +673,7 @@ mod tests {
     #[tokio::test]
     async fn reinvite_refreshes_video_allowlist() {
         use std::sync::atomic::Ordering;
-        let (handle, sender, _finished) = crate::media_recorder::RecorderHandle::new(None);
+        let (handle, sender, _finished) = crate::media_recorder::RecorderHandle::new();
         let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
         let tap = IngressTap::new(8, vec![0], Some(sender));
         tap.set_recording_profile(video_profile(96));
@@ -740,7 +740,7 @@ mod tests {
     #[test]
     fn recorder_receives_audio_and_dtmf_payload_types() {
         let (tx, mut captured) = tokio::sync::mpsc::channel(16);
-        let sender = RecorderSender::new(tx, Arc::new(std::sync::atomic::AtomicUsize::new(1)));
+        let sender = RecorderSender::new(tx);
         let tap = IngressTap::new(8, vec![0, 8], Some(sender));
         tap.set_dtmf_payload_types(vec![101]);
 
@@ -782,7 +782,7 @@ mod tests {
     #[test]
     fn capture_route_switches_channels_and_disables_directions() {
         let (tx, mut captured) = tokio::sync::mpsc::channel(16);
-        let sender = RecorderSender::new(tx, Arc::new(std::sync::atomic::AtomicUsize::new(1)));
+        let sender = RecorderSender::new(tx);
         let tap = IngressTap::new(8, vec![0], Some(sender));
 
         // Default (caller layout): ingress->Caller, egress->Callee.

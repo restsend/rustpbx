@@ -13,6 +13,17 @@ use tracing::debug;
 // sender's sample clock accumulate seconds of stereo misalignment.
 const CAPTURE_DRIFT_TOLERANCE_MS: u32 = 100;
 
+// Maximum sequence gap/reorder window (~5 s at 20 ms ptime) still treated as
+// part of the active RTP stream.
+const RTP_SEQ_REORDER_WINDOW: u16 = 256;
+// Maximum RTP timestamp step (in seconds) accepted on the active RTP anchor.
+const RTP_MAX_TS_STEP_SECS: u32 = 2;
+// Maximum mismatch (in milliseconds) allowed between a packet's RTP timestamp
+// step and its wall-clock capture step before re-anchoring onto wall-clock.
+// Absorbs ordinary arrival jitter, slow sender clocks, and startup bursts while
+// catching sub-2s RTP jumps and frozen-RTP-clock pauses.
+const RTP_WALLCLOCK_STEP_TOLERANCE_MS: u32 = 250;
+
 /// Stereo channel assignment policy for two-party recordings.
 ///
 /// The recorder taps the caller leg, so "caller" is leg A (ingress of the
@@ -103,6 +114,157 @@ struct CaptureClock {
     latest_samples: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RtpTiming {
+    ssrc: Option<u32>,
+    seq: Option<u16>,
+    timestamp: u32,
+    clock_rate: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketPlacement {
+    /// Correct forward continuation on the active RTP stream: write at its
+    /// RTP-timestamp-derived sample position.
+    Timestamp(u32),
+    /// In-window late/reordered/duplicate packet (`dseq <= 0`, `dts <= 0`):
+    /// fill its historical sample slot if still un-flushed and free.
+    Reordered(Option<u32>),
+    /// Discontinuous packet (first packet, SSRC/clock change, sequence jump,
+    /// backward reset, >2s step, RTP-vs-wallclock step mismatch, or anchor
+    /// fallen behind committed output): re-anchor onto wall-clock `capture_ts`.
+    ReanchorWallclock,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReanchorRun {
+    floor_pos: u32,
+    run_start_pos: u32,
+    compacting: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RtpAnchor {
+    ssrc: Option<u32>,
+    clock_rate: u32,
+    last_seq: Option<u16>,
+    /// Exact scaling reference `(anchor_rtp_ts, anchor_pos)` so resampled
+    /// clocks (e.g. 48 kHz -> 8 kHz) do not accumulate integer division drift.
+    anchor_rtp_ts: u32,
+    anchor_pos: i64,
+    /// Sample position of the latest forward packet accepted on this anchor.
+    last_pos: u32,
+    /// Wall-clock sample timestamp of the latest forward packet accepted on
+    /// this anchor (`None` when synthetic callers pass `received_at_micros == 0`).
+    last_capture_ts: Option<u32>,
+    /// Mid-stream wall-clock re-anchor tracking so post-stall catch-up bursts
+    /// backfill un-flushed silence (and cap forward lead at `capture_ts`)
+    /// rather than ratcheting the leg ahead of wall-clock.
+    reanchor_run: Option<ReanchorRun>,
+}
+
+impl RtpAnchor {
+    fn new(
+        timing: RtpTiming,
+        pos: u32,
+        capture_ts: Option<u32>,
+        reanchor_run: Option<ReanchorRun>,
+    ) -> Self {
+        Self {
+            ssrc: timing.ssrc,
+            clock_rate: timing.clock_rate,
+            last_seq: timing.seq,
+            anchor_rtp_ts: timing.timestamp,
+            anchor_pos: i64::from(pos),
+            last_pos: pos,
+            last_capture_ts: capture_ts,
+            reanchor_run,
+        }
+    }
+
+    /// Classify an incoming packet against the active RTP timeline (`sample_rate` Hz).
+    ///
+    /// A packet stays on the RTP-timestamp timeline only when its SSRC and clock
+    /// rate match, its sequence stays within [`RTP_SEQ_REORDER_WINDOW`], its RTP
+    /// step stays within `0 < dts <= 2 s`, its RTP step agrees with wall-clock
+    /// arrival within [`RTP_WALLCLOCK_STEP_TOLERANCE_MS`], and the resulting
+    /// sample offset has not fallen behind already-committed output. Anything
+    /// else returns [`PacketPlacement::ReanchorWallclock`].
+    fn classify(
+        &mut self,
+        timing: RtpTiming,
+        capture_ts: Option<u32>,
+        sample_rate: u32,
+        leg_end_ts: u32,
+        next_flush_ts: u32,
+    ) -> PacketPlacement {
+        if self.clock_rate != timing.clock_rate || self.ssrc != timing.ssrc {
+            return PacketPlacement::ReanchorWallclock;
+        }
+        let dseq = self
+            .last_seq
+            .zip(timing.seq)
+            .map(|(last, seq)| seq.wrapping_sub(last) as i16);
+        if dseq.is_some_and(|d| d.unsigned_abs() > RTP_SEQ_REORDER_WINDOW) {
+            return PacketPlacement::ReanchorWallclock;
+        }
+
+        let delta_in = i64::from(timing.timestamp.wrapping_sub(self.anchor_rtp_ts) as i32);
+        let (delta_out, exact) = if timing.clock_rate == sample_rate {
+            (delta_in, true)
+        } else {
+            let num = delta_in * i64::from(sample_rate);
+            (
+                num / i64::from(timing.clock_rate),
+                num % i64::from(timing.clock_rate) == 0,
+            )
+        };
+        let raw_pos = self.anchor_pos + delta_out;
+        let dts = raw_pos - i64::from(self.last_pos);
+        let max_step = i64::from(sample_rate.saturating_mul(RTP_MAX_TS_STEP_SECS));
+        if dts.abs() > max_step {
+            return PacketPlacement::ReanchorWallclock;
+        }
+
+        if dseq.is_some_and(|d| d <= 0) && dts <= 0 {
+            return PacketPlacement::Reordered(u32::try_from(raw_pos).ok());
+        }
+
+        if dseq.is_some_and(|d| d <= 0) || dts <= 0 {
+            return PacketPlacement::ReanchorWallclock;
+        }
+        let Ok(out_pos) = u32::try_from(raw_pos) else {
+            return PacketPlacement::ReanchorWallclock;
+        };
+
+        let step_tol =
+            i64::from(sample_rate) * i64::from(RTP_WALLCLOCK_STEP_TOLERANCE_MS) / 1000;
+        if let Some((prev_cap, cur_cap)) = self.last_capture_ts.zip(capture_ts) {
+            let d_wall = i64::from(cur_cap) - i64::from(prev_cap);
+            if (dts - d_wall).abs() > step_tol {
+                return PacketPlacement::ReanchorWallclock;
+            }
+        }
+
+        if out_pos < next_flush_ts || i64::from(leg_end_ts) - i64::from(out_pos) > step_tol {
+            return PacketPlacement::ReanchorWallclock;
+        }
+
+        if let Some(seq) = timing.seq {
+            self.last_seq = Some(seq);
+        }
+        self.last_pos = out_pos;
+        if capture_ts.is_some() {
+            self.last_capture_ts = capture_ts;
+        }
+        if exact {
+            self.anchor_rtp_ts = timing.timestamp;
+            self.anchor_pos = i64::from(out_pos);
+        }
+        PacketPlacement::Timestamp(out_pos)
+    }
+}
+
 pub(crate) struct Recorder {
     pub path: String,
     pub codec: CodecType,
@@ -129,14 +291,14 @@ pub(crate) struct Recorder {
     leg_b_started: bool,
     capture_clock: Option<CaptureClock>,
 
-    /// Per-leg RTP timeline anchor: (first rtp_timestamp, absolute position it
-    /// was written at, source RTP clock rate). Intra-leg continuity is derived
-    /// from RTP timestamp deltas — a sender pacing slightly slower than real time (debug builds,
-    /// loaded hosts) still lands packets contiguously instead of being diluted
-    /// with wall-clock silence gaps. The wall capture clock only anchors each
-    /// leg's first packet; backward timeline resets re-anchor at the tail.
-    rtp_anchor_a: Option<(u32, u32, u32)>,
-    rtp_anchor_b: Option<(u32, u32, u32)>,
+    /// Per-leg RTP timeline anchor. Intra-leg continuity is derived from RTP
+    /// timestamp deltas while the stream stays continuous (same SSRC, clock
+    /// rate, sequence window, and <= 2 s timestamp step), so a sender pacing
+    /// slightly slower than real time still lands packets contiguously. Any
+    /// stream discontinuity (first packet, SSRC/clock switch, seq/ts jump)
+    /// re-anchors onto the wall-clock capture position.
+    rtp_anchor_a: Option<RtpAnchor>,
+    rtp_anchor_b: Option<RtpAnchor>,
 
     next_flush_ts: u32, // The next timestamp to be flushed
     ptime: Duration,
@@ -252,6 +414,8 @@ impl Recorder {
         // packet instead of stretching that hole into the resumed audio.
         self.rtp_anchor_a = None;
         self.rtp_anchor_b = None;
+        self.dtmf_state_a = None;
+        self.dtmf_state_b = None;
     }
 
     pub(crate) async fn write_sample_with_profile(
@@ -496,9 +660,15 @@ impl Recorder {
                     decoder_type.samplerate()
                 }
             });
-        let absolute_ts =
-            self.rtp_anchored_position(leg, frame.rtp_timestamp, rtp_clock_rate, capture_ts);
-        self.insert_audio_block(leg, absolute_ts, encoded);
+        let timing = RtpTiming {
+            ssrc: frame.raw_packet.as_ref().map(|packet| packet.header.ssrc),
+            seq: frame
+                .sequence_number
+                .or_else(|| frame.raw_packet.as_ref().map(|packet| packet.header.sequence_number)),
+            timestamp: frame.rtp_timestamp,
+            clock_rate: rtp_clock_rate,
+        };
+        self.place_rtp_audio(leg, timing, capture_ts, encoded);
         if self.last_flush.elapsed() >= self.ptime {
             self.flush().await?;
         }
@@ -506,14 +676,32 @@ impl Recorder {
     }
 
     fn leg_end_ts(&self, leg: Leg) -> u32 {
-        let (samples_per_block, bytes_per_block) = self.block_info();
-        let buffered_end = self
-            .leg_buffer(leg)
-            .last_key_value()
-            .map(|(k, v)| k + (v.len() / bytes_per_block) as u32 * samples_per_block)
-            .unwrap_or(self.next_flush_ts);
+        self.leg_max_ts(leg).max(self.next_flush_ts)
+    }
 
-        buffered_end.max(self.next_flush_ts)
+    /// End-of-buffer sample position of non-DTMF audio on `leg`.
+    ///
+    /// While a synthesized RFC 4733 DTMF tone sits at the tail of `leg`'s
+    /// buffer (`leg_max_ts <= dtmf_end`), simultaneous audio RTP packets must
+    /// still resolve against the underlying audio cursor rather than being
+    /// pushed past `dtmf_end` (which would bypass [`Self::insert_audio_block`]'s
+    /// DTMF-overlap trimmer and permanently shift the leg late).
+    fn leg_audio_end_ts(&self, leg: Leg) -> u32 {
+        let max_ts = self.leg_max_ts(leg);
+        if let Some(state) = self.active_dtmf_state(leg) {
+            let dtmf_start = state.absolute_timestamp;
+            let dtmf_end = dtmf_start.saturating_add(state.duration_samples);
+            if max_ts <= dtmf_end {
+                let pre_dtmf_end = self
+                    .leg_buffer(leg)
+                    .range(..dtmf_start)
+                    .next_back()
+                    .map(|(k, v)| k + self.block_span_samples(v))
+                    .unwrap_or(0);
+                return pre_dtmf_end.max(self.next_flush_ts);
+            }
+        }
+        max_ts.max(self.next_flush_ts)
     }
 
     fn recording_position(&self, leg: Leg, capture_ts: Option<u32>) -> u32 {
@@ -536,60 +724,166 @@ impl Recorder {
         end.max(target)
     }
 
-    /// Position a packet on the leg's RTP timeline.
-    ///
-    /// The first packet anchors the leg's RTP timeline at the wall-clock
-    /// capture position ([`Self::recording_position`]); every later packet is
-    /// placed by its RTP timestamp delta from that anchor. RTP timestamps are
-    /// generated by the sender's own wall clock, so a paused sender resumes
-    /// with a timestamp jump that naturally becomes the correct silence gap,
-    /// while a sender pacing slightly slower than real time (debug builds,
-    /// loaded hosts, bridge-rewritten timelines) still lands packets
-    /// contiguously — the proxy's wall clock alone would interleave silence
-    /// into every such gap. [`Self::leg_end_ts`] guards backward writes (e.g.
-    /// an SSRC switch resetting a timeline mid-call).
-    fn rtp_anchored_position(
-        &mut self,
-        leg: Leg,
-        rtp_timestamp: u32,
-        rtp_clock_rate: u32,
-        capture_ts: Option<u32>,
-    ) -> u32 {
-        let anchor = match leg {
-            Leg::A => self.rtp_anchor_a,
-            Leg::B => self.rtp_anchor_b,
-        };
-        let Some((anchor_ts, anchor_pos, _)) = anchor.filter(|(_, _, rate)| *rate == rtp_clock_rate)
-        else {
-            // Codec/clock changes start a new RTP timeline at the capture position.
-            let pos = self.recording_position(leg, capture_ts);
-            self.set_rtp_anchor(leg, rtp_timestamp, pos, rtp_clock_rate);
-            return pos;
-        };
-        // RTP ticks and output samples can have different rates (e.g. Opus -> PCMU).
-        let delta = (rtp_timestamp.wrapping_sub(anchor_ts) as u64 * self.sample_rate as u64
-            / rtp_clock_rate as u64)
-            .min(u32::MAX as u64) as u32;
-        if delta > self.sample_rate * 600 {
-            // Timestamps jumped backwards (the fastpath bridge rewrites RTP
-            // timelines onto a continuous output clock; unbridging on hold or
-            // an SSRC switch resets to the sender's own small timestamps, and
-            // the wrapped delta lands just under 2^31). No in-call stream
-            // legitimately jumps ten minutes of samples forward: continue at
-            // the buffer tail instead of misplacing the stream billions of
-            // samples ahead.
-            let pos = self.leg_end_ts(leg);
-            self.set_rtp_anchor(leg, rtp_timestamp, pos, rtp_clock_rate);
-            return pos;
+    fn buffer_range_is_free(&self, leg: Leg, start_ts: u32, len_samples: u32) -> bool {
+        let end_ts = start_ts.saturating_add(len_samples);
+        let buf = self.leg_buffer(leg);
+        if let Some((&prev_ts, prev_data)) = buf.range(..=start_ts).next_back()
+            && (prev_ts == start_ts
+                || prev_ts.saturating_add(self.block_span_samples(prev_data)) > start_ts)
+        {
+            return false;
         }
-        let rtp_pos = anchor_pos.wrapping_add(delta);
-        self.leg_end_ts(leg).max(rtp_pos)
+        if let Some((&next_ts, _)) = buf.range(start_ts..).next()
+            && next_ts < end_ts
+        {
+            return false;
+        }
+        true
     }
 
-    fn set_rtp_anchor(&mut self, leg: Leg, rtp_timestamp: u32, pos: u32, rtp_clock_rate: u32) {
+    fn wallclock_position(&self, leg: Leg, capture_ts: Option<u32>) -> u32 {
+        let end = self.leg_audio_end_ts(leg);
+        capture_ts.map_or(end, |ts| end.max(ts))
+    }
+
+    /// Pull a mid-stream wall-clock-reanchored burst back into any un-flushed
+    /// pre-reanchor silence gap (and drop already-flushed prefix frames if a
+    /// long (>2 s) stall exceeded the flush buffer) whenever a catch-up burst
+    /// tries to push `pos` past `capture_ts`.
+    fn compact_reanchor_burst(&mut self, leg: Leg, pos: u32, cur_cap: u32) -> u32 {
+        let step_tol = self.sample_rate * RTP_WALLCLOCK_STEP_TOLERANCE_MS / 1000;
+        let (samples_per_block, _) = self.block_info();
+        let next_flush_ts = self.next_flush_ts;
+
+        let Some(anchor) = self.rtp_anchor_mut(leg).as_mut() else {
+            return pos;
+        };
+        let Some(mut run) = anchor.reanchor_run else {
+            return pos;
+        };
+        if pos <= cur_cap {
+            run.compacting = false;
+            anchor.reanchor_run = Some(run);
+            return pos;
+        }
+        let excess = pos - cur_cap;
+        if !run.compacting && excess <= step_tol {
+            return pos;
+        }
+        run.compacting = true;
+        let shift_wanted = (excess / samples_per_block) * samples_per_block;
+        if shift_wanted == 0 {
+            anchor.reanchor_run = Some(run);
+            return pos;
+        }
+
+        let floor = run.floor_pos.max(next_flush_ts);
+        let avail = run.run_start_pos.saturating_sub(floor);
+        let pullback = shift_wanted.min(avail);
+        let drop_front = shift_wanted - pullback;
+
+        let keys: Vec<u32> = self
+            .leg_buffer(leg)
+            .range(run.run_start_pos..)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut moved = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(data) = self.leg_buffer_mut(leg).remove(&key) {
+                moved.push((key - pullback, data));
+            }
+        }
+        let cutoff = floor.saturating_add(drop_front);
+        for (ts, data) in moved {
+            if drop_front == 0 {
+                self.leg_buffer_mut(leg).insert(ts, data);
+                continue;
+            }
+            let block_end = ts.saturating_add(self.block_span_samples(&data));
+            if block_end <= cutoff {
+                continue;
+            }
+            if ts < cutoff {
+                if let Some((trimmed, suffix)) = self.trim_front(&data, cutoff - ts) {
+                    let new_ts = ts.saturating_add(trimmed).saturating_sub(drop_front);
+                    self.leg_buffer_mut(leg).insert(new_ts, suffix);
+                }
+            } else {
+                self.leg_buffer_mut(leg).insert(ts - drop_front, data);
+            }
+        }
+
+        run.run_start_pos = run.run_start_pos.saturating_sub(pullback).max(floor);
+        if let Some(anchor) = self.rtp_anchor_mut(leg).as_mut() {
+            anchor.anchor_pos -= i64::from(shift_wanted);
+            anchor.last_pos = anchor.last_pos.saturating_sub(shift_wanted);
+            anchor.reanchor_run = Some(run);
+        }
+        pos.saturating_sub(shift_wanted)
+    }
+
+    /// Write an audio block at its RTP-timestamp-derived sample position when
+    /// `timing` is a valid continuation of `leg`'s active stream, or re-anchor
+    /// onto the wall-clock capture position otherwise.
+    fn place_rtp_audio(
+        &mut self,
+        leg: Leg,
+        timing: RtpTiming,
+        capture_ts: Option<u32>,
+        encoded: Bytes,
+    ) {
+        let sample_rate = self.sample_rate;
+        let audio_end_ts = self.leg_audio_end_ts(leg);
+        let next_flush_ts = self.next_flush_ts;
+        let had_anchor = self.rtp_anchor_mut(leg).is_some();
+        let placement = match self.rtp_anchor_mut(leg).as_mut() {
+            Some(anchor) => {
+                anchor.classify(timing, capture_ts, sample_rate, audio_end_ts, next_flush_ts)
+            }
+            None => PacketPlacement::ReanchorWallclock,
+        };
+        match placement {
+            PacketPlacement::Timestamp(out_pos) => {
+                let mut pos = audio_end_ts.max(out_pos);
+                if let Some(cur_cap) = capture_ts {
+                    pos = self.compact_reanchor_burst(leg, pos, cur_cap);
+                }
+                self.insert_audio_block(leg, pos, encoded);
+            }
+            PacketPlacement::Reordered(Some(pos))
+                if pos >= next_flush_ts
+                    && self.buffer_range_is_free(leg, pos, self.block_span_samples(&encoded)) =>
+            {
+                if let Some(anchor) = self.rtp_anchor_mut(leg).as_mut()
+                    && let Some(run) = anchor.reanchor_run.as_mut()
+                    && pos >= run.floor_pos
+                    && pos < run.run_start_pos
+                {
+                    run.run_start_pos = pos;
+                }
+                self.insert_audio_block(leg, pos, encoded);
+            }
+            PacketPlacement::Reordered(_) => {}
+            PacketPlacement::ReanchorWallclock => {
+                let floor_pos = self.leg_end_ts(leg);
+                let pos = self.wallclock_position(leg, capture_ts);
+                let reanchor_run = (had_anchor && capture_ts.is_some() && pos >= floor_pos)
+                    .then_some(ReanchorRun {
+                        floor_pos,
+                        run_start_pos: pos,
+                        compacting: false,
+                    });
+                *self.rtp_anchor_mut(leg) =
+                    Some(RtpAnchor::new(timing, pos, capture_ts, reanchor_run));
+                self.insert_audio_block(leg, pos, encoded);
+            }
+        }
+    }
+
+    fn rtp_anchor_mut(&mut self, leg: Leg) -> &mut Option<RtpAnchor> {
         match leg {
-            Leg::A => self.rtp_anchor_a = Some((rtp_timestamp, pos, rtp_clock_rate)),
-            Leg::B => self.rtp_anchor_b = Some((rtp_timestamp, pos, rtp_clock_rate)),
+            Leg::A => &mut self.rtp_anchor_a,
+            Leg::B => &mut self.rtp_anchor_b,
         }
     }
 
@@ -816,6 +1110,11 @@ impl Recorder {
         self.written_samples as f64 / self.sample_rate as f64
     }
 
+    /// Total WAV file size in bytes (44-byte RIFF header + encoded audio bytes).
+    pub fn file_size(&self) -> u64 {
+        self.writer.file_size()
+    }
+
     /// Shared flush path. Finalization bypasses slow-leg pacing, while every
     /// write remains bounded to 10 seconds of audio.
     async fn flush_impl(&mut self, final_flush: bool) -> Result<()> {
@@ -834,6 +1133,15 @@ impl Recorder {
         // Safety-valve: if the leading leg has >2 s of buffered data the
         // stalled leg is likely permanently done — force-flush to keep
         // memory bounded.
+        // Hold back a lag cushion matching `RtpAnchor::classify`'s wall-clock /
+        // reorder window on live captures so slightly late or reordered packets
+        // still find their located sample slot un-flushed (`>= next_flush_ts`).
+        let flush_lag = if self.capture_clock.is_some() {
+            self.sample_rate * RTP_WALLCLOCK_STEP_TOLERANCE_MS / 1000
+        } else {
+            0
+        };
+        let min_advance_ts = self.next_flush_ts.saturating_add(flush_lag);
         let flush_target = if final_flush {
             max_ts_a.max(max_ts_b)
         } else if !self.leg_a_started || !self.leg_b_started {
@@ -841,15 +1149,18 @@ impl Recorder {
             // time. Do not commit that future before the other leg arrives:
             // its first packets could no longer retain their capture position.
             let target = max_ts_a.max(max_ts_b);
-            self.capture_clock.as_ref().map_or(target, |clock| target.min(clock.latest_samples))
-        } else if max_ts_a > self.next_flush_ts && max_ts_b > self.next_flush_ts {
-            max_ts_a.min(max_ts_b)
+            self.capture_clock.as_ref().map_or(target, |clock| {
+                target.min(clock.latest_samples).saturating_sub(flush_lag)
+            })
+        } else if max_ts_a > min_advance_ts && max_ts_b > min_advance_ts {
+            max_ts_a.min(max_ts_b).saturating_sub(flush_lag)
         } else {
-            // Both started but at least one hasn't advanced.
+            // Both started, but at least one leg hasn't advanced past the lag
+            // cushion.
             let max_ts = max_ts_a.max(max_ts_b);
             let buffered = max_ts.saturating_sub(self.next_flush_ts);
             if buffered > self.sample_rate * 2 {
-                max_ts // safety-valve: leading leg >2s ahead
+                max_ts.saturating_sub(flush_lag) // safety-valve: leading leg >2s ahead
             } else {
                 return Ok(()); // wait for slower leg
             }
@@ -893,11 +1204,7 @@ impl Recorder {
     fn leg_max_ts(&self, leg: Leg) -> u32 {
         self.leg_buffer(leg)
             .last_key_value()
-            .map(|(k, v)| {
-                let (_, bytes_per_block) = self.block_info();
-                let samples_per_block = self.samples_per_block();
-                k + (v.len() / bytes_per_block) as u32 * samples_per_block
-            })
+            .map(|(k, v)| k + self.block_span_samples(v))
             .unwrap_or(0)
     }
 
@@ -937,10 +1244,6 @@ impl Recorder {
             CodecType::Opus => (1, 2), // Buffering PCM
             _ => (1, 2),               // PCM
         }
-    }
-
-    fn samples_per_block(&self) -> u32 {
-        self.block_info().0
     }
 
     fn leg_buffer(&self, leg: Leg) -> &BTreeMap<u32, Bytes> {
