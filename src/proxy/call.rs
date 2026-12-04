@@ -1393,14 +1393,17 @@ impl CallModule {
                     self.inner
                         .server
                         .apply_network_profile_to_media(&profile, &mut dialplan.media);
+                    dialplan.media.explicit_network = true;
                 }
             }
             // Per-trunk external_ip / bind_ip overrides the profile/global value.
             if let Some(external_ip) = hints.external_ip.take() {
                 dialplan.media.external_ip = Some(external_ip);
+                dialplan.media.explicit_network = true;
             }
             if let Some(bind_ip) = hints.bind_ip.take() {
                 dialplan.media.bind_ip = Some(bind_ip);
+                dialplan.media.explicit_network = true;
             }
             // Per-trunk ice_lite: Some(true)/Some(false) override both the
             // global default and the per-extension `;+sip.ice` detection

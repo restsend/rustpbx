@@ -2320,6 +2320,25 @@ impl SipSession {
                 }
             }
         }
+        // Refresh B-leg network defaults for this transfer target while leaving
+        // the established A-leg (`caller_media_network`) untouched: if the new
+        // target routed to a trunk with explicit network settings, apply them;
+        // otherwise reset to the server baseline so an earlier trunk's
+        // `explicit_network` never blocks LAN/CIDR selection for an extension.
+        let transfer_media = location
+            .outbound_trunk
+            .as_ref()
+            .and_then(|ctx| self.server.explicit_media_config_for_trunk(&ctx.name))
+            .unwrap_or_else(|| self.server.default_media_config());
+        let mut updated_plan = self.context.dialplan.fork_for_target();
+        updated_plan.media.external_ip = transfer_media.external_ip;
+        updated_plan.media.bind_ip = transfer_media.bind_ip;
+        updated_plan.media.rtp_start_port = transfer_media.rtp_start_port;
+        updated_plan.media.rtp_end_port = transfer_media.rtp_end_port;
+        updated_plan.media.sip_contact = transfer_media.sip_contact;
+        updated_plan.media.explicit_network = transfer_media.explicit_network;
+        self.context.dialplan = std::sync::Arc::new(updated_plan);
+
         // Park the replaced slot's agent identity while the replacement dials:
         // the NEW party's ring / answer events must not carry the previous
         // occupant's attribution (a blind/REFER to an IVR or extension used to
@@ -2809,9 +2828,10 @@ impl SipSession {
         };
         let contact = self
             .server
-            .contact_uri_for_location_with_sip_contact(
+            .contact_uri_for_location_with_network(
                 location,
                 self.context.dialplan.media.sip_contact.as_ref(),
+                self.context.dialplan.media.external_ip.as_deref(),
             )
             .unwrap_or_else(|| caller.clone());
         // Carry original caller headers (X-CRM-*, X-CC-*, etc.) so header-based

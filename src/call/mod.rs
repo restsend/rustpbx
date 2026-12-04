@@ -1132,6 +1132,11 @@ pub struct MediaConfig {
     /// telephone-event).
     #[serde(default)]
     pub inband_dtmf: crate::media::inband_dtmf::InbandDtmfMode,
+    /// True when an outbound trunk or explicit route pinned this call's callee
+    /// RTP network (`network_profile_id`, `external_ip`, or `bind_ip`), so
+    /// per-destination profile CIDR / local-network fallback must not override it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_network: bool,
 }
 
 impl Default for MediaConfig {
@@ -1166,6 +1171,7 @@ impl MediaConfig {
             quality_stats: Default::default(),
             volume_stats: Default::default(),
             inband_dtmf: Default::default(),
+            explicit_network: false,
         }
     }
 
