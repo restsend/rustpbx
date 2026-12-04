@@ -892,7 +892,19 @@ impl SipSession {
         let is_caller = leg_id.as_str() == "caller";
         let is_webrtc = transport == crate::media::TransportMode::WebRtc;
         let resolved_dynamic;
-        let (external_ip, bind_ip, rtp_ports) = if is_caller {
+        let (external_ip, bind_ip, rtp_port_range) = if is_webrtc {
+            // WebRTC legs gather ICE host candidates across interfaces and only
+            // use the server baseline `external_ip` (global `[rtp]` / default
+            // network profile for 1:1 NAT) — never per-peer RTP/CIDR/OS-route
+            // resolution or trunk-specific overrides.
+            resolved_dynamic =
+                crate::call::MediaNetworkConfig::from(&self.server.default_media_config());
+            (
+                resolved_dynamic.external_ip.as_deref(),
+                None,
+                media.webrtc_port_start.zip(media.webrtc_port_end),
+            )
+        } else if is_caller {
             let n = &self.context.dialplan.caller_media_network;
             (
                 n.external_ip.as_deref(),
@@ -907,7 +919,7 @@ impl SipSession {
                 explicit.bind_ip.as_deref(),
                 explicit.rtp_start_port.zip(explicit.rtp_end_port),
             )
-        } else if !is_webrtc && independent_dynamic_leg {
+        } else if independent_dynamic_leg {
             // Independent dynamic leg (RWI leg_add / queue / consult) with no
             // explicit trunk override: always resolve against the server
             // baseline (even for hostname-only targets where `peer_ip` is None)
@@ -932,8 +944,7 @@ impl SipSession {
                     .rtp_start_port
                     .zip(resolved_dynamic.rtp_end_port),
             )
-        } else if !is_webrtc
-            && !media.explicit_network
+        } else if !media.explicit_network
             && let Some(dest) = peer_ip
         {
             // Primary callee / fork leg without an explicit trunk/route pin:
@@ -961,11 +972,6 @@ impl SipSession {
                 media.rtp_start_port.zip(media.rtp_end_port),
             )
         };
-        let rtp_port_range = if is_webrtc {
-            media.webrtc_port_start.zip(media.webrtc_port_end)
-        } else {
-            rtp_ports
-        };
         crate::media::leg::LegConfig {
             quality_stats: self.context.dialplan.media.quality_stats.clone(),
             volume_stats: self.context.dialplan.media.volume_stats.clone(),
@@ -984,13 +990,10 @@ impl SipSession {
             video_codecs,
             rtp_port_range,
             external_ips: parse_ips(external_ip),
-            // WebRTC must gather host candidates across interfaces. A fixed
-            // SIP/RTP bind address is only appropriate for RTP/SDES legs.
-            bind_ips: if is_webrtc {
-                Vec::new()
-            } else {
-                parse_ips(bind_ip)
-            },
+            // WebRTC leaves `bind_ip` as `None` above so ICE gathers host
+            // candidates across interfaces; a fixed bind address is only for
+            // RTP/SDES legs.
+            bind_ips: parse_ips(bind_ip),
             prefer_ipv6: false,
             cname: Some(self.server.rtc_cname.clone()),
             comfort_noise: self.context.dialplan.media.comfort_noise,

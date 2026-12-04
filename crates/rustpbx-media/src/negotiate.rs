@@ -49,7 +49,15 @@ impl TransportMode {
     /// RTP and SRTP legs ICE-lite agents; WebRTC legs always run full ICE.
     pub fn rtc_configuration(&self, ice_lite: bool) -> RtcConfiguration {
         let mut config = match self {
-            TransportMode::WebRtc => RtcConfiguration::webrtc(),
+            TransportMode::WebRtc => {
+                let mut c = RtcConfiguration::webrtc();
+                // RFC 8445 §5.1.1.2: keep LAN `typ host` candidates for same-network
+                // WebRTC peers while advertising `external_ip` as `typ srflx` for
+                // 1:1 NAT / WAN peers.
+                c.external_ip_candidate_type =
+                    rustrtc::config::ExternalIpCandidateType::ServerReflexive;
+                c
+            }
             TransportMode::Srtp => {
                 let mut c = RtcConfiguration::sip();
                 c.keying = Keying::Sdes;

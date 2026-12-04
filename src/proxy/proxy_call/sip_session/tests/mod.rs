@@ -17602,6 +17602,41 @@ async fn non_trunk_caller_resolves_per_peer_rtp_and_contact_while_trunk_override
     );
     assert_eq!(caller_cfg.rtp_port_range, Some((22000, 22098)));
 
+    // WebRTC caller/callee legs must NOT inherit per-peer RTP/CIDR resolution
+    // (127.0.0.1) or bind_ips; they always use the server baseline external_ip
+    // (default profile: 192.168.1.222) and empty bind_ips.
+    let webrtc_caller_cfg = session.build_leg_config(
+        &LegId::from("caller"),
+        crate::media::TransportMode::WebRtc,
+        vec![],
+        vec![],
+    );
+    assert!(webrtc_caller_cfg.bind_ips.is_empty());
+    assert_eq!(
+        webrtc_caller_cfg.external_ips,
+        vec!["192.168.1.222".parse::<std::net::IpAddr>()?]
+    );
+
+    let webrtc_callee_cfg = session.build_leg_config_for_peer(
+        &LegId::from("callee"),
+        crate::media::TransportMode::WebRtc,
+        vec![],
+        vec![],
+        Some("127.0.0.1".parse()?),
+        true,
+        Some(&crate::call::MediaNetworkConfig {
+            external_ip: Some("198.51.100.9".into()),
+            bind_ip: Some("10.0.0.9".into()),
+            rtp_start_port: Some(23000),
+            rtp_end_port: Some(23098),
+        }),
+    );
+    assert!(webrtc_callee_cfg.bind_ips.is_empty());
+    assert_eq!(
+        webrtc_callee_cfg.external_ips,
+        vec!["192.168.1.222".parse::<std::net::IpAddr>()?]
+    );
+
     let callee_cfg = session.build_leg_config(
         &LegId::from("callee"),
         crate::media::TransportMode::Rtp,

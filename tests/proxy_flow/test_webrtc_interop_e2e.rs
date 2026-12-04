@@ -1662,3 +1662,230 @@ async fn test_webrtc_pcmu_to_webrtc_pcmu_fastpath_bidir_audio_impl() -> Result<(
     server.stop();
     Ok(())
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WebRTC with `external_ip` + per-peer CIDR profile configured:
+// Verifies that WebRTC caller/callee legs:
+//   1. Do NOT inherit per-peer CIDR RTP resolution (`127.0.0.1`),
+//   2. Advertise `external_ip` (`203.0.113.10`) as `typ srflx` alongside the
+//      local LAN `typ host` candidate,
+//   3. Complete real ICE + DTLS-SRTP and carry bidirectional audio locally
+//      even when `external_ip` is an unreachable WAN address (no hairpin NAT).
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_webrtc_external_ip_srflx_preserves_lan_ice_and_bidir_audio() {
+    run_with_big_stack(test_webrtc_external_ip_srflx_preserves_lan_ice_and_bidir_audio_impl());
+}
+
+async fn test_webrtc_external_ip_srflx_preserves_lan_ice_and_bidir_audio_impl() -> Result<()> {
+    let _ = tracing_subscriber::fmt().try_init();
+    let server = Arc::new(E2eTestServer::start_with_mode(MediaProxyMode::All).await?);
+
+    // Configure an unreachable TEST-NET-3 `external_ip` on the server baseline
+    // plus a loopback CIDR profile (`127.0.0.0/8` -> `127.0.0.1`). Signaling
+    // arrives from `127.0.0.1`, which would break ICE if WebRTC legs inherited
+    // the loopback profile OR replaced LAN `typ host` with `203.0.113.10`.
+    let mut rtp_cfg = (*server.server_ref.rtp_config.load_full()).clone();
+    rtp_cfg.external_ip = Some("203.0.113.10".to_string());
+    server.server_ref.rtp_config.store(Arc::new(rtp_cfg));
+    server
+        .server_ref
+        .default_network_profile_id
+        .store(Arc::new("default".to_string()));
+    server.server_ref.network_profiles.store(Arc::new(vec![
+        rustpbx::config::NetworkProfile {
+            id: "default".to_string(),
+            label: Some("Default WAN".to_string()),
+            description: None,
+            external_ip: Some("203.0.113.10".to_string()),
+            auto_external_ip: None,
+            sip_external_ip: None,
+            auto_sip_external_ip: None,
+            local_networks: Vec::new(),
+            contact_lan_use_bind: true,
+            sip_contact_always_bind: false,
+            bind_ip: None,
+            rtp_start_port: None,
+            rtp_end_port: None,
+            synthetic: false,
+        },
+        rustpbx::config::NetworkProfile {
+            id: "loopback".to_string(),
+            label: Some("Loopback SIP".to_string()),
+            description: None,
+            external_ip: Some("127.0.0.1".to_string()),
+            auto_external_ip: None,
+            sip_external_ip: None,
+            auto_sip_external_ip: None,
+            local_networks: vec!["127.0.0.0/8".to_string()],
+            contact_lan_use_bind: true,
+            sip_contact_always_bind: false,
+            bind_ip: Some("127.0.0.1".to_string()),
+            rtp_start_port: Some(22000),
+            rtp_end_port: Some(22098),
+            synthetic: false,
+        },
+    ]));
+
+    let alice = create_webrtc_caller(
+        &server,
+        "alice",
+        "password123",
+        Some(vec![
+            rustrtc::config::AudioCapability::pcmu(),
+            rustrtc::config::AudioCapability::telephone_event(),
+        ]),
+    )
+    .await?;
+    let charlie = create_webrtc_caller(
+        &server,
+        "charlie",
+        "password789",
+        Some(vec![
+            rustrtc::config::AudioCapability::pcmu(),
+            rustrtc::config::AudioCapability::telephone_event(),
+        ]),
+    )
+    .await?;
+
+    let caller_handle = tokio::spawn({
+        let a = alice.clone();
+        async move { a.make_call("charlie", None).await }
+    });
+
+    let mut charlie_dialog_id = None;
+    let mut offer_to_charlie = None;
+    for _ in 0..600 {
+        let events = charlie.process_dialog_events().await?;
+        for event in events {
+            if let TestUaEvent::IncomingCall(id, sdp) = event {
+                charlie_dialog_id = Some(id.clone());
+                offer_to_charlie = sdp;
+                charlie.answer_call(&id, None).await?;
+                break;
+            }
+        }
+        if charlie_dialog_id.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(charlie_dialog_id.is_some(), "charlie should receive incoming WebRTC call");
+
+    let alice_dialog_id = tokio::time::timeout(Duration::from_secs(20), caller_handle)
+        .await
+        .map_err(|_| anyhow::anyhow!("call setup timeout with external_ip enabled"))??
+        .map_err(|e| anyhow::anyhow!("alice call failed: {e}"))?;
+
+    let offer_sdp = offer_to_charlie.ok_or_else(|| anyhow::anyhow!("missing offer SDP to charlie"))?;
+    let answer_sdp = alice
+        .webrtc_pc()
+        .and_then(|pc| pc.remote_description())
+        .map(|d| d.to_sdp_string())
+        .ok_or_else(|| anyhow::anyhow!("missing remote answer SDP on alice"))?;
+
+    for (label, sdp) in [("callee offer", &offer_sdp), ("caller answer", &answer_sdp)] {
+        let candidates: Vec<&str> = sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            candidates.iter().any(|line| {
+                line.contains(" typ host")
+                    && !line.contains("203.0.113.10")
+                    && !line.contains(" 127.0.0.1 ")
+            }),
+            "{label} should retain LAN typ host candidate:\n{sdp}"
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|line| line.contains(" 203.0.113.10 ") && line.contains(" typ srflx")),
+            "{label} should advertise external_ip 203.0.113.10 as typ srflx:\n{sdp}"
+        );
+        assert!(
+            !candidates.iter().any(|line| line.contains(" 127.0.0.1 ")),
+            "{label} must not inherit per-peer 127.0.0.1 CIDR RTP resolution:\n{sdp}"
+        );
+    }
+
+    alice.wait_webrtc_connected(Duration::from_secs(15)).await?;
+    charlie.wait_webrtc_connected(Duration::from_secs(15)).await?;
+    alice.attach_webrtc_rx_tap().await?;
+    charlie.attach_webrtc_rx_tap().await?;
+
+    // Direction A: alice(WebRTC) -> charlie(WebRTC)
+    let alice_ssrc = alice.webrtc_sender_ssrc();
+    let alice_sent = patterned_pcmu_payloads(120, 0x30);
+    for (i, payload) in alice_sent.iter().enumerate() {
+        alice
+            .send_webrtc_rtp(
+                0,
+                3000u16.wrapping_add(i as u16),
+                60000u32 + (i as u32) * 160,
+                alice_ssrc,
+                false,
+                payload.clone(),
+            )
+            .await?;
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let alice_sent_set: std::collections::HashSet<&Vec<u8>> = alice_sent.iter().collect();
+    crate::common::wait::wait_until(Duration::from_secs(5), || async {
+        charlie
+            .webrtc_rx_packets()
+            .iter()
+            .filter(|p| p.payload_type == 0 && alice_sent_set.contains(&p.payload))
+            .count()
+            >= 40
+    })
+    .await
+    .map_err(|elapsed| {
+        anyhow::anyhow!(
+            "charlie did not receive >=40 PCMU packets from alice within {elapsed:?} (got {})",
+            charlie.webrtc_rx_packets().len()
+        )
+    })?;
+
+    // Direction B: charlie(WebRTC) -> alice(WebRTC)
+    let charlie_ssrc = charlie.webrtc_sender_ssrc();
+    let charlie_sent = patterned_pcmu_payloads(120, 0x90);
+    for (i, payload) in charlie_sent.iter().enumerate() {
+        charlie
+            .send_webrtc_rtp(
+                0,
+                8000u16.wrapping_add(i as u16),
+                120000u32 + (i as u32) * 160,
+                charlie_ssrc,
+                false,
+                payload.clone(),
+            )
+            .await?;
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let charlie_sent_set: std::collections::HashSet<&Vec<u8>> = charlie_sent.iter().collect();
+    crate::common::wait::wait_until(Duration::from_secs(5), || async {
+        alice
+            .webrtc_rx_packets()
+            .iter()
+            .filter(|p| p.payload_type == 0 && charlie_sent_set.contains(&p.payload))
+            .count()
+            >= 40
+    })
+    .await
+    .map_err(|elapsed| {
+        anyhow::anyhow!(
+            "alice did not receive >=40 PCMU packets from charlie within {elapsed:?} (got {})",
+            alice.webrtc_rx_packets().len()
+        )
+    })?;
+
+    alice.hangup(&alice_dialog_id).await.ok();
+    alice.stop();
+    charlie.stop();
+    server.stop();
+    Ok(())
+}

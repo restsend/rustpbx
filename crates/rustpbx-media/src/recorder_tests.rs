@@ -858,7 +858,6 @@ mod recorder_advanced_tests {
     }
 
     #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
     async fn test_recorder_resets_timeline_on_rtp_stream_switch() {
         let temp_path = std::env::temp_dir().join("test_recorder_stream_switch.wav");
         let path_str = temp_path.to_str().unwrap();
@@ -925,7 +924,6 @@ mod recorder_advanced_tests {
     }
 
     #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
     async fn test_recorder_handles_183_early_media_then_200_ok_stream_switch() {
         let temp_path = std::env::temp_dir().join("test_recorder_183_200_stream_switch.wav");
         let path_str = temp_path.to_str().unwrap();
