@@ -453,7 +453,7 @@ impl ConferenceAudioMixer {
                         if let Some(participant) = participants.iter_mut().find(|p| p.leg_id == leg_id) {
                             if !participant.muted {
                                 let room_clock = mix_clock.unwrap_or(0);
-                                participant.queue(frame, room_clock, sample_rate, &counters);
+                                participant.queue(frame, mix_clock, sample_rate, &counters);
                             }
                         }
                     }
@@ -492,13 +492,14 @@ impl ConferenceParticipantAudio {
     fn queue(
         &mut self,
         frame: AudioFrame,
-        room_clock: u64,
+        room_clock: Option<u64>,
         room_rate: u32,
         counters: &MixerCounters,
     ) {
         if frame.samples.is_empty() {
             return;
         }
+        let clock0 = room_clock.unwrap_or(0);
 
         // Duration on the room timeline, derived from the producer's own rate:
         // a 20 ms PCMU frame (160 @ 8 kHz) is 320 samples in a 16 kHz room.
@@ -511,7 +512,7 @@ impl ConferenceParticipantAudio {
         }
         .max(1);
 
-        let timestamp = if frame.timestamp != 0 {
+        let mut timestamp = if frame.timestamp != 0 {
             match self.timestamp_offset {
                 Some(offset) => {
                     let mapped = frame.timestamp.wrapping_add(offset);
@@ -520,11 +521,11 @@ impl ConferenceParticipantAudio {
                     // permanently behind the room clock and be dropped as
                     // late forever. Re-anchor once, at the current position.
                     let reanchor_threshold = (room_rate as i64 * 500) / 1000;
-                    let delta = mapped.wrapping_sub(room_clock) as i64;
+                    let delta = mapped.wrapping_sub(clock0) as i64;
                     if delta < -reanchor_threshold {
                         counters.producer_reanchors.fetch_add(1, Ordering::Relaxed);
-                        self.timestamp_offset = Some(room_clock.wrapping_sub(frame.timestamp));
-                        room_clock
+                        self.timestamp_offset = Some(clock0.wrapping_sub(frame.timestamp));
+                        clock0
                     } else {
                         mapped
                     }
@@ -535,7 +536,7 @@ impl ConferenceParticipantAudio {
                     // own timeline starts at zero). `next_synthetic_ts` keeps
                     // a burst of stamped frames ordered even before the first
                     // mixing tick has anchored the room clock.
-                    let anchor = room_clock.max(self.next_synthetic_ts);
+                    let anchor = clock0.max(self.next_synthetic_ts);
                     self.timestamp_offset = Some(anchor.wrapping_sub(frame.timestamp));
                     anchor
                 }
@@ -543,7 +544,7 @@ impl ConferenceParticipantAudio {
         } else {
             // Legacy/unstamped producer: continue its last synthetic position,
             // but never replay audio older than the room clock.
-            self.next_synthetic_ts.max(room_clock)
+            self.next_synthetic_ts.max(clock0)
         };
         self.next_synthetic_ts = timestamp.saturating_add(duration);
 
@@ -552,9 +553,26 @@ impl ConferenceParticipantAudio {
         // now for bounded latency; dropping the newest instead would defer
         // the hole and keep the queue full (latency would stay pinned at the
         // cap while audio keeps arriving).
+        //
+        // A FULL queue while the room clock is running means the producer's
+        // mapped timeline runs AHEAD of the room clock (join burst,
+        // scheduler drift, slow tick processing): drop-oldest alone would
+        // then discard every frame just before the clock reaches it — the
+        // member stays permanently out of the mix while its deque rolls
+        // forward at capacity. Jump the producer to live audio instead
+        // (same contract as the tick's behind-500ms re-anchor and the
+        // ingress stall's jump-to-live). Before the clock exists the room
+        // anchors at the earliest queued frame, so no jump is needed.
         if self.input.len() >= INPUT_BUFFER_FRAMES {
             self.input.pop_front();
             counters.overflow_frames.fetch_add(1, Ordering::Relaxed);
+            if let Some(live) = room_clock {
+                if frame.timestamp != 0 {
+                    self.timestamp_offset = Some(live.wrapping_sub(frame.timestamp));
+                }
+                self.next_synthetic_ts = live.saturating_add(duration);
+                timestamp = live;
+            }
         }
         self.input.push_back(QueuedFrame {
             timestamp,
