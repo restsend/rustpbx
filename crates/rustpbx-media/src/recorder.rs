@@ -137,6 +137,13 @@ enum PacketPlacement {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct ReanchorRun {
+    floor_pos: u32,
+    run_start_pos: u32,
+    compacting: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct RtpAnchor {
     ssrc: Option<u32>,
     clock_rate: u32,
@@ -144,24 +151,34 @@ struct RtpAnchor {
     /// Exact scaling reference `(anchor_rtp_ts, anchor_pos)` so resampled
     /// clocks (e.g. 48 kHz -> 8 kHz) do not accumulate integer division drift.
     anchor_rtp_ts: u32,
-    anchor_pos: u32,
+    anchor_pos: i64,
     /// Sample position of the latest forward packet accepted on this anchor.
     last_pos: u32,
     /// Wall-clock sample timestamp of the latest forward packet accepted on
     /// this anchor (`None` when synthetic callers pass `received_at_micros == 0`).
     last_capture_ts: Option<u32>,
+    /// Mid-stream wall-clock re-anchor tracking so post-stall catch-up bursts
+    /// backfill un-flushed silence (and cap forward lead at `capture_ts`)
+    /// rather than ratcheting the leg ahead of wall-clock.
+    reanchor_run: Option<ReanchorRun>,
 }
 
 impl RtpAnchor {
-    fn new(timing: RtpTiming, pos: u32, capture_ts: Option<u32>) -> Self {
+    fn new(
+        timing: RtpTiming,
+        pos: u32,
+        capture_ts: Option<u32>,
+        reanchor_run: Option<ReanchorRun>,
+    ) -> Self {
         Self {
             ssrc: timing.ssrc,
             clock_rate: timing.clock_rate,
             last_seq: timing.seq,
             anchor_rtp_ts: timing.timestamp,
-            anchor_pos: pos,
+            anchor_pos: i64::from(pos),
             last_pos: pos,
             last_capture_ts: capture_ts,
+            reanchor_run,
         }
     }
 
@@ -202,7 +219,7 @@ impl RtpAnchor {
                 num % i64::from(timing.clock_rate) == 0,
             )
         };
-        let raw_pos = i64::from(self.anchor_pos) + delta_out;
+        let raw_pos = self.anchor_pos + delta_out;
         let dts = raw_pos - i64::from(self.last_pos);
         let max_step = i64::from(sample_rate.saturating_mul(RTP_MAX_TS_STEP_SECS));
         if dts.abs() > max_step {
@@ -229,9 +246,7 @@ impl RtpAnchor {
             }
         }
 
-        if out_pos < next_flush_ts
-            || i64::from(leg_end_ts) - i64::from(out_pos) > step_tol
-        {
+        if out_pos < next_flush_ts || i64::from(leg_end_ts) - i64::from(out_pos) > step_tol {
             return PacketPlacement::ReanchorWallclock;
         }
 
@@ -244,7 +259,7 @@ impl RtpAnchor {
         }
         if exact {
             self.anchor_rtp_ts = timing.timestamp;
-            self.anchor_pos = out_pos;
+            self.anchor_pos = i64::from(out_pos);
         }
         PacketPlacement::Timestamp(out_pos)
     }
@@ -399,6 +414,8 @@ impl Recorder {
         // packet instead of stretching that hole into the resumed audio.
         self.rtp_anchor_a = None;
         self.rtp_anchor_b = None;
+        self.dtmf_state_a = None;
+        self.dtmf_state_b = None;
     }
 
     pub(crate) async fn write_sample_with_profile(
@@ -662,6 +679,31 @@ impl Recorder {
         self.leg_max_ts(leg).max(self.next_flush_ts)
     }
 
+    /// End-of-buffer sample position of non-DTMF audio on `leg`.
+    ///
+    /// While a synthesized RFC 4733 DTMF tone sits at the tail of `leg`'s
+    /// buffer (`leg_max_ts <= dtmf_end`), simultaneous audio RTP packets must
+    /// still resolve against the underlying audio cursor rather than being
+    /// pushed past `dtmf_end` (which would bypass [`Self::insert_audio_block`]'s
+    /// DTMF-overlap trimmer and permanently shift the leg late).
+    fn leg_audio_end_ts(&self, leg: Leg) -> u32 {
+        let max_ts = self.leg_max_ts(leg);
+        if let Some(state) = self.active_dtmf_state(leg) {
+            let dtmf_start = state.absolute_timestamp;
+            let dtmf_end = dtmf_start.saturating_add(state.duration_samples);
+            if max_ts <= dtmf_end {
+                let pre_dtmf_end = self
+                    .leg_buffer(leg)
+                    .range(..dtmf_start)
+                    .next_back()
+                    .map(|(k, v)| k + self.block_span_samples(v))
+                    .unwrap_or(0);
+                return pre_dtmf_end.max(self.next_flush_ts);
+            }
+        }
+        max_ts.max(self.next_flush_ts)
+    }
+
     fn recording_position(&self, leg: Leg, capture_ts: Option<u32>) -> u32 {
         let end = self.leg_end_ts(leg);
         let Some(capture_ts) = capture_ts else {
@@ -700,8 +742,84 @@ impl Recorder {
     }
 
     fn wallclock_position(&self, leg: Leg, capture_ts: Option<u32>) -> u32 {
-        let end = self.leg_end_ts(leg);
+        let end = self.leg_audio_end_ts(leg);
         capture_ts.map_or(end, |ts| end.max(ts))
+    }
+
+    /// Pull a mid-stream wall-clock-reanchored burst back into any un-flushed
+    /// pre-reanchor silence gap (and drop already-flushed prefix frames if a
+    /// long (>2 s) stall exceeded the flush buffer) whenever a catch-up burst
+    /// tries to push `pos` past `capture_ts`.
+    fn compact_reanchor_burst(&mut self, leg: Leg, pos: u32, cur_cap: u32) -> u32 {
+        let step_tol = self.sample_rate * RTP_WALLCLOCK_STEP_TOLERANCE_MS / 1000;
+        let (samples_per_block, _) = self.block_info();
+        let next_flush_ts = self.next_flush_ts;
+
+        let Some(anchor) = self.rtp_anchor_mut(leg).as_mut() else {
+            return pos;
+        };
+        let Some(mut run) = anchor.reanchor_run else {
+            return pos;
+        };
+        if pos <= cur_cap {
+            run.compacting = false;
+            anchor.reanchor_run = Some(run);
+            return pos;
+        }
+        let excess = pos - cur_cap;
+        if !run.compacting && excess <= step_tol {
+            return pos;
+        }
+        run.compacting = true;
+        let shift_wanted = (excess / samples_per_block) * samples_per_block;
+        if shift_wanted == 0 {
+            anchor.reanchor_run = Some(run);
+            return pos;
+        }
+
+        let floor = run.floor_pos.max(next_flush_ts);
+        let avail = run.run_start_pos.saturating_sub(floor);
+        let pullback = shift_wanted.min(avail);
+        let drop_front = shift_wanted - pullback;
+
+        let keys: Vec<u32> = self
+            .leg_buffer(leg)
+            .range(run.run_start_pos..)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut moved = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(data) = self.leg_buffer_mut(leg).remove(&key) {
+                moved.push((key - pullback, data));
+            }
+        }
+        let cutoff = floor.saturating_add(drop_front);
+        for (ts, data) in moved {
+            if drop_front == 0 {
+                self.leg_buffer_mut(leg).insert(ts, data);
+                continue;
+            }
+            let block_end = ts.saturating_add(self.block_span_samples(&data));
+            if block_end <= cutoff {
+                continue;
+            }
+            if ts < cutoff {
+                if let Some((trimmed, suffix)) = self.trim_front(&data, cutoff - ts) {
+                    let new_ts = ts.saturating_add(trimmed).saturating_sub(drop_front);
+                    self.leg_buffer_mut(leg).insert(new_ts, suffix);
+                }
+            } else {
+                self.leg_buffer_mut(leg).insert(ts - drop_front, data);
+            }
+        }
+
+        run.run_start_pos = run.run_start_pos.saturating_sub(pullback).max(floor);
+        if let Some(anchor) = self.rtp_anchor_mut(leg).as_mut() {
+            anchor.anchor_pos -= i64::from(shift_wanted);
+            anchor.last_pos = anchor.last_pos.saturating_sub(shift_wanted);
+            anchor.reanchor_run = Some(run);
+        }
+        pos.saturating_sub(shift_wanted)
     }
 
     /// Write an audio block at its RTP-timestamp-derived sample position when
@@ -715,29 +833,48 @@ impl Recorder {
         encoded: Bytes,
     ) {
         let sample_rate = self.sample_rate;
-        let leg_end_ts = self.leg_end_ts(leg);
+        let audio_end_ts = self.leg_audio_end_ts(leg);
         let next_flush_ts = self.next_flush_ts;
+        let had_anchor = self.rtp_anchor_mut(leg).is_some();
         let placement = match self.rtp_anchor_mut(leg).as_mut() {
             Some(anchor) => {
-                anchor.classify(timing, capture_ts, sample_rate, leg_end_ts, next_flush_ts)
+                anchor.classify(timing, capture_ts, sample_rate, audio_end_ts, next_flush_ts)
             }
             None => PacketPlacement::ReanchorWallclock,
         };
         match placement {
             PacketPlacement::Timestamp(out_pos) => {
-                let pos = leg_end_ts.max(out_pos);
+                let mut pos = audio_end_ts.max(out_pos);
+                if let Some(cur_cap) = capture_ts {
+                    pos = self.compact_reanchor_burst(leg, pos, cur_cap);
+                }
                 self.insert_audio_block(leg, pos, encoded);
             }
             PacketPlacement::Reordered(Some(pos))
                 if pos >= next_flush_ts
                     && self.buffer_range_is_free(leg, pos, self.block_span_samples(&encoded)) =>
             {
+                if let Some(anchor) = self.rtp_anchor_mut(leg).as_mut()
+                    && let Some(run) = anchor.reanchor_run.as_mut()
+                    && pos >= run.floor_pos
+                    && pos < run.run_start_pos
+                {
+                    run.run_start_pos = pos;
+                }
                 self.insert_audio_block(leg, pos, encoded);
             }
             PacketPlacement::Reordered(_) => {}
             PacketPlacement::ReanchorWallclock => {
+                let floor_pos = self.leg_end_ts(leg);
                 let pos = self.wallclock_position(leg, capture_ts);
-                *self.rtp_anchor_mut(leg) = Some(RtpAnchor::new(timing, pos, capture_ts));
+                let reanchor_run = (had_anchor && capture_ts.is_some() && pos >= floor_pos)
+                    .then_some(ReanchorRun {
+                        floor_pos,
+                        run_start_pos: pos,
+                        compacting: false,
+                    });
+                *self.rtp_anchor_mut(leg) =
+                    Some(RtpAnchor::new(timing, pos, capture_ts, reanchor_run));
                 self.insert_audio_block(leg, pos, encoded);
             }
         }
@@ -996,6 +1133,15 @@ impl Recorder {
         // Safety-valve: if the leading leg has >2 s of buffered data the
         // stalled leg is likely permanently done — force-flush to keep
         // memory bounded.
+        // Hold back a lag cushion matching `RtpAnchor::classify`'s wall-clock /
+        // reorder window on live captures so slightly late or reordered packets
+        // still find their located sample slot un-flushed (`>= next_flush_ts`).
+        let flush_lag = if self.capture_clock.is_some() {
+            self.sample_rate * RTP_WALLCLOCK_STEP_TOLERANCE_MS / 1000
+        } else {
+            0
+        };
+        let min_advance_ts = self.next_flush_ts.saturating_add(flush_lag);
         let flush_target = if final_flush {
             max_ts_a.max(max_ts_b)
         } else if !self.leg_a_started || !self.leg_b_started {
@@ -1003,15 +1149,18 @@ impl Recorder {
             // time. Do not commit that future before the other leg arrives:
             // its first packets could no longer retain their capture position.
             let target = max_ts_a.max(max_ts_b);
-            self.capture_clock.as_ref().map_or(target, |clock| target.min(clock.latest_samples))
-        } else if max_ts_a > self.next_flush_ts && max_ts_b > self.next_flush_ts {
-            max_ts_a.min(max_ts_b)
+            self.capture_clock.as_ref().map_or(target, |clock| {
+                target.min(clock.latest_samples).saturating_sub(flush_lag)
+            })
+        } else if max_ts_a > min_advance_ts && max_ts_b > min_advance_ts {
+            max_ts_a.min(max_ts_b).saturating_sub(flush_lag)
         } else {
-            // Both started but at least one hasn't advanced.
+            // Both started, but at least one leg hasn't advanced past the lag
+            // cushion.
             let max_ts = max_ts_a.max(max_ts_b);
             let buffered = max_ts.saturating_sub(self.next_flush_ts);
             if buffered > self.sample_rate * 2 {
-                max_ts // safety-valve: leading leg >2s ahead
+                max_ts.saturating_sub(flush_lag) // safety-valve: leading leg >2s ahead
             } else {
                 return Ok(()); // wait for slower leg
             }
