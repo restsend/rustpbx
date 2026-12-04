@@ -18,6 +18,7 @@ pub mod leg_stats;
 pub mod media_bridge;
 pub mod media_health;
 pub mod media_recorder;
+pub mod media_runtime;
 pub mod mixer;
 pub mod negotiate;
 pub mod pcm_analysis_tap;
@@ -50,6 +51,7 @@ pub use conference_mixer::MixerStats;
 
 pub use leg_id::LegId;
 pub use leg::{CaptureRoute, LegConfig};
+pub use media_runtime::{media_runtime_handle, media_spawn, set_media_runtime};
 pub use mixer::AudioMixer;
 pub use negotiate::MediaNegotiationError;
 pub use negotiate::{CodecInfo, MediaNegotiator, TransportMode};

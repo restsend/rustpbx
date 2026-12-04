@@ -269,7 +269,7 @@ impl MediaBridge {
         let leg_ref = leg.clone();
         let bus = self.dtmf_bus.clone();
         let leg_id = leg.id().clone();
-        tokio::spawn(async move {
+        crate::media_runtime::media_spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_count = pc.received_rtp_packets();
@@ -1468,7 +1468,7 @@ fn spawn_bridge_stats_task(
     health: Arc<HealthShared>,
     cancel: CancellationToken,
 ) {
-    tokio::spawn(async move {
+    crate::media_runtime::media_spawn(async move {
         let config = health.quality_stats.clone();
         // Disabled quality logging retains only the original 5s health sampler.
         let sample_interval_ms = if config.enabled {
@@ -2257,7 +2257,7 @@ fn wire_rtcp_sender_forward(
     let mut rx = sender.subscribe_rtcp();
     let dst_tap = dst_leg.ingress_tap().clone();
     forwarder_count.fetch_add(1, Ordering::SeqCst);
-    tokio::spawn(async move {
+    crate::media_runtime::media_spawn(async move {
         // Decrement on EVERY exit path so the leak regression counter stays
         // accurate even when the task aborts early (cancelled / no transport).
         struct Guard(Arc<AtomicUsize>);

@@ -53,7 +53,7 @@ fn recorder_runtime_or_current() -> tokio::runtime::Handle {
     RECORDER_RUNTIME
         .get()
         .cloned()
-        .unwrap_or_else(|| tokio::runtime::Handle::current())
+        .unwrap_or_else(crate::media_runtime::media_runtime_or_current)
 }
 
 pub(crate) struct CapturedRtp {

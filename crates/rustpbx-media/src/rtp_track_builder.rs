@@ -200,7 +200,7 @@ impl RtpTrackBuilder {
             // (the rustrtc default) matches build_rtc_config in leg.rs and
             // cuts per-leg reserved memory (~150MB across 1600 legs).
             rtp_buffer_capacity: 100,
-            runtime_handle: tokio::runtime::Handle::try_current().ok(),
+            runtime_handle: crate::media_runtime::media_runtime_handle(),
             // ICE-lite is for direct (RTP and SDES-SRTP) legs only; WebRTC
             // legs keep full ICE (browsers require connectivity checks + DTLS).
             ..self.mode.rtc_configuration(self.enable_ice_lite)

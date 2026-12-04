@@ -427,9 +427,16 @@ impl LegInner {
             .push(sr_times.clone());
         let rtcp_stats = LegRtcpStats::new();
 
+        if rtc_config.runtime_handle.is_none() {
+            rtc_config.runtime_handle = crate::media_runtime::media_runtime_handle();
+        }
+
         let pc = {
-            let handle = tokio::runtime::Handle::try_current();
-            let _guard = handle.as_ref().ok().map(|h| h.enter());
+            let enter_handle = rtc_config
+                .runtime_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            let _guard = enter_handle.as_ref().map(|h| h.enter());
             let span = tracing::info_span!("media_leg", session_id = rtc_config.label.as_deref(), leg_id = %label);
             span.in_scope(|| PeerConnection::new(rtc_config))
         };
@@ -882,8 +889,11 @@ impl LegInner {
         if let Some(addr) = advertised_audio_addr(&desc) {
             *self.peer_advertised_addr.lock() = Some(addr);
         }
-        // Keep rustrtc's large negotiation future off the nested SIP call stack.
-        Box::pin(self.pc.set_remote_description(desc)).await?;
+        // Keep rustrtc's large negotiation future off the nested SIP call stack
+        // and ensure any internal rustrtc spawns during remote SDP commit
+        // (such as SDES-SRTP packet replay on rekeying) land on the peer's
+        // media runtime.
+        set_remote(&self.pc, desc).await?;
         // Direct RTP has a transport now; WebRTC may still be waiting for ICE.
         // Attach immediately when the transport object becomes available.
         self.ensure_observer();
@@ -1307,7 +1317,7 @@ impl LegInner {
                 if has_webrtc_peer {
                     let pc = self.pc.clone();
                     let leg_id = self.id.clone();
-                    let handle = tokio::spawn(async move {
+                    let handle = crate::media_runtime::media_spawn(async move {
                         if let Err(error) = wait_and_arm_rewrite_relay(
                             &leg_id,
                             ready_timeout,
@@ -1759,7 +1769,7 @@ fn build_rtc_config(cfg: &LegConfig) -> RtcConfiguration {
         rtp_buffer_capacity: 100,
         // Correlate rustrtc media/ICE logs with the call (see LegConfig::call_id).
         label: cfg.call_id.clone(),
-        runtime_handle: tokio::runtime::Handle::try_current().ok(),
+        runtime_handle: crate::media_runtime::media_runtime_handle(),
         media_capabilities: Some(rustrtc::config::MediaCapabilities {
             audio: cfg.codecs.iter().map(audio_capability_from_codec).collect(),
             video: cfg.video_codecs.clone(),
@@ -1811,7 +1821,30 @@ fn advertised_audio_addr(desc: &SessionDescription) -> Option<String> {
     }
 }
 
+pub(crate) async fn set_remote(pc: &PeerConnection, desc: SessionDescription) -> Result<()> {
+    if let Some(handle) = pc.config().runtime_handle.clone() {
+        let pc = pc.clone();
+        handle
+            .spawn(async move { pc.set_remote_description(desc).await })
+            .await
+            .map_err(|e| anyhow!("set_remote_description task join failed: {e}"))??;
+        Ok(())
+    } else {
+        Box::pin(pc.set_remote_description(desc)).await?;
+        Ok(())
+    }
+}
+
 pub(crate) fn set_local(pc: &PeerConnection, desc: SessionDescription) -> Result<String> {
+    // Enter the peer's configured media runtime while committing the local
+    // description so any internal rustrtc spawns (such as the SDES-SRTP
+    // buffered-packet replay task on rekeying) land on the media pool rather
+    // than the caller's SIP runtime.
+    let _guard = pc
+        .config()
+        .runtime_handle
+        .as_ref()
+        .map(tokio::runtime::Handle::enter);
     pc.set_local_description(desc)?;
     let desc = pc
         .local_description()

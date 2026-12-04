@@ -339,7 +339,7 @@ pub(crate) fn spawn_ingress_watch(
             }
         }
     };
-    tokio::spawn(watcher.with_current_subscriber())
+    crate::media_runtime::media_spawn(watcher.with_current_subscriber())
 }
 
 #[cfg(test)]

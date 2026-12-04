@@ -271,7 +271,7 @@ impl LegPcmStream {
             active: observer_active.clone(),
         }));
 
-        tokio::spawn(decode_task(
+        crate::media_runtime::media_spawn(decode_task(
             pkt_rx,
             frame_tx,
             leg_id,

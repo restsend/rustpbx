@@ -127,7 +127,8 @@ chrono-tz = "0.10.4"
 audio-codec = "0.4.14"
 rsipstack = "0.8.11"
 # Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
-rustrtc = "0.6.8"
+# >=0.6.12 registers direct RTP sockets on the configured media runtime handle.
+rustrtc = "0.6.12"
 reqwest = { version = "0.13.4", default-features = false, features = [
     "json",
     "stream",

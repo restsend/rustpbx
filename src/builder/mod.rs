@@ -172,6 +172,10 @@ impl AppBuilder {
             .enable_all()
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to build media runtime: {}", e))?;
+        // Single shared media runtime registration (re-exported from
+        // rustpbx_media::media_runtime) covering PeerConnection sockets/SRTP
+        // loops, egress pacing, RTCP feedback, transcoding, mixing, recording,
+        // and per-leg watchers.
         crate::utils::set_media_runtime(media_runtime.handle().clone());
 
         // Rolling handover runtime: created ONCE before the retry loop
@@ -182,9 +186,6 @@ impl AppBuilder {
             .clone()
             .filter(|r| r.enabled)
             .map(|cfg| crate::rolling::RollingRuntime::new(cfg, &config.http_addr));
-        // Recorder tasks wake per captured RTP packet; keep them off the small
-        // SIP runtime so high-concurrency recording cannot starve SIP timers.
-        crate::media::media_recorder::set_recorder_runtime(media_runtime.handle().clone());
 
         let rwi_webhook_runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(rwi_webhook_workers)

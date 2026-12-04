@@ -138,7 +138,7 @@ impl ConferenceAudioMixer {
             return;
         }
         let Some(commands) = self.command_rx.lock().take() else { return; };
-        *task = Some(tokio::spawn(Self::mixing_loop(
+        *task = Some(crate::media_runtime::media_spawn(Self::mixing_loop(
             self.conf_id.clone(), commands, self.cancel_token.clone(),
             self.frame_size, self.sample_rate, self.participant_count.clone(),
             self.counters.clone(),
