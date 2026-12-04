@@ -2356,7 +2356,7 @@ impl SipSession {
         self.hand_off_caller_to_sip_target(target_uri).await
     }
 
-    async fn dial_blind_transfer_b2bua(
+    pub(super) async fn dial_blind_transfer_b2bua(
         &mut self,
         leg_id: LegId,
         uri: &str,
@@ -2376,13 +2376,6 @@ impl SipSession {
             .get_dialog(&replaced_leg)
             .map(|dialog| dialog.id())
             .or_else(|| self.meta.connected_callee_dialog_id.clone());
-        // The transfer target is a NEW peer — invalidate the cached
-        // callee offer so `prepare_callee_media_offer` creates a
-        // fresh B leg (with its own local offer) instead of reusing
-        // the previous callee's offer/leg, which would break
-        // apply_remote_sdp(answer, Answer) for the transferred-to endpoint.
-        self.media.callee_offer = None;
-        self.media.callee_offer_cached_webrtc = None;
         let caller = from_user
             .map(|user| format!("sip:{}@{}", user, refer_to_uri.host_with_port).parse())
             .transpose()
@@ -2488,6 +2481,35 @@ impl SipSession {
                 }
             }
         }
+        // Park the current B-leg's dialplan, cached offer, media peer, and
+        // transport before dialing the replacement target so a rejected
+        // transfer (e.g. 486 Busy Here) restores the original B-leg intact
+        // instead of stopping its RTP socket or leaving failed network config.
+        let parked_dialplan = self.context.dialplan.clone();
+        let parked_callee_offer = self.media.callee_offer.take();
+        let parked_callee_offer_webrtc = self.media.callee_offer_cached_webrtc.take();
+        let parked_callee_media = self.legs.take_media_leg(&LegId::from("callee"));
+        let parked_callee_transport = self.legs.get_transport(&LegId::from("callee"));
+
+        // Refresh B-leg network defaults for this transfer target while leaving
+        // the established A-leg (`caller_media_network`) untouched: if the new
+        // target routed to a trunk with explicit network settings, apply them;
+        // otherwise reset to the server baseline so an earlier trunk's
+        // `explicit_network` never blocks LAN/CIDR selection for an extension.
+        let transfer_media = location
+            .outbound_trunk
+            .as_ref()
+            .and_then(|ctx| self.server.explicit_media_config_for_trunk(&ctx.name))
+            .unwrap_or_else(|| self.server.default_media_config());
+        let mut updated_plan = self.context.dialplan.fork_for_target();
+        updated_plan.media.external_ip = transfer_media.external_ip;
+        updated_plan.media.bind_ip = transfer_media.bind_ip;
+        updated_plan.media.rtp_start_port = transfer_media.rtp_start_port;
+        updated_plan.media.rtp_end_port = transfer_media.rtp_end_port;
+        updated_plan.media.sip_contact = transfer_media.sip_contact;
+        updated_plan.media.explicit_network = transfer_media.explicit_network;
+        self.context.dialplan = std::sync::Arc::new(updated_plan);
+
         // Park the replaced slot's agent identity while the replacement dials:
         // the NEW party's ring / answer events must not carry the previous
         // occupant's attribution (a blind/REFER to an IVR or extension used to
@@ -2539,6 +2561,9 @@ impl SipSession {
             )
             .await;
         if result.is_ok() {
+            if let Some(old_peer) = parked_callee_media {
+                old_peer.stop();
+            }
             if disposition != TransferDisposition::Refer {
                 self.retire_replaced_blind_transfer_leg(replaced_leg, replaced_dialog_id);
             }
@@ -2561,6 +2586,20 @@ impl SipSession {
                 transfer_source: self.stashed_transfer_source(),
             });
             return Ok(());
+        }
+        // Transfer failed (e.g. 486 Busy Here): roll back the dialplan, cached
+        // offer, media peer (stopping only the failed temporary peer), and
+        // transport so the original B-leg continues undisturbed.
+        self.context.dialplan = parked_dialplan;
+        self.media.callee_offer = parked_callee_offer;
+        self.media.callee_offer_cached_webrtc = parked_callee_offer_webrtc;
+        if let Some(old_peer) = parked_callee_media {
+            self.legs.set_media_leg(&LegId::from("callee"), old_peer);
+        } else if let Some(failed_peer) = self.legs.take_media_leg(&LegId::from("callee")) {
+            failed_peer.stop();
+        }
+        if let Some(transport) = parked_callee_transport {
+            self.legs.set_transport(LegId::from("callee"), transport);
         }
         if let Some((agent_id, purpose, remote_registered)) = parked_callee_identity {
             if let Some(leg) = self.legs.get_mut(&LegId::from("callee")) {
@@ -3207,9 +3246,10 @@ impl SipSession {
         };
         let contact = self
             .server
-            .contact_uri_for_location_with_sip_contact(
+            .contact_uri_for_location_with_network(
                 location,
                 self.context.dialplan.media.sip_contact.as_ref(),
+                self.context.dialplan.media.external_ip.as_deref(),
             )
             .unwrap_or_else(|| caller.clone());
         // Carry original caller headers (X-CRM-*, X-CC-*, etc.) so header-based

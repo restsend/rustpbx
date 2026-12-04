@@ -283,7 +283,10 @@ impl EgressPipeline {
             transcode_in_dtx: false,
             transcode_sid_silence_pending: false,
         };
-        tokio::spawn(task.run(cmd_rx, ptime, cancel.clone()).with_current_subscriber());
+        crate::media_runtime::media_spawn(
+            task.run(cmd_rx, ptime, cancel.clone())
+                .with_current_subscriber(),
+        );
 
         Self {
             cmd_tx,

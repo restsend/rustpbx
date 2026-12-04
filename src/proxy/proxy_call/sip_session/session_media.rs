@@ -694,7 +694,20 @@ impl SipSession {
                 self.media.caller_offer.clone()
             }
         } else {
-            Some(self.create_callee_track(callee_is_webrtc).await?)
+            let self_ident = self.self_ident_addr();
+            let route_via_home_proxy = Self::route_via_home_proxy(
+                target,
+                !self.server.cluster_peer_ips.is_empty(),
+                self_ident.as_ref(),
+            );
+            let destination = crate::proxy::sip_contact::destination_ip_from_location(
+                target,
+                route_via_home_proxy,
+            );
+            Some(
+                self.create_callee_track_for_destination(callee_is_webrtc, destination)
+                    .await?,
+            )
         };
         // Custom-SDP-attribute gate: copy the caller's original custom attrs
         // into a regenerated (anchored) offer, or strip them from the
@@ -720,8 +733,20 @@ impl SipSession {
         let callee_is_webrtc = Self::callee_supports_webrtc(target);
         let mode = self.callee_transport_mode(callee_is_webrtc);
         let leg_id = crate::call::domain::LegId::from(leg_id);
+        let self_ident = self.self_ident_addr();
+        let route_via_home_proxy = Self::route_via_home_proxy(
+            target,
+            !self.server.cluster_peer_ips.is_empty(),
+            self_ident.as_ref(),
+        );
+        let destination = crate::proxy::sip_contact::destination_ip_from_location(
+            target,
+            route_via_home_proxy,
+        );
 
-        let (peer, offer) = self.create_leg_peer(&leg_id, mode).await?;
+        let (peer, offer) = self
+            .create_leg_peer_for_destination(&leg_id, mode, destination, false, None)
+            .await?;
         // Ensure the logical leg entry exists before setting the media peer —
         // set_media_leg/get_mut silently drops when the entry is absent, and
         // build_target_invite_option's set_transport also no-ops on missing
