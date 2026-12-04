@@ -17150,6 +17150,104 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
             vec!["192.168.130.252".parse::<std::net::IpAddr>().unwrap()]
         );
     }
+
+    // Blind transfer rejected (e.g. 486 Busy Here / dial error) must restore
+    // BOTH the original B-leg's dialplan (RTP port range 25000..25998) AND
+    // the exact original B-leg media peer (Arc::ptr_eq).
+    {
+        let (server, _) = create_test_server_with_config(ProxyConfig::default()).await;
+        let profiles: Vec<NetworkProfile> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "wan",
+                "external_ip": "198.51.100.77",
+                "bind_ip": "0.0.0.0",
+                "rtp_start_port": 20000,
+                "rtp_end_port": 24998
+            },
+            {
+                "id": "ims",
+                "external_ip": "10.213.109.10",
+                "bind_ip": "0.0.0.0",
+                "rtp_start_port": 25000,
+                "rtp_end_port": 25998
+            }
+        ]))
+        .unwrap();
+        server.network_profiles.store(Arc::new(profiles));
+        server
+            .default_network_profile_id
+            .store(Arc::new("wan".into()));
+
+        let req = crate::proxy::tests::common::create_test_request(
+            rsipstack::sip::Method::Invite,
+            "1001",
+            None,
+            "rustpbx.com",
+            None,
+        );
+        let mut media = server
+            .default_media_config()
+            .with_proxy_mode(crate::config::MediaProxyMode::All);
+        let ims = server.network_profile("ims").unwrap();
+        server.apply_network_profile_to_media(&ims, &mut media);
+        media.explicit_network = true;
+        let plan = crate::call::Dialplan::new(
+            "blind-transfer-486-rollback".into(),
+            req,
+            crate::call::DialDirection::Inbound,
+        )
+        .with_caller("sip:1001@rustpbx.com".try_into().unwrap())
+        .with_media(media);
+        let (mut session, _h, _c) =
+            crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on(
+                server.clone(),
+                plan,
+            )
+            .await;
+        // Attach an existing connected B-leg media peer on the "callee" slot.
+        let callee_id = LegId::from("callee");
+        let (orig_peer, orig_offer) = session
+            .create_leg_peer(&callee_id, crate::media::TransportMode::Rtp)
+            .await
+            .unwrap();
+        session
+            .legs
+            .insert(callee_id.clone(), crate::call::domain::Leg::new(callee_id.clone()));
+        session.attach_media_leg(&callee_id, orig_peer.clone());
+        session.media.callee_offer = Some(orig_offer.clone());
+
+        // Trigger B2BUA blind transfer without caller_offer so try_single_target
+        // fails during dial setup (same rollback path as 486 Busy Here).
+        let refer_to: rsipstack::sip::Uri = "sip:8001@192.168.110.65:5060".try_into().unwrap();
+        let (_callee_tx, mut callee_rx) = tokio::sync::mpsc::unbounded_channel();
+        let empty_headers = std::collections::HashMap::new();
+        let res = session
+            .dial_blind_transfer_b2bua(
+                callee_id.clone(),
+                "sip:8001@192.168.110.65:5060",
+                &refer_to,
+                None,
+                &mut callee_rx,
+                crate::proxy::proxy_call::sip_session::transfer::TransferDisposition::PreserveOnFailure,
+                &empty_headers,
+            )
+            .await;
+        assert!(res.is_err(), "expected blind transfer dial to fail");
+
+        // Original dialplan (ims 25000..25998) and original media peer must be restored intact!
+        assert_eq!(session.context.dialplan.media.rtp_start_port, Some(25000));
+        assert_eq!(session.context.dialplan.media.rtp_end_port, Some(25998));
+        assert!(session.context.dialplan.media.explicit_network);
+        let restored_peer = session
+            .media_leg(&callee_id)
+            .expect("original callee media leg must be restored");
+        assert!(
+            Arc::ptr_eq(&orig_peer, &restored_peer),
+            "original callee media peer must not be replaced on failed blind transfer"
+        );
+        assert_eq!(session.media.callee_offer.as_deref(), Some(orig_offer.as_str()));
+        orig_peer.stop();
+    }
 }
 
 #[tokio::test]
