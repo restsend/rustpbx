@@ -95,7 +95,7 @@ path = "/metrics"
         <section class="mb-6 rounded-2xl bg-white p-6 shadow-sm ring-1 ring-black/5">
             <div class="flex items-center justify-between">
                 <h2 class="text-sm font-semibold text-slate-600">{{ "metrics.system_info" | t }}</h2>
-                <span id="collected-at" class="text-xs text-slate-400">{{ metrics.collected_at | default('—') }}</span>
+                <span id="collected-at" class="text-xs text-slate-400" data-utc-time>{{ metrics.collected_at | default('—') }}</span>
             </div>
             <div class="mt-4 grid gap-4 sm:grid-cols-3">
                 <div class="rounded-lg bg-slate-50 p-4">
@@ -407,7 +407,7 @@ path = "/metrics"
 
             var collectedAt = document.getElementById('collected-at');
             if (collectedAt) {
-                collectedAt.textContent = data.collected_at || new Date().toISOString();
+                collectedAt.textContent = window.appLocalTime(data.collected_at || new Date().toISOString());
             }
         }
 

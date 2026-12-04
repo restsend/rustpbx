@@ -57,7 +57,7 @@
                                 notifications_page.unread" | t }}"></span>
                             {% endif %}
                         </div>
-                        <time class="shrink-0 text-xs text-slate-400">{{ n.created_at }}</time>
+                        <time class="shrink-0 text-xs text-slate-400" data-utc-time>{{ n.created_at }}</time>
                     </div>
                     {% if n.body %}
                     <p class="mt-1 text-sm text-slate-600">{{ n.body }}</p>
