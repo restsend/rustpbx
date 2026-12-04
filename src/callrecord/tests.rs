@@ -516,7 +516,10 @@ async fn test_custom_saver_writes_full_schema() {
         "custom saver should succeed: {:?}",
         result.err()
     );
-    assert_eq!(count_rows(&db, table).await, 16);
+    assert_eq!(
+        count_rows(&db, table).await,
+        DEFAULT_CALL_RECORD_BATCH_SIZE as i64
+    );
 }
 
 // ── RotatingSqliteSaver ─────────────────────────────────────────────────────

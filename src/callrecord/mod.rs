@@ -1538,6 +1538,7 @@ impl CallRecordManager {
         let self_ip = crate::proxy::sip_contact::pick_local_interface_ip()
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| "127.0.0.1".to_string());
+        let hostname = crate::utils::instance_id();
         let mut records = Vec::with_capacity(batch_size);
         let mut receiver_closed = false;
         let mut shutting_down = false;
@@ -1575,7 +1576,7 @@ impl CallRecordManager {
                             .or_insert_with(|| serde_json::Value::String(self_ip.clone()));
                         metadata
                             .entry("hostname".to_string())
-                            .or_insert_with(|| serde_json::Value::String(crate::utils::instance_id()));
+                            .or_insert_with(|| serde_json::Value::String(hostname.clone()));
                     }
                     let enrich_started = Instant::now();
                     for hook in hooks {
@@ -1611,15 +1612,29 @@ impl CallRecordManager {
                         }
                         Err(err) => {
                             crate::metrics::cdr::push_failed(records.len() as u64);
+                            let duplicate_call_ids = find_duplicate_call_ids(&records);
+                            if !duplicate_call_ids.is_empty() || is_call_id_conflict_error(&err) {
+                                tracing::error!(
+                                    batch_size = records.len(),
+                                    duplicate_call_ids = ?duplicate_call_ids,
+                                    first_call_id = records.first().map(|r| r.call_id.as_str()).unwrap_or("-"),
+                                    error = %err,
+                                    "CallRecordManager batch save hit call_id conflict"
+                                );
+                            }
+                            let mut detail = serde_json::json!({ "batch_size": records.len() });
+                            if !duplicate_call_ids.is_empty() {
+                                detail["duplicate_call_ids"] = serde_json::json!(duplicate_call_ids);
+                            }
                             // The call record IS the record here — nothing to
                             // attach a trace to; error! + db_write_failed
                             // webhook is the only signal.
                             crate::db_report::report_db_write_failure_with_detail(
                                 "rustpbx_call_records",
                                 "insert",
-                                None,
+                                duplicate_call_ids.first().copied(),
                                 &err,
-                                Some(serde_json::json!({ "batch_size": records.len() })),
+                                Some(detail),
                                 crate::db_report::THROTTLE_COOLDOWN,
                             );
                         }
@@ -1663,6 +1678,25 @@ impl CallRecordManager {
         }
         info!(pending = receiver.len(), "CallRecordManager exiting");
     }
+}
+
+fn find_duplicate_call_ids(records: &[CallRecord]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::with_capacity(records.len());
+    let mut dups = Vec::new();
+    for record in records {
+        let id = record.call_id.as_str();
+        if !seen.insert(id) && !dups.contains(&id) {
+            dups.push(id);
+        }
+    }
+    dups
+}
+
+fn is_call_id_conflict_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<sea_orm::DbErr>())
+        .and_then(sea_orm::DbErr::sql_err)
+        .is_some_and(|sql_err| matches!(sql_err, sea_orm::SqlErr::UniqueConstraintViolation(_)))
 }
 
 // ── Model conversion ──────────────────────────────────────────────────

@@ -144,11 +144,6 @@ fn build_active_model(
 
     let direction = details.direction.trim().to_ascii_lowercase();
     let status = details.status.trim().to_ascii_lowercase();
-    let from_number = details.from_number.clone();
-    let to_number = details.to_number.clone();
-    let caller_name = details.caller_name.clone();
-    let agent_name = details.agent_name.clone();
-    let queue = details.queue.clone();
     let positive_id = |id: Option<i64>| id.filter(|&v| v > 0);
     // On the optimistic first attempt (`valid_fks == None`), trust positive
     // in-memory FK IDs directly so normal batches pay zero SELECT queries.
@@ -168,7 +163,7 @@ fn build_active_model(
             positive_id(details.route_id),
         ),
     };
-    let sip_gateway = details.sip_gateway.clone();
+    let outbound_sip_trunk_id = positive_id(details.outbound_sip_trunk_id);
 
     let rewrite_original_from = if !details.rewrite.caller_original.is_empty() {
         Some(details.rewrite.caller_original.clone())
@@ -185,11 +180,6 @@ fn build_active_model(
         .recording_url
         .clone()
         .or_else(|| record.recorder.first().map(|media| media.path.clone()));
-    let recording_duration_secs = details.recording_duration_secs;
-    let has_transcript = details.has_transcript;
-    let transcript_status = details.transcript_status.clone();
-    let transcript_language = details.transcript_language.clone();
-    let tags = details.tags.clone();
     let duration_secs = record
         .answer_time
         .map(|answer_time| (record.end_time - answer_time).num_seconds().max(0) as i32)
@@ -198,7 +188,8 @@ fn build_active_model(
     let caller_uri = rustpbx_models::call_record::normalize_endpoint_uri(&record.caller);
     let callee_uri = rustpbx_models::call_record::normalize_endpoint_uri(&record.callee);
 
-    let transcript_status_str = transcript_status
+    let transcript_status_str = details
+        .transcript_status
         .clone()
         .unwrap_or_else(|| "none".to_string());
 
@@ -210,11 +201,7 @@ fn build_active_model(
     // `media_quality` metadata entry.
     let (media_loss_pct, media_jitter_ms, media_rtt_ms) =
         crate::callrecord::extract_trunk_media_quality(
-            record
-                .details
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("media_quality")),
+            details.metadata.as_ref().and_then(|m| m.get("media_quality")),
             &direction,
         );
     let sip_status_code = if record.status_code > 0 {
@@ -229,36 +216,36 @@ fn build_active_model(
         serde_json::to_value(&record.leg_timeline).ok()
     };
 
-    let active = ActiveModel {
+    ActiveModel {
         call_id: Set(record.call_id.clone()),
         session_id: Set(record.session_id.clone()),
         display_id: Set(None),
-        direction: Set(direction.clone()),
-        status: Set(status.clone()),
+        direction: Set(direction),
+        status: Set(status),
         started_at: Set(record.start_time),
         ended_at: Set(Some(record.end_time)),
         duration_secs: Set(duration_secs),
-        from_number: Set(from_number.clone()),
-        to_number: Set(to_number.clone()),
-        caller_name: Set(caller_name.clone()),
-        agent_name: Set(agent_name.clone()),
-        queue: Set(queue.clone()),
+        from_number: Set(details.from_number.clone()),
+        to_number: Set(details.to_number.clone()),
+        caller_name: Set(details.caller_name.clone()),
+        agent_name: Set(details.agent_name.clone()),
+        queue: Set(details.queue.clone()),
         department_id: Set(department_id),
         extension_id: Set(extension_id),
         sip_trunk_id: Set(sip_trunk_id),
-        outbound_sip_trunk_id: Set(details.outbound_sip_trunk_id),
+        outbound_sip_trunk_id: Set(outbound_sip_trunk_id),
         route_id: Set(route_id),
-        sip_gateway: Set(sip_gateway.clone()),
+        sip_gateway: Set(details.sip_gateway.clone()),
         rewrite_original_from: Set(rewrite_original_from),
         rewrite_original_to: Set(rewrite_original_to),
-        caller_uri: Set(caller_uri.clone()),
-        callee_uri: Set(callee_uri.clone()),
-        recording_url: Set(recording_url.clone()),
-        recording_duration_secs: Set(recording_duration_secs),
-        has_transcript: Set(has_transcript),
+        caller_uri: Set(caller_uri),
+        callee_uri: Set(callee_uri),
+        recording_url: Set(recording_url),
+        recording_duration_secs: Set(details.recording_duration_secs),
+        has_transcript: Set(details.has_transcript),
         transcript_status: Set(transcript_status_str),
-        transcript_language: Set(transcript_language.clone()),
-        tags: Set(tags.clone()),
+        transcript_language: Set(details.transcript_language.clone()),
+        tags: Set(details.tags.clone()),
         leg_timeline: Set(leg_timeline_json),
         media_loss_pct: Set(media_loss_pct),
         media_jitter_ms: Set(media_jitter_ms),
@@ -271,12 +258,7 @@ fn build_active_model(
             // console can still locate it after the storage root is changed in
             // config (issue #237). Stored in the existing metadata JSON column
             // to avoid a schema migration.
-            if let Some(path) = record
-                .details
-                .cdr_file_path
-                .as_deref()
-                .filter(|p| !p.is_empty())
-            {
+            if let Some(path) = details.cdr_file_path.as_deref().filter(|p| !p.is_empty()) {
                 m.insert(
                     "cdr_path".to_string(),
                     serde_json::Value::String(path.to_string()),
@@ -288,20 +270,21 @@ fn build_active_model(
         updated_at: Set(record.end_time),
         archived_at: Set(None),
         ..Default::default()
-    };
-
-    active
+    }
 }
 
 fn is_foreign_key_violation(err: &sea_orm::DbErr) -> bool {
-    if matches!(
+    matches!(
         err.sql_err(),
         Some(sea_orm::SqlErr::ForeignKeyConstraintViolation(_))
-    ) {
-        return true;
-    }
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("foreign key constraint") || msg.contains("23503")
+    )
+}
+
+fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
+    matches!(
+        err.sql_err(),
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+    )
 }
 
 fn has_any_fk_id(records: &[CallRecord]) -> bool {
@@ -314,7 +297,45 @@ fn has_any_fk_id(records: &[CallRecord]) -> bool {
     })
 }
 
-async fn exec_upsert(
+/// Fast-path plain multi-row INSERT without `ON CONFLICT DO UPDATE`.
+async fn exec_insert_plain(
+    db: &DatabaseConnection,
+    active_models: Vec<rustpbx_models::call_record::ActiveModel>,
+) -> Result<(), sea_orm::DbErr> {
+    rustpbx_models::call_record::Entity::insert_many(active_models)
+        .exec(db)
+        .await
+        .map(|_| ())
+}
+
+/// Partition `records` into minimal ordered sub-slices where each sub-slice has
+/// distinct `call_id`s. Usually returns a single slice (`len == 1`); only splits
+/// when a batch itself contains two records sharing the same `call_id` so
+/// PostgreSQL `ON CONFLICT DO UPDATE` never fails with SQLSTATE `21000`
+/// (`cannot affect row a second time`).
+fn split_non_conflicting_batches<'a>(records: &'a [CallRecord]) -> Vec<Vec<&'a CallRecord>> {
+    let mut batches: Vec<Vec<&'a CallRecord>> = Vec::new();
+    let mut seen_per_batch: Vec<HashSet<&'a str>> = Vec::new();
+
+    for record in records {
+        let id = record.call_id.as_str();
+        let target_idx = seen_per_batch
+            .iter_mut()
+            .position(|seen| seen.insert(id));
+        match target_idx {
+            Some(idx) => batches[idx].push(record),
+            None => {
+                let mut seen = HashSet::new();
+                seen.insert(id);
+                seen_per_batch.push(seen);
+                batches.push(vec![record]);
+            }
+        }
+    }
+    batches
+}
+
+async fn exec_upsert_subbatch(
     db: &DatabaseConnection,
     active_models: Vec<rustpbx_models::call_record::ActiveModel>,
 ) -> Result<(), sea_orm::DbErr> {
@@ -412,6 +433,43 @@ async fn exec_upsert(
     Ok(())
 }
 
+async fn exec_upsert(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    valid_fks: Option<&ValidatedFkIds>,
+) -> Result<(), sea_orm::DbErr> {
+    for subbatch in split_non_conflicting_batches(records) {
+        let models = subbatch
+            .into_iter()
+            .map(|record| build_active_model(record, valid_fks))
+            .collect();
+        exec_upsert_subbatch(db, models).await?;
+    }
+    Ok(())
+}
+
+async fn persist_via_upsert_with_fk_retry(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    valid_fks: Option<&ValidatedFkIds>,
+) -> anyhow::Result<()> {
+    match exec_upsert(db, records, valid_fks).await {
+        Ok(()) => Ok(()),
+        Err(e) if valid_fks.is_none() && is_foreign_key_violation(&e) && has_any_fk_id(records) => {
+            tracing::warn!(
+                batch_size = records.len(),
+                error = %e,
+                "call record upsert fallback hit FK violation; validating FK referents and retrying"
+            );
+            let resolved = ValidatedFkIds::resolve(db, records).await;
+            exec_upsert(db, records, Some(&resolved))
+                .await
+                .map_err(Into::into)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub async fn persist_call_records(
     db: &DatabaseConnection,
     records: &[CallRecord],
@@ -420,12 +478,22 @@ pub async fn persist_call_records(
         return Ok(());
     }
 
+    // Optimistic fast path: plain multi-row INSERT with no ON CONFLICT clause
+    // and zero upfront FK SELECT queries.
     let active_models: Vec<_> = records
         .iter()
         .map(|record| build_active_model(record, None))
         .collect();
-    match exec_upsert(db, active_models).await {
+    match exec_insert_plain(db, active_models).await {
         Ok(()) => Ok(()),
+        Err(e) if is_unique_violation(&e) => {
+            tracing::warn!(
+                batch_size = records.len(),
+                error = %e,
+                "call record batch hit call_id conflict on plain INSERT; falling back to upsert"
+            );
+            persist_via_upsert_with_fk_retry(db, records, None).await
+        }
         Err(e) if is_foreign_key_violation(&e) && has_any_fk_id(records) => {
             tracing::warn!(
                 batch_size = records.len(),
@@ -437,8 +505,60 @@ pub async fn persist_call_records(
                 .iter()
                 .map(|record| build_active_model(record, Some(&valid_fks)))
                 .collect();
-            exec_upsert(db, retry_models).await.map_err(Into::into)
+            match exec_insert_plain(db, retry_models).await {
+                Ok(()) => Ok(()),
+                Err(e2) if is_unique_violation(&e2) => {
+                    tracing::warn!(
+                        batch_size = records.len(),
+                        error = %e2,
+                        "call record FK-retry batch hit call_id conflict; falling back to upsert"
+                    );
+                    persist_via_upsert_with_fk_retry(db, records, Some(&valid_fks)).await
+                }
+                Err(e2) => Err(e2.into()),
+            }
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_model_normalizes_outbound_sip_trunk_id() {
+        let mut record = CallRecord::default();
+        record.call_id = "call-1".to_string();
+        record.details.outbound_sip_trunk_id = Some(0);
+        let m_zero = build_active_model(&record, None);
+        assert_eq!(m_zero.outbound_sip_trunk_id, Set(None));
+
+        record.details.outbound_sip_trunk_id = Some(-5);
+        let m_neg = build_active_model(&record, None);
+        assert_eq!(m_neg.outbound_sip_trunk_id, Set(None));
+
+        record.details.outbound_sip_trunk_id = Some(42);
+        let m_pos = build_active_model(&record, None);
+        assert_eq!(m_pos.outbound_sip_trunk_id, Set(Some(42)));
+    }
+
+    #[test]
+    fn split_non_conflicting_batches_preserves_order_and_separates_duplicates() {
+        let mut r1 = CallRecord::default();
+        r1.call_id = "c1".into();
+        let mut r2 = CallRecord::default();
+        r2.call_id = "c2".into();
+        let mut r3 = CallRecord::default();
+        r3.call_id = "c1".into();
+
+        let records = [r1, r2, r3];
+        let split = split_non_conflicting_batches(&records);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].len(), 2);
+        assert_eq!(split[0][0].call_id, "c1");
+        assert_eq!(split[0][1].call_id, "c2");
+        assert_eq!(split[1].len(), 1);
+        assert_eq!(split[1][0].call_id, "c1");
     }
 }

@@ -66,6 +66,10 @@ impl CodecWavWriter {
         Ok(())
     }
 
+    pub fn file_size(&self) -> u64 {
+        44 + u64::from(self.written_bytes)
+    }
+
     fn wav_header(
         codec: Option<CodecType>,
         sample_rate: u32,

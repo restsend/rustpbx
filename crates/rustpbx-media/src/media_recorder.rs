@@ -281,10 +281,7 @@ impl MediaRecorder for FileRecorder {
             .ok_or_else(|| anyhow!("file recorder is not initialized"))?;
         recorder.finalize().await?;
         let path = recorder.path.clone();
-        let file_size = tokio::fs::metadata(&path)
-            .await
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let file_size = recorder.file_size();
         Ok(Some(RecordingResult {
             path,
             duration_secs: recorder.duration_secs(),

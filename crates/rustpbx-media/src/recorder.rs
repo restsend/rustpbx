@@ -973,6 +973,11 @@ impl Recorder {
         self.written_samples as f64 / self.sample_rate as f64
     }
 
+    /// Total WAV file size in bytes (44-byte RIFF header + encoded audio bytes).
+    pub fn file_size(&self) -> u64 {
+        self.writer.file_size()
+    }
+
     /// Shared flush path. Finalization bypasses slow-leg pacing, while every
     /// write remains bounded to 10 seconds of audio.
     async fn flush_impl(&mut self, final_flush: bool) -> Result<()> {

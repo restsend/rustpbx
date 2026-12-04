@@ -1289,7 +1289,7 @@ pub enum LocatorConfig {
 pub use crate::storage::S3Vendor;
 
 pub const DEFAULT_CALL_RECORD_CHANNEL_CAPACITY: usize = 2048;
-pub const DEFAULT_CALL_RECORD_BATCH_SIZE: usize = 16;
+pub const DEFAULT_CALL_RECORD_BATCH_SIZE: usize = 32;
 
 fn default_call_record_channel_capacity() -> usize {
     DEFAULT_CALL_RECORD_CHANNEL_CAPACITY
