@@ -45,7 +45,23 @@ pub async fn rollup_cdr_daily<C>(conn: &C, day_start: DateTime<Utc>) -> anyhow::
 where
     C: ConnectionTrait + sea_orm::TransactionTrait,
 {
-    let txn = conn.begin().await?;
+    // SQLite permits one writer at a time. A DEFERRED (default) transaction
+    // only takes a read lock for the aggregate SELECT; the later DELETE has
+    // to upgrade to a write lock — if another connection committed since
+    // that snapshot, the upgrade fails immediately with SQLITE_BUSY and the
+    // busy handler cannot retry it. BEGIN IMMEDIATE takes the write lock up
+    // front, where the busy timeout applies and concurrent writers queue
+    // cleanly.
+    let txn = match conn.get_database_backend() {
+        sea_orm::DbBackend::Sqlite => {
+            conn.begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?
+        }
+        _ => conn.begin().await?,
+    };
     match refresh_window_locked(&txn, day_start).await {
         Ok(n) => {
             txn.commit().await?;
@@ -235,9 +251,47 @@ where
     let now = Utc::now();
     let today = day_start(now);
     let yesterday = day_start(now - chrono::Duration::days(1));
-    let a = rollup_cdr_daily(conn, yesterday).await?;
-    let b = rollup_cdr_daily(conn, today).await?;
+    let a = rollup_day_with_retry(conn, yesterday).await?;
+    let b = rollup_day_with_retry(conn, today).await?;
     Ok(a + b)
+}
+
+/// Retry the (idempotent, single-transaction) refresh a couple of times when
+/// SQLite reports lock contention. Without this a busy spike just waits for
+/// the next tick (5 min) while the daily report stays stale.
+async fn rollup_day_with_retry<C>(conn: &C, day: DateTime<Utc>) -> anyhow::Result<usize>
+where
+    C: ConnectionTrait + sea_orm::TransactionTrait,
+{
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut backoff = std::time::Duration::from_secs(1);
+    let mut attempt = 1;
+    loop {
+        match rollup_cdr_daily(conn, day).await {
+            Ok(n) => return Ok(n),
+            Err(e) => {
+                if attempt >= MAX_ATTEMPTS || !is_sqlite_busy(&e) {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    day = %day,
+                    attempt,
+                    error = %e,
+                    "cdr daily rollup hit sqlite lock contention; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn is_sqlite_busy(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("database is locked")
+        || msg.contains("database table is locked")
+        || msg.contains("SQLITE_BUSY")
 }
 
 fn day_start(t: DateTime<Utc>) -> DateTime<Utc> {
@@ -405,5 +459,58 @@ mod tests {
         let rows = cdr_daily::Entity::find().all(&db).await.unwrap();
         assert_eq!(rows.len(), 1, "re-rollup must not duplicate rows");
         assert_eq!(rows[0].total_calls, 1);
+    }
+
+    /// A transient `database is locked` must not lose the tick: the retry
+    /// wrapper waits for the other writer instead of surfacing the error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rollup_retries_through_sqlite_lock_contention() {
+        use sea_orm::{ConnectOptions, TransactionTrait};
+        use std::time::Duration;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rustpbx-rollup-busy-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}/busy.db?mode=rwc", dir.display());
+
+        let db = Database::connect(&url).await.unwrap();
+        crate::models::migration::Migrator::up(&db, None).await.unwrap();
+        let day = Utc.with_ymd_and_hms(2026, 9, 18, 10, 0, 0).unwrap();
+        cdr_row("busy-1", "inbound", "answered", 60, day)
+            .insert(&db)
+            .await
+            .unwrap();
+
+        // A second pool with a short busy timeout so a held write lock fails
+        // fast instead of waiting the production 30s.
+        let mut opt = ConnectOptions::new(url.clone());
+        opt.max_connections(1);
+        opt.map_sqlx_sqlite_opts(|o| o.busy_timeout(Duration::from_millis(100)));
+        let contender = Database::connect(opt).await.unwrap();
+
+        // Hold the single writer for a moment on another connection.
+        let holder = db.begin().await.unwrap();
+        holder
+            .execute_unprepared(
+                "UPDATE rustpbx_call_records SET status = 'answered' WHERE call_id = '__none__'",
+            )
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            holder.commit().await.unwrap();
+        });
+
+        let written = rollup_day_with_retry(&contender, day_start(day))
+            .await
+            .expect("rollup should retry past transient contention");
+        release.await.unwrap();
+        assert_eq!(written, 1, "one direction row for the seeded CDR");
     }
 }

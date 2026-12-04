@@ -317,12 +317,23 @@ impl Location {
         let Some(home_proxy) = self.home_proxy.as_ref() else {
             return false;
         };
-        match self_ident {
+        let result = match self_ident {
             Some(self_addr) => self_addr.addr.to_string() != home_proxy.addr.to_string(),
             // Unknown self identity: deliver through the home node, which is
             // authoritative for its own registrations.
             None => true,
-        }
+        };
+        tracing::debug!(
+            cluster_enabled,
+            home_proxy = ?home_proxy,
+            self_ident = ?self_ident,
+            aor = %self.aor,
+            registered_aor = ?self.registered_aor,
+            destination = ?self.destination,
+            routes_via_home = result,
+            "routes_via_remote_home_proxy decision"
+        );
+        result
     }
 }
 
