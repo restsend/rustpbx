@@ -136,6 +136,25 @@ fn apply_pool_config(pool_config: Option<&DatabasePoolConfig>, opt: &mut Connect
     }
 }
 
+/// SQLite tuning applied to every connection built here.
+///
+/// The sqlx defaults are a 5s busy timeout and a rollback journal (sqlx
+/// deliberately leaves `journal_mode` unset). With a rollback journal,
+/// readers block writers, so a slow console query can make unrelated writes
+/// fail with `SQLITE_BUSY` ("database is locked") once the 5s wait expires.
+/// WAL lets readers and the single writer proceed concurrently,
+/// `synchronous=NORMAL` is the recommended WAL pairing (FULL adds an fsync
+/// to every commit, lengthening the write-lock window), and a 30s busy
+/// timeout makes writers queue instead of erroring.
+fn apply_sqlite_tuning(opt: &mut ConnectOptions) {
+    use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+    opt.map_sqlx_sqlite_opts(|o| {
+        o.journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(30))
+    });
+}
+
 pub async fn connect_db(
     database_url: &str,
     pool_config: Option<&DatabasePoolConfig>,
@@ -150,6 +169,9 @@ pub async fn connect_db(
 
     let mut opt = ConnectOptions::new(database_url.to_owned());
     apply_pool_config(pool_config, &mut opt);
+    if database_url.starts_with("sqlite:") {
+        apply_sqlite_tuning(&mut opt);
+    }
     Database::connect(opt).await.map_err(|e: sea_orm::DbErr| {
         tracing::error!("failed to connect to database {:?}", e);
         let msg = format!("failed to connect to database {database_url}: {e}");
@@ -243,6 +265,9 @@ pub async fn create_db(
 
     let mut opt = ConnectOptions::new(database_url.to_owned());
     apply_pool_config(pool_config, &mut opt);
+    if database_url.starts_with("sqlite:") {
+        apply_sqlite_tuning(&mut opt);
+    }
     let db = Database::connect(opt).await.map_err(|e: sea_orm::DbErr| {
         tracing::error!("failed to connect to database {:?}", e);
         let msg = format!("failed to connect to database {database_url}: {e}");
@@ -280,6 +305,35 @@ mod tests {
             std::process::id()
         ));
         format!("sqlite://{}", path.display())
+    }
+
+    #[tokio::test]
+    async fn connect_db_tunes_sqlite_for_concurrent_writers() {
+        use sea_orm::ConnectionTrait;
+
+        let url = temp_db_url();
+        let db = connect_db(&url, None).await.expect("connect");
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "PRAGMA journal_mode".to_owned(),
+            ))
+            .await
+            .expect("journal_mode query")
+            .expect("journal_mode row");
+        let journal: String = row.try_get("", "journal_mode").expect("journal_mode value");
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "PRAGMA busy_timeout".to_owned(),
+            ))
+            .await
+            .expect("busy_timeout query")
+            .expect("busy_timeout row");
+        let busy: i64 = row.try_get("", "timeout").expect("busy_timeout value");
+        assert_eq!(busy, 30_000);
     }
 
     #[tokio::test(flavor = "multi_thread")]
