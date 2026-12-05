@@ -914,11 +914,8 @@ impl LegInner {
         if let Some(addr) = advertised_audio_addr(&desc) {
             *self.peer_advertised_addr.lock() = Some(addr);
         }
-        // Keep rustrtc's large negotiation future off the nested SIP call stack
-        // and ensure any internal rustrtc spawns during remote SDP commit
-        // (such as SDES-SRTP packet replay on rekeying) land on the peer's
-        // media runtime.
-        set_remote(&self.pc, desc).await?;
+        // Keep rustrtc's large negotiation future off the nested SIP call stack.
+        Box::pin(self.pc.set_remote_description(desc)).await?;
         // Direct RTP has a transport now; WebRTC may still be waiting for ICE.
         // Attach immediately when the transport object becomes available.
         self.ensure_observer();
