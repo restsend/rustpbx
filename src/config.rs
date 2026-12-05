@@ -1578,11 +1578,6 @@ pub struct NetworkProfile {
     pub bind_ip: Option<String>,
     pub rtp_start_port: Option<u16>,
     pub rtp_end_port: Option<u16>,
-    /// True only when auto-synthesized from top-level RTP / SIP Contact config
-    /// (no `[[network_profile]]` entries configured). User-authored profiles
-    /// (even one literally named `"default"`) always have `synthetic = false`.
-    #[serde(skip)]
-    pub synthetic: bool,
 }
 
 impl NetworkProfile {
@@ -3249,7 +3244,6 @@ impl Config {
             bind_ip: None,
             rtp_start_port: self.rtp_start_port,
             rtp_end_port: self.rtp_end_port,
-            synthetic: true,
         }
     }
 
@@ -4372,7 +4366,6 @@ bucket = "default-recordings"
             bind_ip: None,
             rtp_start_port: None,
             rtp_end_port: None,
-            synthetic: false,
         };
         assert_eq!(
             no_bind.effective_bind_ip("10.0.0.1", Some("192.168.1.5")),

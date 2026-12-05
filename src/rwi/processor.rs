@@ -984,7 +984,7 @@ impl RwiCommandProcessor {
             headers.push(rsipstack::sip::Header::Other(k.clone(), v.clone()));
         }
 
-        let mut media = server.default_media_config();
+        let media = server.default_media_config();
 
         // If routing out a named carrier trunk, respect its audio codec policy.
         // Invalid or empty policies fall back to the default audio codec set.
@@ -1145,69 +1145,6 @@ impl RwiCommandProcessor {
                     _ => None, // NotHandled / Queue / Application / disabled → legacy direct dial
                 }
             };
-
-        // Apply the selected trunk's (or routed hints') network profile/IPs to
-        // the originate leg's media config and SIP Contact. When no explicit
-        // trunk/route profile is configured (e.g. a trunk without `profile` or
-        // direct URI originate), resolve Steps 2–4 from the final SIP next hop
-        // so matching profile CIDRs / local networks are honored for both SDP
-        // and Contact.
-        if let Some(trunk_name) = originate_trunk_name.as_deref()
-            && let Some(trunk_media) = server.explicit_media_config_for_trunk(trunk_name)
-        {
-            media = trunk_media;
-        } else if let Some(hints) = routed_hints.as_ref() {
-            if let Some(profile_id) = hints.network_profile_id.as_deref() {
-                let profile = server
-                    .network_profile(profile_id)
-                    .unwrap_or_else(|| server.default_network_profile());
-                server.apply_network_profile_to_media(&profile, &mut media);
-                media.explicit_network = true;
-            }
-            if let Some(ip) = hints.external_ip.as_ref() {
-                media.external_ip = Some(ip.clone());
-                media.explicit_network = true;
-            }
-            if let Some(ip) = hints.bind_ip.as_ref() {
-                media.bind_ip = Some(ip.clone());
-                media.explicit_network = true;
-            }
-        }
-        let transport = invite_option
-            .destination
-            .as_ref()
-            .and_then(|d| d.r#type)
-            .unwrap_or(rsipstack::sip::Transport::Udp);
-        let dest_ip = invite_option
-            .destination
-            .as_ref()
-            .and_then(|d| crate::proxy::sip_contact::ip_from_sip_host(&d.addr.host.to_string()))
-            .or_else(|| {
-                crate::proxy::sip_contact::ip_from_sip_host(
-                    &invite_option.callee.host_with_port.host.to_string(),
-                )
-            });
-        if !media.explicit_network
-            && let Some(ip) = dest_ip
-        {
-            if let Some(profile) = server.network_profile_for_peer(ip) {
-                server.apply_network_profile_to_media(&profile, &mut media);
-            } else {
-                let resolved = server.resolve_rtp_media_network_for_peer(ip, &media);
-                media.external_ip = resolved.external_ip;
-                media.bind_ip = resolved.bind_ip;
-                media.rtp_start_port = resolved.rtp_start_port;
-                media.rtp_end_port = resolved.rtp_end_port;
-            }
-        }
-        if let Some(contact_uri) = server.contact_uri_for_transport_with_network(
-            transport,
-            dest_ip,
-            media.sip_contact.as_ref(),
-            media.external_ip.as_deref(),
-        ) {
-            invite_option.contact = contact_uri;
-        }
 
         // Outbound correlation header for the selected trunk (explicit or
         // route-table-selected). Without a trunk name the destination is

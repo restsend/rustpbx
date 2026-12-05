@@ -699,10 +699,9 @@ impl SipSession {
         };
         let contact = self
             .server
-            .contact_uri_for_location_with_network(
+            .contact_uri_for_location_with_sip_contact(
                 location,
                 self.context.dialplan.media.sip_contact.as_ref(),
-                self.context.dialplan.media.external_ip.as_deref(),
             )
             .unwrap_or_else(|| caller.clone());
         // Carry original caller headers (X-CRM-*, X-CC-*, etc.) so header-based
@@ -1022,85 +1021,13 @@ impl SipSession {
         codecs: Vec<crate::media::negotiate::CodecInfo>,
         video_codecs: Vec<rustrtc::config::VideoCapability>,
     ) -> crate::media::leg::LegConfig {
-        self.build_leg_config_for_peer(leg_id, transport, codecs, video_codecs, None, false, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_leg_config_for_peer(
-        &self,
-        leg_id: &LegId,
-        transport: crate::media::TransportMode,
-        codecs: Vec<crate::media::negotiate::CodecInfo>,
-        video_codecs: Vec<rustrtc::config::VideoCapability>,
-        peer_ip: Option<std::net::IpAddr>,
-        independent_dynamic_leg: bool,
-        explicit_override: Option<&crate::call::MediaNetworkConfig>,
-    ) -> crate::media::leg::LegConfig {
         let media = &self.context.dialplan.media;
-        let is_caller = leg_id.as_str() == "caller";
-        let is_webrtc = transport == crate::media::TransportMode::WebRtc;
-        let resolved_dynamic;
-        let (external_ip, bind_ip, rtp_ports) = if is_caller {
+        let (external_ip, bind_ip, rtp_ports) = if leg_id.as_str() == "caller" {
             let n = &self.context.dialplan.caller_media_network;
             (
                 n.external_ip.as_deref(),
                 n.bind_ip.as_deref(),
                 n.rtp_start_port.zip(n.rtp_end_port),
-            )
-        } else if let Some(explicit) = explicit_override {
-            // Step 1: per-leg explicit trunk override on a dynamic leg
-            // (e.g. RWI leg_add / consult routed to a named trunk).
-            (
-                explicit.external_ip.as_deref(),
-                explicit.bind_ip.as_deref(),
-                explicit.rtp_start_port.zip(explicit.rtp_end_port),
-            )
-        } else if !is_webrtc && independent_dynamic_leg {
-            // Independent dynamic leg (RWI leg_add / queue / consult) with no
-            // explicit trunk override: always resolve against the server
-            // baseline (even for hostname-only targets where `peer_ip` is None)
-            // so an earlier trunk on `dialplan.media` never leaks onto it.
-            let baseline = self.server.default_media_config();
-            resolved_dynamic = match peer_ip {
-                Some(dest) => self.server.resolve_rtp_media_network_for_peer(dest, &baseline),
-                None => crate::call::MediaNetworkConfig::from(&baseline),
-            };
-            debug!(
-                session_id = %self.id,
-                %leg_id,
-                destination = ?peer_ip,
-                bind_ip = ?resolved_dynamic.bind_ip,
-                external_ip = ?resolved_dynamic.external_ip,
-                "resolved independent dynamic leg RTP media network"
-            );
-            (
-                resolved_dynamic.external_ip.as_deref(),
-                resolved_dynamic.bind_ip.as_deref(),
-                resolved_dynamic
-                    .rtp_start_port
-                    .zip(resolved_dynamic.rtp_end_port),
-            )
-        } else if !is_webrtc
-            && !media.explicit_network
-            && let Some(dest) = peer_ip
-        {
-            // Primary callee / fork leg without an explicit trunk/route pin:
-            // resolve via Steps 2–4 (profile CIDR → OS route → baseline).
-            resolved_dynamic = self.server.resolve_rtp_media_network_for_peer(dest, media);
-            debug!(
-                session_id = %self.id,
-                %leg_id,
-                destination = %dest,
-                bind_ip = ?resolved_dynamic.bind_ip,
-                external_ip = ?resolved_dynamic.external_ip,
-                "resolved per-leg RTP media network for destination"
-            );
-            (
-                resolved_dynamic.external_ip.as_deref(),
-                resolved_dynamic.bind_ip.as_deref(),
-                resolved_dynamic
-                    .rtp_start_port
-                    .zip(resolved_dynamic.rtp_end_port),
             )
         } else {
             (
@@ -1109,6 +1036,7 @@ impl SipSession {
                 media.rtp_start_port.zip(media.rtp_end_port),
             )
         };
+        let is_webrtc = transport == crate::media::TransportMode::WebRtc;
         let rtp_port_range = if is_webrtc {
             media.webrtc_port_start.zip(media.webrtc_port_end)
         } else {
@@ -2158,63 +2086,9 @@ impl SipSession {
         false
     }
 
-    /// Resolve the inbound caller (A-leg) media network and SIP Contact policy
-    /// from the incoming transaction's peer IP when no explicit inbound trunk
-    /// network override pins the caller leg.
-    pub(crate) fn resolve_caller_network_for_transaction(
-        server: &SipServerRef,
-        context: &mut CallContext,
-        tx: &rsipstack::transaction::transaction::Transaction,
-    ) -> Option<crate::config::SipContactConfig> {
-        let caller_trunk = context
-            .cookie
-            .get_extension::<crate::call::TrunkContext>()
-            .and_then(|ctx| server.data_context.get_trunk(&ctx.name));
-        let caller_has_explicit_trunk_network = caller_trunk.as_ref().is_some_and(|trunk| {
-            trunk.profile.is_some() || trunk.external_ip.is_some() || trunk.bind_ip.is_some()
-        });
-        if caller_has_explicit_trunk_network {
-            return caller_trunk
-                .and_then(|trunk| trunk.profile)
-                .and_then(|id| server.network_profile(&id))
-                .map(|profile| profile.sip_contact_config());
-        }
-
-        let caller_peer_ip = tx
-            .connection
-            .as_ref()
-            .filter(|conn| !matches!(conn, rsipstack::transport::SipConnection::Channel(_)))
-            .and_then(|conn| conn.get_remote_addr())
-            .and_then(|addr| {
-                crate::proxy::sip_contact::ip_from_sip_host(&addr.addr.host.to_string())
-            });
-        let peer_ip = caller_peer_ip?;
-
-        let baseline = server.default_media_config();
-        let resolved = server.resolve_rtp_media_network_for_peer(peer_ip, &baseline);
-        debug!(
-            session_id = %context.session_id,
-            caller_peer_ip = %peer_ip,
-            bind_ip = ?resolved.bind_ip,
-            external_ip = ?resolved.external_ip,
-            "resolved per-leg RTP media network for caller"
-        );
-        if let Some(dp) = Arc::get_mut(&mut context.dialplan) {
-            dp.caller_media_network = resolved;
-        } else {
-            let mut dp = context.dialplan.fork_for_target();
-            dp.caller_media_network = resolved;
-            context.dialplan = Arc::new(dp);
-        }
-
-        server
-            .network_profile_for_peer(peer_ip)
-            .map(|profile| profile.sip_contact_config())
-    }
-
     pub async fn serve(
         server: SipServerRef,
-        mut context: CallContext,
+        context: CallContext,
         tx: &mut rsipstack::transaction::transaction::Transaction,
         cancel_token: CancellationToken,
         call_record_sender: Option<CallRecordSender>,
@@ -2236,20 +2110,12 @@ impl SipSession {
             .filter(|s| !s.trim().is_empty());
         let max_ring_time = Self::effective_ring_timeout(&context.dialplan, &server);
 
-        let caller_sip_contact =
-            Self::resolve_caller_network_for_transaction(&server, &mut context, tx);
         let local_contact = context
             .dialplan
             .extensions
             .get::<crate::proxy::call::ConferenceFocusContext>()
             .and_then(|focus| rsipstack::sip::Uri::try_from(focus.uri.as_str()).ok())
-            .or_else(|| {
-                server.contact_uri_for_transaction_with_network(
-                    tx,
-                    caller_sip_contact.as_ref(),
-                    context.dialplan.caller_media_network.external_ip.as_deref(),
-                )
-            })
+            .or_else(|| server.contact_uri_for_transaction(tx))
             .or_else(|| server.default_contact_uri());
 
         let (state_tx, state_rx) = mpsc::unbounded_channel();
@@ -2528,7 +2394,7 @@ impl SipSession {
 
     /// This node's identity for home-proxy self detection — must match the
     /// address the registrar stamps as `home_proxy` (see `route_via_home_proxy`).
-    pub(super) fn self_ident_addr(&self) -> Option<SipAddr> {
+    fn self_ident_addr(&self) -> Option<SipAddr> {
         self.server.cluster_self_addr.clone().or_else(|| {
             self.server
                 .default_contact_uri()
@@ -2541,7 +2407,7 @@ impl SipSession {
     ///
     /// Delegates to [`Location::routes_via_remote_home_proxy`] — the shared
     /// criterion also used by the queue's agent-locality checker.
-    pub(super) fn route_via_home_proxy(
+    fn route_via_home_proxy(
         target: &Location,
         cluster_enabled: bool,
         self_ident: Option<&SipAddr>,
@@ -5334,7 +5200,36 @@ impl SipSession {
             );
         }
 
-        headers.extend(Self::filter_location_headers(target, route_via_home_proxy));
+        if let Some(target_headers) = &target.headers {
+            headers.extend(
+                target_headers
+                    .iter()
+                    .filter(|header| {
+                        if target.registered_aor.is_none() {
+                            return true;
+                        }
+
+                        let name = header.name();
+                        // Cross-node hop: the peer node keys the Replaces
+                        // dialog's session handle on THIS node and 481s a
+                        // Replaces-bearing INVITE before it reaches the UA.
+                        if route_via_home_proxy
+                            && name.eq_ignore_ascii_case("Replaces")
+                        {
+                            return false;
+                        }
+                        let is_content_header = name
+                            .get(..8)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Content-"));
+
+                        !is_content_header
+                            && !Self::REGISTRATION_TARGET_BLOCKED_HEADERS
+                                .iter()
+                                .any(|excluded| name.eq_ignore_ascii_case(excluded))
+                    })
+                    .cloned(),
+            );
+        }
 
         // The offer capability must survive a trusted home-proxy hop even
         // when ordinary trunk headers are not passed through.
@@ -5545,28 +5440,11 @@ impl SipSession {
         };
         let content_type = offer.as_ref().map(|_| "application/sdp".to_string());
 
-        let target_dest_ip = crate::proxy::sip_contact::destination_ip_from_location(
-            target,
-            route_via_home_proxy,
-        );
-        let (contact_sip_cfg, contact_ext_ip) = if !self.context.dialplan.media.explicit_network
-            && let Some(profile) =
-                target_dest_ip.and_then(|dest| self.server.network_profile_for_peer(dest))
-        {
-            (Some(profile.sip_contact_config()), profile.external_ip)
-        } else {
-            (
-                self.context.dialplan.media.sip_contact.clone(),
-                self.context.dialplan.media.external_ip.clone(),
-            )
-        };
         let contact_uri = self
             .server
-            .contact_uri_for_location_with_network_for_hop(
+            .contact_uri_for_location_with_sip_contact(
                 target,
-                route_via_home_proxy,
-                contact_sip_cfg.as_ref(),
-                contact_ext_ip.as_deref(),
+                self.context.dialplan.media.sip_contact.as_ref(),
             )
             .unwrap_or_else(|| caller.clone());
 
@@ -8762,15 +8640,12 @@ if self.meta.transferred
             let profile = server.network_profile(id)
                 .unwrap_or_else(|| server.default_network_profile());
             server.apply_network_profile_to_media(&profile, &mut plan.media);
-            plan.media.explicit_network = true;
         }
         if let Some(ip) = hints.external_ip.as_ref() {
             plan.media.external_ip = Some(ip.clone());
-            plan.media.explicit_network = true;
         }
         if let Some(ip) = hints.bind_ip.as_ref() {
             plan.media.bind_ip = Some(ip.clone());
-            plan.media.explicit_network = true;
         }
         if let Some(ice_lite) = hints.ice_lite {
             plan.media.ice_lite = ice_lite;
@@ -10554,15 +10429,6 @@ if self.meta.transferred
 
 
     pub async fn create_callee_track(&mut self, callee_is_webrtc: bool) -> Result<String> {
-        self.create_callee_track_for_destination(callee_is_webrtc, None)
-            .await
-    }
-
-    pub async fn create_callee_track_for_destination(
-        &mut self,
-        callee_is_webrtc: bool,
-        destination: Option<std::net::IpAddr>,
-    ) -> Result<String> {
         let id = LegId::from("callee");
         if !self.legs.contains_key(&id) {
             self.legs.insert(id.clone(), Leg::new(id));
@@ -10579,13 +10445,7 @@ if self.meta.transferred
             self.ensure_caller_leg().await?;
 
             let (leg, mut sdp) = self
-                .create_leg_peer_for_destination(
-                    &LegId::from("callee"),
-                    callee_mode,
-                    destination,
-                    false,
-                    None,
-                )
+                .create_leg_peer(&LegId::from("callee"), callee_mode)
                 .await?;
             self.attach_media_leg(&LegId::from("callee"), leg);
 
@@ -10609,13 +10469,7 @@ if self.meta.transferred
         }
 
         let (peer, sdp) = self
-            .create_leg_peer_for_destination(
-                &LegId::from("callee"),
-                callee_mode,
-                destination,
-                false,
-                None,
-            )
+            .create_leg_peer(&LegId::from("callee"), callee_mode)
             .await?;
         self.attach_media_leg(&LegId::from("callee"), peer);
         Ok(sdp)
@@ -16438,20 +16292,6 @@ impl SipSession {
         leg_id: &LegId,
         mode: crate::media::TransportMode,
     ) -> Result<(crate::media::leg::Leg, String)> {
-        self.create_leg_peer_for_destination(leg_id, mode, None, false, None)
-            .await
-    }
-
-    /// Negotiate a leg independently with an optional resolved SIP next-hop IP
-    /// and optional per-leg explicit trunk override.
-    pub async fn create_leg_peer_for_destination(
-        &self,
-        leg_id: &LegId,
-        mode: crate::media::TransportMode,
-        destination: Option<std::net::IpAddr>,
-        independent_dynamic_leg: bool,
-        explicit_override: Option<&crate::call::MediaNetworkConfig>,
-    ) -> Result<(crate::media::leg::Leg, String)> {
         let source_sdp = self
             .legs
             .get(leg_id)
@@ -16505,15 +16345,7 @@ impl SipSession {
             &mut video,
             codecs.iter().map(|codec| codec.payload_type),
         )?;
-        let cfg = self.build_leg_config_for_peer(
-            leg_id,
-            mode,
-            codecs,
-            video,
-            destination,
-            independent_dynamic_leg,
-            explicit_override,
-        );
+        let cfg = self.build_leg_config(leg_id, mode, codecs, video);
         // Any dynamic leg can become the selected B side after queue dispatch
         // or transfer. Capture stays off until hold selects that exact peer,
         // so an unselected consultation cannot leak into the recording.
@@ -16542,42 +16374,6 @@ impl SipSession {
         }
     }
 
-    /// Filter `Location::headers` before copying onto an outbound INVITE.
-    /// Registered-extension locations carry the phone's `REGISTER` headers
-    /// (including its own `Contact`, `Via`, `Call-ID`, `CSeq`, `Expires`, etc.),
-    /// which must be stripped so the INVITE has only the PBX's own `Contact`.
-    pub(crate) fn filter_location_headers(
-        target: &crate::call::Location,
-        route_via_home_proxy: bool,
-    ) -> Vec<rsipstack::sip::Header> {
-        let Some(target_headers) = &target.headers else {
-            return Vec::new();
-        };
-        target_headers
-            .iter()
-            .filter(|header| {
-                if target.registered_aor.is_none() {
-                    return true;
-                }
-                let name = header.name();
-                // Cross-node hop: the peer node keys the Replaces
-                // dialog's session handle on THIS node and 481s a
-                // Replaces-bearing INVITE before it reaches the UA.
-                if route_via_home_proxy && name.eq_ignore_ascii_case("Replaces") {
-                    return false;
-                }
-                let is_content_header = name
-                    .get(..8)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Content-"));
-                !is_content_header
-                    && !Self::REGISTRATION_TARGET_BLOCKED_HEADERS
-                        .iter()
-                        .any(|excluded| name.eq_ignore_ascii_case(excluded))
-            })
-            .cloned()
-            .collect()
-    }
-
     /// Initiate a SIP INVITE for a dynamic leg.
     async fn initiate_sip_leg(
         &mut self,
@@ -16601,36 +16397,18 @@ impl SipSession {
 
         let callee_is_webrtc = Self::callee_supports_webrtc(&location);
         let transport_mode = self.callee_transport_mode(callee_is_webrtc);
+        // Dialing owns a transport; bridge membership is selected only when
+        // connecting. No queue/RWI distinction and no reserved B slot.
+        let (peer, sdp_offer) = self.create_leg_peer(leg_id, transport_mode.clone()).await?;
+        self.attach_media_leg(leg_id, peer.clone());
+        self.legs.set_transport(leg_id.clone(), transport_mode);
+
         let self_ident = self.self_ident_addr();
         let route_via_home_proxy = Self::route_via_home_proxy(
             &location,
             !self.server.cluster_peer_ips.is_empty(),
             self_ident.as_ref(),
         );
-        let destination =
-            crate::proxy::sip_contact::destination_ip_from_location(&location, route_via_home_proxy);
-        // Per-leg explicit trunk override when this dynamic leg (RWI leg_add /
-        // consult / transfer) routed to a named trunk with its own network
-        // profile or explicit IPs; otherwise resolve from the target's SIP next hop.
-        let explicit_trunk_media = location
-            .outbound_trunk
-            .as_ref()
-            .and_then(|ctx| self.server.explicit_media_config_for_trunk(&ctx.name));
-        let explicit_trunk_net = explicit_trunk_media
-            .as_ref()
-            .map(crate::call::MediaNetworkConfig::from);
-        let (peer, sdp_offer) = self
-            .create_leg_peer_for_destination(
-                leg_id,
-                transport_mode.clone(),
-                destination,
-                true,
-                explicit_trunk_net.as_ref(),
-            )
-            .await?;
-        self.attach_media_leg(leg_id, peer.clone());
-        self.legs.set_transport(leg_id.clone(), transport_mode);
-
         let callee_uri = Self::resolve_outbound_callee_uri(&location, route_via_home_proxy);
         // Record that this dial left for another node's registration. The
         // registration node owns the leg_role attribution for this dialog
@@ -16671,24 +16449,12 @@ impl SipSession {
             })
             .or_else(|| self.context.dialplan.caller.clone())
         })
-            .unwrap_or_else(|| callee_uri.clone());
-        let (leg_sip_contact, leg_external_ip) = if let Some(trunk_media) = explicit_trunk_media {
-            (trunk_media.sip_contact, trunk_media.external_ip)
-        } else if let Some(profile) =
-            destination.and_then(|dest| self.server.network_profile_for_peer(dest))
-        {
-            (Some(profile.sip_contact_config()), profile.external_ip)
-        } else {
-            let default_media = self.server.default_media_config();
-            (default_media.sip_contact, default_media.external_ip)
-        };
+        .unwrap_or_else(|| callee_uri.clone());
         let contact = self
             .server
-            .contact_uri_for_location_with_network_for_hop(
+            .contact_uri_for_location_with_sip_contact(
                 &location,
-                route_via_home_proxy,
-                leg_sip_contact.as_ref(),
-                leg_external_ip.as_deref(),
+                self.context.dialplan.media.sip_contact.as_ref(),
             )
             .unwrap_or_else(|| caller.clone());
 
@@ -16710,7 +16476,7 @@ impl SipSession {
             Some(crate::call::domain::LegPurpose::Agent)
                 | Some(crate::call::domain::LegPurpose::Consult)
         );
-        let mut headers = Self::filter_location_headers(&location, route_via_home_proxy);
+        let mut headers = location.headers.clone().unwrap_or_default();
         // Diversion / History-Info for forwarded calls reaching dynamic legs
         // (queue agents, consult legs) through the enricher-supplied headers.
         self.append_diversion_headers(&mut headers, &callee_uri);

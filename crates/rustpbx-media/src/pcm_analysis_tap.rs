@@ -140,7 +140,7 @@ impl PcmAnalysisTap {
             active: observer_active.clone(),
         }));
 
-        crate::media_runtime::media_spawn(analysis_task(
+        tokio::spawn(analysis_task(
             pkt_rx,
             Arc::clone(&registry),
             codec,

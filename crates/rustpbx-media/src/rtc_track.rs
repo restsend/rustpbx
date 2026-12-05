@@ -27,18 +27,12 @@ impl RtcTrack {
 
     pub fn new_with_video(
         track_id: String,
-        mut config: RtcConfiguration,
+        config: RtcConfiguration,
         rtp_map: Vec<negotiate::CodecInfo>,
         video_capabilities: Vec<rustrtc::config::VideoCapability>,
     ) -> Self {
-        if config.runtime_handle.is_none() {
-            config.runtime_handle = crate::media_runtime::media_runtime_handle();
-        }
-        let enter_handle = config
-            .runtime_handle
-            .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok());
-        let _guard = enter_handle.as_ref().map(|h| h.enter());
+        let _handle = tokio::runtime::Handle::try_current();
+        let _guard = _handle.as_ref().ok().map(|h| h.enter());
         let pc = PeerConnection::new(config);
 
         let (tx, audio_track, _) =
@@ -76,7 +70,7 @@ impl RtcTrack {
     async fn set_remote(&self, pc: &PeerConnection, sdp: &str, ty: SdpType) -> Result<()> {
         let desc = SessionDescription::parse(ty, sdp)
             .map_err(|e| anyhow!("failed to parse sdp: {:?}", e))?;
-        crate::leg::set_remote(pc, desc)
+        pc.set_remote_description(desc)
             .await
             .map_err(|e| anyhow!("failed to set remote description: {}", e))?;
         Ok(())

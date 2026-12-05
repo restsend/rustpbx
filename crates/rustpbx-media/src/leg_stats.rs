@@ -306,7 +306,7 @@ pub fn spawn_rtcp_listener(
 ) -> tokio::task::JoinHandle<()> {
     let ssrc = sender.ssrc();
     let mut rx = sender.subscribe_rtcp();
-    crate::media_runtime::media_spawn(async move {
+    tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(RtcpPacket::ReceiverReport(rr)) => {

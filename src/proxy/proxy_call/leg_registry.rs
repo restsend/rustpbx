@@ -111,13 +111,6 @@ impl LegRegistry {
         }
     }
 
-    /// Detach the media peer from `id` without stopping it (used when parking
-    /// an active B-leg during a blind transfer attempt so a 486 rollback can
-    /// restore the exact original peer).
-    pub fn take_media_leg(&mut self, id: &LegId) -> Option<crate::media::leg::Leg> {
-        self.legs.get_mut(id).and_then(|data| data.media_leg.take())
-    }
-
     pub fn get_transport(&self, id: &LegId) -> Option<crate::media::TransportMode> {
         self.legs.get(id).and_then(|d| d.transport.clone())
     }

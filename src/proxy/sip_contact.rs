@@ -17,19 +17,6 @@ pub fn is_local_destination(ip: IpAddr, networks: &[IpNet]) -> bool {
     networks.iter().any(|net| net.contains(&ip))
 }
 
-/// If `destination` falls inside `local_networks`, return the local interface
-/// IP the OS would use to reach it. Returns `None` for non-local peers or when
-/// route lookup cannot determine a source IP.
-pub fn local_media_ip_for_destination(
-    destination: IpAddr,
-    local_networks: &[IpNet],
-) -> Option<IpAddr> {
-    if !is_local_destination(destination, local_networks) {
-        return None;
-    }
-    detect_source_ip(destination)
-}
-
 /// First non-loopback IP advertised by this host, resolved once per process.
 ///
 /// Delegates to rsipstack's `resolve_bind_address` (getifaddrs based) so no
@@ -168,29 +155,6 @@ pub fn ip_from_sip_host(host: &str) -> Option<IpAddr> {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
     bare.parse().ok()
-}
-
-/// Extract a literal destination IP from a `Location` (preferring its resolved
-/// SIP next hop — `home_proxy` when `route_via_home_proxy` is true, else
-/// `location.destination`, then `location.aor` host; hostnames return `None`).
-pub fn destination_ip_from_location(
-    location: &crate::call::Location,
-    route_via_home_proxy: bool,
-) -> Option<IpAddr> {
-    if route_via_home_proxy {
-        if let Some(ip) = location
-            .home_proxy
-            .as_ref()
-            .and_then(|hp| ip_from_sip_host(&hp.addr.host.to_string()))
-        {
-            return Some(ip);
-        }
-    }
-    location
-        .destination
-        .as_ref()
-        .and_then(|d| ip_from_sip_host(&d.addr.host.to_string()))
-        .or_else(|| ip_from_sip_host(&location.aor.host_with_port.host.to_string()))
 }
 
 #[cfg(test)]
@@ -428,63 +392,5 @@ mod tests {
         if let Some(ip) = pick_local_interface_ip() {
             assert!(!ip.is_unspecified());
         }
-    }
-
-    #[test]
-    fn local_media_ip_for_destination_respects_local_networks() {
-        let nets = default_local_networks();
-        assert_eq!(
-            local_media_ip_for_destination("198.51.100.50".parse().unwrap(), &nets),
-            None
-        );
-        assert_eq!(
-            local_media_ip_for_destination("127.0.0.1".parse().unwrap(), &nets),
-            Some(IpAddr::from([127, 0, 0, 1]))
-        );
-        let lan_only = parse_local_networks(&["192.168.110.0/24".to_string()]);
-        assert_eq!(
-            local_media_ip_for_destination("127.0.0.1".parse().unwrap(), &lan_only),
-            None
-        );
-    }
-
-    #[test]
-    fn destination_ip_from_location_respects_home_proxy_and_ignores_hostnames() {
-        let mut loc = crate::call::Location {
-            aor: "sip:1001@192.168.110.65:5060".try_into().unwrap(),
-            ..Default::default()
-        };
-        assert_eq!(
-            destination_ip_from_location(&loc, false),
-            Some("192.168.110.65".parse().unwrap())
-        );
-
-        loc.destination = Some(SipAddr {
-            r#type: Some(Transport::Udp),
-            addr: "192.168.110.99:5060".try_into().unwrap(),
-        });
-        assert_eq!(
-            destination_ip_from_location(&loc, false),
-            Some("192.168.110.99".parse().unwrap())
-        );
-
-        loc.home_proxy = Some(SipAddr {
-            r#type: Some(Transport::Udp),
-            addr: "10.0.5.12:5060".try_into().unwrap(),
-        });
-        assert_eq!(
-            destination_ip_from_location(&loc, true),
-            Some("10.0.5.12".parse().unwrap())
-        );
-        assert_eq!(
-            destination_ip_from_location(&loc, false),
-            Some("192.168.110.99".parse().unwrap())
-        );
-
-        let hostname_loc = crate::call::Location {
-            aor: "sip:1001@pbx.example.com:5060".try_into().unwrap(),
-            ..Default::default()
-        };
-        assert_eq!(destination_ip_from_location(&hostname_loc, false), None);
     }
 }

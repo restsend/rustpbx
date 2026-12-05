@@ -3388,21 +3388,3 @@ mod ice_lite_tests {
         leg.stop();
     }
 }
-
-
-/// Apply a remote SDP description on the peer, running the (potentially
-/// blocking) negotiation on the peer's configured media runtime when one is
-/// set (ported from 0.5.1 main a034b8bd..d833a4ea).
-pub(crate) async fn set_remote(pc: &PeerConnection, desc: SessionDescription) -> Result<()> {
-    if let Some(handle) = pc.config().runtime_handle.clone() {
-        let pc = pc.clone();
-        handle
-            .spawn(async move { pc.set_remote_description(desc).await })
-            .await
-            .map_err(|e| anyhow!("set_remote_description task join failed: {e}"))??;
-        Ok(())
-    } else {
-        Box::pin(pc.set_remote_description(desc)).await?;
-        Ok(())
-    }
-}

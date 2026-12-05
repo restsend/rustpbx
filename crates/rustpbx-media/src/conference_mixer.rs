@@ -147,7 +147,7 @@ impl ConferenceAudioMixer {
             return;
         }
         let Some(commands) = self.command_rx.lock().take() else { return; };
-        *task = Some(crate::media_runtime::media_spawn(Self::mixing_loop(
+        *task = Some(tokio::spawn(Self::mixing_loop(
             self.conf_id.clone(), commands, self.cancel_token.clone(),
             self.frame_size, self.sample_rate, self.participant_count.clone(),
             self.counters.clone(),
@@ -452,6 +452,7 @@ impl ConferenceAudioMixer {
                     if let Some((leg_id, frame)) = frame {
                         if let Some(participant) = participants.iter_mut().find(|p| p.leg_id == leg_id) {
                             if !participant.muted {
+                                let room_clock = mix_clock.unwrap_or(0);
                                 participant.queue(frame, mix_clock, sample_rate, &counters);
                             }
                         }
