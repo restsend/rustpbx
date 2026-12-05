@@ -137,11 +137,7 @@ impl SipSession {
             "recording",
             session_id = %self.id
         )
-        .in_scope(|| {
-            self.media
-                .recording
-                .setup_recorder_task_for_session(&self.id.to_string())
-        })
+        .in_scope(|| self.media.recording.setup_recorder_task())
         {
             Ok(sender) => Some(sender),
             Err(error) => {
