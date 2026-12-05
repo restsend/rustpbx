@@ -1316,6 +1316,10 @@ pub struct CallRecordConfig {
     /// excluded; disabled by default.
     #[serde(default)]
     pub track_queue_latency: bool,
+    /// Optional local directory where overflow CDRs are written when the
+    /// primary CDR channel is full or closed.
+    #[serde(default)]
+    pub fallback_dir: Option<String>,
     #[serde(flatten)]
     pub storage: CallRecordStorageConfig,
 }
@@ -3066,6 +3070,7 @@ impl Default for CallRecordConfig {
             channel_capacity: default_call_record_channel_capacity(),
             batch_size: default_call_record_batch_size(),
             track_queue_latency: false,
+            fallback_dir: None,
             storage: CallRecordStorageConfig::Local {
                 #[cfg(target_os = "windows")]
                 root: "./config/cdr".to_string(),

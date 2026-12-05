@@ -373,6 +373,7 @@ impl AppStateBuilder {
             };
 
         let mut callrecord_stats = None;
+        let mut callrecord_overflow = None;
         let mut callrecord_manager = None;
         let mut recording_upload_manager: Option<RecordingUploadManager> = None;
         let mut recording_retry_policy: Option<crate::config::RecordingPolicy> = None;
@@ -472,6 +473,9 @@ impl AppStateBuilder {
             for hook in addon_registry.get_call_record_hooks(&config, &db_conn) {
                 builder = builder.with_hook(hook);
             }
+            if let Some(handler) = addon_registry.get_call_record_overflow_handler(&config) {
+                builder = builder.with_overflow_handler(handler);
+            }
 
             // Core hook maintaining the lifetime call counters read by
             // `/ami/v1/health`, the stats log and the `total_calls`
@@ -483,6 +487,7 @@ impl AppStateBuilder {
 
             let manager = builder.build().await?;
             let sender = manager.sender.clone();
+            callrecord_overflow = manager.overflow.clone();
             callrecord_stats = Some(manager.stats.clone());
             callrecord_manager = Some(manager);
             Some(sender)
@@ -583,6 +588,7 @@ impl AppStateBuilder {
                     .with_rolling(self.rolling.clone())
                     .with_cancel_token(core.token.child_token())
                     .with_callrecord_sender(core.callrecord_sender.clone())
+                    .with_callrecord_overflow(callrecord_overflow.clone())
                     .with_rtp_config(config.rtp_config())
                     .with_sip_contact_config(config.sip_contact_config())
                     .with_network_profiles(

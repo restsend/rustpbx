@@ -550,6 +550,16 @@ impl AddonRegistry {
             .collect()
     }
 
+    pub fn get_call_record_overflow_handler(
+        &self,
+        config: &crate::config::Config,
+    ) -> Option<Arc<dyn crate::callrecord::CallRecordOverflowHandler>> {
+        self.addons
+            .iter()
+            .filter(|a| self.is_enabled(a.id(), config))
+            .find_map(|a| a.call_record_overflow_handler(config))
+    }
+
     pub fn get_addon(&self, id: &str) -> Option<&dyn Addon> {
         self.addons
             .iter()

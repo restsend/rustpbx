@@ -324,6 +324,17 @@ pub mod cdr {
     pub fn queue_latency_seconds(duration_secs: f64) {
         metrics::histogram!("cdr_queue_latency_seconds").record(duration_secs);
     }
+
+    /// Overflow records written to the local JSONL fallback file.
+    pub fn fallback_written(n: u64) {
+        metrics::counter!("cdr_records_fallback_written_total").increment(n);
+    }
+
+    /// Overflow records lost in the local fallback (`channel_full`,
+    /// `disconnected`, or `write_error`).
+    pub fn fallback_failed(n: u64, reason: &'static str) {
+        metrics::counter!("cdr_records_fallback_failed_total", "reason" => reason).increment(n);
+    }
 }
 
 pub mod recording {

@@ -1213,6 +1213,7 @@ impl RwiCommandProcessor {
 
         // CDR data for call completion reporting
         let cdr_sender = server.callrecord_sender.clone();
+        let cdr_overflow = server.callrecord_overflow.clone();
         let cdr_start_time = chrono::Utc::now();
 
         let cancel_token = tokio_util::sync::CancellationToken::new();
@@ -1233,6 +1234,7 @@ impl RwiCommandProcessor {
             let cdr_callee = callee_display.clone();
             let cdr_start = cdr_start_time;
             let cdr_sender_owned = cdr_sender.clone();
+            let cdr_overflow_owned = cdr_overflow.clone();
             let cdr_record_files = record_files.clone();
             let mut cdr_ring_time: Option<chrono::DateTime<chrono::Utc>> = None;
             let mut cdr_answer_time: Option<chrono::DateTime<chrono::Utc>> = None;
@@ -1441,18 +1443,16 @@ impl RwiCommandProcessor {
                             extensions: http::Extensions::new(),
                         };
                         record.extensions.insert(rwi_call_record_guard);
-                        // NOTE: on `Full`/`Closed` the record (and the
-                        // `RwiCallRecordGuard` inside its extensions) drops
-                        // synchronously right here, taking `gateway.write()`
-                        // in its Drop impl. Callers of `cleanup` must not hold
-                        // any gateway lock at that point.
-                        if let Err(e) = sender.try_send(record) {
-                            tracing::warn!(
-                                call_id = %cdr_call_id,
-                                error = %e,
-                                "call record channel unavailable; dropping RWI-originated CDR"
-                            );
-                        }
+                        // NOTE: on `Full`/`Closed` the record's extensions
+                        // (including `RwiCallRecordGuard`) drop synchronously
+                        // right here, taking `gateway.write()` in its Drop
+                        // impl. Callers of `cleanup` must not hold any gateway
+                        // lock at that point.
+                        crate::callrecord::send_call_record(
+                            sender,
+                            cdr_overflow_owned.as_deref(),
+                            record,
+                        );
                     }
                 };
 

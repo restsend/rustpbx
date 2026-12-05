@@ -477,7 +477,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}/busy.db", dir.display());
+        let url = format!("sqlite://{}/busy.db?mode=rwc", dir.display());
 
         let db = Database::connect(&url).await.unwrap();
         crate::models::migration::Migrator::up(&db, None).await.unwrap();
