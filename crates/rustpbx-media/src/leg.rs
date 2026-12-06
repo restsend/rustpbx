@@ -82,6 +82,15 @@ impl PlaybackHandle {
         let (done, rx) = oneshot::channel();
         (Self { done: rx }, done)
     }
+
+    /// Completion channel for a play that is not owned by a media leg —
+    /// session-level synthetic plays such as a conference broadcast feed.
+    /// The owner resolves `done` with the same contract as a leg play:
+    /// natural EOF is [`PlaybackResult::completed`], stop / replacement /
+    /// failure is [`PlaybackResult::interrupted`].
+    pub fn channel() -> (Self, oneshot::Sender<PlaybackResult>) {
+        Self::new()
+    }
 }
 
 /// RFC 4733 telephone-event duration for a 20 ms event at the given clock

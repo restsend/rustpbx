@@ -373,6 +373,13 @@ pub struct SipSession {
 
     pub conference_bridge: crate::call::runtime::SessionConferenceBridge,
 
+    /// Active room broadcast (media_play routed into the conference mixer as
+    /// a pseudo participant every member hears). Cancel to stop; the feed
+    /// task then unregisters the participant and reports the play
+    /// interrupted. `Some` lingers harmlessly after a natural EOF (cancel on
+    /// a dead feed is a no-op) until the next play replaces it.
+    pub(super) conference_broadcast: Option<tokio_util::sync::CancellationToken>,
+
     /// Attended-transfer room partner (see [`TransferPartnerBinding`]). Set
     /// on both sessions during the Replaces handshake; drives the
     /// cross-session hold/unhold routing.
@@ -1882,6 +1889,7 @@ impl SipSession {
             app_event_bridge: app_event_bridge.clone(),
             extensions: session_extensions,
             conference_bridge: crate::call::runtime::SessionConferenceBridge::new(),
+            conference_broadcast: None,
             transfer_partner: None,
             retained_transfer: None,
             routed_consultation_origin: None,
@@ -3803,7 +3811,7 @@ impl SipSession {
         }
     }
 
-    fn session_hook_ctx_for_leg(
+    pub(super) fn session_hook_ctx_for_leg(
         &self,
         leg_id: &LegId,
     ) -> crate::proxy::proxy_call::session_hooks::CallSessionContext {
@@ -17270,6 +17278,47 @@ impl SipSession {
         if peers.is_empty() {
             return Err(anyhow!("No media peer for playback"));
         }
+
+        // Conference-aware routing: legs joined into a conference mixer have
+        // their egress owned by the room (`EgressSource::Inject` fed from the
+        // mixer's output for that leg). A direct play would switch that
+        // egress away from the room — the mixer's output would pile up with
+        // nobody reading it ("drain path stalled" backlog drops) and the
+        // audio would never reach the room's OTHER members (legs merged in
+        // from other sessions). Route such targets into the room's input
+        // graph instead: one broadcast pseudo participant every member hears,
+        // while the member legs themselves stay on the room feed, which now
+        // carries the play.
+        let mut broadcast_handle = None;
+        let conf_id_str = self.conference_bridge.conf_id.clone();
+        let room_targets: Vec<LegId> = if conf_id_str.is_some() {
+            peers
+                .iter()
+                .filter(|peer| self.legs.conference_bridge_handle(peer.id()).is_some())
+                .map(|peer| peer.id().clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !room_targets.is_empty() {
+            let room_source =
+                crate::media::audio_source::FileAudioSource::new(file_path.clone(), loop_playback)
+                    .await?;
+            peers.retain(|peer| !room_targets.contains(peer.id()));
+            broadcast_handle = Some(
+                self.start_conference_broadcast_play(Box::new(room_source), &track_id)
+                    .await?,
+            );
+            info!(
+                session_id = %self.id,
+                conf_id = %conf_id_str.clone().unwrap_or_default(),
+                room_legs = ?room_targets,
+                "media.play targets conference room legs — routed as a room broadcast"
+            );
+        }
+        if peers.is_empty() && broadcast_handle.is_none() {
+            return Err(anyhow!("No media peer for playback"));
+        }
         // Load sources before changing the active connection.
         let load_started = std::time::Instant::now();
         let mut sources = Vec::new();
@@ -17285,9 +17334,16 @@ impl SipSession {
             decode_ms = load_started.elapsed().as_millis() as u64,
             "playback sources loaded"
         );
-        if peers
-            .iter()
-            .any(|peer| self.media_side_for_leg(peer.id()).is_some())
+        // The route detach below stomps BOTH bridge legs' egress to Silence —
+        // including a room member's (whose egress is the mixer's Inject feed
+        // and must never leave the room). When the play was routed as a room
+        // broadcast, the members' egress is already the room's and any
+        // remaining direct peer has a clean egress (the merge unbridge
+        // switched it off the relay), so the detach is skipped entirely.
+        if broadcast_handle.is_none()
+            && peers
+                .iter()
+                .any(|peer| self.media_side_for_leg(peer.id()).is_some())
         {
             if let Some(mb) = self.bridge_mut() {
                 if single_peer {
@@ -17305,6 +17361,9 @@ impl SipSession {
         let mut handles = Vec::new();
         for (peer, audio) in peers.into_iter().zip(sources) {
             handles.push(peer.play_media(Box::new(audio), loop_playback).await?);
+        }
+        if let Some(handle) = broadcast_handle {
+            handles.push(handle);
         }
         info!(
             session_id = %self.id,
@@ -17368,7 +17427,23 @@ impl SipSession {
             Some(id) if id.as_str() == "both" => self.legs.keys().cloned().collect(),
             Some(id) => vec![id],
         };
+        // A room broadcast is not leg-bound: any stop that could cover a room
+        // member stops it (None/"both" always can; an explicit participant
+        // leg does). The feed reports the play as interrupted.
+        let stops_broadcast = match ids.first() {
+            None => true,
+            Some(only) if ids.len() == 1 => self.legs.conference_bridge_handle(only).is_some(),
+            Some(_) => true,
+        };
+        if stops_broadcast {
+            self.stop_conference_broadcast();
+        }
         for id in ids {
+            // Room members must NOT be switched to Silence: their egress is
+            // the room's mix feed (Inject) and stays there after the play.
+            if self.legs.conference_bridge_handle(&id).is_some() {
+                continue;
+            }
             if let Some(peer) = self.media_leg(&id) {
                 peer.stop_playback().await?;
             }
@@ -17776,6 +17851,7 @@ impl Drop for SipSession {
         self.conference_bridge.stop_bridge();
         self.teardown_external_bridge("session drop");
         self.legs.stop_all_conference_bridge_handles();
+        self.stop_conference_broadcast();
 
         // Media bridge — torn down explicitly under catch_unwind so a teardown
         // panic during an already-unwinding (failed) test cannot double-panic.

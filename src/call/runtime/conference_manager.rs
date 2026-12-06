@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{debug, info};
 
 pub const DEFAULT_CONFERENCE_TIMEOUT_SECS: u64 = 3600;
 
@@ -664,6 +664,65 @@ impl ConferenceManager {
     /// Get conference ID for a leg
     pub async fn get_conference_id_for_leg(&self, leg_id: &LegId) -> Option<ConferenceId> {
         self.leg_to_conference.get(leg_id).map(|v| v.clone())
+    }
+
+    /// Feed a room-wide broadcast (e.g. `media_play` on a conferenced
+    /// session) straight into the mixing graph WITHOUT registering a room
+    /// participant.
+    ///
+    /// A conference member's egress is owned by the room
+    /// ([`EgressSource::Inject`](crate::media::egress::EgressSource::Inject)
+    /// fed from the mixer output), so a direct leg play would switch that
+    /// egress away from the room — the mixer's output for the leg would pile
+    /// up with nobody reading it ("drain path stalled") and the audio would
+    /// never reach the room's OTHER members (legs merged in from other
+    /// sessions). Entering the mix graph instead makes the play audible to
+    /// every member while their egress keeps consuming the room mix.
+    ///
+    /// The pseudo participant stays out of the room bookkeeping on purpose:
+    /// no `room.participants` row, no `leg_to_conference` mapping, no effect
+    /// on the empty-room watchdog or the auto-destroy count. Its own mixed
+    /// output (which no one consumes) is returned so the caller can drain it;
+    /// dropping it would trip the mixer's drain-stall warnings. Removal goes
+    /// through [`Self::remove_broadcast_input`].
+    pub(crate) async fn add_broadcast_input(
+        &self,
+        conf_id: &ConferenceId,
+        source_id: LegId,
+    ) -> Result<(mpsc::Sender<AudioFrame>, mpsc::Receiver<AudioFrame>)> {
+        let mixer = self
+            .conferences
+            .get(conf_id)
+            .ok_or_else(|| anyhow!("Conference {} not found", conf_id.0))?
+            .mixer
+            .clone();
+        mixer.add_participant(source_id, CodecType::PCMU).await
+    }
+
+    /// Remove a broadcast input added by [`Self::add_broadcast_input`].
+    /// Mixer-level only — the room bookkeeping was never touched. `Ok(false)`
+    /// when the room (or just the source) is already gone, which is the
+    /// normal case when the room outlived a play's teardown race.
+    pub(crate) async fn remove_broadcast_input(
+        &self,
+        conf_id: &ConferenceId,
+        source_id: &LegId,
+    ) -> Result<bool> {
+        let Some(mixer) = self.conferences.get(conf_id).map(|s| s.mixer.clone()) else {
+            return Ok(false);
+        };
+        match mixer.remove_participant(source_id).await {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                debug!(
+                    conf_id = %conf_id.0,
+                    leg_id = %source_id,
+                    %error,
+                    "Broadcast input already gone from the conference mixer"
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Get participant channels for audio streaming (input only)
