@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::time::{Duration, sleep};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use tracing_subscriber::{
     EnvFilter, fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
 };
@@ -739,12 +739,23 @@ impl AppBuilder {
                         if free {
                             break;
                         }
-                        if wait_start.elapsed() > std::time::Duration::from_secs(120) {
-                            warn!(
-                                "reload: SIP ports {:?} still bound after 120s; rebuilding anyway",
+                        if wait_start.elapsed() > std::time::Duration::from_secs(10) {
+                            // The listeners were released (see app::run), but a
+                            // lingering holder keeps the OS socket bound — in
+                            // practice a leaked task still holding a leg's
+                            // transport clone after calls ran in this
+                            // generation. That holder never releases, so a
+                            // long wait only stretches the outage: exit early
+                            // and let the supervisor restart the process (the
+                            // fresh generation binds without stale holders).
+                            eprintln!(
+                                "reload: SIP ports {:?} still bound after 10s (lingering transport holder) — exiting for a clean supervisor restart",
                                 ports
                             );
-                            break;
+                            use std::io::Write as _;
+                            let _ = std::io::stdout().flush();
+                            let _ = std::io::stderr().flush();
+                            std::process::exit(0);
                         }
                         debug!(
                             "reload: waiting for SIP ports {:?} to be released ({:?} elapsed)",

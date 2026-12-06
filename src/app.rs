@@ -1379,6 +1379,32 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
         http_join.abort();
     }
 
+    // Release the SIP listeners: the token cancellation stops the UDP serve
+    // loops, but the endpoint's transport table still holds each listener
+    // connection, so the OS sockets stay bound until that table drops them.
+    // A same-process rebuild (`/ami/v1/reload/app` → builder port-wait →
+    // rebuild) would otherwise burn its whole retry budget against the dead
+    // generation's listener and exit rc=1 (supervisor-cascade failure).
+    // rsipstack has no server-wide close; dropping the listeners here is the
+    // release path. (Stream listeners cannot be force-closed — their
+    // TcpListenerConnection::close is a no-op upstream — but UDP is the port
+    // the rebuild races on, and the process exits after a final drain.)
+    {
+        let transport_layer = &state.sip_server().inner.endpoint.inner.transport_layer;
+        for addr in transport_layer.get_listen_addrs() {
+            transport_layer.del_transport(&addr);
+            info!(%addr, "sip listener released for shutdown/reload");
+        }
+        // The per-peer connection cache holds further clones of the same
+        // listener socket (one entry per remote peer seen on it) — with any
+        // call traffic in the generation, dropping the listeners alone
+        // leaves the OS socket bound and the rebuild still fails its bind.
+        #[allow(deprecated)] // address-scoped removal is exactly what we want on shutdown
+        for addr in transport_layer.get_addrs() {
+            transport_layer.del_connection(&addr);
+        }
+    }
+
     // Shutdown addons (release background tasks, connections, etc.)
     state.addon_registry.shutdown_all().await;
 
