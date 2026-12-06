@@ -1206,12 +1206,25 @@ impl SipSession {
                 return Some(peer.clone());
             }
         }
-        // 2) Positional fallback only when no bridge is armed (the transfer
+        // 2) Virtual transferor (single-leg originate): an RWI originate is a
+        // ONE-leg outbound call — the originator (agent) has no dialog of its
+        // own; the only live leg IS the customer dialog occupying the caller
+        // slot. The customer-anchored transfer dials the target anchored on
+        // that leg; the transferor releases presence only (no BYE — see the
+        // `agent_leg == customer_leg` guards at the release sites). The
+        // endpoint-based callee gate keeps every shape that actually dialed a
+        // callee (device-dialed calls, even pre-answer) on the old
+        // resolution — there the caller slot is the agent's dialog, not the
+        // customer's.
+        let caller = LegId::from("caller");
+        let callee = LegId::from("callee");
+        if agent_leg == &caller && self.virtual_transferor_session(agent_leg) && live(&caller) {
+            return Some(caller);
+        }
+        // 3) Positional fallback only when no bridge is armed (the transfer
         // arrived between bridge re-configurations). Classic inbound keeps
         // working (customer == caller); agent-dialed calls reach here only in
         // the degenerate no-bridge window.
-        let caller = LegId::from("caller");
-        let callee = LegId::from("callee");
         if agent_leg == &caller || agent_leg == &callee {
             let customer = if agent_leg == &caller { callee } else { caller };
             return live(&customer).then_some(customer);
@@ -1498,7 +1511,13 @@ impl SipSession {
                         .as_ref()
                         .is_some_and(|pending| pending.routed_jump.is_some())
                     {
-                        self.release_api_transfer_agent_leg(&agent_leg).await;
+                        // Virtual transferor (single-leg originate): presence
+                        // only — the "agent leg" is the customer dialog.
+                        if self.virtual_transferor_session(&agent_leg) {
+                            self.release_virtual_transfer_agent(&agent_leg).await;
+                        } else {
+                            self.release_api_transfer_agent_leg(&agent_leg).await;
+                        }
                     }
                     crate::call::runtime::CommandResult::success()
                 }
@@ -2833,7 +2852,16 @@ impl SipSession {
         // The ATTRIBUTION hand-over stays on the target's answer edge (the
         // CC hook reads the session pin when the leg connects — the target
         // leg has no agent stamp at dial time).
-        self.release_api_transfer_agent_leg(agent_leg).await;
+        //
+        // Virtual transferor (single-leg originate): the agent has NO dialog
+        // — `agent_leg == customer_leg` is the same caller leg, and removing
+        // it would hang up the party that must keep talking. Release the
+        // transferor's presence only.
+        if agent_leg == customer_leg {
+            self.release_virtual_transfer_agent(agent_leg).await;
+        } else {
+            self.release_api_transfer_agent_leg(agent_leg).await;
+        }
         self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
             call_id: self.context.session_id.to_string(),
             transfer_target: Some(target_display.clone()),
@@ -2841,6 +2869,37 @@ impl SipSession {
             transfer_source: source.clone(),
         });
         Ok(())
+    }
+
+    /// Presence-only transferor release for the virtual-transferor originate
+    /// shape: the CC state must observe the agent's departure (transferred,
+    /// disconnect hooks) but there is no dialog to BYE — the "agent leg" is
+    /// the customer dialog that keeps talking.
+    async fn release_virtual_transfer_agent(&mut self, agent_leg: &LegId) {
+        self.mark_transferred_with(None);
+        let mut ctx = self.session_hook_ctx_for_leg(agent_leg);
+        ctx.transferred = true;
+        for hook in self.server.session_hooks.iter() {
+            hook.on_agent_disconnected(&ctx, &*self.app_runtime).await;
+        }
+    }
+
+    /// The single-leg originate shape: the transferring agent has no dialog
+    /// of its own — the resolved agent leg IS the customer dialog (the only
+    /// live leg, occupying the caller slot of an outbound originate). The
+    /// callee-slot check must match the constructor-seeded shell EXACTLY
+    /// (no endpoint, never left Initializing, never given a dialog): any real
+    /// dial stamps an endpoint onto it (device-dialed calls dial the customer
+    /// there — even pre-answer — so they never look single-leg here), and a
+    /// queue/app flow connects a live customer party through it.
+    fn virtual_transferor_session(&self, agent_leg: &LegId) -> bool {
+        agent_leg.as_str() == "caller"
+            && self.context.dialplan.direction == crate::call::DialDirection::Outbound
+            && self.legs.get(&LegId::from("callee")).is_none_or(|leg| {
+                leg.endpoint.is_none()
+                    && leg.state == LegState::Initializing
+                    && self.legs.get_dialog(&LegId::from("callee")).is_none()
+            })
     }
 
     /// Consume the pending customer-transfer release if `leg_id` is its
@@ -2930,11 +2989,16 @@ impl SipSession {
             transfer_target_type: Some("sip".to_string()),
             transfer_source: pending.transfer_source,
         };
+        // Virtual transferor (single-leg originate): the "agent leg" IS the
+        // customer dialog that must KEEP talking — no release BYE (and no
+        // blind-release Reason header, which rides the same dialog).
+        let virtual_transferor = pending.agent_leg == pending.customer_leg;
         let mut blind_release = None;
-        if self
-            .legs
-            .get(&pending.agent_leg)
-            .is_some_and(|leg| leg.remote_registered)
+        if !virtual_transferor
+            && self
+                .legs
+                .get(&pending.agent_leg)
+                .is_some_and(|leg| leg.remote_registered)
             && let Some(dialog) = self.legs.get_dialog(&pending.agent_leg)
             && let Some(gateway) = &self.server.rwi_gateway
             && let Some(release) = gateway.read().blind_transfer_release(&transfer)
@@ -2942,7 +3006,11 @@ impl SipSession {
             self.blind_release_byes.insert(dialog.id(), release.clone());
             blind_release = Some(release);
         }
-        self.release_api_transfer_agent_leg(&pending.agent_leg).await;
+        if virtual_transferor {
+            self.release_virtual_transfer_agent(&pending.agent_leg).await;
+        } else {
+            self.release_api_transfer_agent_leg(&pending.agent_leg).await;
+        }
         if let Some(blind_transfer_release) = blind_release {
             self.emit_typed_rwi_event(&crate::rwi::event::BlindTransferDispatched {
                 transfer,
@@ -3164,6 +3232,15 @@ impl SipSession {
         );
         self.meta.transfer_in_progress = false;
         self.sync_rtp_timeout_pause();
+        // Virtual transferor (single-leg originate): the transferor never
+        // left, so a failed target leaves the original single-leg call as it
+        // was — clear the deferred customer↔target bridge instead of
+        // re-arming (customer == agent would bridge a leg with itself).
+        if self.virtual_transferor_session(&pending.agent_leg) {
+            self.clear_bridge().await;
+            self.update_media_path().await;
+            return;
+        }
         let agent_alive = self.legs.get(&pending.agent_leg).is_some_and(|leg| {
             matches!(leg.state, LegState::Connected | LegState::Hold)
         });

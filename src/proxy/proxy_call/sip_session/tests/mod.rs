@@ -6738,6 +6738,148 @@ async fn resolve_cc_customer_leg_requires_live_peer() {
     assert_eq!(session.resolve_cc_customer_leg(&caller), None);
 }
 
+/// The VIRTUAL-TRANSFEROR originate shape: an RWI originate is a ONE-leg
+/// outbound call — the originator (agent) has no dialog; the customer dialog
+/// occupies the caller slot. The customer-anchored transfer used to fail
+/// with "No customer leg for a customer-anchored transfer" (the positional
+/// fallback only ever looks at the OPPOSITE slot). The resolver must return
+/// the caller leg itself, while the same single-live-caller shape on an
+/// INBOUND session (customer == caller by definition) and any shape that
+/// still owns a callee slot keep the old resolution.
+#[tokio::test]
+async fn resolve_cc_customer_leg_virtual_transferor_originate() {
+    use crate::call::{DialDirection, Dialplan, TransactionCookie};
+    use crate::proxy::tests::common::{create_test_request, create_test_server};
+    let (server, _) = create_test_server().await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "1002",
+        None,
+        "rustpbx.com",
+        None,
+    );
+    let context = CallContext {
+        session_id: "originate-single-leg".into(),
+        dialplan: Arc::new(Dialplan::new(
+            "originate-single-leg".into(),
+            request,
+            DialDirection::Outbound,
+        )),
+        cookie: TransactionCookie::default(),
+        start_time: Instant::now(),
+        original_caller: "sip:1001@rustpbx.com".into(),
+        original_callee: "sip:1002@rustpbx.com".into(),
+        max_forwards: 70,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        metadata: None,
+    };
+    let (mut session, handle, _rx) = SipSession::new_uac(
+        server.clone(),
+        CancellationToken::new(),
+        None,
+        context,
+        false,
+    );
+    server
+        .active_call_registry
+        .register_handle("originate-single-leg".into(), handle);
+
+    let caller = LegId::from("caller");
+    let mut caller_leg = Leg::new(caller.clone());
+    caller_leg.agent_id = Some("1001".into());
+    caller_leg.state = LegState::Connected;
+    session.legs.insert(caller.clone(), caller_leg);
+
+    // Single live leg, no callee slot: the caller leg IS the customer.
+    assert_eq!(
+        session.resolve_cc_customer_leg(&caller),
+        Some(caller.clone()),
+        "the originate customer dialog must hand off to the transfer target"
+    );
+    // The agent stamp is irrelevant to the shape (the seat stamp may or may
+    // not have landed yet when the API transfer arrives).
+    let unstamped = {
+        let mut leg = session.legs.get_mut(&caller).unwrap();
+        leg.agent_id = None;
+        leg.clone()
+    };
+    session.legs.insert(caller.clone(), unstamped);
+    assert_eq!(session.resolve_cc_customer_leg(&caller), Some(caller.clone()));
+    // A dead caller (call already ending) is nobody to hand off from.
+    session.update_leg_state(&caller, LegState::Ended);
+    assert_eq!(session.resolve_cc_customer_leg(&caller), None);
+
+    // Control: a callee slot that was actually DIALED (endpoint stamped, even
+    // pre-answer) is a device-dialed call — the caller slot there is the
+    // AGENT's dialog and must never resolve as the customer.
+    let dialed_callee = LegId::from("callee");
+    let mut dialed = Leg::new(dialed_callee.clone());
+    dialed.endpoint = Some("sip:1002@rustpbx.com".into());
+    dialed.state = LegState::Ringing;
+    session.legs.insert(dialed_callee.clone(), dialed);
+    session.update_leg_state(&caller, LegState::Connected);
+    assert_eq!(
+        session.resolve_cc_customer_leg(&caller),
+        None,
+        "a dialed-but-not-answered callee keeps the device-dialed resolution"
+    );
+}
+
+/// The INBOUND mirror must NOT take the virtual-transferor branch: the
+/// caller slot is the customer by definition there, and an agent leg that
+/// resolves to "caller" (self-dispatch residual) has no hand-off target —
+/// the transfer must keep failing loudly instead of anchoring on the
+/// customer's own dialog.
+#[tokio::test]
+async fn resolve_cc_customer_leg_inbound_single_leg_stays_unresolved() {
+    use crate::call::{DialDirection, Dialplan, TransactionCookie};
+    use crate::proxy::tests::common::{create_test_request, create_test_server};
+    let (server, _) = create_test_server().await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "1001",
+        None,
+        "rustpbx.com",
+        None,
+    );
+    let context = CallContext {
+        session_id: "inbound-single-leg".into(),
+        dialplan: Arc::new(Dialplan::new(
+            "inbound-single-leg".into(),
+            request,
+            DialDirection::Inbound,
+        )),
+        cookie: TransactionCookie::default(),
+        start_time: Instant::now(),
+        original_caller: "sip:1001@rustpbx.com".into(),
+        original_callee: "sip:*82support@rustpbx.com".into(),
+        max_forwards: 70,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        metadata: None,
+    };
+    let (mut session, handle, _rx) = SipSession::new_uac(
+        server.clone(),
+        CancellationToken::new(),
+        None,
+        context,
+        false,
+    );
+    server
+        .active_call_registry
+        .register_handle("inbound-single-leg".into(), handle);
+
+    let caller = LegId::from("caller");
+    let mut caller_leg = Leg::new(caller.clone());
+    caller_leg.state = LegState::Connected;
+    session.legs.insert(caller.clone(), caller_leg);
+
+    assert_eq!(
+        session.resolve_cc_customer_leg(&caller),
+        None,
+        "an inbound single-leg session has no separate customer to hand off"
+    );
+}
+
 /// Same hand-off with the QUEUE-DISPATCHED agent shape: the agent dials into
 /// a DYNAMIC leg (`LegPurpose::Agent`, stamped with the agent id) bridged to
 /// the caller — previously `resolve_cc_customer_leg` only knew the
