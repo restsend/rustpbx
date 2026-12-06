@@ -232,6 +232,8 @@ impl ConferenceAudioMixer {
         let mut ticker = tokio::time::interval(period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut started = false;
+        // Forensics probe counter (see the mix-probe block below).
+        let mut mix_probe_ticks: u64 = 0;
         // Room timeline, in samples at `sample_rate`. Anchored lazily at the
         // earliest queued audio so a late joiner's own timestamp base never
         // adds artificial leading silence.
@@ -363,6 +365,46 @@ impl ConferenceAudioMixer {
                     let any_audio = frames.iter().any(Option::is_some);
                     if any_audio {
                         primed = true;
+                    }
+
+                    // Forensics (2026-12-06: a member received a silent mix
+                    // while another member heard the broadcast in the same
+                    // room): sample the per-output contributions while any
+                    // input contributes, rate-limited to every ~2 s.
+                    if let Some(pb_index) = participants.iter().position(|p| {
+                        p.leg_id.as_str().contains("-playback-")
+                    }) {
+                        mix_probe_ticks += 1;
+                        if frames.get(pb_index).is_some_and(Option::is_some)
+                            && mix_probe_ticks.is_multiple_of(100)
+                        {
+                            let snapshot: Vec<String> = participants
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| {
+                                    let contribs: Vec<String> = participants
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(j, _)| *j != i)
+                                        .filter(|(j, _)| frames[*j].is_some())
+                                        .map(|(j, _)| {
+                                            if j == pb_index { "PB".to_string() } else { "leg".to_string() }
+                                        })
+                                        .collect();
+                                    let deque = p.input.len();
+                                    format!(
+                                        "{}[{}]: {:?} (deque {deque})",
+                                        p.leg_id.as_str().rsplit('-').next().unwrap_or("?"),
+                                        i,
+                                        contribs
+                                    )
+                                })
+                                .collect();
+                            debug!(
+                                tick = mix_probe_ticks,
+                                "mix probe: {}", snapshot.join(" | ")
+                            );
+                        }
                     }
 
                     for (output_index, output) in participants.iter().enumerate() {
