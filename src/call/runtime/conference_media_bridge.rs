@@ -1536,3 +1536,21 @@ mod tests {
     }
 
 }
+#[cfg(test)]
+mod resampler_probe_tests {
+    /// Release-mode probe: the FIR resampler dispatches by SIMD level, so a
+    /// debug-only pass does not prove the release path. Run with:
+    /// cargo test --release resampler_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn resampler_probe() {
+        use crate::call::runtime::resample_fir_into;
+        let mut r: Option<(u32, u32, audio_codec::BoxedResampler)> = None;
+        let input: Vec<i16> = vec![8_000i16; 160];
+        let mut out = Vec::new();
+        for i in 0..4 {
+            assert!(resample_fir_into(&mut r, &input, 8000, 16000, &mut out));
+            println!("chunk {i}: in={} out={}", input.len(), out.len());
+        }
+    }
+}

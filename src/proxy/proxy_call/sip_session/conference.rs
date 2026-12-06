@@ -517,15 +517,41 @@ async fn broadcast_feed_loop(
     // contract as the reverse loop (see `resample_fir_into`).
     let mut resampler: Option<(u32, u32, audio_codec::BoxedResampler)> = None;
     let mut out = Vec::new();
+    // Wall-clock pacing. The mixing loop services its inputs arm between
+    // ticks, so a producer at wire speed is drained instantly and the room's
+    // bounded deque just drop-oldest spot-samples the tone — rendered as a
+    // drifting ~1/4-speed alias (observed 2026-12-06: 620 Hz played as a
+    // wandering 146-184 Hz, 1.99M frames pushed in 8 s, overflow_frames
+    // 1.99M). One 20 ms chunk per interval tick IS the real-time cadence the
+    // room clock consumes; SKIP keeps a late tick from bursting a backlog.
+    let period_ms = (chunk as u64 * 1000) / source_rate as u64;
+    let mut pacer = tokio::time::interval(std::time::Duration::from_millis(period_ms.max(1)));
+    pacer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let started = std::time::Instant::now();
+    let mut sent_frames = 0usize;
     loop {
-        if cancel.is_cancelled() {
-            return true;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                info!(
+                    frames = sent_frames,
+                    secs = started.elapsed().as_secs_f32(),
+                    "Conference broadcast feed cancelled"
+                );
+                return true;
+            }
+            _ = pacer.tick() => {}
         }
         let mut buf = vec![0i16; chunk];
         let n = source.read_samples(&mut buf);
         if n == 0 {
             // Looping sources reset internally; 0 here means a reset failure
             // (or a looping empty file) — treat either as completion.
+            info!(
+                frames = sent_frames,
+                secs = started.elapsed().as_secs_f32(),
+                "Conference broadcast feed EOF"
+            );
             return false;
         }
         buf.truncate(n);
@@ -548,6 +574,15 @@ async fn broadcast_feed_loop(
             // The room was destroyed or the pseudo participant was removed:
             // nowhere left to deliver the play.
             return true;
+        }
+        sent_frames += 1;
+        if sent_frames == 200 {
+            let rate = sent_frames as f32 / started.elapsed().as_secs_f32();
+            info!(
+                frames = sent_frames,
+                fps = rate,
+                "Conference broadcast feed pacing at 4s"
+            );
         }
     }
 }
@@ -593,8 +628,11 @@ mod broadcast_tests {
         ));
 
         // Members must hear the tone (members hear everything except their
-        // own ingress; neither member speaks here).
+        // own ingress; neither member speaks here) at the RIGHT pitch: the
+        // feed resamples 8k -> 16k room -> the member's output, and any rate
+        // error along that chain shifts the dominant bin.
         let mut heard_a = false;
+        let mut samples_a: Vec<i16> = Vec::new();
         let mut heard_b = false;
         for _ in 0..400 {
             advance(Duration::from_millis(20)).await;
@@ -603,13 +641,16 @@ mod broadcast_tests {
                 if frame.samples.iter().any(|&s| s.abs() > 1_000) {
                     heard_a = true;
                 }
+                if heard_a {
+                    samples_a.extend_from_slice(&frame.samples);
+                }
             }
             while let Ok(frame) = rx_b.try_recv() {
                 if frame.samples.iter().any(|&s| s.abs() > 1_000) {
                     heard_b = true;
                 }
             }
-            if heard_a && heard_b {
+            if heard_a && heard_b && samples_a.len() >= 16_000 * 2 {
                 break;
             }
         }
@@ -617,6 +658,46 @@ mod broadcast_tests {
             heard_a && heard_b,
             "every room member must hear the broadcast (a={heard_a} b={heard_b})"
         );
+        // Pitch gate: the dominant bin of member A's collected output must
+        // stay on the injected 620 Hz (±10 Hz). A 4% rate error lands at
+        // ~645 Hz (observed end-to-end 2026-12-06 before this gate).
+        {
+            use std::f64::consts::PI;
+            let seg: Vec<f32> = samples_a
+                .iter()
+                .take(16_000 * 2)
+                .enumerate()
+                .map(|(i, &s)| {
+                    let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / 16_000.0).cos();
+                    s as f32 * w as f32
+                })
+                .collect();
+            let len = seg.len() as f64;
+            let mut best = (0.0f32, 0.0f64);
+            // DFT scan at 2 Hz resolution across 500..750 Hz.
+            let mut f = 500.0f64;
+            while f <= 750.0 {
+                let mut re = 0f32;
+                let mut im = 0f32;
+                let step = (2.0 * PI * f / 16_000.0) as f32;
+                for (i, &s) in seg.iter().enumerate() {
+                    let ang = step * i as f32;
+                    re += s * ang.cos();
+                    im -= s * ang.sin();
+                }
+                let mag = (re * re + im * im).sqrt();
+                if mag > best.0 {
+                    best = (mag, f);
+                }
+                f += 2.0;
+            }
+            let dominant = best.1;
+            assert!(
+                best.0 > 0.0 && (dominant - 620.0).abs() <= 10.0,
+                "broadcast pitch shifted: dominant {dominant:.1}Hz (mag {}), want 620±10",
+                best.0
+            );
+        }
 
         // A finite source ends the feed with `interrupted: false` (natural
         // EOF) — the 400 ms tone is exhausted well within the advanced time.

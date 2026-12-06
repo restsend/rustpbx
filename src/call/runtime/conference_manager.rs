@@ -712,7 +712,24 @@ impl ConferenceManager {
             return Ok(false);
         };
         match mixer.remove_participant(source_id).await {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                // Forensics (2026-12-06 pitch-shifted broadcast render): the
+                // counters expose the broadcast slot's consumption — late /
+                // overflow / missing ticks here point at pacing or clock
+                // anomalies while it was in the mix.
+                let stats = mixer.stats();
+                debug!(
+                    conf_id = %conf_id.0,
+                    leg_id = %source_id,
+                    missing_leg_ticks = stats.missing_leg_ticks,
+                    late_frames = stats.late_frames,
+                    overflow_frames = stats.overflow_frames,
+                    output_overflow_frames = stats.output_overflow_frames,
+                    producer_reanchors = stats.producer_reanchors,
+                    "Broadcast removed — conference mixer counters"
+                );
+                Ok(true)
+            }
             Err(error) => {
                 debug!(
                     conf_id = %conf_id.0,
