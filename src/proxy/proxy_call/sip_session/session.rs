@@ -111,6 +111,18 @@ pub(super) struct ConferenceAttachment {
     pub pre_transfer_state: Option<LegState>,
 }
 
+/// One synthesized member of the client-side local 3-way room: the leg
+/// identity with its unsuppressed role and the canonical agent identity
+/// behind it. The member face DESCRIBES the member, so the mirror-leg
+/// suppression that guards the `call_*` role contract does not apply — the
+/// role snapshot is the plain `Leg::leg_role`.
+#[derive(Debug, Clone)]
+pub(super) struct LocalThreeWayMember {
+    pub leg_id: LegId,
+    pub role: String,
+    pub agent_id: Option<String>,
+}
+
 /// Client-side local 3-way room (restsend `consult-state=merged` marker).
 /// The conference exists only inside the transferor's UA — the server never
 /// creates a room or mixes audio — so the `conference_*` event trio is
@@ -120,9 +132,17 @@ pub(super) struct ConferenceAttachment {
 #[derive(Debug, Clone)]
 pub(super) struct LocalThreeWayRoom {
     pub conf_id: String,
-    /// Legs that were live at the merge edge, with their `leg_role` snapshot
-    /// (roles must survive the leg registry removal at teardown).
-    pub members: Vec<(LegId, Option<String>)>,
+    /// Consultation originator (the merge's business actor) and the main
+    /// call's direction, captured at the merge edge. Left events keep the
+    /// same attribution face after the legs are gone (2026-12-02 vendor
+    /// report: the add must name the chairman, the remove must name the
+    /// removed member's agent or the chairman, both with the main-call
+    /// direction).
+    pub chairman: Option<String>,
+    pub direction: Option<String>,
+    /// Members live at the merge edge (identity/role/agent snapshots must
+    /// survive the leg registry removal at teardown).
+    pub members: Vec<LocalThreeWayMember>,
 }
 
 struct RoutedConsultationOrigin {
@@ -131,6 +151,7 @@ struct RoutedConsultationOrigin {
     connected: bool,
 }
 
+#[derive(Clone)]
 struct RoutedConsultationDataJoin {
     parent_session_id: String,
     session_id: String,
@@ -4570,13 +4591,20 @@ impl SipSession {
         if let Some(callee_id) = callee_id {
             Self::set_pinned_agent_id(&self.extensions, &callee_id);
         }
-        let root = self
+        let parent_meta = self
             .server
             .rwi_gateway
             .as_ref()
-            .and_then(|gw| gw.read().meta_store.get_sync(owner.session_id()))
-            .and_then(|meta| meta.session_id)
+            .and_then(|gw| gw.read().meta_store.get_sync(owner.session_id()));
+        let root = parent_meta
+            .as_ref()
+            .and_then(|meta| meta.session_id.clone())
             .unwrap_or_else(|| parent.clone());
+        // The local-3-way conference face attributes its facts to the MAIN
+        // call; remember the parent's direction for the synthesized events
+        // (falls back to the consult direction when unresolvable).
+        self.meta.consult_parent_direction =
+            parent_meta.as_ref().and_then(|meta| meta.direction.clone());
         if registered_consult_target {
             // The existing direct agent-to-agent flow uses this root for
             // hold/switch events and the attended-transfer control path.
@@ -4592,10 +4620,17 @@ impl SipSession {
                 );
             }
             self.meta.consult_parent_session_id = Some(root.clone());
+            // The consult dial enters a queue either as a dialplan application
+            // (restsend dialplans: `app_name="queue"`) or through a queue
+            // route action (`DialplanFlow::Queue`) — both are the same
+            // business flow and must carry the same consultation face
+            // (2026-12-02 vendor report acceptance #1-#3; the route-action
+            // entry lost the whole origin face).
             if self.context.dialplan.direction == DialDirection::Outbound
                 && matches!(&self.context.dialplan.flow,
                     crate::call::DialplanFlow::Application { app_name, .. }
                     if matches!(app_name.as_str(), "ivr" | "queue"))
+                || matches!(&self.context.dialplan.flow, crate::call::DialplanFlow::Queue { .. })
             {
                 let origin = RoutedConsultationOrigin {
                     agent_id: caller.agent_id,
@@ -6005,11 +6040,102 @@ impl SipSession {
         None
     }
 
+    /// Consultation originator for the synthesized local-3-way face: the
+    /// routed-consult record first, then the caller leg's agent identity
+    /// (device-dialed external consult). `None` when the chairman cannot be
+    /// determined — the trio then keeps today's meta-level face.
+    fn local_three_way_chairman(&self) -> Option<String> {
+        if let Some(origin) = self.routed_consultation_origin.as_ref() {
+            return Some(origin.agent_id.clone());
+        }
+        self.legs
+            .get(&LegId::from("caller"))
+            .and_then(|leg| leg.agent_id.clone())
+    }
+
+    /// Consult connection's business parent for the merged-stage facts.
+    fn local_three_way_consult_parent(&self) -> Option<String> {
+        if let Some(origin) = self.routed_consultation_origin.as_ref() {
+            return Some(origin.root_session_id.clone());
+        }
+        if let Some(parent) = self
+            .extensions
+            .read()
+            .get::<crate::proxy::proxy_call::session_hooks::VerifiedConsultationParent>()
+        {
+            return Some(parent.root_session_id.clone());
+        }
+        self.meta.consult_parent_session_id.clone()
+    }
+
+    /// The merge ends the independent consultation at the join edge — the
+    /// originator's dialog stage advances to `merged` and the consulted
+    /// agent's disposition becomes `merged` (callType=4 business facts,
+    /// 2026-12-02 vendor report). The real BYE later keeps its own
+    /// `released` / `closed` with its own reason, so the routed origin
+    /// record must NOT be consumed here.
+    fn emit_local_three_way_consultation_merged(
+        &self,
+        chairman: &str,
+        consult_parent: Option<&str>,
+        consult_agent: Option<&str>,
+    ) {
+        let Some(parent) = consult_parent else {
+            warn!(session_id = %self.id,
+                "local 3-way merge without a resolvable consultation parent — merged facts skipped");
+            return;
+        };
+        self.emit_consultation_origin(chairman, parent, "merged", None, None);
+        if let Some(agent_id) = consult_agent {
+            let join = match self.routed_consultation_data_join.as_ref() {
+                Some(join) => join.clone(),
+                None => {
+                    // Same-node agent consults carry no stamped data join;
+                    // a throwaway carrier keeps the merged disposition
+                    // without feeding the teardown `closed` path.
+                    let initial =
+                        self.caller_dialog.as_ref().map(|dialog| dialog.initial_request());
+                    RoutedConsultationDataJoin {
+                        parent_session_id: parent.to_string(),
+                        session_id: self.context.session_id.clone(),
+                        originating_agent_id: chairman.to_string(),
+                        peer_dialog_ids: HashSet::new(),
+                        sip_headers: Self::routed_sip_headers(
+                            &self.context,
+                            initial.as_ref().unwrap_or(&self.context.dialplan.original),
+                        ),
+                    }
+                }
+            };
+            self.emit_consultation_merged_outcome(&join, agent_id);
+        }
+    }
+
+    /// `call_consultation_outcome` with `consultation_outcome=merged`: the
+    /// consulted agent's independent consultation ended because it joined
+    /// the originator's local conference.
+    fn emit_consultation_merged_outcome(&self, join: &RoutedConsultationDataJoin, agent_id: &str) {
+        let physical = &self.context.session_id;
+        self.emit_typed_rwi_event(&crate::rwi::event::CallConsultationOutcome {
+            call_id: physical,
+            session_id: physical,
+            consult_session_id: &join.session_id,
+            consult_parent_session_id: &join.parent_session_id,
+            consultation_outcome: "merged",
+            sip_headers: &join.sip_headers,
+            consultation_peer_dialog_id: None,
+            agent_id: Some(agent_id),
+            retained_transfer: None,
+            transfer_source: None,
+        });
+    }
+
     /// Client-side local 3-way merge (explicit local marker at device ingress).
     /// The room is latched here to suppress repeated merge notifications.
-    /// Members are the legs live at the merge edge
-    /// with their role snapshot; teardowns emit `conference_member_left` (see
-    /// `emit_rwi_leg_hangup` / the session-teardown sweep).
+    /// Members are the legs live at the merge edge with their identity/role/
+    /// agent snapshots; teardowns emit `conference_member_left` (see
+    /// `emit_rwi_leg_hangup` / the session-teardown sweep) attributed to the
+    /// removed member's agent or the chairman, with the main-call direction.
     fn note_local_three_way_merged(&mut self) {
         {
             // Already attached to a real PBX conference room — its own
@@ -6027,17 +6153,19 @@ impl SipSession {
             }
             let call_id = self.context.session_id.to_string();
             let conf_id = format!("consult-{}", call_id);
-            let members: Vec<(LegId, Option<String>)> = self
+            let members: Vec<LocalThreeWayMember> = self
                 .legs
                 .iter()
                 .filter(|(_, leg)| {
                     matches!(leg.state, crate::call::domain::LegState::Connected | crate::call::domain::LegState::Hold)
                 })
-                .map(|(id, _)| {
-                    // Same role semantics as the call_* event stream — the
-                    // child-session callee slot carries the pinned role.
-                    let role = self.leg_role_of(id.as_str());
-                    (id.clone(), role)
+                .map(|(id, leg)| LocalThreeWayMember {
+                    leg_id: id.clone(),
+                    // The member face describes the member itself: the
+                    // plain leg role (the call_* mirror-leg suppression
+                    // does not apply to conference membership).
+                    role: leg.leg_role().to_string(),
+                    agent_id: leg.agent_id.clone(),
                 })
                 .collect();
             if members.is_empty() {
@@ -6045,22 +6173,43 @@ impl SipSession {
                     "consult-state=merged at terminal hop but no connected legs — conference events skipped");
                 return;
             }
+            let chairman = self.local_three_way_chairman();
+            let consult_parent = self.local_three_way_consult_parent();
+            let direction = self.meta.consult_parent_direction.clone();
+            let consult_member = members.iter().find(|member| member.leg_id.as_str() != "caller");
+            // The merge ends the independent consultation at the join edge,
+            // BEFORE the member adds; the real BYE keeps its own later
+            // release with its own reason.
+            if let (Some(chairman), Some(consult_member)) = (chairman.as_deref(), consult_member)
+            {
+                self.emit_local_three_way_consultation_merged(
+                    chairman,
+                    consult_parent.as_deref(),
+                    consult_member.agent_id.as_deref(),
+                );
+            }
             info!(session_id = %self.id, %conf_id, members = ?members,
                 "Synthesizing client-side local 3-way conference events");
             *room = Some(LocalThreeWayRoom {
                 conf_id: conf_id.clone(),
+                chairman: chairman.clone(),
+                direction: direction.clone(),
                 members: members.clone(),
             });
             self.emit_typed_rwi_event(&crate::rwi::ConferenceCreated {
                 conf_id: conf_id.clone(),
                 call_id: Some(call_id.clone()),
+                agent_id: chairman.clone(),
+                direction: direction.clone(),
             });
-            for (leg_id, leg_role) in &members {
+            for member in &members {
                 self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberJoined {
                     conf_id: conf_id.clone(),
                     call_id: call_id.clone(),
-                    leg_id: Some(leg_id.to_string()),
-                    leg_role: leg_role.clone(),
+                    leg_id: Some(member.leg_id.to_string()),
+                    leg_role: Some(member.role.clone()),
+                    agent_id: chairman.clone(),
+                    direction: direction.clone(),
                 });
             }
         }
@@ -6069,10 +6218,14 @@ impl SipSession {
     fn remove_local_three_way_member(&self, id: &LegId) {
         let mut local_room = self.local_three_way.lock();
         if let Some(room) = local_room.as_mut()
-            && let Some(position) = room.members.iter().position(|(member, _)| member == id)
+            && let Some(position) = room.members.iter().position(|member| &member.leg_id == id)
         {
-            let (leg_id, leg_role) = room.members.remove(position);
+            let member = room.members.remove(position);
             let conf_id = room.conf_id.clone();
+            // Deletion attribution: the removed member's own agent identity,
+            // else the chairman (external third parties have none).
+            let agent_id = member.agent_id.clone().or_else(|| room.chairman.clone());
+            let direction = room.direction.clone();
             if room.members.is_empty() {
                 *local_room = None;
             }
@@ -6080,8 +6233,10 @@ impl SipSession {
             self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberLeft {
                 conf_id,
                 call_id: self.context.session_id.clone(),
-                leg_id: Some(leg_id.to_string()),
-                leg_role,
+                leg_id: Some(member.leg_id.to_string()),
+                leg_role: Some(member.role),
+                agent_id,
+                direction,
             });
         }
     }
@@ -6089,12 +6244,14 @@ impl SipSession {
     fn end_local_three_way(&self) {
         let room = self.local_three_way.lock().take();
         if let Some(room) = room {
-            for (leg_id, leg_role) in room.members {
+            for member in room.members {
                 self.emit_typed_rwi_event(&crate::rwi::ConferenceMemberLeft {
                     conf_id: room.conf_id.clone(),
                     call_id: self.context.session_id.clone(),
-                    leg_id: Some(leg_id.to_string()),
-                    leg_role,
+                    leg_id: Some(member.leg_id.to_string()),
+                    leg_role: Some(member.role),
+                    agent_id: member.agent_id.or_else(|| room.chairman.clone()),
+                    direction: room.direction.clone(),
                 });
             }
         }

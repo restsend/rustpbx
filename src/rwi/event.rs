@@ -859,6 +859,18 @@ pub struct ConferenceCreated {
     /// it absent (broadcast, unenriched — historical wire shape).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// Business actor of the room creation — the consultation originator
+    /// (chairman), not the consulted agent the synthesized session's meta
+    /// carries. The meta-level `agent_id` enrichment only fills absent keys,
+    /// so an explicit value here always wins (2026-12-02 vendor report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Main-call direction of the business fact. The synthesized session is
+    /// the outbound consult leg, so the meta-level `direction` enrichment
+    /// would report the consult's direction; the conference add belongs to
+    /// the main call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
 }
 impl RwiEventSpec for ConferenceCreated {
     const TYPE: &'static str = "conference_created";
@@ -1173,6 +1185,14 @@ pub struct ConferenceMemberJoined {
     pub leg_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leg_role: Option<String>,
+    /// See [`ConferenceCreated::agent_id`] — the join is the chairman's
+    /// business action, so synthesized joins carry the chairman even when
+    /// the session meta attributes the call to the consulted agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// See [`ConferenceCreated::direction`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
 }
 rwi_event!(ConferenceMemberJoined, "conference_member_joined");
 
@@ -1185,6 +1205,15 @@ pub struct ConferenceMemberLeft {
     pub leg_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leg_role: Option<String>,
+    /// Deletion attribution: the removed member's own agent identity when
+    /// the member is an agent, else the chairman (external third parties
+    /// have no agent identity — the decrease is recorded under the
+    /// chairman, 2026-12-02 vendor report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// See [`ConferenceCreated::direction`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
 }
 rwi_event!(ConferenceMemberLeft, "conference_member_left");
 
@@ -1800,5 +1829,81 @@ mod tests {
     fn queue_overflow_joined_event_type() {
         assert_eq!(QueueOverflowJoined::TYPE, "queue_overflow_joined");
         assert_eq!(QueueLeft::TYPE, "queue_left");
+    }
+
+    /// The synthesized local-3-way family carries explicit `agent_id` /
+    /// `direction` attribution that must WIN over the meta-level
+    /// enrichment (the synthesized session's meta attributes the call to
+    /// the consulted agent with the consult's direction — 2026-12-02
+    /// vendor report). Absent fields must keep falling back to the meta.
+    #[test]
+    fn local_three_way_family_overrides_meta_enrichment() {
+        let ctx = EventCallContext {
+            session_id: Some("root-call".into()),
+            agent_id: Some("consulted-agent".into()),
+            direction: Some("outbound".into()),
+            consult_parent_session_id: Some("root-call".into()),
+            ..Default::default()
+        };
+
+        let created = to_flat_payload(
+            &ConferenceCreated {
+                conf_id: "consult-call-1".into(),
+                call_id: Some("call-1".into()),
+                agent_id: Some("chairman".into()),
+                direction: Some("inbound".into()),
+            },
+            Some(&ctx),
+        );
+        assert_eq!(created["agent_id"], "chairman", "explicit attribution wins");
+        assert_eq!(created["direction"], "inbound", "explicit direction wins");
+        assert_eq!(created["consult_parent_session_id"], "root-call");
+
+        let joined = to_flat_payload(
+            &ConferenceMemberJoined {
+                conf_id: "consult-call-1".into(),
+                call_id: "call-1".into(),
+                leg_id: Some("caller".into()),
+                leg_role: Some("caller".into()),
+                agent_id: Some("chairman".into()),
+                direction: Some("inbound".into()),
+            },
+            Some(&ctx),
+        );
+        assert_eq!(joined["agent_id"], "chairman");
+        assert_eq!(joined["direction"], "inbound");
+
+        // Deletion attribution: the removed member's own agent identity.
+        let left = to_flat_payload(
+            &ConferenceMemberLeft {
+                conf_id: "consult-call-1".into(),
+                call_id: "call-1".into(),
+                leg_id: Some("consult-x".into()),
+                leg_role: Some("agent".into()),
+                agent_id: Some("consulted-agent".into()),
+                direction: Some("inbound".into()),
+            },
+            Some(&ctx),
+        );
+        assert_eq!(
+            left["agent_id"], "consulted-agent",
+            "the removed member's agent identity wins over the chairman"
+        );
+
+        // Unresolvable attribution stays absent from the wire payload so the
+        // meta-level enrichment keeps filling it (today's face).
+        let bare = to_flat_payload(
+            &ConferenceMemberJoined {
+                conf_id: "consult-call-1".into(),
+                call_id: "call-1".into(),
+                leg_id: Some("caller".into()),
+                leg_role: Some("caller".into()),
+                agent_id: None,
+                direction: None,
+            },
+            Some(&ctx),
+        );
+        assert_eq!(bare["agent_id"], "consulted-agent", "enrichment fills absent keys");
+        assert_eq!(bare["direction"], "outbound", "enrichment fills absent keys");
     }
 }

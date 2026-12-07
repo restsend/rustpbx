@@ -35,6 +35,14 @@ pub struct CallMeta {
     pub root_session_id: Option<String>,
     /// Verified business parent of a device-dialed consultation.
     pub consult_parent_session_id: Option<String>,
+    /// Main-call direction captured when the consultation parent was
+    /// verified. The synthesized local-3-way conference family attributes
+    /// its business facts to the MAIN call, so its events must carry the
+    /// parent's direction, not the consult leg's `outbound` (2026-12-02
+    /// vendor report). `None` when the parent's meta was not resolvable at
+    /// consult setup — the event then falls back to the meta-level
+    /// enrichment like today.
+    pub consult_parent_direction: Option<String>,
     /// Originator's consultation ID for business events on the receiving node.
     pub consult_session_id: Option<String>,
     /// Declared dial intent inherited from the dispatching node when this
