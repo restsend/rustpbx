@@ -192,6 +192,7 @@ pub(crate) struct EgressCodec {
 /// PeerConnection). Stop by dropping the pipeline or calling [`Self::stop`].
 pub(crate) struct EgressPipeline {
     volume: crate::volume_stats::VolumeSink,
+    volume_enabled: AtomicBool,
     cmd_tx: mpsc::Sender<EgressCmd>,
     cancel: CancellationToken,
 }
@@ -261,6 +262,7 @@ impl EgressPipeline {
             cmd_tx,
             cancel,
             volume,
+            volume_enabled: AtomicBool::new(false),
         }
     }
 
@@ -268,9 +270,14 @@ impl EgressPipeline {
                                   identity: Option<(String, String)>) -> anyhow::Result<()> {
         self.cmd_tx
             .try_send(EgressCmd::VolumeStats { enabled, config, identity })
-            .map_err(|error| anyhow::anyhow!("volume stats configuration failed: {error}"))
+            .map_err(|error| anyhow::anyhow!("volume stats configuration failed: {error}"))?;
+        self.volume_enabled.store(enabled, Ordering::Release);
+        Ok(())
     }
     pub(crate) async fn finalize_volume(&self) -> Result<()> {
+        if !self.volume_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (completed, receiver) = oneshot::channel();
         self.cmd_tx.try_send(EgressCmd::FinalizeVolume(completed))
             .map_err(|error| anyhow::anyhow!("volume finalization command failed: {error}"))?;
