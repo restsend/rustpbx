@@ -678,3 +678,491 @@ async fn local_three_way_merge_synthesizes_conference_event_trio() {
     assert_eq!(swept[0].payload["leg_id"], "caller");
     assert_eq!(swept[0].payload["leg_role"], "caller");
 }
+
+/// 2026-12-02 vendor report, agent-consult shape: at the merge edge the
+/// originator's dialog stage advances to `merged` BEFORE the room events and
+/// the consulted agent's disposition becomes `merged`; the synthesized family
+/// attributes its facts to the CHAIRMAN with the MAIN-call direction — the
+/// explicit values must win over the meta enrichment that would otherwise
+/// fill the consulted agent and the consult direction. The mirror leg keeps
+/// its unsuppressed role on the member face, and the later real BYE keeps its
+/// own `released` stage with its reason (the merge must not consume the
+/// origin record).
+#[tokio::test]
+async fn local_three_way_merge_reports_merged_facts_and_chairman_attribution() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    // The synthesized session's meta: consulted-agent attribution with the
+    // consult direction — exactly what the enrichment would fill today.
+    gateway.meta_store.insert(
+        "test-session".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1002".into()),
+            direction: Some("outbound".into()),
+            consult_parent_session_id: Some("root-call".into()),
+            ..Default::default()
+        },
+    );
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-agent".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+
+    // Routed consult: the origin record names the chairman.
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
+        connected: true,
+    });
+    session.meta.consult_parent_direction = Some("inbound".into());
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    // Mirror-leg shape (home-proxy routed): `leg_role_of` suppresses the
+    // role, but the leg carries the consulted agent's identity.
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("1002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
+    session.note_local_three_way_merged();
+    let mut batch = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        batch.push(entry.event);
+    }
+
+    let origin_merged = batch
+        .iter()
+        .find(|e| e.event_type == "call_consultation_origin")
+        .unwrap_or_else(|| panic!("missing consultation origin merged stage: {batch:?}"));
+    assert_eq!(origin_merged.payload["consultation_stage"], "merged");
+    assert_eq!(
+        origin_merged.payload["agent_id"], "1001",
+        "the originator wins over the consulted-agent enrichment: {origin_merged:?}"
+    );
+    assert_eq!(origin_merged.payload["consult_parent_session_id"], "root-call");
+    assert_eq!(origin_merged.payload["call_id"], "test-session");
+    let outcome_merged = batch
+        .iter()
+        .find(|e| e.event_type == "call_consultation_outcome")
+        .unwrap_or_else(|| panic!("missing consultation outcome merged: {batch:?}"));
+    assert_eq!(outcome_merged.payload["consultation_outcome"], "merged");
+    assert_eq!(outcome_merged.payload["agent_id"], "1002");
+    let order: Vec<&str> = batch.iter().map(|e| e.event_type).collect();
+    let origin_at = order.iter().position(|t| *t == "call_consultation_origin").unwrap();
+    let outcome_at = order.iter().position(|t| *t == "call_consultation_outcome").unwrap();
+    let created_at = order.iter().position(|t| *t == "conference_created").unwrap();
+    assert!(
+        origin_at < created_at && outcome_at < created_at,
+        "merged facts must precede the room events: {order:?}"
+    );
+
+    let created = batch
+        .iter()
+        .find(|e| e.event_type == "conference_created")
+        .expect("room creation must be reported");
+    assert_eq!(
+        created.payload["agent_id"], "1001",
+        "the chairman wins over the consulted-agent enrichment: {created:?}"
+    );
+    assert_eq!(
+        created.payload["direction"], "inbound",
+        "the main-call direction wins over the consult direction: {created:?}"
+    );
+    let joined: Vec<_> = batch
+        .iter()
+        .filter(|e| e.event_type == "conference_member_joined")
+        .collect();
+    assert_eq!(joined.len(), 2);
+    for event in &joined {
+        assert_eq!(event.payload["agent_id"], "1001");
+        assert_eq!(event.payload["direction"], "inbound");
+    }
+    let consult_joined = joined
+        .iter()
+        .find(|e| e.payload["leg_id"] == "consult-x")
+        .expect("consult leg must be a member");
+    assert_eq!(
+        consult_joined.payload["leg_role"], "agent",
+        "the mirror leg's unsuppressed role: {consult_joined:?}"
+    );
+    let caller_joined = joined
+        .iter()
+        .find(|e| e.payload["leg_id"] == "caller")
+        .expect("caller leg must be a member");
+    assert_eq!(caller_joined.payload["leg_role"], "caller");
+
+    // Removal: the deleted member's own agent identity + main direction.
+    session.handle_remove_leg(consult, None).await.unwrap();
+    let mut left = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "conference_member_left" {
+            left.push(entry.event);
+        }
+    }
+    assert_eq!(left.len(), 1, "exactly one member_left: {left:?}");
+    assert_eq!(left[0].payload["leg_id"], "consult-x");
+    assert_eq!(
+        left[0].payload["agent_id"], "1002",
+        "the removed agent is the deletion attribution"
+    );
+    assert_eq!(left[0].payload["direction"], "inbound");
+
+    // The real BYE keeps its own release — the merged emission must not
+    // have consumed the origin record.
+    session.release_consultation_origin(Some("caller"), Some("caller"));
+    let mut released = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "call_consultation_origin" {
+            released.push(entry.event);
+        }
+    }
+    assert_eq!(
+        released.len(),
+        1,
+        "exactly one post-merge release: {released:?}"
+    );
+    assert_eq!(released[0].payload["consultation_stage"], "released");
+    assert_eq!(released[0].payload["reason"], "caller");
+    assert_eq!(released[0].payload["hangup_by"], "caller");
+}
+
+/// External-consult shape: no routed origin record — the chairman comes from
+/// the caller leg's agent identity and the parent from the verified
+/// consultation parent. Only the originator's `merged` stage is emitted (the
+/// external third party has no agent identity, hence no outcome), and the
+/// member deletions attribute to the chairman.
+#[tokio::test]
+async fn local_three_way_merge_external_consult_attributes_to_the_caller_agent() {
+    let gateway = crate::rwi::gateway::RwiGateway::new();
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-external".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+
+    // Device-dialed external consult: the caller leg carries the seat.
+    if let Some(leg) = session.legs.get_mut(&LegId::from("caller")) {
+        leg.agent_id = Some("2001".into());
+        leg.purpose = Some(crate::call::domain::LegPurpose::Agent);
+    }
+    session
+        .extensions
+        .write()
+        .insert(crate::proxy::proxy_call::session_hooks::VerifiedConsultationParent {
+            binding_session_id: "peer-x".into(),
+            root_session_id: "root-2".into(),
+        });
+    session.meta.consult_parent_direction = Some("inbound".into());
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let callee = LegId::from("callee");
+    session.legs.insert(callee.clone(), crate::call::domain::Leg::new(callee.clone()));
+    session.update_leg_state(&callee, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
+    session.note_local_three_way_merged();
+    let mut batch = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        batch.push(entry.event);
+    }
+
+    let origin_merged = batch
+        .iter()
+        .find(|e| e.event_type == "call_consultation_origin")
+        .expect("external merge must advance the originator's stage");
+    assert_eq!(origin_merged.payload["consultation_stage"], "merged");
+    assert_eq!(origin_merged.payload["agent_id"], "2001");
+    assert_eq!(origin_merged.payload["consult_parent_session_id"], "root-2");
+    assert!(
+        !batch.iter().any(|e| e.event_type == "call_consultation_outcome"),
+        "the external third party has no agent identity — no outcome fact: {batch:?}"
+    );
+    for event in batch
+        .iter()
+        .filter(|e| e.event_type.starts_with("conference_"))
+    {
+        assert_eq!(event.payload["agent_id"], "2001");
+        assert_eq!(event.payload["direction"], "inbound");
+    }
+    let mut roles: Vec<&str> = batch
+        .iter()
+        .filter(|e| e.event_type == "conference_member_joined")
+        .filter_map(|e| e.payload["leg_role"].as_str())
+        .collect();
+    roles.sort_unstable();
+    assert_eq!(roles, vec!["agent", "callee"]);
+
+    // Removing the external third party attributes the deletion to the
+    // chairman; the swept chairman leg keeps the same face.
+    session.handle_remove_leg(callee, None).await.unwrap();
+    let mut left = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "conference_member_left" {
+            left.push(entry.event);
+        }
+    }
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].payload["agent_id"], "2001");
+    assert_eq!(left[0].payload["leg_role"], "callee");
+
+    session.cleanup().await;
+    let mut swept = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "conference_member_left" {
+            swept.push(entry.event);
+        }
+    }
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept[0].payload["agent_id"], "2001");
+    assert_eq!(swept[0].payload["direction"], "inbound");
+}
+
+/// Same-node agent consults carry no stamped data join: the merged outcome
+/// must still fire (throwaway carrier, never stored), and neither the merge
+/// nor the teardown may produce a `closed` outcome — that disposition stays
+/// owned by the attended-transfer paths.
+#[tokio::test]
+async fn local_three_way_merge_same_node_agent_consult_emits_merged_outcome_without_closed() {
+    let gateway = crate::rwi::gateway::RwiGateway::new();
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-same-node".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "3001".into(),
+        root_session_id: "root-3".into(),
+        connected: true,
+    });
+    session.meta.consult_parent_direction = Some("inbound".into());
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("3002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
+    session.note_local_three_way_merged();
+    let mut outcomes = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "call_consultation_outcome" {
+            outcomes.push(entry.event);
+        }
+    }
+    assert_eq!(outcomes.len(), 1, "exactly one merged outcome: {outcomes:?}");
+    assert_eq!(outcomes[0].payload["consultation_outcome"], "merged");
+    assert_eq!(outcomes[0].payload["agent_id"], "3002");
+
+    // Teardown must not produce a `closed` outcome: the throwaway carrier
+    // never entered the session's data-join slot.
+    session.cleanup().await;
+    let mut closed = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "call_consultation_outcome" {
+            closed.push(entry.event);
+        }
+    }
+    assert!(
+        closed.is_empty(),
+        "the merge carrier must not feed the teardown closed path: {closed:?}"
+    );
+}
+
+/// The `merged` / `talk` edges are repeatable on the same dialog: every
+/// merge edge emits exactly one set of merged facts and room events, and the
+/// talk edge closes the membership — no accumulation across edges.
+#[tokio::test]
+async fn local_three_way_remerge_edge_emits_merged_facts_once_per_edge() {
+    let gateway = crate::rwi::gateway::RwiGateway::new();
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-remerge".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "4001".into(),
+        root_session_id: "root-4".into(),
+        connected: true,
+    });
+    session.meta.consult_parent_direction = Some("inbound".into());
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("4002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+
+    let merged_facts = |events: &mut tokio::sync::broadcast::Receiver<
+        crate::rwi::gateway::EventCacheEntry,
+    >|
+     -> (usize, usize, usize) {
+        let mut origin = 0;
+        let mut outcome = 0;
+        let mut created = 0;
+        while let Ok(entry) = events.try_recv() {
+            match entry.event.event_type {
+                "call_consultation_origin" => origin += 1,
+                "call_consultation_outcome" => outcome += 1,
+                "conference_created" => created += 1,
+                _ => {}
+            }
+        }
+        (origin, outcome, created)
+    };
+
+    while events.try_recv().is_ok() {}
+    session.note_local_three_way_merged();
+    let (origin, outcome, created) = merged_facts(&mut events);
+    assert_eq!(
+        (origin, outcome, created),
+        (1, 1, 1),
+        "first merge edge emits exactly one set"
+    );
+
+    // talk: membership ends, room unlatched.
+    session.end_local_three_way();
+    let mut lefts = 0;
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "conference_member_left" {
+            lefts += 1;
+        }
+    }
+    assert_eq!(lefts, 2, "the talk edge closes both memberships");
+
+    // Second merge edge: one fresh set again.
+    session.note_local_three_way_merged();
+    let (origin, outcome, created) = merged_facts(&mut events);
+    assert_eq!(
+        (origin, outcome, created),
+        (1, 1, 1),
+        "the re-merge edge emits exactly one fresh set"
+    );
+}
+
+/// The merge edge rides a body-less in-dialog UPDATE; the synthesis belongs
+/// to the DEVICE-FACING session only. On the cluster relay hop (the session
+/// receiving the marker FROM a peer, i.e. `from_cluster_peer`) the same
+/// scoped marker must stay a pure relay — otherwise both hops would
+/// double-report the room (2026-11-26 69/70 cluster regression surface).
+#[tokio::test]
+async fn local_three_way_merge_update_is_ignored_on_the_cluster_relay_hop() {
+    use crate::call::CallerPeerContext;
+    use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+    use rsipstack::sip::{Header, Method};
+
+    let gateway = crate::rwi::gateway::RwiGateway::new();
+    let mut events = gateway.subscribe_events();
+    let (mut server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let peer_ip: std::net::IpAddr = "192.0.2.44".parse().unwrap();
+    Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec![peer_ip];
+
+    // Relay-hop session: its cookie names a cluster peer as the traffic
+    // source — the same classification the production home-node child has.
+    let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let dialplan = Dialplan::new("relay-hop".into(), request, DialDirection::Inbound);
+    let (mut relay_session, _handle, _commands) =
+        build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+    relay_session
+        .context
+        .cookie
+        .insert_extension(CallerPeerContext("192.0.2.44:5060".into()));
+    relay_session
+        .update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    relay_session
+        .legs
+        .insert(consult.clone(), crate::call::domain::Leg::new(consult.clone()));
+    relay_session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+
+    let dialog = relay_session.caller_dialog.as_ref().unwrap().id();
+    let mut update = create_test_request(Method::Update, "customer", None, "example.test", None);
+    update.headers.push(Header::UserToUser(
+        "consult-state=merged;conference-scope=local".into(),
+    ));
+    let (transaction, _responses) = TransactionHandle::new();
+    // The opposite side has no dialog in this fixture — the relay fails
+    // (warns) exactly like production when the marker outruns the far leg.
+    // The assertion is on synthesis, not on relay success.
+    let _ = relay_session
+        .handle_dialog_state(DialogState::Updated(
+            dialog.clone(),
+            update,
+            transaction,
+        ))
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let leaked = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|entry| entry.event.event_type.starts_with("conference_"))
+        .count();
+    assert_eq!(
+        leaked, 0,
+        "the relay hop must not synthesize conference events from a scoped merge marker"
+    );
+}

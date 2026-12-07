@@ -3218,6 +3218,8 @@ impl RwiCommandProcessor {
         gw.broadcast(&crate::rwi::ConferenceCreated {
             conf_id: conf_id.clone(),
             call_id: None,
+            agent_id: None,
+            direction: None,
         });
 
         info!(conf_id = %conf_id, "Conference created");
@@ -3274,6 +3276,8 @@ impl RwiCommandProcessor {
                 call_id: call_id.to_string(),
                 leg_id: None,
                 leg_role: None,
+                agent_id: None,
+                direction: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberAdded { conf_id, call_id },
             "added",
@@ -3296,6 +3300,8 @@ impl RwiCommandProcessor {
                 call_id: call_id.to_string(),
                 leg_id: None,
                 leg_role: None,
+                agent_id: None,
+                direction: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberRemoved { conf_id, call_id },
             "removed",
@@ -3527,6 +3533,8 @@ impl RwiCommandProcessor {
                         call_id: new_call_id.to_string(),
                         leg_id: None,
                         leg_role: None,
+                        agent_id: None,
+                        direction: None,
                     });
                 }
 
@@ -3543,6 +3551,8 @@ impl RwiCommandProcessor {
                             call_id: old_call_id.to_string(),
                             leg_id: None,
                             leg_role: None,
+                            agent_id: None,
+                            direction: None,
                         });
                     }
                 }
