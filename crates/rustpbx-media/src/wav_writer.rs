@@ -2,10 +2,12 @@ use anyhow::Result;
 use audio_codec::CodecType;
 use std::path::Path;
 use tokio::fs::File;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter, SeekFrom};
+
+const WAV_WRITE_BUF_BYTES: usize = 128 * 1024;
 
 pub(crate) struct CodecWavWriter {
-    file: File,
+    file: BufWriter<File>,
     sample_rate: u32,
     channels: u16,
     codec: Option<CodecType>,
@@ -15,7 +17,7 @@ pub(crate) struct CodecWavWriter {
 impl CodecWavWriter {
     pub fn new(file: File, sample_rate: u32, channels: u16, codec: Option<CodecType>) -> Self {
         Self {
-            file,
+            file: BufWriter::with_capacity(WAV_WRITE_BUF_BYTES, file),
             sample_rate,
             channels,
             codec,
@@ -28,14 +30,24 @@ impl CodecWavWriter {
         channels: u16,
         codec: Option<CodecType>,
     ) -> Result<Self> {
-        if let Some(parent) = Path::new(path).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let file = File::create(path)
-            .await
-            .map_err(|error| anyhow::anyhow!("Failed to create recorder file {path}: {error}"))?;
+        let file = match File::create(path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = Path::new(path).parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                File::create(path).await.map_err(|err| {
+                    anyhow::anyhow!("Failed to create recorder file {path}: {err}")
+                })?
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to create recorder file {path}: {error}"
+                ));
+            }
+        };
         let mut writer = Self::new(file, sample_rate, channels, codec);
         writer.write_header().await?;
         writer.file.flush().await?;

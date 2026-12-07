@@ -47,8 +47,9 @@ impl SipSession {
 
     /// Install a file recording for `path`: the WAV backend (existing
     /// behaviour), optionally composed with the per-leg MP4 video recorder
-    /// when video recording applies. Both live in the SAME recording task;
-    /// the video tap gate opens only after the backend initialized.
+    /// when video recording applies. When `wait_for_init` is `false`
+    /// (auto-start), installation is fire-and-forget so SIP call setup never
+    /// waits on disk I/O.
     pub(crate) async fn install_file_recording(
         &mut self,
         path: String,
@@ -57,29 +58,25 @@ impl SipSession {
         mono_caller_only: bool,
         max_duration: Option<Duration>,
         policy: Option<&crate::config::RecordingPolicy>,
+        wait_for_init: bool,
     ) -> Result<()> {
-        if let Some(parent) = std::path::Path::new(&path).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
+        // Parent directory creation is handled lazily on NotFound inside CodecWavWriter::create.
         let video = self.video_recording_config(&profile, policy);
-        match video {
-            None => {
-                self.media
-                    .recording
-                    .start_recording(profile, self.recorder_option(path), channels, mono_caller_only, max_duration)
-                    .await
-            }
+        let recorder: Box<dyn crate::media::media_recorder::MediaRecorder> = match video {
+            None => Box::new(crate::media::media_recorder::FileRecorder::new(
+                self.recorder_option(path),
+                profile,
+                channels,
+                mono_caller_only,
+            )),
             Some(_) => {
                 let base_path = std::path::Path::new(&path)
                     .with_extension("")
                     .display()
                     .to_string();
-                let option = self.recorder_option(path);
                 let wav = Box::new(crate::media::media_recorder::FileRecorder::new(
-                    option,
-                    profile.clone(),
+                    self.recorder_option(path),
+                    profile,
                     channels,
                     mono_caller_only,
                 ));
@@ -89,18 +86,19 @@ impl SipSession {
                         warn_on_unsupported_codec: true,
                     },
                 ));
-                let composite =
-                    crate::media::video_recorder::CompositeMediaRecorder::new(vec![wav, mp4]);
-                self.media
-                    .recording
-                    .set_recorder(Box::new(composite), max_duration)
-                    .await?;
                 debug!(
                     session_id = %self.id,
                     "[recording.video] enabled: per-leg MP4 recorder composed with WAV"
                 );
-                Ok(())
+                Box::new(crate::media::video_recorder::CompositeMediaRecorder::new(
+                    vec![wav, mp4],
+                ))
             }
+        };
+        if wait_for_init {
+            self.media.recording.set_recorder(recorder, max_duration).await
+        } else {
+            self.media.recording.set_recorder_detached(recorder, max_duration)
         }
     }
 
@@ -294,6 +292,7 @@ impl SipSession {
                 false,
                 None,
                 policy.as_ref(),
+                false,
             )
             .await?;
             if policy.as_ref().and_then(|p| p.video.as_ref()).is_some_and(|v| v.h264_enabled()) {
