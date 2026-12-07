@@ -192,6 +192,13 @@ pub(crate) struct EgressCodec {
 /// PeerConnection). Stop by dropping the pipeline or calling [`Self::stop`].
 pub(crate) struct EgressPipeline {
     volume: crate::volume_stats::VolumeSink,
+    volume_enabled: AtomicBool,
+    /// Mirror of the caller-side ingress sampler (installed via
+    /// `set_source_with_ingress`). `finalize_volume` must not be skipped
+    /// while one is active: the FinalizeVolume command flushes the ingress
+    /// window too (main routes the ingress sampler through this actor —
+    /// upstream gates on egress stats alone).
+    ingress_volume_active: AtomicBool,
     cmd_tx: mpsc::Sender<EgressCmd>,
     cancel: CancellationToken,
 }
@@ -289,6 +296,8 @@ impl EgressPipeline {
             cmd_tx,
             cancel,
             volume,
+            volume_enabled: AtomicBool::new(false),
+            ingress_volume_active: AtomicBool::new(false),
         }
     }
 
@@ -296,9 +305,16 @@ impl EgressPipeline {
                                   identity: Option<(String, String)>) -> anyhow::Result<()> {
         self.cmd_tx
             .try_send(EgressCmd::VolumeStats { enabled, config, identity })
-            .map_err(|error| anyhow::anyhow!("volume stats configuration failed: {error}"))
+            .map_err(|error| anyhow::anyhow!("volume stats configuration failed: {error}"))?;
+        self.volume_enabled.store(enabled, Ordering::Release);
+        Ok(())
     }
     pub(crate) async fn finalize_volume(&self) -> Result<()> {
+        if !self.volume_enabled.load(Ordering::Acquire)
+            && !self.ingress_volume_active.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
         let (completed, receiver) = oneshot::channel();
         self.cmd_tx.try_send(EgressCmd::FinalizeVolume(completed))
             .map_err(|error| anyhow::anyhow!("volume finalization command failed: {error}"))?;
@@ -333,6 +349,8 @@ impl EgressPipeline {
         source: EgressSource,
         ingress: Option<crate::volume_stats::VolumeSampler>,
     ) -> Result<()> {
+        self.ingress_volume_active
+            .store(ingress.is_some(), Ordering::Release);
         let (completed, receiver) = oneshot::channel();
         self.cmd_tx
             .send(EgressCmd::SetSource(source, ingress, completed))
