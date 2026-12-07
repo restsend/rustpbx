@@ -357,7 +357,12 @@ async fn self_dispatch_resolution_never_releases_the_customer_leg() {
 /// the customer's caller stamp instead of the served agent.)
 #[tokio::test]
 async fn operator_leg_hint_never_pins_the_inbound_customer_leg() {
-    let session = consult_session_with_target_leg("1003", false).await;
+    let mut session = consult_session_with_target_leg("1003", false).await;
+    // Served shape: the CALLEE side carries the served-agent attribution
+    // (the LegConnected stamp) while the caller is the customer device.
+    if let Some(callee) = session.legs.get_mut(&LegId::from("callee")) {
+        callee.agent_id = Some("1003".to_string());
+    }
     let hint = session
         .caller_dialog
         .as_ref()
@@ -376,20 +381,28 @@ async fn operator_leg_hint_never_pins_the_inbound_customer_leg() {
     assert_eq!(agent_leg, LegId::from("callee"));
 }
 
-/// The one exception to the hint exclusion: an INTERNAL agent-DIALED call
-/// (tier3 api_blind_transfer_to_ivr_outbound — agent 1002 → customer 1004,
-/// same realm). There the caller owns the originating seat (`purpose=Agent`)
-/// and IS the transferor; the hint naming the caller must resolve the
-/// caller, not skip it. (The leg-id-string form of the hint — the same
-/// priority's exact-name arm, used here because the helper's callee dialog
-/// clones the caller dialog's Call-ID, which would make the id-form
-/// ambiguous.)
+/// The hint resolves the CALLER when the callee side carries NO served-agent
+/// attribution: the caller is the only agent on the call — the dialing agent
+/// (agent-DIALED shape, tier3 api_blind_transfer_to_ivr_outbound). This must
+/// hold even when the session's direction classification raced to Inbound
+/// (the dialing agent's stamp then lands on both legs under load — the
+/// callee's SEPARATE attribution is the discriminator, not direction or
+/// purpose), which is why the caller leg here carries the same agent stamp
+/// the misclassified shape produces.
 #[tokio::test]
 async fn operator_leg_hint_follows_the_originating_seat() {
     let mut session = consult_session_with_target_leg("1003", false).await;
     {
         let caller = session.legs.get_mut(&LegId::from("caller")).unwrap();
         caller.purpose = Some(crate::call::domain::LegPurpose::Agent);
+    }
+    // The misclassified-direction shape: the dialing agent's stamp lands on
+    // BOTH legs (accept_call's served stamp hits the connected callee).
+    if let Some(callee) = session.legs.get_mut(&LegId::from("callee")) {
+        callee.agent_id = Some("1003".to_string());
+    }
+    if let Some(caller) = session.legs.get_mut(&LegId::from("caller")) {
+        caller.agent_id = Some("1003".to_string());
     }
 
     let agent_leg = session
@@ -398,6 +411,8 @@ async fn operator_leg_hint_follows_the_originating_seat() {
     assert_eq!(
         agent_leg,
         LegId::from("caller"),
-        "on an agent-dialed call the hint must resolve the caller (the seat owner)"
+        "when the callee side carries no SEPARATE served attribution \
+         (same dialing agent's stamp on both legs), the hint must resolve \
+         the caller — the dialing agent"
     );
 }

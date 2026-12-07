@@ -1066,23 +1066,48 @@ impl SipSession {
         operator_leg_hint: Option<&str>,
     ) -> Option<LegId> {
         let callee = LegId::from("callee");
-        // The CALLER leg is the CUSTOMER-side dialog unless the call is
-        // agent-DIALED (Outbound — there the caller IS the operator). The
-        // REST transfer's `operator_leg_hint` carries the CALL's id, and on
-        // those sessions that id is the caller dialog's Call-ID, so the hint
-        // would otherwise pin the customer leg as the "agent leg": the
+        // The CALLER leg is the CUSTOMER side of a SERVED call: the call
+        // carries separate served-agent attribution — a queue context, or
+        // the callee leg stamped with a DIFFERENT agent than the caller.
+        // The REST transfer's `operator_leg_hint` carries the CALL's id, and
+        // that id is the caller dialog's Call-ID, so the hint would
+        // otherwise pin the customer leg as the "agent leg": the
         // transfer_source then attributed the transfer to the customer's
         // caller stamp and the release targeted the wrong leg (tier3
         // transfer_events_via_webhook: agent_id=1001/customer instead of
-        // 1002/served agent). An INTERNAL agent-DIALED call is the one
-        // exception: there the caller owns the originating seat
-        // (`purpose=Agent`) and IS the transferor (tier3
-        // api_blind_transfer_to_ivr_outbound: agent 1002 → customer 1004,
-        // same realm). A mere caller stamp (a registered agent DEVICE on a
-        // served call) never makes the customer the transferor — the hint
-        // falls through to the operator-identity / served-agent priorities.
-        let caller_is_customer_side =
-            self.context.dialplan.direction != crate::call::DialDirection::Outbound;
+        // 1002/served agent).
+        //
+        // When the callee side carries NO separate attribution, the caller
+        // is the only agent on the call — the dialing agent — and the hint
+        // must resolve it. This shape includes an inbound-signaled session
+        // whose DIRECTION CLASSIFICATION RACED: the agent-dialed internal
+        // call classified Inbound when the callee's realm/locator lookup
+        // missed under load (tier3 api_blind_transfer_to_ivr_outbound solo
+        // vs full-load runs of the same session shape: direction internal
+        // x14 vs inbound x15; owns_originating_seat then stamps no purpose
+        // on the caller, and the dialing agent's stamp lands on BOTH legs —
+        // so direction/purpose are NOT reliable discriminators here, the
+        // callee's separate attribution is).
+        let queue_served = self.meta.queue_name.is_some();
+        let caller_is_customer_side = queue_served
+            || {
+                let callee_agent = self
+                    .legs
+                    .get(&LegId::from("callee"))
+                    .and_then(|c| c.agent_id.as_deref());
+                let caller_agent = self
+                    .legs
+                    .get(&LegId::from("caller"))
+                    .and_then(|l| l.agent_id.as_deref());
+                match callee_agent {
+                    // No served attribution on the callee: the caller is the
+                    // only/owning agent (agent-dialed shape).
+                    None => false,
+                    // Callee attributed: customer side unless it is the very
+                    // same dialing agent's stamp reaching both legs.
+                    Some(a) => caller_agent != Some(a),
+                }
+            };
         // Priority 0 — the operation NAMES its leg: the CTI request's
         // `call_id` is the operator's own dialog Call-ID (the agent's leg is
         // the one the client is on). Exact match only; the `-r{n}` sibling
@@ -1097,34 +1122,12 @@ impl SipSession {
                         .is_some_and(|dialog| dialog.id().call_id == hint)
             })
         {
-            // The caller-slot exception holds ONLY when the caller owns the
-            // originating seat (purpose=Agent) AND the callee side carries no
-            // separate served-agent attribution: agent 1002 → customer 1004
-            // (customer unattributed) is agent-dialed — the caller is the
-            // transferor; 1001 → 1002 (both registered agents, the served
-            // agent stamped on the callee) is a served call — the caller is
-            // the customer side and the hint must fall through.
-            let served_agent_on_callee = self
-                .legs
-                .get(&LegId::from("callee"))
-                .and_then(|c| c.agent_id.as_deref())
-                .map(|a| {
-                    self.legs
-                        .get(&id)
-                        .and_then(|l| l.agent_id.as_deref())
-                        .is_none_or(|caller_agent| caller_agent != a)
-                })
-                .unwrap_or(false);
-            if !(caller_is_customer_side
-                && id.as_str() == "caller"
-                && (!self.legs.get(&id).is_some_and(|leg| {
-                    leg.purpose == Some(crate::call::domain::LegPurpose::Agent)
-                }) || served_agent_on_callee))
-            {
+            if !(caller_is_customer_side && id.as_str() == "caller") {
                 return Some(id.clone());
             }
-            // Customer-side caller without the originating seat: fall
-            // through to the identity-based priorities below.
+            // Customer-side caller: fall through to the identity-based
+            // priorities below (the operator-identity match and the served
+            // agent resolve the transferor for the served shape).
         }
         let callee_live = self
             .legs
