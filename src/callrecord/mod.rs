@@ -1186,25 +1186,25 @@ impl CallRecordSaver for RotatingSqliteSaver {
 }
 
 impl RotatingSqliteSaver {
-    /// Open (and create the table for) the daily database OUTSIDE the state
-    /// lock, then re-lock to publish it. A concurrent rotation that already
-    /// published today's connection wins; ours is discarded.
+    /// Serialize daily database rotation under the state lock so concurrent
+    /// callers crossing midnight do not race to open/initialize the same new
+    /// SQLite file (`SQLITE_BUSY`). Waiters re-check `current_date` and reuse
+    /// the winner's connection immediately.
     async fn rotate_to(&self, today: String) -> Result<DatabaseConnection> {
+        let mut st = self.state.lock().await;
+        if st.current_date == today {
+            return Ok(st.db.clone());
+        }
         let url = derive_daily_url(&self.base_url, &today);
         let new_db = crate::models::connect_db(&url, None).await?;
         if !self.skip_create_table {
             create_call_record_table(&new_db, &self.table_name).await?;
         }
-        let mut st = self.state.lock().await;
-        if st.current_date == today {
-            Ok(st.db.clone())
-        } else {
-            *st = RotateState {
-                current_date: today,
-                db: new_db.clone(),
-            };
-            Ok(new_db)
-        }
+        *st = RotateState {
+            current_date: today,
+            db: new_db.clone(),
+        };
+        Ok(new_db)
     }
 }
 
@@ -1563,6 +1563,20 @@ impl CallRecordManager {
 
             records.clear();
             tokio::select! {
+                biased;
+
+                _ = &mut shutdown_timeout, if shutting_down => {
+                    warn!(
+                        pending = receiver.len(),
+                        "CallRecordManager shutdown timed out before the channel drained"
+                    );
+                    break;
+                }
+                _ = token.cancelled(), if !shutting_down => {
+                    shutting_down = true;
+                    info!(pending = receiver.len(), "CallRecordManager received shutdown");
+                    shutdown_timeout = Box::pin(sleep(Duration::from_secs(5)));
+                }
                 received = receiver.recv_many(&mut records, batch_size) => {
                     if received == 0 {
                         receiver_closed = true;
@@ -1685,18 +1699,6 @@ impl CallRecordManager {
                 }
                 _ = gauge_interval.tick(), if !shutting_down => {
                     crate::metrics::cdr::set_queue_current(receiver.len());
-                }
-                _ = token.cancelled(), if !shutting_down => {
-                    shutting_down = true;
-                    info!(pending = receiver.len(), "CallRecordManager received shutdown");
-                    shutdown_timeout = Box::pin(sleep(Duration::from_secs(5)));
-                }
-                _ = &mut shutdown_timeout, if shutting_down => {
-                    warn!(
-                        pending = receiver.len(),
-                        "CallRecordManager shutdown timed out before the channel drained"
-                    );
-                    break;
                 }
             }
         }
