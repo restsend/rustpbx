@@ -270,6 +270,8 @@ pub(crate) async fn export_call_records_csv(
         if batch.is_empty() || exported >= EXPORT_MAX_ROWS {
             break;
         }
+        let mut batch = batch;
+        decipher_record_views(&state, &mut batch).await;
         for r in &batch {
             last_id = r.id;
             exported += 1;
@@ -387,10 +389,11 @@ async fn download_call_record_cdr_json(
     State(state): State<Arc<ConsoleState>>,
     AuthRequired(_): AuthRequired,
 ) -> Response {
-    let record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
+    let mut record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
         Ok(record) => record,
         Err(response) => return response,
     };
+    decipher_record_views(&state, std::slice::from_mut(&mut record)).await;
 
     let (raw, filename) = if let Some((raw, path, _storage)) = read_cdr_raw(&state, &record).await {
         let filename = Path::new(&path)
@@ -398,6 +401,19 @@ async fn download_call_record_cdr_json(
             .and_then(|name| name.to_str())
             .unwrap_or("cdr.json")
             .to_string();
+        // Deliver the deciphered document (legacy plaintext passes through).
+        let raw = match state.app_state() {
+            Some(app) => crate::callrecord::parse_call_record_ciphered(
+                &raw,
+                app.core.cipher.handles().cdr.as_ref(),
+            )
+            .await
+            .and_then(|parsed| {
+                serde_json::to_string_pretty(&parsed).map_err(anyhow::Error::from)
+            })
+            .unwrap_or(raw),
+            None => raw,
+        };
         (raw, filename)
     } else {
         let callrecord: CallRecord = record.clone().into();
@@ -2351,12 +2367,36 @@ pub struct CdrData {
     pub storage: Option<CdrStorage>,
 }
 
+/// Decipher one row view (clone + batch decipher; identity → unchanged).
+async fn decipher_record_view(state: &ConsoleState, record: &CallRecordModel) -> CallRecordModel {
+    let mut model = record.clone();
+    decipher_record_views(state, std::slice::from_mut(&mut model)).await;
+    model
+}
+
+/// Decipher a page of row views through the process cipher (identity when
+/// encryption is off).
+async fn decipher_record_views(state: &ConsoleState, records: &mut [CallRecordModel]) {
+    let Some(app) = state.app_state() else {
+        return;
+    };
+    crate::callrecord::decipher_call_record_models(
+        records,
+        app.core.cipher.handles().cdr.as_ref(),
+    )
+    .await;
+}
+
 async fn build_record_payload(
     record: &CallRecordModel,
     related: &RelatedContext,
     state: &ConsoleState,
     inline_recording_url: Option<&str>,
 ) -> Value {
+    // Detail/list views must show plaintext numbers: decipher a local copy
+    // (identity cipher → byte-identical clone).
+    let record = decipher_record_view(state, record).await;
+    let record = &record;
     let tags = extract_tags(&record.tags);
     let extension_number = record
         .extension_id
@@ -2922,7 +2962,19 @@ async fn read_cdr_raw(
 
 pub async fn load_cdr_data(state: &ConsoleState, record: &CallRecordModel) -> Option<CdrData> {
     let (raw, cdr_path, storage) = read_cdr_raw(state, record).await?;
-    match serde_json::from_str::<CallRecord>(&raw) {
+    // Files written with the cipher carry envelopes in caller/callee/numbers/
+    // metadata; decipher before parsing. Legacy plaintext files pass through.
+    let parsed = match state.app_state() {
+        Some(app) => {
+            crate::callrecord::parse_call_record_ciphered(
+                &raw,
+                app.core.cipher.handles().cdr.as_ref(),
+            )
+            .await
+        }
+        None => serde_json::from_str::<CallRecord>(&raw).map_err(anyhow::Error::from),
+    };
+    match parsed {
         Ok(parsed) => {
             return Some(CdrData {
                 record: parsed,
@@ -3062,10 +3114,19 @@ async fn build_detail_payload(
     cdr: Option<&CdrData>,
     child_legs: &[CallRecordModel],
 ) -> Value {
-    let root = std::iter::once(record).chain(child_legs).find(|leg| {
-        leg_role(leg) == "primary"
-            && leg.call_id == record.session_id.as_deref().unwrap_or(&record.call_id)
-    });
+    // Views show plaintext numbers: decipher local copies (identity cipher →
+    // unchanged clones). The CDR file payload (cdr) is deciphered at parse.
+    let record = decipher_record_view(state, record).await;
+    let record = &record;
+    let mut child_legs_owned = child_legs.to_vec();
+    decipher_record_views(state, &mut child_legs_owned).await;
+    let child_legs = &child_legs_owned;
+    let root = std::iter::once(record)
+        .chain(child_legs.iter())
+        .find(|leg| {
+            leg_role(leg) == "primary"
+                && leg.call_id == record.session_id.as_deref().unwrap_or(&record.call_id)
+        });
     let projected = with_delivered_recording(state, record, root);
     let record = projected.as_ref();
     let inline_recording_url = select_recording_path(record, cdr)
@@ -5508,4 +5569,264 @@ mod tests {
         assert_eq!(quality[0]["lossPct"].as_f64(), Some(0.4));
         assert_eq!(quality[1]["lossPct"].as_f64(), Some(2.5));
     }
+
+
+#[cfg(test)]
+mod cipher_view_tests {
+    use super::super::*;
+    use super::*;
+    use crate::app::AppStateBuilder;
+    use crate::config::Config;
+    use tokio::sync::{Mutex, MutexGuard};
+
+    /// Serializes tests that retarget the process-wide cipher runtime.
+    /// tokio Mutex on purpose: the guard is held across `.await` points and
+    /// waiting tests must yield, never block a worker thread.
+    static CIPHER_RUNTIME_LOCK: Mutex<()> = Mutex::const_new(());
+
+    /// Deterministic CDR-scope envelope fake: `e1.cdr.<value>`.
+    struct FixtureCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for FixtureCipher {
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    if v.is_empty() {
+                        String::new()
+                    } else {
+                        format!("e1.cdr.{v}")
+                    }
+                })
+                .collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix("e1.cdr.")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+    }
+
+    fn fixture_handles() -> rustpbx_crypto::CipherHandles {
+        rustpbx_crypto::CipherHandles {
+            cdr: Arc::new(FixtureCipher),
+            config: Arc::new(rustpbx_crypto::IdentityCipher),
+        }
+    }
+
+    /// Console state wired to a real app (so `state.app_state()` resolves,
+    /// which is what the decipher helpers need) with the fixture cipher
+    /// active. Holds the runtime lock until dropped, then restores identity.
+    struct CipheredViewFixture {
+        state: Arc<ConsoleState>,
+        _dir: tempfile::TempDir,
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl CipheredViewFixture {
+        async fn new() -> Self {
+            let guard = CIPHER_RUNTIME_LOCK.lock().await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = Config::default();
+            // Isolated sqlite file per fixture: the default URL is a repo-root
+            // file that parallel tests and stale runs would share.
+            config.database_url =
+                format!("sqlite://{}/console.db?mode=rwc", dir.path().to_string_lossy());
+            config.callrecord = Some(crate::config::CallRecordConfig {
+                channel_capacity: 16,
+                batch_size: 8,
+                track_queue_latency: false,
+                storage: crate::config::CallRecordStorageConfig::Local {
+                    root: dir.path().to_string_lossy().into_owned(),
+                },
+            });
+            let app = AppStateBuilder::new()
+                .with_config(config)
+                .with_skip_sip_bind()
+                .build()
+                .await
+                .unwrap();
+            let db = app.db().clone();
+            Migrator::up(&db, None).await.unwrap();
+            let state = ConsoleState::initialize(db, ConsoleConfig::default(), None)
+                .await
+                .unwrap();
+            state.set_app_state(Some(Arc::downgrade(&app)));
+            rustpbx_crypto::shared_runtime().swap(fixture_handles());
+            Self {
+                state,
+                _dir: dir,
+                _guard: guard,
+            }
+        }
+
+        fn restore(&self) {
+            rustpbx_crypto::shared_runtime().swap(rustpbx_crypto::CipherHandles::identity());
+        }
+    }
+
+    async fn insert_enveloped_row(db: &DatabaseConnection, call_id: &str, from: &str, to: &str) -> call_record::Model {
+        call_record::ActiveModel {
+            call_id: Set(call_id.into()),
+            direction: Set("inbound".into()),
+            status: Set("completed".into()),
+            started_at: Set(Utc::now()),
+            duration_secs: Set(10),
+            from_number: Set(Some(format!("e1.cdr.{from}"))),
+            to_number: Set(Some(format!("e1.cdr.{to}"))),
+            caller_uri: Set(Some(format!("e1.cdr.sip:{from}@pbx"))),
+            callee_uri: Set(Some(format!("e1.cdr.sip:{to}@pbx"))),
+            rewrite_original_from: Set(Some(format!("e1.cdr.{from}"))),
+            rewrite_original_to: Set(Some(format!("e1.cdr.{to}"))),
+            has_transcript: Set(false),
+            transcript_status: Set("pending".into()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert enveloped row")
+    }
+
+    #[tokio::test]
+    async fn record_payload_deciphers_enveloped_fields_and_keeps_mixed_rows() {
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        let enveloped = insert_enveloped_row(&db, "cv-enc-1", "+1234567890", "+0987654321").await;
+        // Legacy plaintext row written before the cipher was enabled.
+        let mut plain = insert_enveloped_row(&db, "cv-plain-1", "1001", "2002").await;
+        let mut plain_active: call_record::ActiveModel = plain.clone().into();
+        plain_active.from_number = Set(Some("1001".into()));
+        plain_active.to_number = Set(Some("2002".into()));
+        plain_active.caller_uri = Set(Some("sip:1001@pbx".into()));
+        plain_active.callee_uri = Set(Some("sip:2002@pbx".into()));
+        plain_active.rewrite_original_from = Set(Some("1001".into()));
+        plain_active.rewrite_original_to = Set(Some("2002".into()));
+        plain_active.updated_at = Set(Utc::now());
+        plain = plain_active.update(&db).await.unwrap();
+
+        let related = load_related_context(&db, &[enveloped.clone(), plain.clone()])
+            .await
+            .expect("related context");
+
+        // Enveloped row: view fields must surface plaintext.
+        let payload = build_record_payload(&enveloped, &related, &fixture.state, None).await;
+        assert_eq!(payload["from"], "+1234567890");
+        assert_eq!(payload["to"], "+0987654321");
+        assert_eq!(payload["caller_uri"], "sip:+1234567890@pbx");
+        assert_eq!(payload["rewrite"]["caller"]["original"], "+1234567890");
+
+        // Mixed legacy row: plaintext passes through untouched.
+        let payload_plain = build_record_payload(&plain, &related, &fixture.state, None).await;
+        assert_eq!(payload_plain["from"], "1001");
+        assert_eq!(payload_plain["to"], "2002");
+        fixture.restore();
+    }
+
+    #[tokio::test]
+    async fn csv_export_deciphers_enveloped_rows() {
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        insert_enveloped_row(&db, "cv-csv-1", "+1234567890", "+0987654321").await;
+
+        let response = export_call_records_csv(
+            State(fixture.state.clone()),
+            AuthRequired(superuser()),
+            Query(QueryCallRecordFilters::default()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let csv = String::from_utf8_lossy(&body).to_string();
+        assert!(csv.contains("+1234567890"), "csv must surface plaintext: {csv}");
+        assert!(!csv.contains("e1.cdr."), "csv must not leak envelopes: {csv}");
+        fixture.restore();
+    }
+
+    #[tokio::test]
+    async fn load_cdr_data_deciphers_enveloped_files() {
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        let mut record = crate::callrecord::CallRecord {
+            call_id: "cv-file-1".into(),
+            caller: "sip:+1234567890@pbx".into(),
+            callee: "sip:+0987654321@pbx".into(),
+            status_code: 200,
+            ..Default::default()
+        };
+        record.details.metadata = Some(HashMap::from([(
+            "agent_id".to_string(),
+            serde_json::json!("agent-1"),
+        )]));
+
+        // Write the file exactly as the ciphered saver would.
+        let content = crate::callrecord::format_call_record_ciphered(&record, &FixtureCipher)
+            .await
+            .unwrap();
+        let path = crate::callrecord::format_file_name(
+            &fixture._dir.path().to_string_lossy(),
+            &record,
+        );
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            tokio::fs::create_dir_all(parent).await.unwrap();
+        }
+        tokio::fs::write(&path, content).await.unwrap();
+
+        // The DB row that points at the file (metadata.cdr_path preferred,
+        // reconstructed path as fallback).
+        call_record::ActiveModel {
+            call_id: Set("cv-file-1".into()),
+            direction: Set("inbound".into()),
+            status: Set("completed".into()),
+            started_at: Set(record.start_time),
+            duration_secs: Set(10),
+            has_transcript: Set(false),
+            transcript_status: Set("pending".into()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let model = call_record::Entity::find()
+            .filter(call_record::Column::CallId.eq("cv-file-1"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let cdr = load_cdr_data(&fixture.state, &model)
+            .await
+            .expect("cdr file must load");
+        assert_eq!(cdr.record.caller, "sip:+1234567890@pbx");
+        assert_eq!(
+            cdr.record.details.metadata.unwrap().get("agent_id").and_then(|v| v.as_str()),
+            Some("agent-1")
+        );
+        // Legacy plaintext files keep parsing through the same path.
+        let plain = crate::callrecord::format_call_record(&record).unwrap();
+        let plain_path = crate::callrecord::format_file_name(
+            &fixture._dir.path().to_string_lossy(),
+            &record,
+        );
+        tokio::fs::write(&plain_path, plain).await.unwrap();
+        let cdr_plain = load_cdr_data(&fixture.state, &model)
+            .await
+            .expect("legacy file must load");
+        assert_eq!(cdr_plain.record.caller, record.caller);
+        fixture.restore();
+    }
+}
+
 }

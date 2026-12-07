@@ -4201,8 +4201,12 @@ mod tests {
             ..Default::default()
         };
         let mut records = [root_record, record];
-        crate::callrecord::database::persist_call_record_batch(&db, &mut records)
-            .await
+        crate::callrecord::database::persist_call_record_batch_with_cipher(
+            &db,
+            &mut records,
+            &rustpbx_crypto::IdentityCipher,
+        )
+        .await
             .expect("persist root and returning-leg CDRs");
         assert_eq!(records[1].call_id, ROOT_ID);
         let stored_id = records[1].stored_call_id().to_owned();

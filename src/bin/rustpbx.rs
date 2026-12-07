@@ -623,11 +623,21 @@ fn main() -> Result<()> {
         tracing_panic::panic_hook(info);
     }));
 
-    let mut cached_config = Some(config);
+    // The sync Config::load above cannot decrypt [cipher.http] values (no
+    // async runtime yet): its values would boot as envelope strings and
+    // break TURN credential minting, S3/sipflow uploads and console session
+    // signing until the first reload. The server loop must therefore go
+    // through Config::load_async on EVERY boot, including the first one;
+    // the sync config only served the one-shot CLI commands and the
+    // pre-loop setup above (identity, worker counts, logging, database).
+    let mut cached_config = None;
     let mut next_config_path = config_path.clone();
     let mut retry_count = 0;
     let max_retries = 10;
     let retry_interval = Duration::from_secs(5);
+    // Effective `[cipher.http]` of the running app; drives the reload
+    // transition policy below.
+    let mut active_cipher_section: Option<rustpbx_crypto::http::CipherHttpConfig> = None;
 
     loop {
         let config = if let Some(cfg) = cached_config.take() {
@@ -660,6 +670,32 @@ fn main() -> Result<()> {
         } else {
             Config::default()
         };
+
+        // Cipher reload policy: enabling/retargeting adopts fresh handles on
+        // the shared runtime (long-lived consumers hold the same reloadable
+        // Arcs); disabling a running cipher is refused — identity decoding
+        // would orphan every stored envelope (one-way door, restart instead).
+        let new_cipher_section = config.cipher.as_ref().and_then(|c| c.http.clone());
+        match rustpbx_crypto::reload::reload_decision(
+            active_cipher_section.as_ref(),
+            new_cipher_section.as_ref(),
+        ) {
+            rustpbx_crypto::reload::ReloadDecision::Adopt => {
+                match rustpbx_crypto::build_from_config(new_cipher_section.as_ref()) {
+                    Ok(handles) => rustpbx_crypto::shared_runtime().swap(handles),
+                    Err(err) => {
+                        tracing::error!("cipher init failed; keeping previous handles: {err}")
+                    }
+                }
+                active_cipher_section = new_cipher_section;
+            }
+            rustpbx_crypto::reload::ReloadDecision::Retain => {
+                tracing::error!(
+                    "[cipher.http] cannot be disabled via reload; \
+                     keeping the previous cipher (restart required to disable)"
+                );
+            }
+        }
 
         let mut state_builder = AppStateBuilder::new()
             .with_config(config.clone())
