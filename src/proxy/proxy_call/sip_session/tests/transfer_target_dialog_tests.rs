@@ -347,3 +347,31 @@ async fn self_dispatch_resolution_never_releases_the_customer_leg() {
     );
     assert_eq!(agent_leg, LegId::from("agent-dispatch"));
 }
+
+/// Same customer-leg invariant through the operator-leg-hint priority: the
+/// CC REST blind transfer passes the CALL's id as `operator_leg_hint`, and
+/// for an inbound session that id IS the caller dialog's wire Call-ID — so
+/// the hint match must not pin the customer leg as the transferor. The
+/// served agent's leg (the active callee here) is the correct resolution.
+/// (tier3 transfer_events_via_webhook: `transfer_source.agent_id` carried
+/// the customer's caller stamp instead of the served agent.)
+#[tokio::test]
+async fn operator_leg_hint_never_pins_the_inbound_customer_leg() {
+    let session = consult_session_with_target_leg("1003", false).await;
+    let hint = session
+        .caller_dialog
+        .as_ref()
+        .map(|d| d.id().call_id.to_string())
+        .expect("caller dialog");
+
+    let agent_leg = session
+        .resolve_cc_agent_leg(None, Some(&hint))
+        .expect("agent leg must resolve");
+    assert_ne!(
+        agent_leg,
+        LegId::from("caller"),
+        "the REST hint (the call's id = the caller dialog's Call-ID on an \
+         inbound session) must never resolve the customer leg"
+    );
+    assert_eq!(agent_leg, LegId::from("callee"));
+}

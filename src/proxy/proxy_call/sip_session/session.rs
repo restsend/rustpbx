@@ -13433,6 +13433,13 @@ impl SipSession {
                         "No agent leg for a customer-anchored transfer".to_string(),
                     );
                 };
+                debug!(
+                    session_id = %self.id,
+                    agent_leg = %agent_leg,
+                    operator = ?operator_agent,
+                    hint = ?operator_leg_hint,
+                    "BlindTransferCustomer: resolved transferor leg"
+                );
                 // Body lives in `transfer.rs` (`run_customer_blind_transfer`)
                 // so the outbound role-aware `CallCommand::Transfer` intercept
                 // shares the exact same customer-anchored strategy.

@@ -1066,6 +1066,19 @@ impl SipSession {
         operator_leg_hint: Option<&str>,
     ) -> Option<LegId> {
         let callee = LegId::from("callee");
+        // The CALLER leg is the CUSTOMER-side dialog unless the call is
+        // agent-DIALED (Outbound — there the caller IS the operator; see the
+        // served branch for the Inbound self-dispatch incident, and the
+        // attribution contract that leaves Internal A2A calls attributed to
+        // the callee/served side). The REST transfer's `operator_leg_hint`
+        // carries the CALL's id, and on a non-Outbound call that id is the
+        // caller dialog's Call-ID, so the hint would otherwise pin the
+        // customer leg as the "agent leg": the transfer_source then
+        // attributed the transfer to the customer's caller stamp and the
+        // release targeted the wrong leg (tier3 transfer_events_via_webhook:
+        // agent_id=1001/customer instead of 1002/served agent).
+        let caller_is_customer_side =
+            self.context.dialplan.direction != crate::call::DialDirection::Outbound;
         // Priority 0 — the operation NAMES its leg: the CTI request's
         // `call_id` is the operator's own dialog Call-ID (the agent's leg is
         // the one the client is on). Exact match only; the `-r{n}` sibling
@@ -1073,11 +1086,12 @@ impl SipSession {
         if let Some(hint) = operator_leg_hint
             && !hint.is_empty()
             && let Some((id, _)) = self.legs.iter().find(|(id, _)| {
-                id.as_str() == hint
-                    || self
-                        .legs
-                        .get_dialog(id)
-                        .is_some_and(|dialog| dialog.id().call_id == hint)
+                !(caller_is_customer_side && id.as_str() == "caller")
+                    && (id.as_str() == hint
+                        || self
+                            .legs
+                            .get_dialog(id)
+                            .is_some_and(|dialog| dialog.id().call_id == hint))
             })
         {
             return Some(id.clone());
@@ -1115,18 +1129,16 @@ impl SipSession {
         let served = self
             .pinned_agent_id()
             .or_else(|| self.session_ext_get("agent_id"));
-        // An INBOUND session's caller leg is the CUSTOMER dialog — even when
-        // the customer device is itself a registered agent (SELF-DISPATCH:
-        // 1003 dialed *81support and ACD handed the call BACK to 1003, whose
-        // device is a support agent). The LegConnected endpoint stamp still
-        // pins agent_id on that customer leg, which used to make the
-        // served-agent match below release THE CUSTOMER on single-step
-        // transfer (production 2026-11-15: the whole call dropped).
-        let inbound_caller_is_customer = self.context.dialplan.direction
-            == crate::call::DialDirection::Inbound;
+        // The same customer-side invariant as the hint branch above (production
+        // 2026-11-15 SELF-DISPATCH: 1003 dialed *81support and ACD handed the
+        // call BACK to 1003, whose device is a support agent — the LegConnected
+        // endpoint stamp pins agent_id on that customer leg, which used to make
+        // the served-agent match release THE CUSTOMER on single-step transfer,
+        // dropping the whole call). Internal A2A calls are covered too: the
+        // attribution contract leaves them to the callee/served side.
         if let Some(agent_id) = served {
             if let Some((id, _)) = self.legs.iter().find(|(id, leg)| {
-                !(inbound_caller_is_customer && id.as_str() == "caller")
+                !(caller_is_customer_side && id.as_str() == "caller")
                     && leg.agent_id.as_deref() == Some(agent_id.as_str())
             }) {
                 return Some(id.clone());
@@ -1141,7 +1153,7 @@ impl SipSession {
             // outbound-direction single-step transfer: customer torn down, the
             // agent stayed bridged to the target).
             if let Some((id, _)) = self.legs.iter().find(|(id, leg)| {
-                !(inbound_caller_is_customer && id.as_str() == "caller")
+                !(caller_is_customer_side && id.as_str() == "caller")
                     && leg
                         .endpoint
                         .as_deref()
@@ -1160,7 +1172,7 @@ impl SipSession {
             .legs
             .iter()
             .filter(|(id, leg)| {
-                !(inbound_caller_is_customer && id.as_str() == "caller")
+                !(caller_is_customer_side && id.as_str() == "caller")
                     && leg.agent_id.is_some()
             })
             .map(|(id, _)| id.clone());
