@@ -375,3 +375,29 @@ async fn operator_leg_hint_never_pins_the_inbound_customer_leg() {
     );
     assert_eq!(agent_leg, LegId::from("callee"));
 }
+
+/// The one exception to the hint exclusion: an INTERNAL agent-DIALED call
+/// (tier3 api_blind_transfer_to_ivr_outbound — agent 1002 → customer 1004,
+/// same realm). There the caller owns the originating seat (`purpose=Agent`)
+/// and IS the transferor; the hint naming the caller must resolve the
+/// caller, not skip it. (The leg-id-string form of the hint — the same
+/// priority's exact-name arm, used here because the helper's callee dialog
+/// clones the caller dialog's Call-ID, which would make the id-form
+/// ambiguous.)
+#[tokio::test]
+async fn operator_leg_hint_follows_the_originating_seat() {
+    let mut session = consult_session_with_target_leg("1003", false).await;
+    {
+        let caller = session.legs.get_mut(&LegId::from("caller")).unwrap();
+        caller.purpose = Some(crate::call::domain::LegPurpose::Agent);
+    }
+
+    let agent_leg = session
+        .resolve_cc_agent_leg(None, Some("caller"))
+        .expect("agent leg must resolve");
+    assert_eq!(
+        agent_leg,
+        LegId::from("caller"),
+        "on an agent-dialed call the hint must resolve the caller (the seat owner)"
+    );
+}
