@@ -26,7 +26,7 @@
 //! removes it, so the timeline sees one writer at a time.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -198,7 +198,7 @@ impl LegConfig {
             probation_max_packets: None,
             relay_ready_timeout: None,
             call_id: None,
-            inband_dtmf: InbandDtmfMode::Auto,
+            inband_dtmf: InbandDtmfMode::Off,
             ingress_stall_warn_secs: crate::ingress_stall::DEFAULT_INGRESS_STALL_WARN_SECS,
             root_session_id: None,
             volume_stats: Default::default(),
@@ -283,12 +283,9 @@ pub struct LegInner {
     /// after a profile is negotiated (`dtmf_pt` set); until then `send_dtmf`
     /// is a no-op.
     dtmf_send: parking_lot::Mutex<DtmfSendState>,
-    /// In-band audio DTMF policy (`Auto`/`on`/`off`), fixed at construction
-    /// from `LegConfig` and resolved against every negotiated profile.
-    inband_dtmf_mode: AtomicU8,
-    /// DTMF sink bookkeeping: the codec "key" its sink was built for and how
-    /// many times it was (re)created. The sink itself lives in the shared
-    /// analysis tap's registry.
+    /// In-band DTMF policy (`Auto`/`on`/`off`) and sink bookkeeping: the codec
+    /// "key" its sink was built for and how many times it was (re)created. The
+    /// sink itself lives in the shared analysis tap's registry.
     inband_dtmf: parking_lot::Mutex<InbandDtmfState>,
     /// The leg's ingress-audio analysis tap for in-band DTMF.
     /// Created only while audio analysis is needed.
@@ -304,9 +301,10 @@ pub struct LegInner {
     terminal_audio_observation: Mutex<Option<(u64, Option<u32>)>>,
 }
 
-/// DTMF sink bookkeeping on the shared analysis tap.
+/// DTMF policy and sink bookkeeping on the shared analysis tap.
 #[derive(Default)]
 struct InbandDtmfState {
+    mode: InbandDtmfMode,
     /// `(audio payload_type, clock_rate)` the DTMF sink was built for
     /// (`None` when the policy does not want detection).
     key: Option<(u8, u32)>,
@@ -580,7 +578,6 @@ impl LegInner {
             terminal_audio_observation: Mutex::new(None),
             rtcp_listener_tasks: Mutex::new(rtcp_listener_tasks),
             dtmf_send: parking_lot::Mutex::new(DtmfSendState::default()),
-            inband_dtmf_mode: AtomicU8::new(InbandDtmfMode::Auto.to_u8()),
             inband_dtmf: parking_lot::Mutex::new(InbandDtmfState::default()),
             analysis: parking_lot::Mutex::new(AnalysisState::default()),
             comfort_noise,
@@ -632,8 +629,7 @@ impl LegInner {
             cfg.relay_ready_timeout,
             recorder_sender,
         )?;
-        leg.inband_dtmf_mode
-            .store(cfg.inband_dtmf.to_u8(), Ordering::SeqCst);
+        leg.inband_dtmf.lock().mode = cfg.inband_dtmf;
         if cfg.quality_stats.enabled {
             leg.tap.enable_audio_packet_samples();
         }
@@ -1086,6 +1082,16 @@ impl LegInner {
         Ok(())
     }
 
+    /// Update the leg's in-band DTMF policy (e.g. arming once the call is
+    /// accepted) and re-evaluate the analysis tap against the current
+    /// negotiated profile, if any.
+    pub fn set_inband_dtmf_mode(&self, mode: InbandDtmfMode) {
+        self.inband_dtmf.lock().mode = mode;
+        if let Some(profile) = self.negotiated() {
+            self.apply_analysis_policy(&profile);
+        }
+    }
+
     /// Resolve the leg's shared analysis tap against the freshly negotiated
     /// profile. The tap exists only while at least one analyser wants ingress
     /// audio — a leg using RFC 2833 without in-band detection runs with no
@@ -1100,14 +1106,6 @@ impl LegInner {
     /// is dropped synchronously (`Drop` deactivates its observer and cancels
     /// the decode task).
     fn apply_analysis_policy(&self, profile: &NegotiatedLegProfile) {
-        let mode = InbandDtmfMode::from_u8(self.inband_dtmf_mode.load(Ordering::SeqCst));
-        let want_dtmf = match mode {
-            InbandDtmfMode::Off => false,
-            InbandDtmfMode::Auto => {
-                profile.audio.is_some() && profile.dtmf_pts().is_empty()
-            }
-            InbandDtmfMode::AlwaysOn => profile.audio.is_some(),
-        };
         let codec_key = profile
             .audio
             .as_ref()
@@ -1117,6 +1115,14 @@ impl LegInner {
         // Lock order everywhere: analysis → inband_dtmf.
         let mut analysis = self.analysis.lock();
         let mut dtmf_state = self.inband_dtmf.lock();
+        let mode = dtmf_state.mode;
+        let want_dtmf = match mode {
+            InbandDtmfMode::Off => false,
+            InbandDtmfMode::Auto => {
+                profile.audio.is_some() && profile.dtmf_pts().is_empty()
+            }
+            InbandDtmfMode::AlwaysOn => profile.audio.is_some(),
+        };
 
         // Same codec as the running tap: preserve DTMF state unless its
         // detection policy changed.

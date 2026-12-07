@@ -991,6 +991,20 @@ impl SipSession {
     /// `call_answered` — this session is one leg of that logical call, not a
     /// new call, and a second answered would break the one-answered-per-call
     /// contract.
+    /// Arm the configured in-band DTMF policy on all existing media legs once
+    /// the call is accepted (no-op when policy is `Off`).
+    fn arm_inband_dtmf_on_legs(&self) {
+        let mode = self.context.dialplan.media.inband_dtmf;
+        if mode == crate::media::inband_dtmf::InbandDtmfMode::Off {
+            return;
+        }
+        for id in self.legs.keys() {
+            if let Some(peer) = self.media_leg(id) {
+                peer.set_inband_dtmf_mode(mode);
+            }
+        }
+    }
+
     fn emit_session_call_answered_once(&self) {
         if self.meta.child_leg_role.is_some() {
             return;
@@ -1090,9 +1104,13 @@ impl SipSession {
             probation_max_packets: self.context.dialplan.media.probation_max_packets,
             // Tag rustrtc media/ICE logs with the session (call) id.
             call_id: Some(self.context.session_id.clone()),
-            // In-band audio DTMF policy (global `[rtp] inband_dtmf`, default
-            // auto — detect on legs that negotiate no telephone-event).
-            inband_dtmf: self.context.dialplan.media.inband_dtmf,
+            // In-band audio DTMF policy (global `[media] inband_dtmf`, default
+            // off). Only armed once the call is accepted.
+            inband_dtmf: if self.meta.answer_time.is_some() {
+                self.context.dialplan.media.inband_dtmf
+            } else {
+                crate::media::inband_dtmf::InbandDtmfMode::Off
+            },
             root_session_id: Some(self.root_session_id_str()),
             relay_ready_timeout: self
                 .context
@@ -3440,6 +3458,7 @@ impl SipSession {
         self.legs.set_dialog(caller_id.clone(), dialog_enum);
 
         self.set_auto_recorder_traced(None).await;
+        self.arm_inband_dtmf_on_legs();
         self.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::Accepted)
             .await;
         // The caller dialog is already answered when it is attached. Its
@@ -10745,6 +10764,7 @@ if self.meta.transferred
         }
 
         // PCM taps need the committed caller profile, not the provisional offer.
+        self.arm_inband_dtmf_on_legs();
         self.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::Accepted).await;
 
         // A call has been answered (real callee or app) — any in-progress
