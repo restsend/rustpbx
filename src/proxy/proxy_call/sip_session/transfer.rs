@@ -10,7 +10,7 @@ use futures::{FutureExt, SinkExt, StreamExt};
 use rsipstack::dialog::dialog::DialogState;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -1065,6 +1065,30 @@ impl SipSession {
         operator_agent: Option<&str>,
         operator_leg_hint: Option<&str>,
     ) -> Option<LegId> {
+        // Diagnosability (tier3 api_blind full-load forensics): the resolved
+        // transferor depends on per-leg stamps that land at different edges
+        // under load — snapshot the inputs whenever a customer-anchored
+        // transfer resolves.
+        let snap = |id: &LegId| {
+            self.legs.get(id).map(|leg| {
+                (
+                    leg.agent_id.clone().unwrap_or_default(),
+                    leg.purpose
+                        .as_ref()
+                        .map(|p| format!("{p:?}"))
+                        .unwrap_or_default(),
+                )
+            })
+        };
+        debug!(
+            session_id = %self.id,
+            direction = %self.context.dialplan.direction,
+            queue = ?self.meta.queue_name,
+            pinned = ?self.pinned_agent_id(),
+            caller = ?snap(&LegId::from("caller")),
+            callee = ?snap(&LegId::from("callee")),
+            "resolve_cc_agent_leg: state"
+        );
         let callee = LegId::from("callee");
         // The CALLER leg is the CUSTOMER side of a SERVED call: the call
         // carries separate served-agent attribution — a queue context, or
@@ -1114,20 +1138,36 @@ impl SipSession {
         // scheme keeps every leg's dialog id unique.
         if let Some(hint) = operator_leg_hint
             && !hint.is_empty()
-            && let Some((id, _)) = self.legs.iter().find(|(id, _)| {
-                id.as_str() == hint
-                    || self
-                        .legs
-                        .get_dialog(id)
-                        .is_some_and(|dialog| dialog.id().call_id == hint)
-            })
         {
-            if !(caller_is_customer_side && id.as_str() == "caller") {
-                return Some(id.clone());
+            // Collect EVERY match: on sessions whose dialogs share the call
+            // id (the PBX's outbound dialog reuses the session id), the hint
+            // matches BOTH the caller and the callee dialogs — HashMap order
+            // then decides 50/50 which leg "the operator named", which is no
+            // decision at all (tier3 api_blind_transfer_to_ivr_outbound was
+            // exactly this coin flip: solo runs drew the caller, full-load
+            // runs drew the callee and inverted the parties). An ambiguous
+            // hint is not identifying — the identity-based priorities below
+            // decide; a single match is.
+            let matched: Vec<LegId> = self
+                .legs
+                .iter()
+                .filter(|(id, _)| {
+                    id.as_str() == hint
+                        || self
+                            .legs
+                            .get_dialog(id)
+                            .is_some_and(|dialog| dialog.id().call_id == hint)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if let [id] = matched.as_slice() {
+                if !(caller_is_customer_side && id.as_str() == "caller") {
+                    return Some(id.clone());
+                }
+                // Customer-side caller: fall through to the identity-based
+                // priorities below (the operator-identity match and the
+                // served agent resolve the transferor for the served shape).
             }
-            // Customer-side caller: fall through to the identity-based
-            // priorities below (the operator-identity match and the served
-            // agent resolve the transferor for the served shape).
         }
         let callee_live = self
             .legs
@@ -1169,11 +1209,9 @@ impl SipSession {
         // the served-agent match release THE CUSTOMER on single-step transfer,
         // dropping the whole call). Internal A2A calls are covered too: the
         // attribution contract leaves them to the callee/served side.
-        let inbound_caller_is_customer = self.context.dialplan.direction
-            == crate::call::DialDirection::Inbound;
         if let Some(agent_id) = served {
             if let Some((id, _)) = self.legs.iter().find(|(id, leg)| {
-                !(inbound_caller_is_customer && id.as_str() == "caller")
+                !(caller_is_customer_side && id.as_str() == "caller")
                     && leg.agent_id.as_deref() == Some(agent_id.as_str())
             }) {
                 return Some(id.clone());
@@ -1188,7 +1226,7 @@ impl SipSession {
             // outbound-direction single-step transfer: customer torn down, the
             // agent stayed bridged to the target).
             if let Some((id, _)) = self.legs.iter().find(|(id, leg)| {
-                !(inbound_caller_is_customer && id.as_str() == "caller")
+                !(caller_is_customer_side && id.as_str() == "caller")
                     && leg
                         .endpoint
                         .as_deref()
@@ -1207,7 +1245,7 @@ impl SipSession {
             .legs
             .iter()
             .filter(|(id, leg)| {
-                !(inbound_caller_is_customer && id.as_str() == "caller")
+                !(caller_is_customer_side && id.as_str() == "caller")
                     && leg.agent_id.is_some()
             })
             .map(|(id, _)| id.clone());

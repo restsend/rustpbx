@@ -325,7 +325,10 @@ async fn self_dispatch_resolution_never_releases_the_customer_leg() {
     // Queue-dispatch shape: the helper builds the session INBOUND already;
     // the caller leg is the customer dialog (stamped with the served agent
     // id — the endpoint resolves to a registered agent) and the DISPATCHED
-    // agent leg is a dynamic leg with purpose=Agent.
+    // agent leg is a dynamic leg with purpose=Agent. The dispatch arrives
+    // FROM the queue: the session carries its queue context (the
+    // attribution-based customer-side test reads it).
+    session.meta.queue_name = Some("support".to_string());
     {
         let caller = session.legs.get_mut(&LegId::from("caller")).unwrap();
         caller.agent_id = Some("1003".to_string());
