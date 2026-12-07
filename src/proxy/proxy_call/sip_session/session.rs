@@ -13007,9 +13007,7 @@ impl SipSession {
                     } else {
                         config.path.clone()
                     };
-                    if let Some(parent) = std::path::Path::new(&path).parent() {
-                        let _ = tokio::fs::create_dir_all(parent).await;
-                    }
+                    // Parent directory creation is handled lazily on NotFound inside CodecWavWriter::create.
                     let notify_app = config.notify_app.unwrap_or(true);
                     // The recorder is single-tenant: an app-driven recording
                     // (`notify_app = true` — the flow's deliverable) must
@@ -13050,6 +13048,7 @@ impl SipSession {
                             .max_duration_secs
                             .map(|seconds| Duration::from_secs(seconds as u64)),
                         policy.as_ref(),
+                        true,
                     )
                     .await?;
                     if want_video {

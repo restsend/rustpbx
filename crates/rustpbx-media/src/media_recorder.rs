@@ -361,7 +361,7 @@ enum RecorderCommand {
     SetRecorder {
         recorder: Box<dyn MediaRecorder>,
         max_duration: Option<Duration>,
-        reply: oneshot::Sender<Result<()>>,
+        reply: Option<oneshot::Sender<Result<()>>>,
     },
     QueryStatus {
         reply: oneshot::Sender<RecorderStatus>,
@@ -446,12 +446,26 @@ impl RecorderHandle {
             .send(RecorderCommand::SetRecorder {
                 recorder,
                 max_duration,
-                reply,
+                reply: Some(reply),
             })
             .map_err(|_| anyhow!("recording task stopped"))?;
         response
             .await
             .map_err(|_| anyhow!("recording task stopped"))?
+    }
+
+    pub(crate) fn set_recorder_detached(
+        &self,
+        recorder: Box<dyn MediaRecorder>,
+        max_duration: Option<Duration>,
+    ) -> Result<()> {
+        self.tx
+            .send(RecorderCommand::SetRecorder {
+                recorder,
+                max_duration,
+                reply: None,
+            })
+            .map_err(|_| anyhow!("recording task stopped"))
     }
 
     pub(crate) fn pause(&self) -> Result<()> {
@@ -645,7 +659,11 @@ impl RecorderTask {
                             reply,
                         } => {
                             let result = self.set_recorder(recorder, max_duration).await;
-                            let _ = reply.send(result);
+                            if let Some(reply) = reply {
+                                let _ = reply.send(result);
+                            } else if let Err(error) = result {
+                                warn!(error = %error, "auto-start recording initialization failed");
+                            }
                         }
                         RecorderCommand::QueryStatus { reply } => {
                             let _ = reply.send(self.status());
@@ -3327,6 +3345,18 @@ impl RecordingSession {
     /// call is held). `None` until [`Self::setup_recorder_task`] ran.
     pub fn capture_sender(&self) -> Option<RecorderSender> {
         self.capture_sender.clone()
+    }
+
+    /// Install a recorder into the capture task without awaiting disk initialization.
+    pub fn set_recorder_detached(
+        &mut self,
+        recorder: Box<dyn MediaRecorder>,
+        max_duration: Option<Duration>,
+    ) -> Result<()> {
+        self.recorder_handle
+            .as_ref()
+            .ok_or_else(|| anyhow!("recording task is unavailable"))?
+            .set_recorder_detached(recorder, max_duration)
     }
 
     /// Start file recording from caller leg A. The task initializes the file
