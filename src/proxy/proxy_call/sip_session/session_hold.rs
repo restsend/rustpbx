@@ -665,10 +665,21 @@ impl SipSession {
         let Some(peer) = self.media_leg(leg_id) else {
             return Ok(());
         };
-        if self
-            .bridge()
-            .is_some_and(|mb| mb.side_for_leg(leg_id).is_some())
-        {
+        // Detach the active route when the held leg is one of its sides. The
+        // side lookup must use the MEDIA peer's id (mirrors
+        // `propagate_hold_to_leg`): a parallel-fork winner's peer keeps its
+        // `fork-N` id after the logical leg is renamed `callee`, so matching
+        // by the logical id alone misses the bridge. Hold then left the route
+        // armed while switching the held leg's egress to hold music, and the
+        // subsequent unhold re-arm short-circuited as an idempotent no-op
+        // (`select_pair` ptr_eq + `bridge()` route_active/last_bridged guard,
+        // both silent) — the held party stayed on hold music forever
+        // (tier3 hold_unhold flake, 2026-12 forensics: media.route never
+        // re-selected after unhold, final `egress_mode="pcm_pacing"`).
+        let held_side = self.bridge().and_then(|mb| {
+            mb.side_for_leg(peer.id()).or_else(|| mb.side_for_leg(leg_id))
+        });
+        if held_side.is_some() {
             if let Some(mb) = self.bridge_mut() {
                 mb.unbridge().await?;
             }
@@ -842,9 +853,36 @@ impl SipSession {
                     "Unhold: logical bridge pair missing — recovered from media bridge"
                 );
                 self.bridge = BridgeConfig::bridge(pair[0].clone(), pair[1].clone());
+            } else {
+                // Diagnosability: the media bridge has no complete side pair —
+                // the logical bridge stays as-is and update_media_path below
+                // will report why it cannot re-arm.
+                debug!(
+                    session_id = %self.id,
+                    "Unhold: media bridge sides incomplete — logical pair left unrestored"
+                );
             }
         }
         if self.conference_bridge.conf_id.is_none() {
+            // Diagnostics for the unhold-restore forensics: which pair is
+            // requested and does the callee slot still resolve to a media peer
+            // (parallel-fork winner renames the logical leg to `callee` while
+            // the media peer keeps its `fork-N` id).
+            let callee_peer = self
+                .media_leg(&leg_id)
+                .map(|p| p.id().to_string())
+                .unwrap_or_else(|| "NONE".to_string());
+            debug!(
+                session_id = %self.id,
+                %leg_id,
+                logical_bridge = ?self.bridge.legs,
+                media_peer = %callee_peer,
+                media_bridge_sides = ?self.media.bridge.as_ref().map(|mb| [
+                    mb.leg(LegSide::A).map(|l| l.id().to_string()),
+                    mb.leg(LegSide::B).map(|l| l.id().to_string()),
+                ]),
+                "Unhold: restoring media path"
+            );
             self.update_media_path().await;
         }
         if let Some(peer) = self.media_leg(&leg_id) {

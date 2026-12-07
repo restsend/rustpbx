@@ -1118,6 +1118,19 @@ impl SipSession {
             return;
         }
         let requested = self.bridge.legs.clone();
+        let requested_summary: Vec<String> = requested
+            .iter()
+            .map(|id| {
+                format!(
+                    "{}({})",
+                    id,
+                    self.legs
+                        .get(id)
+                        .map(|leg| leg.state.to_string())
+                        .unwrap_or_else(|| "MISSING".to_string())
+                )
+            })
+            .collect();
         if requested.len() == 2
             && requested.iter().all(|id| {
                 self.legs
@@ -1133,12 +1146,28 @@ impl SipSession {
                     .get(id)
                     .is_some_and(|leg| leg.state == LegState::Hold)
             }) {
+                debug!(
+                    session_id = %self.id,
+                    requested = ?requested_summary,
+                    "update_media_path: pair contains a held leg — skipping re-bridge"
+                );
                 return;
             }
             self.setup_bridge(requested[0].clone(), requested[1].clone())
                 .await;
             return;
         }
+        // Diagnosability (hold_unhold flake forensics 2026-12): a requested
+        // pair referencing legs that are no longer in the registry (e.g. a
+        // parallel-fork winner whose media peer kept its `fork-N` id while
+        // the logical leg was renamed `callee`) previously fell through here
+        // SILENTLY, leaving a held leg on hold music forever.
+        debug!(
+            session_id = %self.id,
+            requested = ?requested_summary,
+            bridge_active = self.bridge.active,
+            "update_media_path: requested pair not bridgeable — no route change"
+        );
         if self.bridge.active {
             self.clear_bridge().await;
         }
