@@ -3907,7 +3907,20 @@ impl SipSession {
         &self,
         leg_id: &LegId,
     ) -> Option<crate::proxy::proxy_call::session_hooks::CallSessionContext> {
-        if !self.meta.transferred || self.is_caller_peer(leg_id) {
+        // A queue-DISPATCHED agent leg (purpose=Agent, agent pinned at dial)
+        // is a served-agent exit: the CSAT survey's canonical trigger ("the
+        // connected agent terminates while the caller is still connected").
+        // It needs no transfer bookkeeping — only genuine user transfers
+        // arrive with `meta.transferred`.
+        let dispatched_agent = !self.is_caller_peer(leg_id)
+            && self.legs.get(leg_id).is_some_and(|leg| {
+                leg.agent_id.is_some()
+                    && leg.purpose == Some(crate::call::domain::LegPurpose::Agent)
+            });
+        if !self.meta.transferred && !dispatched_agent {
+            return None;
+        }
+        if self.is_caller_peer(leg_id) {
             return None;
         }
         let agent_id = self
@@ -3931,6 +3944,13 @@ impl SipSession {
         *extensions.write() = ctx.extensions.read().clone();
         Self::set_pinned_agent_id(&extensions, &agent_id);
         ctx.extensions = extensions;
+        // A served-agent exit is not a TRANSFER departure: the hook's
+        // transferred gate (after_transfer opt-in) must not consume it.
+        // Only departures on calls that a user actually transferred keep the
+        // flag.
+        if dispatched_agent && !self.meta.transferred {
+            ctx.transferred = false;
+        }
         Some(ctx)
     }
 
@@ -12173,6 +12193,15 @@ if self.meta.transferred
     /// repeats (e.g. blind transfer then consult merge) append events but
     /// never reset the flag.
     pub(crate) fn mark_transferred_with(&mut self, details: Option<serde_json::Value>) {
+        if std::env::var("RUSTPBX_TRANSFER_TRACE").as_deref() == Ok("1") {
+            let bt = std::backtrace::Backtrace::capture();
+            debug!(
+                session_id = %self.id,
+                details = ?details,
+                backtrace = %bt,
+                "mark_transferred_with invoked"
+            );
+        }
         self.meta.transferred = true;
         self.record_leg_event(
             "caller",

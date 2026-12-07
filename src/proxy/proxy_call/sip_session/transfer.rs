@@ -1290,6 +1290,25 @@ impl SipSession {
         {
             return None;
         }
+        // The peer-handoff invariant is a hand-off to a DIALOG destination:
+        // the agent exits, its live peer is re-anchored on the SIP target.
+        // Application-scheme targets (`queue:` / `voicemail:` / `toivr:` /
+        // `ivr:` / conference / realtime presets) have their own machinery —
+        // the call itself continues INTO the app. Intercepting those
+        // hijacked app-driven hand-offs into the transfer machinery: an IVR
+        // caller that merely carries an agent stamp (the device username is
+        // a registered agent) was "released" as a virtual transferor when
+        // the IVR handed the call to a queue, the dispatch inherited
+        // `ctx.transferred=true`, and the CSAT survey gate then treated the
+        // served agent's later exit as a transfer-initiator exit — the
+        // survey never started (tier3 test_csat_survey_score_persisted:
+        // csat_score=None).
+        if !matches!(
+            crate::call::TransferEndpoint::parse(target),
+            Some(crate::call::TransferEndpoint::Uri(_))
+        ) {
+            return None;
+        }
         // The transferee: the transferor's bridge peer (`resolve_cc_customer_leg`
         // is that computation — the CC API's historical name for it).
         if self.resolve_cc_customer_leg(&agent_leg).is_none() {
