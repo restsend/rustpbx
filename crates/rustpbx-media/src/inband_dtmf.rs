@@ -60,35 +60,15 @@ use crate::pcm_analysis_tap::{AnalysisSinkKind, PcmBlockSink};
 pub enum InbandDtmfMode {
     /// Start the detector on every leg that negotiated NO `telephone-event`
     /// (the RFC 2833 channel stays authoritative wherever it exists).
-    #[default]
     Auto,
     /// Always run the detector alongside any negotiated telephone-event PT
     /// (audio-PT packets only, so the two channels never double-report).
     #[serde(rename = "on")]
     AlwaysOn,
-    /// Never run in-band detection.
+    /// Never run in-band detection (default).
+    #[default]
     #[serde(rename = "off")]
     Off,
-}
-
-impl InbandDtmfMode {
-    /// Wire/atomic encoding (`AtomicU8` storage on the leg).
-    pub fn to_u8(self) -> u8 {
-        match self {
-            Self::Auto => 0,
-            Self::AlwaysOn => 1,
-            Self::Off => 2,
-        }
-    }
-
-    /// Inverse of [`Self::to_u8`]; unknown values fall back to [`Self::Auto`].
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::AlwaysOn,
-            2 => Self::Off,
-            _ => Self::Auto,
-        }
-    }
 }
 
 /// DTMF low-group frequencies (rows of the keypad).
@@ -1019,11 +999,11 @@ mod tests {
         }
     }
 
-    // ── 8. mode serde + u8 conversion ───────────────────────────────────
+    // ── 8. mode serde ────────────────────────────────────────────────────
 
     #[test]
-    fn inband_dtmf_mode_serde_and_atomic_encoding() {
-        assert_eq!(InbandDtmfMode::default(), InbandDtmfMode::Auto);
+    fn inband_dtmf_mode_serde() {
+        assert_eq!(InbandDtmfMode::default(), InbandDtmfMode::Off);
         assert_eq!(serde_json::to_value(InbandDtmfMode::Auto).unwrap(), "auto");
         assert_eq!(serde_json::to_value(InbandDtmfMode::AlwaysOn).unwrap(), "on");
         assert_eq!(serde_json::to_value(InbandDtmfMode::Off).unwrap(), "off");
@@ -1033,11 +1013,7 @@ mod tests {
             ("off", InbandDtmfMode::Off),
         ] {
             assert_eq!(serde_json::from_value::<InbandDtmfMode>(serde_json::json!(wire)).unwrap(), mode);
-            assert_eq!(mode.to_u8(), mode.to_u8());
-            assert_eq!(InbandDtmfMode::from_u8(mode.to_u8()), mode);
         }
-        // Unknown values fall back to Auto, never panic.
-        assert_eq!(InbandDtmfMode::from_u8(200), InbandDtmfMode::Auto);
     }
 
     // ── 9. leg policy (per-leg attach/teardown through the Leg) ────────
@@ -1068,7 +1044,9 @@ mod tests {
     /// `auto`: a leg with NO negotiated telephone-event starts the detector.
     #[tokio::test]
     async fn policy_auto_starts_without_telephone_event() {
-        let leg = crate::leg::LegInner::new("inband-auto", &crate::leg::LegConfig::rtp_pcmu(), None)
+        let mut cfg = crate::leg::LegConfig::rtp_pcmu();
+        cfg.inband_dtmf = InbandDtmfMode::Auto;
+        let leg = crate::leg::LegInner::new("inband-auto", &cfg, None)
             .expect("leg");
         assert!(!leg.inband_dtmf_active(), "inactive before any SDP");
         leg.apply_profile_from_sdp(SDP_PCMU_NO_DTMF).await.unwrap();
@@ -1085,7 +1063,9 @@ mod tests {
     /// re-INVITE), the in-band detector must stop — RFC 2833 owns the channel.
     #[tokio::test]
     async fn policy_auto_stops_when_telephone_event_negotiated() {
-        let leg = crate::leg::LegInner::new("inband-mixed", &crate::leg::LegConfig::rtp_pcmu(), None)
+        let mut cfg = crate::leg::LegConfig::rtp_pcmu();
+        cfg.inband_dtmf = InbandDtmfMode::Auto;
+        let leg = crate::leg::LegInner::new("inband-mixed", &cfg, None)
             .expect("leg");
         leg.apply_profile_from_sdp(SDP_PCMU_NO_DTMF).await.unwrap();
         assert!(leg.inband_dtmf_active());
@@ -1095,14 +1075,16 @@ mod tests {
         leg.stop();
     }
 
-    /// `off`: never starts, even without telephone-event.
+    /// `off` (default): never starts, even without telephone-event, until armed.
     #[tokio::test]
     async fn policy_off_never_starts() {
-        let mut cfg = crate::leg::LegConfig::rtp_pcmu();
-        cfg.inband_dtmf = InbandDtmfMode::Off;
+        let cfg = crate::leg::LegConfig::rtp_pcmu();
         let leg = crate::leg::LegInner::new("inband-off", &cfg, None).expect("leg");
         leg.apply_profile_from_sdp(SDP_PCMU_NO_DTMF).await.unwrap();
         assert!(!leg.inband_dtmf_active());
+        // Arming after SDP negotiation (e.g. on call accept) activates the detector.
+        leg.set_inband_dtmf_mode(InbandDtmfMode::Auto);
+        assert!(leg.inband_dtmf_active());
         leg.stop();
     }
 
@@ -1121,7 +1103,10 @@ mod tests {
     /// A re-INVITE that changes the audio codec rebuilds the tap (the old
     /// detector's sample rate / decoder is wrong for the new stream).
     #[tokio::test]
-    async fn policy_reinvite_codec_change_rebuilds_tap() {        let leg = crate::leg::LegInner::new("inband-reinvite", &crate::leg::LegConfig::rtp_pcmu(), None)
+    async fn policy_reinvite_codec_change_rebuilds_tap() {
+        let mut cfg = crate::leg::LegConfig::rtp_pcmu();
+        cfg.inband_dtmf = InbandDtmfMode::Auto;
+        let leg = crate::leg::LegInner::new("inband-reinvite", &cfg, None)
             .expect("leg");
         leg.apply_profile_from_sdp(SDP_PCMU_NO_DTMF).await.unwrap();
         assert!(leg.inband_dtmf_active());
