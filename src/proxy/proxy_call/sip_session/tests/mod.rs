@@ -16186,7 +16186,6 @@ async fn inbound_media_network_survives_outbound_profiles_and_retry() {
             },
             ..Default::default()
         }]);
-        let (server, config) = create_test_server_with_config(proxy).await;
         let profiles: Vec<NetworkProfile> = serde_json::from_value(serde_json::json!([
             { "id": "wan", "external_ip": "192.0.2.1", "bind_ip": "0.0.0.0",
               "rtp_start_port": 20000, "rtp_end_port": 24998 },
@@ -16194,7 +16193,20 @@ async fn inbound_media_network_survives_outbound_profiles_and_retry() {
               "rtp_start_port": 25000, "rtp_end_port": 29998 }
         ]))
         .unwrap();
-        server.network_profiles.store(Arc::new(profiles));
+        proxy
+            .realms
+            .get_or_insert_with(Vec::new)
+            .push("rustpbx.com".to_string());
+        let config = Arc::new(proxy);
+        let built = crate::proxy::server::SipServerBuilder::new(config.clone())
+            .with_no_bind(true)
+            .with_user_backend(Box::new(crate::proxy::user::MemoryUserBackend::new(None)))
+            .with_locator(Box::new(crate::proxy::locator::MemoryLocator::new()))
+            .with_network_profiles(profiles, Some("wan".into()))
+            .build()
+            .await
+            .unwrap();
+        let server = built.get_inner();
         let module = CallModule::new(config, server.clone());
         let cookie = TransactionCookie::default();
         cookie.insert_extension(TrunkContext {
@@ -16324,27 +16336,49 @@ async fn inbound_media_network_survives_outbound_profiles_and_retry() {
             },
             ..Default::default()
         }]);
-        let (server, config) = create_test_server_with_config(proxy).await;
-        let expected_a = if use_profile {
+        proxy
+            .realms
+            .get_or_insert_with(Vec::new)
+            .push("rustpbx.com".to_string());
+        let config = Arc::new(proxy);
+        let (profiles, default_profile, rtp_config, expected_a) = if use_profile {
             let profiles: Vec<NetworkProfile> = serde_json::from_value(serde_json::json!([
                 { "id": "lan", "external_ip": "192.0.2.10", "bind_ip": local_ip.to_string(),
                   "rtp_start_port": 12000, "rtp_end_port": 19998 }
             ]))
             .unwrap();
-            server.network_profiles.store(Arc::new(profiles));
-            "192.0.2.10".to_string()
+            (
+                profiles,
+                Some("lan".to_string()),
+                RtpConfig::default(),
+                "192.0.2.10".to_string(),
+            )
         } else {
             // Pure global RtpConfig with no external_ip: caller leg must not
             // fall back to the outbound trunk's external_ip.
-            server.rtp_config.store(Arc::new(RtpConfig {
-                external_ip: None,
-                bind_ip: Some(local_ip.to_string()),
-                start_port: Some(12000),
-                end_port: Some(19998),
-                ..Default::default()
-            }));
-            local_ip.to_string()
+            (
+                Vec::new(),
+                None,
+                RtpConfig {
+                    external_ip: None,
+                    bind_ip: Some(local_ip.to_string()),
+                    start_port: Some(12000),
+                    end_port: Some(19998),
+                    ..Default::default()
+                },
+                local_ip.to_string(),
+            )
         };
+        let built = crate::proxy::server::SipServerBuilder::new(config.clone())
+            .with_no_bind(true)
+            .with_user_backend(Box::new(crate::proxy::user::MemoryUserBackend::new(None)))
+            .with_locator(Box::new(crate::proxy::locator::MemoryLocator::new()))
+            .with_rtp_config(rtp_config)
+            .with_network_profiles(profiles, default_profile)
+            .build()
+            .await
+            .unwrap();
+        let server = built.get_inner();
 
         let module = CallModule::new(config, server.clone());
         let cookie = TransactionCookie::default();
@@ -16533,7 +16567,7 @@ async fn per_leg_network_profile_drives_both_sip_contact_and_rtp() {
     use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
 
     let mut proxy = ProxyConfig::default();
-    proxy.addr = "192.168.130.252".into();
+    proxy.addr = "192.168.10.252".into();
     proxy.udp_port = Some(5656);
     proxy.generated_dir = format!(
         "target/test-generated/per-leg-profile-sip-rtp-{}",
@@ -16562,14 +16596,14 @@ async fn per_leg_network_profile_drives_both_sip_contact_and_rtp() {
     let profiles: Vec<NetworkProfile> = serde_json::from_value(serde_json::json!([
         {
             "id": "lan",
-            "bind_ip": "192.168.130.252",
+            "bind_ip": "192.168.10.252",
             "contact_lan_use_bind": true
         },
         {
             "id": "ims",
-            "bind_ip": "10.213.109.10",
-            "external_ip": "10.213.109.10",
-            "sip_external_ip": "10.213.109.10",
+            "bind_ip": "10.20.30.10",
+            "external_ip": "10.20.30.10",
+            "sip_external_ip": "10.20.30.10",
             "contact_lan_use_bind": false,
             "rtp_start_port": 25000,
             "rtp_end_port": 29998
@@ -16605,11 +16639,11 @@ async fn per_leg_network_profile_drives_both_sip_contact_and_rtp() {
     // profile drives its SIP Contact at dialog creation.
     assert_eq!(
         plan.caller_media_network.external_ip.as_deref(),
-        Some("10.213.109.10")
+        Some("10.20.30.10")
     );
     assert_eq!(
         plan.caller_media_network.bind_ip.as_deref(),
-        Some("10.213.109.10")
+        Some("10.20.30.10")
     );
     let ims_sip_contact = server
         .network_profile("ims")
@@ -16622,12 +16656,12 @@ async fn per_leg_network_profile_drives_both_sip_contact_and_rtp() {
             plan.caller_media_network.external_ip.as_deref(),
         )
         .unwrap();
-    assert_eq!(caller_contact.host_with_port.to_string(), "10.213.109.10:5656");
+    assert_eq!(caller_contact.host_with_port.to_string(), "10.20.30.10:5656");
 
     // B-leg (unpinned extension) uses default_network_profile ("lan") for BOTH
     // RTP and SIP Contact, isolated from the inbound IMS trunk.
     assert_eq!(plan.media.external_ip, None);
-    assert_eq!(plan.media.bind_ip.as_deref(), Some("192.168.130.252"));
+    assert_eq!(plan.media.bind_ip.as_deref(), Some("192.168.10.252"));
     let lan_phone = Location {
         aor: "sip:1001@192.168.110.65:5060".try_into().unwrap(),
         destination: Some(rsipstack::transport::SipAddr {
@@ -16645,7 +16679,7 @@ async fn per_leg_network_profile_drives_both_sip_contact_and_rtp() {
         .unwrap();
     assert_eq!(
         callee_contact.host_with_port.to_string(),
-        "192.168.130.252:5656"
+        "192.168.10.252:5656"
     );
 
     let (session, _handle, _commands) =
@@ -16658,11 +16692,11 @@ async fn per_leg_network_profile_drives_both_sip_contact_and_rtp() {
     );
     assert_eq!(
         caller_cfg.external_ips,
-        vec!["10.213.109.10".parse::<std::net::IpAddr>().unwrap()]
+        vec!["10.20.30.10".parse::<std::net::IpAddr>().unwrap()]
     );
     assert_eq!(
         caller_cfg.bind_ips,
-        vec!["10.213.109.10".parse::<std::net::IpAddr>().unwrap()]
+        vec!["10.20.30.10".parse::<std::net::IpAddr>().unwrap()]
     );
     let callee_cfg = session.build_leg_config(
         &LegId::from("callee"),
@@ -16673,7 +16707,7 @@ async fn per_leg_network_profile_drives_both_sip_contact_and_rtp() {
     assert!(callee_cfg.external_ips.is_empty());
     assert_eq!(
         callee_cfg.bind_ips,
-        vec!["192.168.130.252".parse::<std::net::IpAddr>().unwrap()]
+        vec!["192.168.10.252".parse::<std::net::IpAddr>().unwrap()]
     );
 }
 
@@ -16693,7 +16727,7 @@ async fn four_step_per_leg_rtp_selection_precedence_and_rwi_isolation() {
     let profiles: Vec<NetworkProfile> = serde_json::from_value(serde_json::json!([
         {
             "id": "lan",
-            "external_ip": "192.168.130.252",
+            "external_ip": "192.168.10.252",
             "bind_ip": "0.0.0.0",
             "rtp_start_port": 40000,
             "rtp_end_port": 45000
@@ -16707,8 +16741,8 @@ async fn four_step_per_leg_rtp_selection_precedence_and_rwi_isolation() {
         },
         {
             "id": "ims",
-            "external_ip": "10.213.109.10",
-            "bind_ip": "10.213.109.10",
+            "external_ip": "10.20.30.10",
+            "bind_ip": "10.20.30.10",
             "rtp_start_port": 25000,
             "rtp_end_port": 29998
         }
@@ -16748,7 +16782,7 @@ async fn four_step_per_leg_rtp_selection_precedence_and_rwi_isolation() {
     );
     assert_eq!(
         explicit_callee.external_ips,
-        vec!["10.213.109.10".parse::<IpAddr>().unwrap()]
+        vec!["10.20.30.10".parse::<IpAddr>().unwrap()]
     );
 
     // Independent leg (extension) uses default profile ("lan"),
@@ -16763,7 +16797,7 @@ async fn four_step_per_leg_rtp_selection_precedence_and_rwi_isolation() {
     );
     assert_eq!(
         rwi_ext.external_ips,
-        vec!["192.168.130.252".parse::<IpAddr>().unwrap()]
+        vec!["192.168.10.252".parse::<IpAddr>().unwrap()]
     );
     assert_eq!(rwi_ext.rtp_port_range, Some((40000, 45000)));
 
@@ -16797,7 +16831,7 @@ async fn four_step_per_leg_rtp_selection_precedence_and_rwi_isolation() {
         .await
         .unwrap();
     assert!(
-        offer.contains("c=IN IP4 192.168.130.252"),
+        offer.contains("c=IN IP4 192.168.10.252"),
         "expected default LAN profile IP in RWI SDP offer: {offer}"
     );
     drop(peer);
@@ -16854,7 +16888,7 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
     // global sip_external_ip rather than replacing it with the RTP external_ip.
     {
         let mut proxy = ProxyConfig::default();
-        proxy.addr = "192.168.130.252".into();
+        proxy.addr = "192.168.10.252".into();
         proxy.udp_port = Some(5656);
         let (server, _) = create_test_server_with_config(proxy).await;
         server.sip_contact_config.store(Arc::new(SipContactConfig {
@@ -16907,7 +16941,7 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
     // and Contact for extension targets in `build_target_invite_option`.
     {
         let mut proxy = ProxyConfig::default();
-        proxy.addr = "192.168.130.252".into();
+        proxy.addr = "192.168.10.252".into();
         proxy.udp_port = Some(5656);
         let (server, _) = create_test_server_with_config(proxy).await;
         let profiles: Vec<NetworkProfile> = serde_json::from_value(serde_json::json!([
@@ -16920,7 +16954,7 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
             },
             {
                 "id": "lan",
-                "external_ip": "192.168.130.252",
+                "external_ip": "192.168.10.252",
                 "bind_ip": "0.0.0.0",
                 "rtp_start_port": 31000,
                 "rtp_end_port": 31998
@@ -16977,10 +17011,10 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
             .unwrap();
         assert_eq!(
             invite_opt.contact.host_with_port.to_string(),
-            "192.168.130.252:5656"
+            "192.168.10.252:5656"
         );
         let offer = String::from_utf8(invite_opt.offer.unwrap()).unwrap();
-        assert!(offer.contains("c=IN IP4 192.168.130.252"), "{offer}");
+        assert!(offer.contains("c=IN IP4 192.168.10.252"), "{offer}");
 
         // Direct SIP URI dial where Location.destination is None (literal IP in AOR):
         // build_target_invite_option must pick the LAN profile for BOTH SDP and Contact.
@@ -16996,10 +17030,10 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
             .unwrap();
         assert_eq!(
             uri_invite_opt.contact.host_with_port.to_string(),
-            "192.168.130.252:5656"
+            "192.168.10.252:5656"
         );
         let uri_offer = String::from_utf8(uri_invite_opt.offer.unwrap()).unwrap();
-        assert!(uri_offer.contains("c=IN IP4 192.168.130.252"), "{uri_offer}");
+        assert!(uri_offer.contains("c=IN IP4 192.168.10.252"), "{uri_offer}");
 
         // Cluster home-proxy hop: when route_via_home_proxy is true, Contact
         // must use home_proxy's IP (LAN) rather than destination's IP (WAN).
@@ -17041,7 +17075,7 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
                 Some("198.51.100.77"),
             )
             .unwrap();
-        assert_eq!(hop_contact.host_with_port.to_string(), "192.168.130.252:5656");
+        assert_eq!(hop_contact.host_with_port.to_string(), "192.168.10.252:5656");
     }
 
     // RWI independent dynamic leg must use default_network_profile ports
@@ -17051,15 +17085,15 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
         let profiles: Vec<NetworkProfile> = serde_json::from_value(serde_json::json!([
             {
                 "id": "lan-default",
-                "external_ip": "192.168.130.252",
+                "external_ip": "192.168.10.252",
                 "bind_ip": "0.0.0.0",
                 "rtp_start_port": 31000,
                 "rtp_end_port": 31998
             },
             {
                 "id": "ims",
-                "external_ip": "10.213.109.10",
-                "bind_ip": "10.213.109.10",
+                "external_ip": "10.20.30.10",
+                "bind_ip": "10.20.30.10",
                 "rtp_start_port": 25000,
                 "rtp_end_port": 25998
             }
@@ -17105,7 +17139,7 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
         assert_eq!(hostname_leg_cfg.rtp_port_range, Some((31000, 31998)));
         assert_eq!(
             hostname_leg_cfg.external_ips,
-            vec!["192.168.130.252".parse::<std::net::IpAddr>().unwrap()]
+            vec!["192.168.10.252".parse::<std::net::IpAddr>().unwrap()]
         );
     }
 
@@ -17124,7 +17158,7 @@ async fn p1_regressions_synthetic_default_auto_ip_contact_and_rwi_headers() {
             },
             {
                 "id": "ims",
-                "external_ip": "10.213.109.10",
+                "external_ip": "10.20.30.10",
                 "bind_ip": "0.0.0.0",
                 "rtp_start_port": 25000,
                 "rtp_end_port": 25998

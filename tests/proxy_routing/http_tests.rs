@@ -1588,16 +1588,16 @@ mod tests {
             json!({"action": "forward", "targets": ["sip:1001@192.168.110.65"]}),
             trunks,
             vec![
-                network_profile("lan", "192.168.130.252", "192.168.130.252"),
-                network_profile("ims", "10.213.109.10", "10.213.109.10"),
+                network_profile("lan", "192.168.10.252", "192.168.10.252"),
+                network_profile("ims", "10.20.30.10", "10.20.30.10"),
             ],
             "lan",
             Some("carrier-in"),
         ).await.unwrap();
-        assert_eq!(plan.caller_media_network.external_ip.as_deref(), Some("10.213.109.10"));
-        assert_eq!(plan.caller_media_network.bind_ip.as_deref(), Some("10.213.109.10"));
-        assert_eq!(plan.media.external_ip.as_deref(), Some("192.168.130.252"));
-        assert_eq!(plan.media.bind_ip.as_deref(), Some("192.168.130.252"));
+        assert_eq!(plan.caller_media_network.external_ip.as_deref(), Some("10.20.30.10"));
+        assert_eq!(plan.caller_media_network.bind_ip.as_deref(), Some("10.20.30.10"));
+        assert_eq!(plan.media.external_ip.as_deref(), Some("192.168.10.252"));
+        assert_eq!(plan.media.bind_ip.as_deref(), Some("192.168.10.252"));
 
         // Explicit trunk IPs apply over the profile, as in the static matcher.
         let mut arrival = trunk("sip:192.0.2.9", None);

@@ -652,10 +652,10 @@ mod tests {
 
         // The first REGISTER must use the selected IMS profile, even though
         // the shared socket and default profile belong to another network.
-        let wan: NetworkProfile = toml::from_str("id = 'wan'\nbind_ip = '192.168.130.252'").unwrap();
-        let mut ims: NetworkProfile = toml::from_str("id = 'ims'\nbind_ip = '10.213.109.10'").unwrap();
+        let wan: NetworkProfile = toml::from_str("id = 'wan'\nbind_ip = '192.168.10.252'").unwrap();
+        let mut ims: NetworkProfile = toml::from_str("id = 'ims'\nbind_ip = '10.20.30.10'").unwrap();
         let proxy = ProxyConfig {
-            addr: "192.168.130.252".into(), udp_port: Some(local_port), ..Default::default()
+            addr: "192.168.10.252".into(), udp_port: Some(local_port), ..Default::default()
         };
         registrar.set_network_profiles(vec![wan.clone(), ims.clone()], wan.clone(), proxy.clone());
         trunks.get_mut("trunk").unwrap().profile = Some("ims".into());
@@ -671,7 +671,7 @@ mod tests {
         assert!(request.contains("Expires: 0\r\n"));
         for authenticated in [false, true] {
             let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
-            assert!(request.contains(&format!("Contact: <sip:bob@10.213.109.10:{local_port};transport=UDP>")), "{request}");
+            assert!(request.contains(&format!("Contact: <sip:bob@10.20.30.10:{local_port};transport=UDP>")), "{request}");
             assert_eq!(request.contains("Authorization:"), authenticated, "{request}");
             assert!(request.starts_with("REGISTER sip:ims.invalid SIP/2.0"), "{request}");
             assert!(request.contains("From: <sip:bob@ims.invalid>"), "{request}");
@@ -694,7 +694,7 @@ mod tests {
                 let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
                 assert!(request.contains("From: <sip:bob@ims.invalid>"), "{request}");
                 assert!(request.contains("To: <sip:bob@ims.invalid>"), "{request}");
-                assert!(request.contains(&format!("Contact: <sip:bob@10.213.109.10:{local_port};transport=UDP>")), "{request}");
+                assert!(request.contains(&format!("Contact: <sip:bob@10.20.30.10:{local_port};transport=UDP>")), "{request}");
                 if authenticated {
                     assert!(request.contains(&format!("username=\"{}\"", auth_username.unwrap_or("bob"))), "{request}");
                 }
@@ -702,7 +702,7 @@ mod tests {
         }
 
         // Editing the same profile id must update the first Contact too.
-        ims.sip_external_ip = Some("10.213.109.11".into());
+        ims.sip_external_ip = Some("10.20.30.11".into());
         ims.contact_lan_use_bind = false;
         registrar.set_network_profiles(vec![wan.clone(), ims], wan, proxy);
         registrar.reconcile(&trunks).await;
@@ -710,7 +710,7 @@ mod tests {
         assert!(request.contains("Expires: 0\r\n"));
         for _ in 0..2 {
             let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
-            assert!(request.contains(&format!("Contact: <sip:bob@10.213.109.11:{local_port};transport=UDP>")), "{request}");
+            assert!(request.contains(&format!("Contact: <sip:bob@10.20.30.11:{local_port};transport=UDP>")), "{request}");
         }
 
         // Falling back to the default profile must not retain the IMS address.
@@ -720,7 +720,7 @@ mod tests {
         assert!(request.contains("Expires: 0\r\n"));
         for _ in 0..2 {
             let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
-            assert!(request.contains(&format!("Contact: <sip:bob@192.168.130.252:{local_port};transport=UDP>")), "{request}");
+            assert!(request.contains(&format!("Contact: <sip:bob@192.168.10.252:{local_port};transport=UDP>")), "{request}");
         }
 
         trunks.get_mut("trunk").unwrap().disabled = Some(true);
