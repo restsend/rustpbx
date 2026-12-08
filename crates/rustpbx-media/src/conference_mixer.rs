@@ -1,5 +1,6 @@
 //! Conference mixer with one task owning all participants and audio queues.
 
+use crate::spawn_inherited;
 use crate::LegId;
 use crate::mixer::AudioMixer;
 use anyhow::{Result, anyhow};
@@ -103,7 +104,7 @@ impl ConferenceAudioMixer {
             return;
         }
         let Some(commands) = self.command_rx.lock().take() else { return; };
-        *task = Some(tokio::spawn(Self::mixing_loop(
+        *task = Some(spawn_inherited(Self::mixing_loop(
             self.conf_id.clone(), commands, self.cancel_token.clone(),
             self.frame_size, self.sample_rate, self.participant_count.clone(),
         )));

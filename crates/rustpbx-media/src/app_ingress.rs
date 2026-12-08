@@ -245,6 +245,7 @@ async fn decode_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spawn_inherited;
     use rustrtc::rtp::{RtpHeader, RtpPacket};
 
     /// Drive the decode task directly (no PeerConnection) and verify it emits
@@ -260,7 +261,7 @@ mod tests {
         let sample_rate = codec.samplerate();
         let pcm_per_frame = (sample_rate as u64 * DEFAULT_PTIME_MS / 1000) as usize;
 
-        tokio::spawn(decode_task(
+        spawn_inherited(decode_task(
             pkt_rx,
             frame_tx,
             LegId::from("a"),
@@ -316,7 +317,7 @@ mod tests {
         let sample_rate = codec.samplerate();
         let pcm_per_frame = (sample_rate as u64 * DEFAULT_PTIME_MS / 1000) as usize;
 
-        tokio::spawn(decode_task(
+        spawn_inherited(decode_task(
             pkt_rx,
             frame_tx,
             LegId::from("stall"),
@@ -379,7 +380,7 @@ mod tests {
         let sr = codec.samplerate();
         let pf = (sr as u64 * DEFAULT_PTIME_MS / 1000) as usize;
 
-        tokio::spawn(decode_task(
+        spawn_inherited(decode_task(
             pkt_rx,
             frame_tx,
             LegId::from("s"),

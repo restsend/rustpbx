@@ -637,6 +637,14 @@ impl CallModule {
                 "trunk correlation id could not be claimed; retaining it as the logical session ID"
             };
             info!(%call_id, session_id = %root, "{message}");
+            // Explicit re-bind record: root adopted onto a fresh session id.
+            info!(
+                target: "call.leg",
+                event = "leg_rebind",
+                session_id = %call_id,
+                root = %root,
+                "session re-bound to the adopted logical call root"
+            );
             (call_id, Some(TrunkReentryCorrelation(root)))
         } else {
             let message = if live_on_node {

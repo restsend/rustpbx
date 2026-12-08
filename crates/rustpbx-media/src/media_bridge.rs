@@ -19,6 +19,7 @@
 //! needed. Hot-path state (taps, egress pipelines) lives inside each `Leg` and
 //! is lock-free.
 
+use crate::spawn_inherited;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -273,7 +274,7 @@ impl MediaBridge {
         let leg_ref = leg.clone();
         let bus = self.dtmf_bus.clone();
         let leg_id = leg.id().clone();
-        tokio::spawn(async move {
+        spawn_inherited(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_count = pc.received_rtp_packets();
@@ -1036,7 +1037,7 @@ impl MediaBridge {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         // Spawn the switch so we don't block the session loop on the egress
         // command channel.
-        tokio::spawn(async move {
+        spawn_inherited(async move {
             if let Err(e) = leg
                 .set_egress_source(EgressSource::Inject {
                     rx: parking_lot::Mutex::new(rx),
@@ -1974,7 +1975,7 @@ impl LegQualitySampler {
             false,
         );
         let weak = Arc::downgrade(leg);
-        let task = tokio::spawn(async move {
+        let task = spawn_inherited(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
@@ -2057,7 +2058,7 @@ fn spawn_bridge_stats_task(
     health: Arc<HealthShared>,
     cancel: CancellationToken,
 ) {
-    tokio::spawn(async move {
+    spawn_inherited(async move {
         let config = health.quality_stats.clone();
         // Disabled quality logging retains only the original 5s health sampler.
         let sample_interval_ms = if config.enabled {
@@ -3060,7 +3061,7 @@ mod tests {
                     }
                 }).await.expect("remote UDP transport must be ready");
                 let ssrc = sender.ssrc();
-                let traffic = tokio::spawn(async move {
+                let traffic = spawn_inherited(async move {
                     for sequence in 0..220 {
                         transport.send_rtp(rustrtc::rtp::RtpPacket::new(
                             rustrtc::rtp::RtpHeader::new(0, sequence, sequence as u32 * 160, ssrc),
@@ -3252,7 +3253,7 @@ mod tests {
                             // Keep paced peer audio gated so ingress quality reflects the wire fixture.
                             let ingress_sender = remote_sender.clone();
                             let codec = remote_sender.params();
-                            reports.push(tokio::spawn(async move {
+                            reports.push(spawn_inherited(async move {
                                 let transport = ingress_sender.transport().unwrap();
                                 for (delay, sequence) in [(0, 100), (1000, 102), (1250, 101)] {
                                     tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -3273,7 +3274,7 @@ mod tests {
                                 leg.play(Box::new(crate::audio_source::ToneAudioSource::new(
                                     440, Duration::from_secs(1), 8000,
                                 ).unwrap()), true, None).await.unwrap();
-                                reports.push(tokio::spawn(async move {
+                                reports.push(spawn_inherited(async move {
                                     let report = tokio::time::timeout(Duration::from_secs(5), async {
                                         loop {
                                             if let rustrtc::rtp::RtcpPacket::SenderReport(report) = rtcp.recv().await.unwrap() {

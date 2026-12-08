@@ -1282,6 +1282,20 @@ async fn phone_config_handler(State(state): State<AppState>) -> impl IntoRespons
 }
 
 pub fn create_router(state: AppState) -> Router {
+    create_router_with_access_log(state, None)
+}
+
+/// Assemble the router with an embedder-supplied access-log renderer: when
+/// `Some`, the access middleware records entry/exit facts and hands them to
+/// the renderer (which decides the lines — entry/exit records, seconds,
+/// route templates, its own style). `None` keeps the legacy single-line
+/// access log byte-for-byte. The template capture middleware is only
+/// layered when a renderer is configured; the renderer instance itself is
+/// captured at build time — no statics.
+pub fn create_router_with_access_log(
+    state: AppState,
+    renderer: Option<Arc<dyn crate::handler::middleware::access_log::HttpLogRenderer>>,
+) -> Router {
     let mut router = Router::new();
 
     // Serve static files
@@ -1403,10 +1417,33 @@ pub fn create_router(state: AppState) -> Router {
 
     let access_log_skip_paths = Arc::new(state.config().http_access_skip_paths.clone());
 
+    // Embedder-configured access-log renderer: capture the matched route
+    // template (route_layer — runs after routing where MatchedPath exists)
+    // and inject the renderer as a request extension (outermost, so it is
+    // visible to the access middleware before the handler runs). Without a
+    // renderer neither is layered — legacy behavior untouched.
+    if renderer.is_some() {
+        router = router.route_layer(middleware::from_fn(
+            crate::handler::middleware::access_log::capture_route_template,
+        ));
+    }
+
     router = router.layer(middleware::from_fn_with_state(
         access_log_skip_paths,
         crate::handler::middleware::request_log::log_requests,
     ));
+
+    if let Some(renderer) = renderer {
+        router = router.layer(middleware::from_fn(move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+            let renderer = renderer.clone();
+            async move {
+                req.extensions_mut().insert(
+                    crate::handler::middleware::access_log::AccessLogRenderer(renderer),
+                );
+                next.run(req).await
+            }
+        }));
+    }
 
     if state.config().http_gzip {
         router = router.layer(CompressionLayer::new().gzip(true));

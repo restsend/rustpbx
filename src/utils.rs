@@ -307,13 +307,20 @@ where
     T: std::future::Future + Send + 'static,
     T::Output: Send + 'static,
 {
+    use tracing::Instrument;
     let location = std::panic::Location::caller();
     let loc = format!("{}:{}", location.file(), location.line());
     let _guard = TaskGuard::new(loc);
-    tokio::spawn(async move {
-        let _guard = _guard;
-        future.await
-    })
+    // Child tasks inherit the spawning task's correlation span (native
+    // log contract) — a no-op wrapper when no span is current.
+    let span = tracing::Span::current();
+    tokio::spawn(
+        async move {
+            let _guard = _guard;
+            future.await
+        }
+        .instrument(span),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -333,19 +340,27 @@ where
     T: std::future::Future + Send + 'static,
     T::Output: Send + 'static,
 {
+    use tracing::Instrument;
     let location = std::panic::Location::caller();
     let loc = format!("{}:{}", location.file(), location.line());
     let _guard = TaskGuard::new(loc);
+    let span = tracing::Span::current();
     if let Some(handle) = rustpbx_media::runtime::configured() {
-        handle.spawn(async move {
-            let _guard = _guard;
-            future.await
-        })
+        handle.spawn(
+            async move {
+                let _guard = _guard;
+                future.await
+            }
+            .instrument(span),
+        )
     } else {
-        tokio::spawn(async move {
-            let _guard = _guard;
-            future.await
-        })
+        tokio::spawn(
+            async move {
+                let _guard = _guard;
+                future.await
+            }
+            .instrument(span),
+        )
     }
 }
 

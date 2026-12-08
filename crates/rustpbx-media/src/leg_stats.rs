@@ -7,6 +7,7 @@
 //! forwarded PLI/NACK). `RtpSender::subscribe_rtcp()` is a broadcast channel,
 //! so a stats listener can coexist with the relay forwarder.
 
+use crate::spawn_inherited;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -306,7 +307,7 @@ pub fn spawn_rtcp_listener(
 ) -> tokio::task::JoinHandle<()> {
     let ssrc = sender.ssrc();
     let mut rx = sender.subscribe_rtcp();
-    tokio::spawn(async move {
+    spawn_inherited(async move {
         loop {
             match rx.recv().await {
                 Ok(RtcpPacket::ReceiverReport(rr)) => {

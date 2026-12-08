@@ -36,6 +36,7 @@
 //! only holds the push side. This keeps the pipeline unit-testable without a
 //! real PeerConnection.
 
+use crate::spawn_inherited;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -256,7 +257,7 @@ impl EgressPipeline {
             last_inject_shed_warn: None,
             last_media_underrun_warn: None,
         };
-        tokio::spawn(task.run(cmd_rx, ptime, cancel.clone(), rtp_sender).with_current_subscriber());
+        spawn_inherited(task.run(cmd_rx, ptime, cancel.clone(), rtp_sender).with_current_subscriber());
 
         Self {
             cmd_tx,
@@ -2675,7 +2676,7 @@ mod transcode_drain_tests {
             ("paused-call".into(), "peer".into()),
         ));
         let cancel = CancellationToken::new();
-        let pacing = tokio::spawn(
+        let pacing = spawn_inherited(
             task.run(cmd_rx, Duration::from_millis(20), cancel.clone(), None)
                 .with_subscriber(logs),
         );
