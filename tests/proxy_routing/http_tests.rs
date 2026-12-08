@@ -99,9 +99,14 @@ mod tests {
         };
         let data_context = data_context(trunks).await;
         if !network_profiles.is_empty() {
+            let default_profile = network_profiles
+                .iter()
+                .find(|p| p.id == default_profile_id)
+                .cloned()
+                .unwrap_or_else(|| rustpbx::config::Config::default().default_network_profile());
             data_context.trunk_registrar().set_network_profiles(
                 network_profiles,
-                default_profile_id.to_string(),
+                default_profile,
                 rustpbx::config::ProxyConfig::default(),
             );
         }
@@ -1569,7 +1574,6 @@ mod tests {
             bind_ip: Some(bind_ip.to_string()),
             rtp_start_port: None,
             rtp_end_port: None,
-            synthetic: false,
         }
     }
 

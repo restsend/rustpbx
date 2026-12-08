@@ -1256,32 +1256,17 @@ impl CallModule {
         // `with_media` already seeded `caller_media_network` from the global /
         // default-profile baseline; apply explicit inbound-trunk overrides on top
         // before destination hints modify `dialplan.media` for the callee leg.
-        // Non-trunk callers (and inbound trunks without explicit network
-        // overrides) resolve their per-peer A-leg RTP/Contact network from the
-        // inbound transaction's peer IP in `SipSession::serve`.
         if let Some(trunk) = cookie
             .get_extension::<TrunkContext>()
             .and_then(|ctx| self.inner.server.data_context.get_trunk(&ctx.name))
             && (trunk.profile.is_some() || trunk.external_ip.is_some() || trunk.bind_ip.is_some())
         {
-            let mut caller_media = dialplan.media.clone();
-            if let Some(id) = trunk.profile.as_deref() {
-                let profile = self
-                    .inner
-                    .server
-                    .network_profile(id)
-                    .unwrap_or_else(|| self.inner.server.default_network_profile());
-                self.inner
-                    .server
-                    .apply_network_profile_to_media(&profile, &mut caller_media);
-            }
-            if let Some(ip) = trunk.external_ip {
-                caller_media.external_ip = Some(ip);
-            }
-            if let Some(ip) = trunk.bind_ip {
-                caller_media.bind_ip = Some(ip);
-            }
-            dialplan.caller_media_network = crate::call::MediaNetworkConfig::from(&caller_media);
+            let profile = self.inner.server.resolve_network_profile(
+                trunk.profile.as_deref(),
+                trunk.external_ip.as_deref(),
+                trunk.bind_ip.as_deref(),
+            );
+            dialplan.caller_media_network = self.inner.server.media_network_for_profile(&profile);
         }
 
         // Resolve the original-header passthrough rule for the (direct) callee
@@ -1386,27 +1371,18 @@ impl CallModule {
             if let Some(video_policy) = hints.video_policy {
                 dialplan.media.video_policy = Some(video_policy);
             }
-            if let Some(profile_id) = hints.network_profile_id.as_deref() {
-                if let Some(profile) = self
-                    .inner
+            if hints.network_profile_id.is_some()
+                || hints.external_ip.is_some()
+                || hints.bind_ip.is_some()
+            {
+                let profile = self.inner.server.resolve_network_profile(
+                    hints.network_profile_id.as_deref(),
+                    hints.external_ip.take().as_deref(),
+                    hints.bind_ip.take().as_deref(),
+                );
+                self.inner
                     .server
-                    .network_profile(profile_id)
-                    .or_else(|| Some(self.inner.server.default_network_profile()))
-                {
-                    self.inner
-                        .server
-                        .apply_network_profile_to_media(&profile, &mut dialplan.media);
-                    dialplan.media.explicit_network = true;
-                }
-            }
-            // Per-trunk external_ip / bind_ip overrides the profile/global value.
-            if let Some(external_ip) = hints.external_ip.take() {
-                dialplan.media.external_ip = Some(external_ip);
-                dialplan.media.explicit_network = true;
-            }
-            if let Some(bind_ip) = hints.bind_ip.take() {
-                dialplan.media.bind_ip = Some(bind_ip);
-                dialplan.media.explicit_network = true;
+                    .apply_network_profile_to_media(&profile, &mut dialplan.media);
             }
             // Per-trunk ice_lite: Some(true)/Some(false) override both the
             // global default and the per-extension `;+sip.ice` detection

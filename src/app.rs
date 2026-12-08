@@ -596,8 +596,8 @@ impl AppStateBuilder {
                     .with_rtp_config(config.rtp_config())
                     .with_sip_contact_config(config.sip_contact_config())
                     .with_network_profiles(
-                        config.effective_network_profiles(),
-                        config.default_network_profile_id(),
+                        config.network_profiles.clone(),
+                        config.default_network_profile.clone(),
                     )
                     .with_database_connection(core.db.clone())
                     .with_http_client(core.http_client.clone())

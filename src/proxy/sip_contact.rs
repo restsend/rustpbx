@@ -17,19 +17,6 @@ pub fn is_local_destination(ip: IpAddr, networks: &[IpNet]) -> bool {
     networks.iter().any(|net| net.contains(&ip))
 }
 
-/// If `destination` falls inside `local_networks`, return the local interface
-/// IP the OS would use to reach it. Returns `None` for non-local peers or when
-/// route lookup cannot determine a source IP.
-pub fn local_media_ip_for_destination(
-    destination: IpAddr,
-    local_networks: &[IpNet],
-) -> Option<IpAddr> {
-    if !is_local_destination(destination, local_networks) {
-        return None;
-    }
-    detect_source_ip(destination)
-}
-
 /// First non-loopback IP advertised by this host, resolved once per process.
 ///
 /// Delegates to rsipstack's `resolve_bind_address` (getifaddrs based) so no
@@ -144,7 +131,13 @@ pub fn build_contact_sip_addr(
     destination: Option<IpAddr>,
 ) -> Option<SipAddr> {
     let listener = listener_sip_addr(proxy, transport)?;
-    let mut host = resolve_contact_host(contact, &proxy.addr, rtp_external_ip, destination);
+    let bind_host = contact
+        .rtp_bind_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()))
+        .unwrap_or(&proxy.addr);
+    let mut host = resolve_contact_host(contact, bind_host, rtp_external_ip, destination);
     if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
         if let Some(replacement) = destination
             .and_then(detect_source_ip)
@@ -428,24 +421,6 @@ mod tests {
         if let Some(ip) = pick_local_interface_ip() {
             assert!(!ip.is_unspecified());
         }
-    }
-
-    #[test]
-    fn local_media_ip_for_destination_respects_local_networks() {
-        let nets = default_local_networks();
-        assert_eq!(
-            local_media_ip_for_destination("198.51.100.50".parse().unwrap(), &nets),
-            None
-        );
-        assert_eq!(
-            local_media_ip_for_destination("127.0.0.1".parse().unwrap(), &nets),
-            Some(IpAddr::from([127, 0, 0, 1]))
-        );
-        let lan_only = parse_local_networks(&["192.168.110.0/24".to_string()]);
-        assert_eq!(
-            local_media_ip_for_destination("127.0.0.1".parse().unwrap(), &lan_only),
-            None
-        );
     }
 
     #[test]

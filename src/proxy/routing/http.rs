@@ -613,12 +613,7 @@ impl CallRouter for HttpCallRouter {
                 dialplan.media.probation_max_packets = self.probation_max_packets;
                 dialplan.media.ice_lite = rtp_cfg.ice_lite;
                 let network_state = self.data_context.trunk_registrar().network_state();
-                if let Some((profiles, default_id, proxy)) = network_state.as_ref()
-                    && let Some(default_profile) = profiles
-                        .iter()
-                        .find(|p| p.id == *default_id)
-                        .or_else(|| profiles.first())
-                {
+                if let Some((_, default_profile, proxy)) = network_state.as_ref() {
                     dialplan.media.external_ip = default_profile.external_ip.clone();
                     dialplan.media.bind_ip = Some(
                         default_profile
@@ -648,13 +643,12 @@ impl CallRouter for HttpCallRouter {
                         if let Some(id) = trunk.profile.as_deref() {
                             // Same live view the dial-time profile resolution
                             // uses; refreshed on every reload.
-                            if let Some((profiles, default_id, proxy)) = network_state.as_ref()
-                                && let Some(profile) = profiles
+                            if let Some((profiles, default_profile, proxy)) = network_state.as_ref()
+                            {
+                                let profile = profiles
                                     .iter()
                                     .find(|p| p.id == id)
-                                    .or_else(|| profiles.iter().find(|p| p.id == *default_id))
-                                    .cloned()
-                            {
+                                    .unwrap_or(default_profile);
                                 caller_media.external_ip = profile.external_ip.clone();
                                 caller_media.bind_ip = Some(
                                     profile
@@ -681,11 +675,9 @@ impl CallRouter for HttpCallRouter {
                 // Call-wide B-leg override: parallel dialing carries no per-attempt hints.
                 if rtp_bind_ip.is_some() {
                     dialplan.media.bind_ip = rtp_bind_ip;
-                    dialplan.media.explicit_network = true;
                 }
                 if rtp_external_ip.is_some() {
                     dialplan.media.external_ip = rtp_external_ip;
-                    dialplan.media.explicit_network = true;
                 }
 
                 if let Some(uri) = dialplan_caller {

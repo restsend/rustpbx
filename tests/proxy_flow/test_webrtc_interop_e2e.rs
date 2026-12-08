@@ -1689,27 +1689,27 @@ async fn test_webrtc_external_ip_srflx_preserves_lan_ice_and_bidir_audio_impl() 
     let mut rtp_cfg = (*server.server_ref.rtp_config.load_full()).clone();
     rtp_cfg.external_ip = Some("203.0.113.10".to_string());
     server.server_ref.rtp_config.store(Arc::new(rtp_cfg));
+    let default_wan = rustpbx::config::NetworkProfile {
+        id: "default".to_string(),
+        label: Some("Default WAN".to_string()),
+        description: None,
+        external_ip: Some("203.0.113.10".to_string()),
+        auto_external_ip: None,
+        sip_external_ip: None,
+        auto_sip_external_ip: None,
+        local_networks: Vec::new(),
+        contact_lan_use_bind: true,
+        sip_contact_always_bind: false,
+        bind_ip: None,
+        rtp_start_port: None,
+        rtp_end_port: None,
+    };
     server
         .server_ref
-        .default_network_profile_id
-        .store(Arc::new("default".to_string()));
+        .default_network_profile
+        .store(Arc::new(default_wan.clone()));
     server.server_ref.network_profiles.store(Arc::new(vec![
-        rustpbx::config::NetworkProfile {
-            id: "default".to_string(),
-            label: Some("Default WAN".to_string()),
-            description: None,
-            external_ip: Some("203.0.113.10".to_string()),
-            auto_external_ip: None,
-            sip_external_ip: None,
-            auto_sip_external_ip: None,
-            local_networks: Vec::new(),
-            contact_lan_use_bind: true,
-            sip_contact_always_bind: false,
-            bind_ip: None,
-            rtp_start_port: None,
-            rtp_end_port: None,
-            synthetic: false,
-        },
+        default_wan,
         rustpbx::config::NetworkProfile {
             id: "loopback".to_string(),
             label: Some("Loopback SIP".to_string()),
@@ -1724,7 +1724,6 @@ async fn test_webrtc_external_ip_srflx_preserves_lan_ice_and_bidir_audio_impl() 
             bind_ip: Some("127.0.0.1".to_string()),
             rtp_start_port: Some(22000),
             rtp_end_port: Some(22098),
-            synthetic: false,
         },
     ]));
 
@@ -2017,11 +2016,11 @@ mod single_ip_ws_harness {
 
             if use_synthetic_default_profile {
                 builder = builder.with_network_profiles(
-                    top_cfg.effective_network_profiles(),
-                    top_cfg.default_network_profile_id(),
+                    top_cfg.network_profiles.clone(),
+                    top_cfg.default_network_profile.clone(),
                 );
             } else {
-                builder = builder.with_network_profiles(Vec::new(), "default".to_string());
+                builder = builder.with_network_profiles(Vec::new(), None);
             }
 
             let server = Arc::new(builder.build().await?);

@@ -69,8 +69,11 @@ pub struct SipServerInner {
     pub http_client: reqwest::Client,
     pub rtp_config: ArcSwap<RtpConfig>,
     pub sip_contact_config: ArcSwap<SipContactConfig>,
+    /// Named `[[network_profile]]` overrides (for trunks and HTTP routes).
     pub network_profiles: ArcSwap<Vec<NetworkProfile>>,
-    pub default_network_profile_id: ArcSwap<String>,
+    /// Pre-resolved default network profile: either the named profile selected
+    /// by `default_network_profile`, or generated from top-level global config.
+    pub default_network_profile: ArcSwap<NetworkProfile>,
     pub media_proxy: ArcSwap<MediaProxyMode>,
     pub proxy_config: ArcSwap<ProxyConfig>,
     pub data_context: Arc<ProxyDataContext>,
@@ -192,19 +195,38 @@ pub struct SipServer {
     modules: Arc<Vec<Box<dyn ProxyModule>>>,
 }
 
-fn sync_synthetic_default_profile(
-    profiles: &mut [NetworkProfile],
+pub(crate) fn build_global_default_network_profile(
     rtp: &RtpConfig,
     sip: &SipContactConfig,
-) {
-    for profile in profiles.iter_mut().filter(|p| p.synthetic) {
-        if profile.external_ip.is_none() && rtp.external_ip.is_some() {
-            profile.external_ip = rtp.external_ip.clone();
-        }
-        if profile.sip_external_ip.is_none() && sip.sip_external_ip.is_some() {
-            profile.sip_external_ip = sip.sip_external_ip.clone();
-        }
+) -> NetworkProfile {
+    NetworkProfile {
+        id: crate::config::DEFAULT_NETWORK_PROFILE_ID.to_string(),
+        label: Some("Default".to_string()),
+        description: Some("Derived from top-level RTP/SIP Contact settings".to_string()),
+        external_ip: rtp.external_ip.clone(),
+        auto_external_ip: rtp.auto_external_ip.clone(),
+        sip_external_ip: sip.sip_external_ip.clone(),
+        auto_sip_external_ip: sip.auto_sip_external_ip.clone(),
+        local_networks: sip.local_networks.iter().map(ToString::to_string).collect(),
+        contact_lan_use_bind: sip.contact_lan_use_bind,
+        sip_contact_always_bind: sip.sip_contact_always_bind,
+        bind_ip: rtp.bind_ip.clone(),
+        rtp_start_port: rtp.start_port,
+        rtp_end_port: rtp.end_port,
     }
+}
+
+fn resolve_default_network_profile(
+    profiles: &[NetworkProfile],
+    default_id: Option<&str>,
+    rtp: &RtpConfig,
+    sip: &SipContactConfig,
+) -> NetworkProfile {
+    default_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| profiles.iter().find(|p| p.id == id).cloned())
+        .unwrap_or_else(|| build_global_default_network_profile(rtp, sip))
 }
 
 pub struct SipServerBuilder {
@@ -486,10 +508,10 @@ impl SipServerBuilder {
     pub fn with_network_profiles(
         mut self,
         profiles: Vec<NetworkProfile>,
-        default_id: String,
+        default_id: Option<String>,
     ) -> Self {
         self.network_profiles = Some(profiles);
-        self.default_network_profile_id = Some(default_id);
+        self.default_network_profile_id = default_id;
         self
     }
 
@@ -677,30 +699,8 @@ impl SipServerBuilder {
         let locator = Arc::new(locator);
         let mut rtp_config = self.rtp_config.unwrap_or_default();
         let mut sip_contact_config = self.sip_contact_config.unwrap_or_default();
-        let mut network_profiles = self.network_profiles.unwrap_or_else(|| {
-            vec![NetworkProfile {
-                id: "default".to_string(),
-                label: Some("Default".to_string()),
-                description: None,
-                external_ip: rtp_config.external_ip.clone(),
-                auto_external_ip: rtp_config.auto_external_ip.clone(),
-                sip_external_ip: sip_contact_config.sip_external_ip.clone(),
-                auto_sip_external_ip: sip_contact_config.auto_sip_external_ip.clone(),
-                local_networks: Vec::new(),
-                contact_lan_use_bind: sip_contact_config.contact_lan_use_bind,
-                sip_contact_always_bind: sip_contact_config.sip_contact_always_bind,
-                bind_ip: rtp_config.bind_ip.clone(),
-                rtp_start_port: rtp_config.start_port,
-                rtp_end_port: rtp_config.end_port,
-                synthetic: true,
-            }]
-        });
-        let default_network_profile_id = self.default_network_profile_id.unwrap_or_else(|| {
-            network_profiles
-                .first()
-                .map(|p| p.id.clone())
-                .unwrap_or_else(|| "default".to_string())
-        });
+        let network_profiles = self.network_profiles.unwrap_or_default();
+        let default_network_profile_id = self.default_network_profile_id;
         let cancel_token = self.cancel_token.unwrap_or_default();
         let config = self.config.clone();
         #[cfg(unix)]
@@ -796,15 +796,6 @@ impl SipServerBuilder {
                     }
                 }
             }
-
-            // Sync probed auto_external_ip / auto_sip_external_ip into the
-            // synthetic `"default"` profile so applying it preserves detected
-            // public addresses while named LAN profiles can keep external_ip=None.
-            sync_synthetic_default_profile(
-                &mut network_profiles,
-                &rtp_config,
-                &sip_contact_config,
-            );
 
             let external_ip = match rtp_config.external_ip {
                 Some(ref s) => Some(
@@ -1199,10 +1190,20 @@ impl SipServerBuilder {
         }
         let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
 
+        // Resolve the active default profile AFTER probing auto_external_ip
+        // and auto_sip_external_ip so the global-derived default carries
+        // the detected public addresses automatically.
+        let default_network_profile = resolve_default_network_profile(
+            &network_profiles,
+            default_network_profile_id.as_deref(),
+            &rtp_config,
+            &sip_contact_config,
+        );
+
         // Wire up the SIP endpoint for trunk registration BEFORE reconciling,
         // so trunks with register_enabled=true are registered on startup.
         data_context.trunk_registrar().set_network_profiles(
-            network_profiles.clone(), default_network_profile_id.clone(), config.as_ref().clone(),
+            network_profiles.clone(), default_network_profile.clone(), config.as_ref().clone(),
         );
         data_context
             .trunk_registrar()
@@ -1384,7 +1385,7 @@ impl SipServerBuilder {
             rtp_config: ArcSwap::new(Arc::new(rtp_config)),
             sip_contact_config: ArcSwap::new(Arc::new(sip_contact_config)),
             network_profiles: ArcSwap::new(Arc::new(network_profiles)),
-            default_network_profile_id: ArcSwap::new(Arc::new(default_network_profile_id)),
+            default_network_profile: ArcSwap::new(Arc::new(default_network_profile)),
             media_proxy: ArcSwap::new(Arc::new(self.config.media_proxy)),
             proxy_config: ArcSwap::from_pointee(self.config.as_ref().clone()),
             cancel_token,
@@ -2135,25 +2136,70 @@ impl SipServerInner {
     }
 
     pub fn default_network_profile(&self) -> NetworkProfile {
-        let default_id = self.default_network_profile_id.load();
-        self.network_profile(default_id.as_str())
-            .or_else(|| self.network_profiles.load().first().cloned())
-            .unwrap_or_else(|| NetworkProfile {
-                id: "default".to_string(),
-                label: Some("Default".to_string()),
-                description: None,
-                external_ip: self.rtp_config.load().external_ip.clone(),
-                auto_external_ip: self.rtp_config.load().auto_external_ip.clone(),
-                sip_external_ip: self.sip_contact_config.load().sip_external_ip.clone(),
-                auto_sip_external_ip: self.sip_contact_config.load().auto_sip_external_ip.clone(),
-                local_networks: Vec::new(),
-                contact_lan_use_bind: self.sip_contact_config.load().contact_lan_use_bind,
-                sip_contact_always_bind: self.sip_contact_config.load().sip_contact_always_bind,
-                bind_ip: self.rtp_config.load().bind_ip.clone(),
-                rtp_start_port: self.rtp_config.load().start_port,
-                rtp_end_port: self.rtp_config.load().end_port,
-                synthetic: true,
-            })
+        self.default_network_profile.load().as_ref().clone()
+    }
+
+    /// Resolve a `NetworkProfile` by optional `profile_id` (falling back to
+    /// `default_network_profile()`), then apply any explicit `external_ip` /
+    /// `bind_ip` overrides directly onto the profile.
+    pub fn resolve_network_profile(
+        &self,
+        profile_id: Option<&str>,
+        external_ip: Option<&str>,
+        bind_ip: Option<&str>,
+    ) -> NetworkProfile {
+        let mut profile = profile_id
+            .and_then(|id| self.network_profile(id))
+            .unwrap_or_else(|| self.default_network_profile());
+        if let Some(ip) = external_ip {
+            profile.external_ip = Some(ip.to_string());
+        }
+        if let Some(ip) = bind_ip {
+            profile.bind_ip = Some(ip.to_string());
+        }
+        profile
+    }
+
+    /// Resolve the `NetworkProfile` for a named trunk (trunk's `profile` or
+    /// `default_network_profile()`, plus any trunk `external_ip`/`bind_ip`
+    /// overrides).
+    pub fn network_profile_for_trunk(&self, trunk_name: &str) -> NetworkProfile {
+        match self.data_context.get_trunk(trunk_name) {
+            Some(trunk) => self.resolve_network_profile(
+                trunk.profile.as_deref(),
+                trunk.external_ip.as_deref(),
+                trunk.bind_ip.as_deref(),
+            ),
+            None => self.default_network_profile(),
+        }
+    }
+
+    /// Resolve RTP/SDP network settings (`MediaNetworkConfig`) directly from a
+    /// `NetworkProfile` without constructing a full `MediaConfig`.
+    pub fn media_network_for_profile(
+        &self,
+        profile: &NetworkProfile,
+    ) -> crate::call::MediaNetworkConfig {
+        let proxy_bind = self.proxy_config.load().addr.clone();
+        let rtp_cfg = self.rtp_config.load();
+        let external_ip = profile.external_ip.clone().or_else(|| {
+            profile
+                .auto_external_ip
+                .is_some()
+                .then(|| rtp_cfg.external_ip.clone())
+                .flatten()
+        });
+        let bind_ip = Some(
+            profile
+                .effective_bind_ip(&proxy_bind, rtp_cfg.bind_ip.as_deref())
+                .to_string(),
+        );
+        crate::call::MediaNetworkConfig {
+            external_ip,
+            bind_ip,
+            rtp_start_port: profile.rtp_start_port.or(rtp_cfg.start_port),
+            rtp_end_port: profile.rtp_end_port.or(rtp_cfg.end_port),
+        }
     }
 
     pub fn apply_network_profile_to_media(
@@ -2161,23 +2207,9 @@ impl SipServerInner {
         profile: &NetworkProfile,
         media: &mut crate::call::MediaConfig,
     ) {
-        let proxy_bind = self.proxy_config.load().addr.clone();
-        let rtp_cfg = self.rtp_config.load();
-        let rtp_bind = rtp_cfg.bind_ip.clone();
-        // A profile owns the leg's advertised IP completely: `None` on a named
-        // LAN profile advertises the bound interface IP rather than leaking a
-        // previous profile's external_ip. For the synthetic `"default"` profile
-        // with `auto_external_ip`, preserve the probed runtime `rtp_cfg.external_ip`.
-        media.external_ip = profile.external_ip.clone().or_else(|| {
-            (profile.synthetic && profile.auto_external_ip.is_some())
-                .then(|| rtp_cfg.external_ip.clone())
-                .flatten()
-        });
-        media.bind_ip = Some(
-            profile
-                .effective_bind_ip(&proxy_bind, rtp_bind.as_deref())
-                .to_string(),
-        );
+        let net = self.media_network_for_profile(profile);
+        media.external_ip = net.external_ip;
+        media.bind_ip = net.bind_ip;
         if let Some(start) = profile.rtp_start_port {
             media.rtp_start_port = Some(start);
         }
@@ -2185,99 +2217,6 @@ impl SipServerInner {
             media.rtp_end_port = Some(end);
         }
         media.sip_contact = Some(profile.sip_contact_config());
-    }
-
-    /// Resolve an explicit `MediaConfig` for a named outbound trunk when it
-    /// configures `profile`, `external_ip`, or `bind_ip`. Returns `None` when
-    /// the trunk is unknown or leaves network selection unpinned.
-    pub fn explicit_media_config_for_trunk(
-        &self,
-        trunk_name: &str,
-    ) -> Option<crate::call::MediaConfig> {
-        let trunk = self.data_context.get_trunk(trunk_name)?;
-        if trunk.profile.is_none() && trunk.external_ip.is_none() && trunk.bind_ip.is_none() {
-            return None;
-        }
-        let mut media = self.default_media_config();
-        if let Some(id) = trunk.profile.as_deref() {
-            let profile = self
-                .network_profile(id)
-                .unwrap_or_else(|| self.default_network_profile());
-            self.apply_network_profile_to_media(&profile, &mut media);
-        }
-        if let Some(ip) = trunk.external_ip {
-            media.external_ip = Some(ip);
-        }
-        if let Some(ip) = trunk.bind_ip {
-            media.bind_ip = Some(ip);
-        }
-        media.explicit_network = true;
-        Some(media)
-    }
-
-    /// Find the user-configured `NetworkProfile` whose explicitly configured
-    /// `local_networks` CIDRs match `peer_ip` with the highest prefix length
-    /// (most specific). Auto-synthesized default profiles (`synthetic == true`)
-    /// and profiles with empty `local_networks` are skipped so top-level
-    /// `local_networks` still reaches Step 3 (OS route lookup), while an
-    /// explicit user-authored profile named `"default"` still matches.
-    pub fn network_profile_for_peer(&self, peer_ip: IpAddr) -> Option<NetworkProfile> {
-        let profiles = self.network_profiles.load();
-        let mut best: Option<(u8, NetworkProfile)> = None;
-        for profile in profiles.iter() {
-            if profile.synthetic || profile.local_networks.is_empty() {
-                continue;
-            }
-            for raw in &profile.local_networks {
-                let Ok(net) = raw.trim().parse::<ipnet::IpNet>() else {
-                    continue;
-                };
-                if net.contains(&peer_ip) {
-                    let prefix = net.prefix_len();
-                    if best.as_ref().is_none_or(|(best_prefix, _)| prefix > *best_prefix) {
-                        best = Some((prefix, profile.clone()));
-                    }
-                }
-            }
-        }
-        best.map(|(_, profile)| profile)
-    }
-
-    /// Resolve per-leg RTP media network settings for an unpinned non-WebRTC
-    /// leg toward `peer_ip` (steps 2–4 of the 4-step precedence):
-    ///
-    /// 2. Most-specific matching `NetworkProfile` CIDR (`profile.local_networks`)
-    /// 3. OS route source IP (`detect_source_ip`) for configured `local_networks`
-    /// 4. `baseline` (`default_network_profile` / global `[rtp]`)
-    pub fn resolve_rtp_media_network_for_peer(
-        &self,
-        peer_ip: IpAddr,
-        baseline: &crate::call::MediaConfig,
-    ) -> crate::call::MediaNetworkConfig {
-        if let Some(profile) = self.network_profile_for_peer(peer_ip) {
-            let mut media = baseline.clone();
-            self.apply_network_profile_to_media(&profile, &mut media);
-            return crate::call::MediaNetworkConfig::from(&media);
-        }
-
-        let contact = baseline
-            .sip_contact
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| self.sip_contact_config.load().as_ref().clone());
-        if contact.contact_lan_use_bind
-            && let Some(local_ip) =
-                super::sip_contact::local_media_ip_for_destination(peer_ip, &contact.local_networks)
-        {
-            return crate::call::MediaNetworkConfig {
-                external_ip: Some(local_ip.to_string()),
-                bind_ip: Some(local_ip.to_string()),
-                rtp_start_port: baseline.rtp_start_port,
-                rtp_end_port: baseline.rtp_end_port,
-            };
-        }
-
-        crate::call::MediaNetworkConfig::from(baseline)
     }
 
     pub fn default_media_config(&self) -> MediaConfig {
@@ -2303,10 +2242,8 @@ impl SipServerInner {
             .with_quality_stats(rtp.quality_stats.clone())
             .with_volume_stats(rtp.volume_stats.clone())
             .with_inband_dtmf(rtp.inband_dtmf);
-        if !self.network_profiles.load().is_empty() {
-            let profile = self.default_network_profile();
-            self.apply_network_profile_to_media(&profile, &mut media);
-        }
+        let profile = self.default_network_profile();
+        self.apply_network_profile_to_media(&profile, &mut media);
         media
     }
 
@@ -2358,15 +2295,20 @@ impl SipServerInner {
                 }
             }
         }
-        let mut new_profiles = config.effective_network_profiles();
-        sync_synthetic_default_profile(&mut new_profiles, &new_rtp, &new_sip_contact);
+        let new_profiles = config.network_profiles.clone();
+        let new_default_profile = resolve_default_network_profile(
+            &new_profiles,
+            config.default_network_profile.as_deref(),
+            &new_rtp,
+            &new_sip_contact,
+        );
         self.rtp_config.store(Arc::new(new_rtp));
         self.sip_contact_config.store(Arc::new(new_sip_contact));
         self.network_profiles.store(Arc::new(new_profiles.clone()));
-        self.default_network_profile_id
-            .store(Arc::new(config.default_network_profile_id()));
+        self.default_network_profile
+            .store(Arc::new(new_default_profile.clone()));
         self.data_context.trunk_registrar().set_network_profiles(
-            new_profiles, config.default_network_profile_id(), config.proxy.clone(),
+            new_profiles, new_default_profile, config.proxy.clone(),
         );
         self.data_context.trunk_registrar().reconcile(&self.data_context.trunks_snapshot()).await;
         self.media_proxy.store(Arc::new(config.proxy.media_proxy));

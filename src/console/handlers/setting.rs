@@ -659,7 +659,7 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
             .unwrap_or(JsonValue::Null);
         data.insert("recording".to_string(), recording_meta);
 
-        let profiles = config.effective_network_profiles();
+        let profiles = display_network_profiles(&config);
         let trunk_profile_refs: HashMap<String, Vec<String>> = {
             let mut map: HashMap<String, Vec<String>> = HashMap::new();
             for (name, trunk) in config.proxy.trunks.iter() {
@@ -2070,6 +2070,22 @@ struct NetworkProfilesTomlWrapper {
     profiles: Vec<NetworkProfile>,
 }
 
+fn display_network_profiles(config: &Config) -> Vec<NetworkProfile> {
+    let uses_named_default = config
+        .default_network_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| config.network_profiles.iter().any(|p| p.id == id));
+    if uses_named_default {
+        return config.network_profiles.clone();
+    }
+    let mut profiles = Vec::with_capacity(config.network_profiles.len() + 1);
+    profiles.push(config.default_network_profile());
+    profiles.extend(config.network_profiles.iter().cloned());
+    profiles
+}
+
 fn validate_network_profiles_update(
     profiles: &[NetworkProfile],
     default: Option<&str>,
@@ -2100,17 +2116,13 @@ fn validate_network_profiles_update(
         }
     }
 
-    if !profiles.is_empty() {
-        let default_id = default
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(profiles[0].id.trim());
-        if !seen.contains(default_id) {
-            return Err(json_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("Default network profile '{default_id}' was not found"),
-            ));
-        }
+    if let Some(default_id) = default.map(str::trim).filter(|s| !s.is_empty())
+        && !seen.contains(default_id)
+    {
+        return Err(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Default network profile '{default_id}' was not found"),
+        ));
     }
 
     let old_ids: HashSet<String> = config
@@ -2163,11 +2175,14 @@ fn write_network_profiles_document(
         ));
     }
 
-    let default_id = default
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(profiles[0].id.trim());
-    doc["default_network_profile"] = value(default_id);
+    match default.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(default_id) => {
+            doc["default_network_profile"] = value(default_id);
+        }
+        None => {
+            doc.remove("default_network_profile");
+        }
+    }
 
     Ok(())
 }
@@ -2238,7 +2253,7 @@ pub(crate) async fn update_network_profiles(
         }
     }
 
-    let profiles = config.effective_network_profiles();
+    let profiles = display_network_profiles(&config);
     let trunk_profile_refs: HashMap<String, Vec<String>> = {
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for (name, trunk) in config.proxy.trunks.iter() {
