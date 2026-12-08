@@ -419,6 +419,7 @@ async fn test_leg_timeline_via_call_resume() {
                     transfer_target: None,
                     transfer_target_type: None,
                     transfer_source: None,
+                    direction: None,
                 },
                 None,
             ),

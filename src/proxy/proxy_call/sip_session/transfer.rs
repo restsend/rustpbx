@@ -728,6 +728,27 @@ pub(super) struct BlindTransferDialError {
     pub message: String,
 }
 
+/// Pure decision behind `SipSession::transfer_event_direction`: a
+/// queue-routed main call (`DialplanFlow::Queue` — the call ENTERED the
+/// business through a queue route) whose realm-based classification says
+/// `outbound` is an inbound business call (registered caller dialing a
+/// merchant DID with a foreign Request-URI host). The dialplan direction
+/// is the same value the RWI meta was built from, so the explicit field
+/// never disagrees with the stored meta unless the queue-route rule
+/// applies. Outbound campaign legs never traverse the queue route entry
+/// (their dialplan targets the customer directly), so they keep
+/// `outbound`.
+fn queue_routed_transfer_direction(
+    direction: Option<&str>,
+    entered_via_queue_route: bool,
+) -> Option<String> {
+    let direction = direction?;
+    if direction == "outbound" && entered_via_queue_route {
+        return Some("inbound".to_string());
+    }
+    Some(direction.to_string())
+}
+
 impl SipSession {
     pub(in crate::proxy) async fn handle_transfer(
         &mut self,
@@ -1318,6 +1339,22 @@ impl SipSession {
         }
     }
 
+    /// Main call direction for the transfer event family. The CCF maps the
+    /// transfer release (65) callType from this field, so it must carry the
+    /// main call's business flow rather than the realm-based dispatch
+    /// classification: a call that entered through a queue route
+    /// (`DialplanFlow::Queue`) is an inbound business call even when the
+    /// dialplan recorded `outbound` (registered caller dialing a DID whose
+    /// Request-URI host is outside the realm — app customers dialing a
+    /// merchant number). Agent-initiated consult dials into a queue are
+    /// separate sessions and never emit transfer events through here.
+    pub(super) fn transfer_event_direction(&self) -> Option<String> {
+        queue_routed_transfer_direction(
+            Some(self.context.dialplan.direction.to_string()).as_deref(),
+            matches!(self.context.dialplan.flow, crate::call::DialplanFlow::Queue { .. }),
+        )
+    }
+
     async fn handle_transfer_inner(
         &mut self,
         leg_id: LegId,
@@ -1499,6 +1536,7 @@ impl SipSession {
                 transfer_target: Some(target_for_event),
                 transfer_target_type: target_type,
                 transfer_source,
+                direction: self.transfer_event_direction(),
             });
         }
         if result.is_ok() {
@@ -2271,6 +2309,7 @@ impl SipSession {
                 transfer_target: Some(uri.to_string()),
                 transfer_target_type: Some("sip".to_string()),
                 transfer_source: self.stashed_transfer_source(),
+                direction: self.transfer_event_direction(),
             });
             return Ok(());
         }
@@ -2537,6 +2576,7 @@ impl SipSession {
             transfer_target: Some(target_display),
             transfer_target_type: Some("sip".to_string()),
             transfer_source: source,
+            direction: self.transfer_event_direction(),
         };
         let blind_release = if self.legs.get(agent_leg).is_some_and(|leg| leg.remote_registered)
             && let Some(dialog) = self.legs.get_dialog(agent_leg)
@@ -2630,6 +2670,7 @@ impl SipSession {
             transfer_target: Some(pending.target_display.clone()),
             transfer_target_type: Some("sip".to_string()),
             transfer_source: pending.transfer_source,
+            direction: self.transfer_event_direction(),
         };
         if let Some(id) = transition_id {
             self.emit_typed_rwi_event(&crate::rwi::event::IvrJumpTransferred {
@@ -2980,6 +3021,7 @@ impl SipSession {
             transfer_target: Some(target_uri.to_string()),
             transfer_target_type: Some(target_type.to_string()),
             transfer_source: self.stashed_transfer_source(),
+            direction: self.transfer_event_direction(),
         });
     }
 
@@ -5242,5 +5284,33 @@ mod tests {
         let output =
             crate::call::runtime::conference_media_bridge::resample_linear(&input, 16000, 8000);
         assert_eq!(output.len(), 160, "16k→8k should halve sample count");
+    }
+    #[test]
+    fn queue_routed_entry_flips_misclassified_outbound_to_inbound() {
+        // Registered caller dialing a merchant DID with a foreign
+        // Request-URI host: realm matrix says outbound, business flow is
+        // inbound (vendor A2 — the CCF maps the 65 callType from this).
+        assert_eq!(
+            queue_routed_transfer_direction(Some("outbound"), true),
+            Some("inbound".to_string())
+        );
+    }
+
+    #[test]
+    fn queue_routed_entry_keeps_inbound_and_absent_directions() {
+        assert_eq!(
+            queue_routed_transfer_direction(Some("inbound"), true),
+            Some("inbound".to_string())
+        );
+        assert_eq!(queue_routed_transfer_direction(None, true), None);
+    }
+
+    #[test]
+    fn non_queue_routed_calls_keep_their_classification() {
+        // Outbound campaigns / relay targets: no queue route entry, no flip.
+        assert_eq!(
+            queue_routed_transfer_direction(Some("outbound"), false),
+            Some("outbound".to_string())
+        );
     }
 }

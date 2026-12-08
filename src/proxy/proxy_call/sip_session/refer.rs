@@ -234,6 +234,10 @@ impl SipSession {
                         .meta_store
                         .get_sync(&original_session_id)
                         .and_then(|m| m.transfer_source),
+                    direction: g
+                        .meta_store
+                        .get_sync(&original_session_id)
+                        .and_then(|m| m.direction),
                 });
             }
         });
@@ -620,6 +624,7 @@ impl SipSession {
                 transfer_target: Some(target_uri),
                 transfer_target_type: Some("sip".into()),
                 transfer_source: source,
+                direction: self.transfer_event_direction(),
             };
             if let Some(gateway) = self.server.rwi_gateway.as_ref() {
                 let mut event = crate::rwi::RwiEvent::from_spec(&transfer, None);

@@ -4255,6 +4255,7 @@ async fn recording_identity_blind_transfer_keeps_departing_stage_after_handoff()
         transfer_target: Some("sip:3003@example.test".into()),
         transfer_target_type: Some("sip".into()),
         transfer_source: None,
+        direction: None,
     });
     let completed = std::iter::from_fn(|| events.try_recv().ok())
         .find(|entry| entry.event.event_type == "call_transferred")

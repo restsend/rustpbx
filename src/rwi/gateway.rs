@@ -1467,7 +1467,7 @@ mod tests {
         });
         gw.send_to_owner(&crate::rwi::CallTransferred {
             call_id: "call-transfer".into(), transfer_target: Some("sip:1002@example.test".into()),
-            transfer_target_type: Some("sip".into()), transfer_source: None,
+            transfer_target_type: Some("sip".into()), transfer_source: None, direction: None,
         });
         gw.meta_store.insert("call-transfer".into(), crate::rwi::proto::CallMeta {
             agent_id: Some("1002".into()),
@@ -1495,6 +1495,10 @@ mod tests {
             "c1".into(),
             crate::rwi::proto::CallMeta {
                 agent_id: Some("2002".into()),
+                // The stored classification disagrees with the explicit
+                // field on purpose: enrichment must not shadow an event's
+                // own direction (vendor A2 — the 65 callType maps from it).
+                direction: Some("outbound".into()),
                 transfer_source: Some(crate::rwi::TransferSource {
                     source_type: "agent".into(),
                     name: None,
@@ -1517,6 +1521,7 @@ mod tests {
                 agent_id: Some("2002".into()),
                 agent_name: Some("Bob".into()),
             }),
+            direction: Some("inbound".into()),
         });
 
         let v = rx.recv().await.unwrap();
@@ -1525,6 +1530,10 @@ mod tests {
         assert_eq!(v["transfer_source"]["source_type"], "agent");
         assert_eq!(v["transfer_source"]["agent_id"], "2002");
         assert_eq!(v["transfer_source"]["agent_name"], "Bob");
+        assert_eq!(
+            v["direction"], "inbound",
+            "explicit event direction must survive meta enrichment"
+        );
     }
 
     #[test]
@@ -1548,9 +1557,14 @@ mod tests {
                 agent_id: Some("2002".into()),
                 ..Default::default()
             }),
+            direction: Some("inbound".into()),
         };
         let release = gw.blind_transfer_release(&transfer).unwrap();
         assert_eq!(release.event["recording_id"], "recording-a");
+        assert_eq!(
+            release.event["direction"], "inbound",
+            "the embedded release event keeps the explicit direction (vendor A2)"
+        );
         assert!(release.event.get("sip_headers").is_none());
         assert!(release.event.get("user_data").is_none());
     }

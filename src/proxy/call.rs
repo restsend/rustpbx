@@ -2803,6 +2803,10 @@ impl CallModule {
                                             .meta_store
                                             .get_sync(&old_session_id)
                                             .and_then(|m| m.transfer_source),
+                                        direction: g
+                                            .meta_store
+                                            .get_sync(&old_session_id)
+                                            .and_then(|m| m.direction),
                                     });
                                 }
                             }

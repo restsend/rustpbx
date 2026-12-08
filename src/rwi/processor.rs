@@ -3154,8 +3154,9 @@ impl RwiCommandProcessor {
         gw.broadcast(&crate::rwi::ConferenceCreated {
             conf_id: conf_id.clone(),
             call_id: None,
-            agent_id: None,
-            direction: None,
+            consult_session_id: None,
+            consult_parent_session_id: None,
+            conference_mode: None,
         });
 
         info!(conf_id = %conf_id, "Conference created");
@@ -3210,10 +3211,13 @@ impl RwiCommandProcessor {
             crate::rwi::ConferenceMemberJoined {
                 conf_id: conf_id.to_string(),
                 call_id: call_id.to_string(),
+                consult_session_id: None,
+                consult_parent_session_id: None,
                 leg_id: None,
                 leg_role: None,
-                agent_id: None,
-                direction: None,
+                member_role: None,
+                member_agent_id: None,
+                conference_mode: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberAdded { conf_id, call_id },
             "added",
@@ -3234,10 +3238,17 @@ impl RwiCommandProcessor {
             crate::rwi::ConferenceMemberLeft {
                 conf_id: conf_id.to_string(),
                 call_id: call_id.to_string(),
+                consult_session_id: None,
+                consult_parent_session_id: None,
+                direction: None,
+                session_id: None,
                 leg_id: None,
                 leg_role: None,
+                member_role: None,
+                left_reason: None,
                 agent_id: None,
-                direction: None,
+                agent_name: None,
+                conference_mode: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberRemoved { conf_id, call_id },
             "removed",
@@ -3467,10 +3478,13 @@ impl RwiCommandProcessor {
                     gw.broadcast(&crate::rwi::ConferenceMemberJoined {
                         conf_id: conf_id.to_string(),
                         call_id: new_call_id.to_string(),
+                        consult_session_id: None,
+                        consult_parent_session_id: None,
                         leg_id: None,
                         leg_role: None,
-                        agent_id: None,
-                        direction: None,
+                        member_role: None,
+                        member_agent_id: None,
+                        conference_mode: None,
                     });
                 }
 
@@ -3485,10 +3499,17 @@ impl RwiCommandProcessor {
                         gw.broadcast(&crate::rwi::ConferenceMemberLeft {
                             conf_id: conf_id.to_string(),
                             call_id: old_call_id.to_string(),
+                            consult_session_id: None,
+                            consult_parent_session_id: None,
+                            direction: None,
+                            session_id: None,
                             leg_id: None,
                             leg_role: None,
+                            member_role: None,
+                            left_reason: None,
                             agent_id: None,
-                            direction: None,
+                            agent_name: None,
+                            conference_mode: None,
                         });
                     }
                 }
