@@ -9,35 +9,70 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::models::config_entry;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum GeneratedConfigStore {
-    FileSystem { root: PathBuf },
-    Database { db: DatabaseConnection },
+    FileSystem {
+        root: PathBuf,
+        /// Config-scoped cipher; `None` = passthrough (docs at rest stay
+        /// plaintext). Callers that reach a store without an AppState must
+        /// only handle categories without credentials (queue / ivr /
+        /// cc_transfer today) — see `with_cipher`.
+        cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+    },
+    Database {
+        db: DatabaseConnection,
+        cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+    },
 }
 
 impl GeneratedConfigStore {
     pub fn fs(root: PathBuf) -> Self {
-        Self::FileSystem { root }
+        Self::FileSystem {
+            root,
+            cipher: None,
+        }
     }
 
     pub fn db(db: DatabaseConnection) -> Self {
-        Self::Database { db }
+        Self::Database {
+            db,
+            cipher: None,
+        }
     }
 
     pub fn from_config(config: &Config, db: &DatabaseConnection) -> Self {
         if config.proxy.use_db_config() {
-            Self::Database { db: db.clone() }
+            Self::Database {
+                db: db.clone(),
+                cipher: None,
+            }
         } else {
             Self::FileSystem {
                 root: config.config_dir(),
+                cipher: None,
             }
         }
     }
 
-    /// The config-scoped cipher for this store: whatever the process-wide
-    /// runtime holds at construction time (identity when encryption is off).
-    fn cipher(&self) -> Arc<dyn rustpbx_crypto::FieldCipher> {
-        rustpbx_crypto::shared_runtime().handles().config
+    fn cipher_field(&self) -> Option<Arc<dyn rustpbx_crypto::FieldCipher>> {
+        match self {
+            Self::FileSystem { cipher, .. } | Self::Database { cipher, .. } => cipher.clone(),
+        }
+    }
+
+    /// Attach the config-scoped cipher (from the app's
+    /// `core.cipher.handles().config`). Every store that reads or writes
+    /// categories which may carry credentials (trunk / sipflow / storage /
+    /// release / acd / console settings) MUST attach it; stores for
+    /// credential-free categories (queue / ivr / cc_transfer) and tests may
+    /// stay passthrough.
+    pub fn with_cipher(mut self, cipher: Arc<dyn rustpbx_crypto::FieldCipher>) -> Self {
+        match &mut self {
+            Self::FileSystem { cipher: slot, .. } | Self::Database { cipher: slot, .. } => {
+                *slot = Some(cipher);
+            }
+        }
+        self
     }
 
     /// Decrypt a stored document. Parses it as TOML first, then JSON; the
@@ -128,7 +163,7 @@ impl GeneratedConfigStore {
 
     pub async fn read(&self, category: &str, name: &str) -> Result<Option<String>> {
         let content = match self {
-            Self::FileSystem { root } => {
+            Self::FileSystem { root, .. } => {
                 let path = root.join(category).join(name);
                 match tokio::fs::read_to_string(&path).await {
                     Ok(content) => Ok(Some(content)),
@@ -137,7 +172,7 @@ impl GeneratedConfigStore {
                         .with_context(|| format!("failed to read config file {}", path.display())),
                 }
             }
-            Self::Database { db } => {
+            Self::Database { db, .. } => {
                 let result = config_entry::Entity::find()
                     .filter(config_entry::Column::Category.eq(category))
                     .filter(config_entry::Column::EntryName.eq(name))
@@ -147,20 +182,25 @@ impl GeneratedConfigStore {
                 Ok(result.map(|m| m.content))
             }
         }?;
+        let cipher = self.cipher_field();
         match content {
-            Some(content) => {
-                let cipher = self.cipher();
-                Ok(Some(self.decipher_content(&cipher, content).await?))
-            }
+            Some(content) => match cipher {
+                Some(cipher) => Ok(Some(self.decipher_content(&cipher, content).await?)),
+                None => Ok(Some(content)),
+            },
             None => Ok(None),
         }
     }
 
     pub async fn write(&self, category: &str, name: &str, content: &str) -> Result<()> {
-        let cipher = self.cipher();
-        let content = self.encipher_content(&cipher, content).await?;
+        // No cipher attached = passthrough: only credential-free categories
+        // and tests are allowed to reach this path (see `with_cipher`).
+        let content = match &self.cipher_field() {
+            Some(cipher) => self.encipher_content(cipher, content).await?,
+            None => content.to_string(),
+        };
         match self {
-            Self::FileSystem { root } => {
+            Self::FileSystem { root, .. } => {
                 let path = root.join(category).join(name);
                 if let Some(parent) = path.parent() {
                     tokio::fs::create_dir_all(parent).await.with_context(|| {
@@ -172,13 +212,13 @@ impl GeneratedConfigStore {
                     .with_context(|| format!("failed to write config file {}", path.display()))?;
                 Ok(())
             }
-            Self::Database { db } => self.write_inner(db, category, name, &content).await,
+            Self::Database { db, .. } => self.write_inner(db, category, name, &content).await,
         }
     }
 
     pub async fn delete(&self, category: &str, name: &str) -> Result<()> {
         match self {
-            Self::FileSystem { root } => {
+            Self::FileSystem { root, .. } => {
                 let path = root.join(category).join(name);
                 match tokio::fs::remove_file(&path).await {
                     Ok(()) => Ok(()),
@@ -188,7 +228,7 @@ impl GeneratedConfigStore {
                     }),
                 }
             }
-            Self::Database { db } => {
+            Self::Database { db, .. } => {
                 config_entry::Entity::delete_many()
                     .filter(config_entry::Column::Category.eq(category))
                     .filter(config_entry::Column::EntryName.eq(name))
@@ -202,7 +242,7 @@ impl GeneratedConfigStore {
 
     pub async fn list_names(&self, category: &str) -> Result<Vec<String>> {
         match self {
-            Self::FileSystem { root } => {
+            Self::FileSystem { root, .. } => {
                 let dir = root.join(category);
                 let mut entries = match tokio::fs::read_dir(&dir).await {
                     Ok(entries) => entries,
@@ -224,7 +264,7 @@ impl GeneratedConfigStore {
                 names.sort();
                 Ok(names)
             }
-            Self::Database { db } => {
+            Self::Database { db, .. } => {
                 let results = config_entry::Entity::find()
                     .filter(config_entry::Column::Category.eq(category))
                     .select_only()
@@ -242,8 +282,8 @@ impl GeneratedConfigStore {
 
     pub async fn exists(&self, category: &str, name: &str) -> Result<bool> {
         match self {
-            Self::FileSystem { root } => Ok(root.join(category).join(name).exists()),
-            Self::Database { db } => {
+            Self::FileSystem { root, .. } => Ok(root.join(category).join(name).exists()),
+            Self::Database { db, .. } => {
                 let count = config_entry::Entity::find()
                     .filter(config_entry::Column::Category.eq(category))
                     .filter(config_entry::Column::EntryName.eq(name))
@@ -251,6 +291,40 @@ impl GeneratedConfigStore {
                     .await
                     .map_err(|e| anyhow!("db config count error: {e}"))?;
                 Ok(count > 0)
+            }
+        }
+    }
+
+    pub async fn cleanup_category(&self, category: &str) -> Result<()> {
+        match self {
+            Self::FileSystem { root, .. } => {
+                let dir = root.join(category);
+                if !dir.exists() {
+                    return Ok(());
+                }
+                let mut entries = tokio::fs::read_dir(&dir)
+                    .await
+                    .with_context(|| format!("failed to read directory {}", dir.display()))?;
+                while let Some(entry) = entries.next_entry().await? {
+                    let path = entry.path();
+                    if path.is_file() {
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            if name.ends_with(".generated.toml") {
+                                let _ = tokio::fs::remove_file(&path).await;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::Database { db, .. } => {
+                config_entry::Entity::delete_many()
+                    .filter(config_entry::Column::Category.eq(category))
+                    .filter(config_entry::Column::EntryName.like("%.generated.toml"))
+                    .exec(db)
+                    .await
+                    .map_err(|e| anyhow!("db config cleanup error: {e}"))?;
+                Ok(())
             }
         }
     }
@@ -307,7 +381,7 @@ impl GeneratedConfigStore {
     /// Get the root path (only meaningful for FileSystem mode)
     pub fn root_path(&self) -> Option<&Path> {
         match self {
-            Self::FileSystem { root } => Some(root),
+            Self::FileSystem { root, .. } => Some(root),
             Self::Database { .. } => None,
         }
     }
@@ -411,7 +485,7 @@ mod tests {
     #[tokio::test]
     async fn db_write_read_roundtrip() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store
             .write("ivr", "test.generated.toml", "some_content")
@@ -459,7 +533,7 @@ mod tests {
     #[tokio::test]
     async fn db_exists() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store.write("ivr", "exists_test.toml", "x").await.unwrap();
 
@@ -470,7 +544,7 @@ mod tests {
     #[tokio::test]
     async fn db_list_names() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store.write("ivr", "a.toml", "1").await.unwrap();
         store.write("ivr", "b.toml", "2").await.unwrap();
@@ -486,7 +560,7 @@ mod tests {
     #[tokio::test]
     async fn db_delete() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store.write("ivr", "del_test.toml", "x").await.unwrap();
         assert!(store.exists("ivr", "del_test.toml").await.unwrap());
@@ -496,9 +570,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn db_cleanup_category_preserves_non_generated() {
+        let db = setup_db().await;
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
+
+        store.write("ivr", "a.generated.toml", "x").await.unwrap();
+        store.write("ivr", "b.generated.toml", "y").await.unwrap();
+        store.write("ivr", "handwritten.toml", "z").await.unwrap();
+
+        store.cleanup_category("ivr").await.unwrap();
+
+        // generated files should be removed
+        assert!(!store.exists("ivr", "a.generated.toml").await.unwrap());
+        assert!(!store.exists("ivr", "b.generated.toml").await.unwrap());
+        // handwritten should survive
+        assert!(store.exists("ivr", "handwritten.toml").await.unwrap());
+    }
+
+    #[tokio::test]
     async fn db_upsert_overwrites_content() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store.write("ivr", "upsert.toml", "first").await.unwrap();
         store.write("ivr", "upsert.toml", "second").await.unwrap();
@@ -521,7 +613,7 @@ mod tests {
     #[tokio::test]
     async fn db_read_nonexistent_returns_none() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db };
+        let store = GeneratedConfigStore::Database { db, cipher: None };
         let content = store.read("ivr", "nonexistent.toml").await.unwrap();
         assert_eq!(content, None);
     }

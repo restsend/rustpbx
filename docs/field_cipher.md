@@ -71,10 +71,15 @@ Service-side requirements:
   S3/sipflow uploads, console signing and the settings UI read plaintext
   values and perform **zero** crypto. The next decryption happens only when
   a reload re-runs the load path.
-- **Generated config documents** (trunk / queue / IVR docs in
-  `config_entries` or on FS): their at-rest form is encrypted, so — like
-  CDR — every `GeneratedConfigStore::read` decrypts and every write
-  encrypts. These are runtime-read documents, not the boot config.
+- **Generated config documents**: every `GeneratedConfigStore` carries an
+  explicit config-scoped cipher (`with_cipher`, threaded from the app's
+  `core.cipher`); reads decrypt, writes encrypt. Categories without
+  credentials today (queue / ivr / cc_transfer / forwarding / acd policies)
+  are deliberately attached passthrough — see `GeneratedConfigStore::with_cipher`.
+  Known v1 follow-up: `trunks.generated.toml` (auth_password) stays
+  plaintext because the proxy trunk loader has no AppState access yet; the
+  credential also lives in the `sip_trunks` DB column, so the exposure is
+  unchanged.
 - **CDR rows and files**: encrypted on every write, decrypted on every read.
 
 ### Per value (the only rule the system uses)

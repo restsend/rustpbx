@@ -5742,12 +5742,6 @@ mod cipher_view_tests {
     use super::*;
     use crate::app::AppStateBuilder;
     use crate::config::Config;
-    use tokio::sync::{Mutex, MutexGuard};
-
-    /// Serializes tests that retarget the process-wide cipher runtime.
-    /// tokio Mutex on purpose: the guard is held across `.await` points and
-    /// waiting tests must yield, never block a worker thread.
-    static CIPHER_RUNTIME_LOCK: Mutex<()> = Mutex::const_new(());
 
     /// Deterministic CDR-scope envelope fake: `e1.cdr.<value>`.
     struct FixtureCipher;
@@ -5788,16 +5782,14 @@ mod cipher_view_tests {
 
     /// Console state wired to a real app (so `state.app_state()` resolves,
     /// which is what the decipher helpers need) with the fixture cipher
-    /// active. Holds the runtime lock until dropped, then restores identity.
+    /// injected through `AppStateBuilder::with_cipher` — no global state.
     struct CipheredViewFixture {
         state: Arc<ConsoleState>,
         _dir: tempfile::TempDir,
-        _guard: MutexGuard<'static, ()>,
     }
 
     impl CipheredViewFixture {
         async fn new() -> Self {
-            let guard = CIPHER_RUNTIME_LOCK.lock().await;
             let dir = tempfile::tempdir().unwrap();
             let mut config = Config::default();
             // Isolated sqlite file per fixture: the default URL is a repo-root
@@ -5816,6 +5808,7 @@ mod cipher_view_tests {
             let app = AppStateBuilder::new()
                 .with_config(config)
                 .with_skip_sip_bind()
+                .with_cipher(fixture_handles())
                 .build()
                 .await
                 .unwrap();
@@ -5825,16 +5818,7 @@ mod cipher_view_tests {
                 .await
                 .unwrap();
             state.set_app_state(Some(Arc::downgrade(&app)));
-            rustpbx_crypto::shared_runtime().swap(fixture_handles());
-            Self {
-                state,
-                _dir: dir,
-                _guard: guard,
-            }
-        }
-
-        fn restore(&self) {
-            rustpbx_crypto::shared_runtime().swap(rustpbx_crypto::CipherHandles::identity());
+            Self { state, _dir: dir }
         }
     }
 
@@ -5894,7 +5878,6 @@ mod cipher_view_tests {
         let payload_plain = build_record_payload(&plain, &related, &fixture.state, None).await;
         assert_eq!(payload_plain["from"], "1001");
         assert_eq!(payload_plain["to"], "2002");
-        fixture.restore();
     }
 
     #[tokio::test]
@@ -5916,7 +5899,6 @@ mod cipher_view_tests {
         let csv = String::from_utf8_lossy(&body).to_string();
         assert!(csv.contains("+1234567890"), "csv must surface plaintext: {csv}");
         assert!(!csv.contains("e1.cdr."), "csv must not leak envelopes: {csv}");
-        fixture.restore();
     }
 
     #[tokio::test]
@@ -5991,7 +5973,6 @@ mod cipher_view_tests {
             .await
             .expect("legacy file must load");
         assert_eq!(cdr_plain.record.caller, record.caller);
-        fixture.restore();
     }
 }
 

@@ -127,7 +127,16 @@ impl AppBuilder {
         let config_path = cli.conf.clone();
         let config = if let Some(ref path) = config_path {
             println!("Loading config from: {}", path);
-            Config::load(path).expect("Failed to load config")
+            // The boot path must go through the async loader: `[cipher.http]`
+            // values only decrypt inside an async context (the remote cipher
+            // backend does a network call — see docs/field_cipher.md). The
+            // sync `Config::load` stays for one-shot CLI commands only; a
+            // server boot seeded from it would run against envelope strings
+            // until the first reload.
+            tokio::runtime::Runtime::new()
+                .expect("temporary runtime for config load")
+                .block_on(Config::load_async(path))
+                .expect("Failed to load config")
         } else {
             println!("Loading default config");
             Config::default()

@@ -49,14 +49,16 @@ impl QueueExporter {
         let toml_str =
             toml::to_string_pretty(&queues_map).context("failed to serialize queues to toml")?;
 
+        // Queue docs carry no credential keys: a passthrough store is the
+        // documented posture for this category (see GeneratedConfigStore).
         let store = if config.use_db_config() {
             GeneratedConfigStore::Database {
                 db: self.db.clone(),
+                cipher: None,
             }
         } else {
-            GeneratedConfigStore::FileSystem {
-                root: config.generated_root_dir(),
-            }
+            GeneratedConfigStore::FileSystem { root: config.generated_root_dir(),
+                cipher: None }
         };
 
         store
