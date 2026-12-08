@@ -20,6 +20,7 @@ rustpbx-http-util = { path = "../rustpbx-http-util", version = "0.5.2-rc" }
 rustpbx-sipflow = { path = "../rustpbx-sipflow", version = "0.5.2-rc" }
 rustpbx-record-common = { path = "../rustpbx-record-common", version = "0.5.2-rc" }
 # Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
+# >=0.6.12 registers direct RTP sockets on the configured media runtime handle.
 rustrtc = "0.6.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
