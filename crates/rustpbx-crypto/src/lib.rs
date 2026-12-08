@@ -37,7 +37,7 @@ pub mod http;
 pub mod reload;
 pub mod walk;
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 
@@ -219,23 +219,6 @@ impl CipherRuntime {
         self.cdr.swap(handles.cdr);
         self.config.swap(handles.config);
     }
-}
-
-static SHARED_RUNTIME: OnceLock<CipherRuntime> = OnceLock::new();
-
-/// Initialize the process-wide cipher runtime. Called once at application
-/// boot with the effective handles (embedder injection or built from
-/// `[cipher.http]`). Later calls keep the first handles — reloads go through
-/// [`CipherRuntime::swap`] instead of re-initialization.
-pub fn init_shared_runtime(handles: CipherHandles) -> &'static CipherRuntime {
-    SHARED_RUNTIME.get_or_init(|| CipherRuntime::new(handles))
-}
-
-/// The process-wide runtime; identity passthrough when never initialized.
-/// For code paths that only hold `&Config` or `&DatabaseConnection` (the
-/// config store constructors) and cannot thread an explicit handle.
-pub fn shared_runtime() -> &'static CipherRuntime {
-    SHARED_RUNTIME.get_or_init(|| CipherRuntime::new(CipherHandles::identity()))
 }
 
 /// Build the built-in handles from the `[cipher.http]` section. `None`

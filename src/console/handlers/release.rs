@@ -1521,9 +1521,18 @@ pub async fn create_release(
 /// shared console database when the console runs without an app context
 /// (e.g. tests).
 fn config_store(state: &ConsoleState) -> GeneratedConfigStore {
-    match state.app_state() {
+    // The release storage entry carries upload credentials: attach the
+    // config-scoped cipher when the app is reachable.
+    let cipher = state
+        .app_state()
+        .map(|app| app.core.cipher.handles().config);
+    let store = match state.app_state() {
         Some(app) => GeneratedConfigStore::from_config(&app.config(), app.db()),
         None => GeneratedConfigStore::db(state.db().clone()),
+    };
+    match cipher {
+        Some(cipher) => store.with_cipher(cipher),
+        None => store,
     }
 }
 

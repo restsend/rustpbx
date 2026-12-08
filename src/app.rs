@@ -315,16 +315,13 @@ impl AppStateBuilder {
     pub async fn build(self) -> Result<AppState> {
         let config: Arc<Config> = Arc::new(self.config.unwrap_or_default());
         // Cipher resolution: embedder injection wins; otherwise the built-in
-        // HTTP backend from `[cipher.http]`; absent section → identity. The
-        // process-wide runtime is seeded here so `&Config`-only code paths
-        // (config store constructors) see the same handles.
-        let cipher = rustpbx_crypto::init_shared_runtime(match self.cipher {
+        // HTTP backend from `[cipher.http]`; absent section → identity.
+        let cipher = rustpbx_crypto::CipherRuntime::new(match self.cipher {
             Some(handles) => handles,
             None => rustpbx_crypto::build_from_config(
                 config.cipher.as_ref().and_then(|c| c.http.as_ref()),
             )?,
-        })
-        .clone();
+        });
         let http_client = crate::http_util::build_keepalive_client(None, None)?;
         let storage_config = config.storage.clone().unwrap_or_default();
         let storage = crate::storage::Storage::new(&storage_config)?;

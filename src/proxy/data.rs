@@ -160,12 +160,13 @@ impl ProxyDataContext {
         let config = self.config.read().unwrap();
         if config.use_db_config() {
             if let Some(db) = &self.db {
-                return GeneratedConfigStore::Database { db: db.clone() };
+                // Queue docs carry no credential keys: documented passthrough.
+                return GeneratedConfigStore::Database { db: db.clone(),
+                    cipher: None };
             }
         }
-        GeneratedConfigStore::FileSystem {
-            root: config.generated_root_dir(),
-        }
+        GeneratedConfigStore::FileSystem { root: config.generated_root_dir(),
+            cipher: None }
     }
 
     pub fn config(&self) -> Arc<ProxyConfig> {
@@ -2720,7 +2721,7 @@ file = "db://ivr/lf-step-ivr.generated.toml"
             let sql = stmt.to_string(SqliteQueryBuilder);
             db.execute_unprepared(&sql).await.unwrap();
         }
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         // Write an IVR entry to the store
         store
@@ -2801,7 +2802,7 @@ file = "db://ivr/lf-step-ivr.generated.toml"
             let sql = stmt.to_string(SqliteQueryBuilder);
             db.execute_unprepared(&sql).await.unwrap();
         }
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         // Write a non-generated (hand-written) file
         store
