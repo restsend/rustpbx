@@ -69,6 +69,10 @@ pub struct CoreContext {
     /// console for on-demand presigned download URLs. Resolves to no storage
     /// outside S3 mode (or when unconfigured).
     pub sipflow_upload: Option<Arc<SipFlowUploadRuntime>>,
+    /// Field cipher runtime (`[cipher.http]`, or builder-injected).
+    /// Reloadable: config reloads swap targets; long-lived consumers keep
+    /// their `Arc`s.
+    pub cipher: rustpbx_crypto::CipherRuntime,
     pub rwi_auth: Option<crate::rwi::RwiAuthRef>,
     pub rwi_gateway: Option<crate::rwi::RwiGatewayRef>,
     pub rwi_call_registry: Option<Arc<ActiveProxyCallRegistry>>,
@@ -128,9 +132,20 @@ pub struct AppStateBuilder {
     /// Rolling handover runtime (see `AppStateInner.rolling`).
     pub rolling: Option<Arc<crate::rolling::RollingRuntime>>,
     pub extra_addons: Arc<Vec<Arc<dyn crate::addons::Addon>>>,
+    /// Embedder-provided cipher handles. When absent, the runtime builds the
+    /// built-in HTTP handles from `[cipher.http]` (absent section → identity).
+    /// Injected handles are never touched by config reloads.
+    pub cipher: Option<rustpbx_crypto::CipherHandles>,
 }
 
 impl AppStateInner {
+    /// Swap the cipher targets after a config reload. Long-lived consumers
+    /// (call record manager, savers) hold the same reloadable `Arc`s and see
+    /// the new targets without any rebuild.
+    pub fn update_cipher(&self, handles: rustpbx_crypto::CipherHandles) {
+        self.core.cipher.swap(handles);
+    }
+
     /// Update the cluster config in-memory (used after save to enable backfill on refresh).
     pub fn update_cluster_config(&self, config: Option<ClusterConfig>) {
         *self.cluster_config.write().unwrap() = config;
@@ -250,11 +265,20 @@ impl AppStateBuilder {
             no_http_bind: false,
             rolling: None,
             extra_addons: Arc::new(Vec::new()),
+            cipher: None,
         }
     }
 
     pub fn with_extra_addons(mut self, extra: Arc<Vec<Arc<dyn crate::addons::Addon>>>) -> Self {
         self.extra_addons = extra;
+        self
+    }
+
+    /// Inject custom [`rustpbx_crypto::FieldCipher`] implementations. The
+    /// runtime reload flow never replaces injected handles; the embedder
+    /// drives them via [`AppStateInner::update_cipher`].
+    pub fn with_cipher(mut self, cipher: rustpbx_crypto::CipherHandles) -> Self {
+        self.cipher = Some(cipher);
         self
     }
 
@@ -303,6 +327,17 @@ impl AppStateBuilder {
 
     pub async fn build(self) -> Result<AppState> {
         let config: Arc<Config> = Arc::new(self.config.unwrap_or_default());
+        // Cipher resolution: embedder injection wins; otherwise the built-in
+        // HTTP backend from `[cipher.http]`; absent section → identity. The
+        // process-wide runtime is seeded here so `&Config`-only code paths
+        // (config store constructors) see the same handles.
+        let cipher = rustpbx_crypto::init_shared_runtime(match self.cipher {
+            Some(handles) => handles,
+            None => rustpbx_crypto::build_from_config(
+                config.cipher.as_ref().and_then(|c| c.http.as_ref()),
+            )?,
+        })
+        .clone();
         let http_client = crate::http_util::build_keepalive_client(None, None)?;
         let storage_config = config.storage.clone().unwrap_or_default();
         let storage = crate::storage::Storage::new(&storage_config)?;
@@ -399,7 +434,8 @@ impl AppStateBuilder {
             let mut builder = CallRecordManagerBuilder::new()
                 .with_cancel_token(token.child_token())
                 .with_main_db(db_conn.clone())
-                .with_pool_config(config.database_pool.clone());
+                .with_pool_config(config.database_pool.clone())
+                .with_cipher(cipher.cdr.clone());
 
             match config.callrecord.as_ref() {
                 Some(cr) => {
@@ -519,6 +555,7 @@ impl AppStateBuilder {
             rwi_auth: crate::rwi::create_rwi_auth(&config),
             rwi_gateway: rwi_gateway.clone(),
             rwi_call_registry: None,
+            cipher: cipher.clone(),
         });
 
         let sip_server = match self.proxy_builder {
@@ -698,6 +735,7 @@ impl AppStateBuilder {
                 rwi_auth: core.rwi_auth.clone(),
                 rwi_gateway: core.rwi_gateway.clone(),
                 rwi_call_registry: Some(registry),
+                cipher: core.cipher.clone(),
             });
         }
 

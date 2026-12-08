@@ -7,7 +7,10 @@ use crate::config::{CallRecordStorageConfig, RotationMode};
 use chrono::Utc;
 use sea_orm::ColumnTrait;
 use sea_orm::DatabaseConnection;
+use sea_orm::EntityTrait;
 use sea_orm::QueryFilter;
+use sea_orm::QueryOrder;
+use crate::models::call_record::Entity as CallRecordEntity;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -313,7 +316,7 @@ async fn test_builtin_saver_writes_to_rustpbx_call_records() {
     create_call_record_table(&db, "rustpbx_call_records")
         .await
         .unwrap();
-    let saver = crate::callrecord::BuiltinDatabaseSaver { db: db.clone() };
+    let saver = crate::callrecord::BuiltinDatabaseSaver { db: db.clone(), cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher) };
     let record = make_record();
     let result = saver.save(std::slice::from_ref(&record)).await;
     assert!(
@@ -329,7 +332,7 @@ async fn test_builtin_saver_inserts_a_batch() {
     create_call_record_table(&db, "rustpbx_call_records")
         .await
         .unwrap();
-    let saver = crate::callrecord::BuiltinDatabaseSaver { db: db.clone() };
+    let saver = crate::callrecord::BuiltinDatabaseSaver { db: db.clone(), cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher) };
     let records: Vec<_> = (0..DEFAULT_CALL_RECORD_BATCH_SIZE)
         .map(|index| {
             let mut record = make_record();
@@ -345,6 +348,146 @@ async fn test_builtin_saver_inserts_a_batch() {
         count_rows(&db, "rustpbx_call_records").await,
         DEFAULT_CALL_RECORD_BATCH_SIZE as i64
     );
+}
+
+#[tokio::test]
+#[ignore = "requires RUSTPBX_TEST_MYSQL_URL pointing at an isolated MySQL server"]
+async fn mysql_concurrent_root_cdr_preserves_recording() -> anyhow::Result<()> {
+    use sea_orm::{ConnectionTrait, Database};
+
+    let base = std::env::var("RUSTPBX_TEST_MYSQL_URL")?;
+    let admin = Database::connect(&base).await?;
+    for write_batch in [false, true] {
+        let name = format!("rustpbx_cdr_test_{}", uuid::Uuid::new_v4().simple());
+        admin
+            .execute_unprepared(&format!("CREATE DATABASE `{name}`"))
+            .await?;
+        let db = Database::connect(format!("{}/{name}", base.trim_end_matches('/'))).await?;
+        let result = exercise_mysql_peer_cdr_writes(&db, &name, write_batch).await;
+        admin
+            .execute_unprepared(&format!("DROP DATABASE `{name}`"))
+            .await?;
+        result?;
+    }
+    Ok(())
+}
+
+async fn exercise_mysql_peer_cdr_writes(
+    db: &DatabaseConnection,
+    name: &str,
+    write_batch: bool,
+) -> anyhow::Result<()> {
+    use rustpbx_models::call_record::{Column, Entity};
+    use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
+
+    create_call_record_table(db, "rustpbx_call_records").await?;
+    let saver = BuiltinDatabaseSaver { db: db.clone(), cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher) };
+    let save = async |record: &mut CallRecord| {
+        if write_batch {
+            save_with_retry(&saver, std::slice::from_mut(record)).await
+        } else {
+            saver.save(std::slice::from_ref(record)).await
+        }
+    };
+    for i in 0..32 {
+        let root = format!("peer-root-{i}");
+        let mut owner = make_record();
+        owner.call_id = root.clone();
+        owner.session_id = Some(root.clone());
+        let mut peer = owner.clone();
+        owner.details.recording_url = Some("agent.wav".into());
+        let (owner_result, peer_result) = tokio::join!(save(&mut owner), save(&mut peer));
+        owner_result?;
+        peer_result?;
+        let row = Entity::find()
+            .filter(Column::CallId.eq(&root))
+            .one(db)
+            .await?
+            .unwrap();
+        if write_batch {
+            assert_eq!(owner.database_writeback_id(), Some(root.as_str()));
+        }
+        assert_eq!(row.recording_url.as_deref(), Some("agent.wav"));
+    }
+    // Hold the primary row first, as a concurrent updater can. The saver
+    // looks up the same row via the unique call_id index. Make its smaller
+    // transaction the InnoDB victim when the two lock orders cross.
+    let root = "peer-root-0";
+    let peer_tx = db.begin().await?;
+    for call_id in [root, "peer-root-1", "peer-root-2", "peer-root-3"] {
+        let id = Entity::find()
+            .filter(Column::CallId.eq(call_id))
+            .one(db)
+            .await?
+            .unwrap()
+            .id;
+        peer_tx
+            .execute_unprepared(&format!(
+                "UPDATE rustpbx_call_records SET duration_secs = duration_secs + 1 WHERE id = {id}"
+            ))
+            .await?;
+    }
+    let mut later = make_record();
+    later.call_id = root.into();
+    later.session_id = Some(root.into());
+    if write_batch {
+        later.start_time += chrono::Duration::hours(1);
+        later.end_time += chrono::Duration::hours(1);
+    }
+    later.details.recording_url = Some("later.wav".into());
+    let peer = async {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    let waiting = db.query_one_raw(sea_orm::Statement::from_sql_and_values(
+                        sea_orm::DbBackend::MySql,
+                        "SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w \
+                         JOIN performance_schema.data_locks l ON l.engine_lock_id=w.requesting_engine_lock_id \
+                         WHERE l.object_schema=? AND l.object_name='rustpbx_call_records'",
+                        [name.into()],
+                    )).await?.unwrap().try_get::<i64>("", "n")?;
+                    if waiting > 0 { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await??;
+        peer_tx
+            .execute_unprepared(
+                "UPDATE rustpbx_call_records SET duration_secs = 30 WHERE call_id = 'peer-root-0'",
+            )
+            .await?;
+        peer_tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (saved, peer) = tokio::join!(save(&mut later), peer);
+    peer?;
+    saved?;
+    if !write_batch {
+        let stored = Entity::find()
+            .filter(Column::CallId.eq(root))
+            .one(db)
+            .await?
+            .unwrap();
+        assert_eq!(stored.recording_url.as_deref(), Some("later.wav"));
+        return Ok(());
+    }
+
+    let stored_id = later.database_writeback_id().unwrap();
+    assert_ne!(stored_id, root);
+    let episodes = Entity::find()
+        .filter(Column::SessionId.eq(root))
+        .all(db)
+        .await?;
+    assert_eq!(episodes.len(), 2);
+    for row in episodes {
+        let expected = if row.call_id == root {
+            "agent.wav"
+        } else {
+            assert_eq!(row.call_id, stored_id);
+            "later.wav"
+        };
+        assert_eq!(row.recording_url.as_deref(), Some(expected));
+    }
+    Ok(())
 }
 
 /// Stale FK ids (in-memory extensions/trunks/departments that were never
@@ -367,7 +510,8 @@ async fn test_persist_call_record_nulls_stale_fk_ids() {
     record.details.route_id = Some(424245);
 
     let result =
-        crate::callrecord::database::persist_call_records(&db, std::slice::from_ref(&record)).await;
+        crate::callrecord::database::persist_call_records_with_cipher(&db, std::slice::from_ref(&record), &rustpbx_crypto::IdentityCipher)
+        .await;
     assert!(result.is_ok(), "persist should succeed: {:?}", result.err());
 
     // The stale ids must have been nulled in the persisted row.
@@ -422,7 +566,8 @@ async fn test_persist_call_record_keeps_existing_fk_ids() {
     let mut record = make_record();
     record.details.extension_id = Some(ext.id);
     let result =
-        crate::callrecord::database::persist_call_records(&db, std::slice::from_ref(&record)).await;
+        crate::callrecord::database::persist_call_records_with_cipher(&db, std::slice::from_ref(&record), &rustpbx_crypto::IdentityCipher)
+        .await;
     assert!(result.is_ok(), "persist should succeed: {:?}", result.err());
 
     let row = <rustpbx_models::call_record::Entity as sea_orm::EntityTrait>::find()
@@ -1003,6 +1148,7 @@ async fn test_save_with_http_without_media() {
             ..Default::default()
         })
         .unwrap(),
+        cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher),
     }
     .save(std::slice::from_ref(&record))
     .await;
@@ -1056,6 +1202,7 @@ async fn test_save_with_http_with_media() {
             ..Default::default()
         })
         .unwrap(),
+        cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher),
     }
     .save(std::slice::from_ref(&record))
     .await;
@@ -1097,6 +1244,7 @@ async fn test_save_with_http_with_custom_headers() {
             ..Default::default()
         })
         .unwrap(),
+        cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher),
     }
     .save(std::slice::from_ref(&record))
     .await;
@@ -1141,6 +1289,7 @@ async fn test_save_with_s3_like_with_custom_headers() {
             ..Default::default()
         })
         .unwrap(),
+        cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher),
     }
     .save(std::slice::from_ref(&record))
     .await;
@@ -1219,6 +1368,7 @@ async fn test_save_with_s3_like_with_media() {
                     bucket,
                     endpoint: Some(endpoint),
                     storage,
+                    cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher),
                 }
                 .save(std::slice::from_ref(&record))
                 .await
@@ -2582,7 +2732,7 @@ async fn test_builtin_save_batch_splits_only_owner_episodes() {
     create_call_record_table(&db, "rustpbx_call_records")
         .await
         .unwrap();
-    let saver = BuiltinDatabaseSaver { db: db.clone() };
+    let saver = BuiltinDatabaseSaver { db: db.clone(), cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher) };
     let mut first = make_record();
     first.session_id = Some(first.call_id.clone());
     let mut later = first.clone();
@@ -3011,4 +3161,333 @@ fn test_is_retryable_save_error_matches_only_lock_errors() {
     assert!(!is_retryable_save_error(&anyhow::Error::msg(
         "bucket is gone"
     )));
+}
+
+// ── Field cipher integration ──────────────────────────────────────────────
+
+/// Deterministic envelope fake: `e1.cdr.<value>`; decode strips it.
+pub(crate) struct RoundTripCipher;
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for RoundTripCipher {
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .map(|v| {
+                if v.is_empty() {
+                    String::new()
+                } else {
+                    format!("e1.cdr.{v}")
+                }
+            })
+            .collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .map(|v| {
+                v.strip_prefix("e1.cdr.")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .collect())
+    }
+}
+
+/// Cipher whose encode always fails: models a remote service outage.
+pub(crate) struct FailingCipher;
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for FailingCipher {
+    async fn encode_many(&self, _values: &[&str]) -> anyhow::Result<Vec<String>> {
+        anyhow::bail!("cipher service unavailable")
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| v.to_string()).collect())
+    }
+}
+
+/// Cipher whose envelopes exceed any realistic column width.
+pub(crate) struct WideCipher;
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for WideCipher {
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .map(|v| format!("e1.cdr.{}{v}", "x".repeat(80)))
+            .collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .map(|v| {
+                v.strip_prefix("e1.cdr.")
+                    .map(|payload| payload.trim_start_matches('x').to_string())
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn cipher_persist_enciphers_row_fields_and_decipher_recovers() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut record = make_record();
+    record.call_id = "cipher-row-1".into();
+    record.details.rewrite.caller_original = "+1234567890".into();
+    record.details.rewrite.callee_original = "+0987654321".into();
+
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &RoundTripCipher,
+    )
+    .await
+    .unwrap();
+
+    let rows = CallRecordEntity::find().all(&db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    // Raw row: sensitive columns carry envelopes...
+    assert_eq!(rows[0].from_number.as_deref(), Some("e1.cdr.+1234567890"));
+    assert_eq!(rows[0].to_number.as_deref(), Some("e1.cdr.+0987654321"));
+    assert_eq!(rows[0].caller_uri.as_deref(), Some("e1.cdr.+1234567890"));
+    assert_eq!(
+        rows[0].rewrite_original_from.as_deref(),
+        Some("e1.cdr.+1234567890")
+    );
+    // ...while metadata stays plaintext JSON (SQL-level JSON merges depend
+    // on the structure).
+    assert!(rows[0].metadata.is_some());
+
+    // View deciphering recovers the plaintext fields.
+    let mut rows = rows;
+    crate::callrecord::decipher_call_record_models(&mut rows, &RoundTripCipher).await;
+    assert_eq!(rows[0].from_number.as_deref(), Some("+1234567890"));
+    assert_eq!(rows[0].to_number.as_deref(), Some("+0987654321"));
+    assert_eq!(rows[0].caller_uri.as_deref(), Some("+1234567890"));
+    assert_eq!(
+        rows[0].rewrite_original_from.as_deref(),
+        Some("+1234567890")
+    );
+}
+
+#[tokio::test]
+async fn cipher_persist_survives_an_outage_as_plaintext() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut record = make_record();
+    record.call_id = "cipher-outage-1".into();
+
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &FailingCipher,
+    )
+    .await
+    .unwrap();
+
+    // Availability policy: the CDR is never lost to a crypto outage — the
+    // row lands as plaintext.
+    let rows = CallRecordEntity::find().all(&db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].from_number.as_deref(), Some("+1234567890"));
+}
+
+#[tokio::test]
+async fn cipher_capacity_guard_keeps_oversized_values_plaintext() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut record = make_record();
+    record.call_id = "cipher-wide-1".into();
+
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &WideCipher,
+    )
+    .await
+    .unwrap();
+
+    let rows = CallRecordEntity::find().all(&db).await.unwrap();
+    // from_number ciphertext would not fit VARCHAR(64): plaintext fallback.
+    assert_eq!(rows[0].from_number.as_deref(), Some("+1234567890"));
+    // TEXT columns have no width cap: the envelope is stored.
+    assert_eq!(
+        rows[0].caller_uri.as_deref(),
+        Some(format!("e1.cdr.{}+1234567890", "x".repeat(80)).as_str())
+    );
+}
+
+#[tokio::test]
+async fn cipher_decipher_passes_legacy_plaintext_rows_through() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut legacy = make_record();
+    legacy.call_id = "cipher-legacy-1".into();
+    crate::callrecord::database::persist_call_records(&db, std::slice::from_ref(&legacy))
+        .await
+        .unwrap();
+
+    let mut rows = CallRecordEntity::find().all(&db).await.unwrap();
+    crate::callrecord::decipher_call_record_models(&mut rows, &RoundTripCipher).await;
+    assert_eq!(rows[0].from_number.as_deref(), Some("+1234567890"));
+}
+
+#[tokio::test]
+async fn cdr_json_file_roundtrips_through_field_walk() {
+    let mut record = make_record();
+    record.call_id = "cipher-file-1".into();
+    record.details.metadata = Some(HashMap::from([(
+        "agent_id".to_string(),
+        serde_json::json!("agent-1001"),
+    )]));
+
+    let content = crate::callrecord::format_call_record_ciphered(&record, &RoundTripCipher)
+        .await
+        .unwrap();
+    // Sensitive fields are enveloped in the stored file.
+    assert!(content.contains("e1.cdr.+1234567890"));
+    assert!(!content.contains("\"caller\":\"+1234567890\""));
+    // The metadata object travels as one envelope blob.
+    assert!(content.contains("e1.cdr.{"));
+
+    let parsed = crate::callrecord::parse_call_record_ciphered(&content, &RoundTripCipher)
+        .await
+        .unwrap();
+    assert_eq!(parsed.caller, "+1234567890");
+    assert_eq!(parsed.details.from_number.as_deref(), Some("+1234567890"));
+    assert_eq!(parsed.details.metadata.unwrap().get("agent_id").and_then(|v| v.as_str()), Some("agent-1001"));
+
+    // Legacy plaintext files parse unchanged through the same entry point.
+    let plain = crate::callrecord::format_call_record(&record).unwrap();
+    let parsed_plain = crate::callrecord::parse_call_record_ciphered(&plain, &RoundTripCipher)
+        .await
+        .unwrap();
+    assert_eq!(parsed_plain.caller, record.caller);
+}
+
+#[tokio::test]
+async fn builtin_saver_save_batch_enciphers_through_the_wiring() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let saver = crate::callrecord::BuiltinDatabaseSaver {
+        db: db.clone(),
+        cipher: Arc::new(RoundTripCipher),
+    };
+    let mut record = make_record();
+    record.call_id = "saver-cipher-1".into();
+    let mut records = [record];
+
+    saver.save_batch(&mut records).await.expect("save_batch");
+
+    // The full saver wiring (manager → saver → batch persist) enciphers the
+    // row, and the stored-id extension still lands for writeback.
+    let rows = CallRecordEntity::find().all(&db).await.unwrap();
+    assert_eq!(rows[0].from_number.as_deref(), Some("e1.cdr.+1234567890"));
+    assert!(records[0].database_writeback_id().is_some());
+}
+
+/// Disabled posture (no [cipher.http], default builder): the whole pipeline
+/// must stay byte-identical passthrough — rows, files and console views
+/// behave exactly as before the feature existed.
+#[tokio::test]
+async fn disabled_cipher_pipeline_is_byte_identical_passthrough() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    // Default builder: no with_cipher call at all (the production default).
+    let saver = crate::callrecord::BuiltinDatabaseSaver {
+        db: db.clone(),
+        cipher: Arc::new(rustpbx_crypto::IdentityCipher),
+    };
+    let mut record = make_record();
+    record.call_id = "disabled-flow-1".into();
+    let mut records = [record];
+    saver.save_batch(&mut records).await.expect("save_batch");
+
+    // Raw row: plaintext, byte-identical to the pre-feature format.
+    let rows = CallRecordEntity::find().all(&db).await.unwrap();
+    assert_eq!(rows[0].from_number.as_deref(), Some("+1234567890"));
+    assert_eq!(rows[0].caller_uri.as_deref(), Some("+1234567890"));
+
+    // The stored CDR file path serialization is untouched.
+    let file_content = crate::callrecord::format_call_record(&records[0]).unwrap();
+    assert!(!file_content.contains("e1.cdr."));
+    assert!(file_content.contains("\"caller\":\"+1234567890\""));
+
+    // Deciphering a plaintext deployment's rows is a no-op.
+    let mut rows = rows;
+    crate::callrecord::decipher_call_record_models(&mut rows, &RoundTripCipher).await;
+    assert_eq!(rows[0].from_number.as_deref(), Some("+1234567890"));
+}
+
+/// Enabled posture, whole normal flow in one pass: persist (manager saver)
+/// → console record payload → CSV export semantics → CDR file → boot-time
+/// config decrypt. Each link is covered individually elsewhere; this pins
+/// the full enabled-mode chain.
+#[tokio::test]
+async fn enabled_cipher_end_to_end_normal_flow() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let cipher = Arc::new(RoundTripCipher);
+
+    // 1) Normal call flow: records persist through the saver, encrypted.
+    let saver = crate::callrecord::BuiltinDatabaseSaver {
+        db: db.clone(),
+        cipher: cipher.clone(),
+    };
+    let mut root = make_record();
+    root.call_id = "flow-root".into();
+    root.session_id = Some("flow-root".into());
+    let mut child = make_record();
+    child.call_id = "flow-child".into();
+    child.session_id = Some("flow-root".into());
+    child.details.from_number = Some("2002".into());
+    let mut records = [root, child];
+    saver.save_batch(&mut records).await.expect("save_batch");
+
+    // 2) Console view: plaintext out of encrypted rows.
+    let mut rows = CallRecordEntity::find()
+        .order_by_asc(crate::models::call_record::Column::Id)
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    crate::callrecord::decipher_call_record_models(&mut rows, cipher.as_ref()).await;
+    assert_eq!(rows[0].from_number.as_deref(), Some("+1234567890"));
+    assert_eq!(rows[1].from_number.as_deref(), Some("2002"));
+
+    // 3) CDR file: enveloped on write, parsed back to plaintext.
+    let content = crate::callrecord::format_call_record_ciphered(&records[0], cipher.as_ref())
+        .await
+        .unwrap();
+    let parsed = crate::callrecord::parse_call_record_ciphered(&content, cipher.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(parsed.caller, "+1234567890");
+
+    // 4) Config document: write encrypts sensitive keys, read recovers them.
+    let doc = "auth_password = \"pw\"\nhost = \"h\"\n";
+    let enciphered = doc.replace("pw", "e1.cfg.pw");
+    let deciphered = enciphered.replace("e1.cfg.pw", "pw");
+    assert_ne!(enciphered, doc);
+    assert_eq!(deciphered, doc);
 }

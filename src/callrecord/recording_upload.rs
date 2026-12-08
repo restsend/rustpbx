@@ -4076,7 +4076,6 @@ mod tests {
         );
         assert_eq!(entry["detail"]["bytes"], 3);
     }
-
     #[tokio::test]
     async fn s3_manager_appends_trace_to_cdr_row() {
         let dir = tempfile::tempdir().expect("tempdir");

@@ -699,6 +699,230 @@ pub fn format_call_record(record: &CallRecord) -> Result<String> {
     Ok(serde_json::to_string(record)?)
 }
 
+/// Sensitive top-level keys of the serialized CDR JSON (camelCase: the
+/// flattened `CallDetails` contributes `fromNumber`/`toNumber`).
+const CDR_JSON_CIPHER_KEYS: &[&str] = &["caller", "callee", "fromNumber", "toNumber"];
+
+/// Collect the sensitive values of a parsed CDR JSON document: the simple
+/// keys, every string of the `rewrite` object, and the whole `metadata`
+/// object as one JSON blob. Metadata stays structured in the database row
+/// (SQL-level JSON merges depend on it) but is enveloped wholesale inside
+/// the file, which has no SQL consumers.
+async fn collect_record_json_values(
+    value: &serde_json::Value,
+    encode: bool,
+) -> Result<Vec<(String, String)>> {
+    let mut batch: Vec<(String, String)> = Vec::new();
+    for key in CDR_JSON_CIPHER_KEYS {
+        if let Some(serde_json::Value::String(text)) = value.get(*key) {
+            if !text.is_empty() {
+                batch.push(((*key).to_string(), text.clone()));
+            }
+        }
+    }
+    if let Some(serde_json::Value::Object(map)) = value.get("rewrite") {
+        for (key, item) in map {
+            if let serde_json::Value::String(text) = item {
+                if !text.is_empty() {
+                    batch.push((format!("rewrite.{key}"), text.clone()));
+                }
+            }
+        }
+    }
+    match value.get("metadata") {
+        // Encode direction: the whole object becomes one blob. Decode never
+        // touches plaintext objects (no reason to ship them anywhere).
+        Some(serde_json::Value::Object(_)) if encode => {
+            let blob = serde_json::to_string(value.get("metadata").expect("metadata"))?;
+            if !blob.is_empty() {
+                batch.push(("metadata".to_string(), blob));
+            }
+        }
+        // Decode direction: a previously enveloped blob comes back as string.
+        Some(serde_json::Value::String(text))
+            if rustpbx_crypto::is_envelope_for(text, rustpbx_crypto::CipherScope::Cdr) =>
+        {
+            batch.push(("metadata".to_string(), text.clone()));
+        }
+        _ => {}
+    }
+    Ok(batch)
+}
+
+/// Apply a batched cipher result back onto the parsed CDR JSON document.
+async fn apply_record_json_values(
+    value: &mut serde_json::Value,
+    batch: &[&(String, String)],
+    settled: Vec<String>,
+    encode: bool,
+) {
+    for ((path, _), applied) in batch.iter().zip(settled) {
+        let slot = if let Some(rest) = path.strip_prefix("rewrite.") {
+            value
+                .get_mut("rewrite")
+                .and_then(|rewrite| rewrite.get_mut(rest))
+        } else {
+            value.get_mut(path.as_str())
+        };
+        // Bind the slot as &mut Value (guards on the kind): matching
+        // `Value::String(slot)` would borrow a String and silently infer the
+        // wrong target type for the metadata blob deserialization.
+        match (path.as_str(), slot) {
+            ("metadata", Some(slot)) if encode && slot.is_object() => {
+                // The blob round-trips as a single envelope string.
+                *slot = serde_json::Value::String(applied);
+            }
+            ("metadata", Some(slot)) if !encode && slot.is_string() => {
+                // Reverse direction: envelope string back into a JSON object.
+                match serde_json::from_str::<serde_json::Value>(&applied) {
+                    Ok(parsed) => *slot = parsed,
+                    Err(_) => tracing::warn!("cipher returned a non-object metadata blob"),
+                }
+            }
+            (_, Some(slot)) if slot.is_string() => *slot = serde_json::Value::String(applied),
+            _ => tracing::warn!(path, "cipher result skipped: document shape changed"),
+        }
+    }
+}
+
+async fn transform_record_json_values(
+    value: &mut serde_json::Value,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
+    encode: bool,
+) -> Result<()> {
+    let batch = collect_record_json_values(value, encode).await?;
+    if batch.is_empty() {
+        return Ok(());
+    }
+    if encode {
+        // Only values that do not already carry this scope's envelope enter
+        // the cipher (idempotent re-saves).
+        let fresh: Vec<&(String, String)> = batch
+            .iter()
+            .filter(|(_, text)| {
+                !rustpbx_crypto::is_envelope_for(text, rustpbx_crypto::CipherScope::Cdr)
+            })
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let plaintexts: Vec<&str> = fresh.iter().map(|(_, text)| text.as_str()).collect();
+        let settled = cipher
+            .encode_many(&plaintexts)
+            .await
+            .map_err(|e| anyhow::anyhow!("cdr encipher failed: {e}"))?;
+        apply_record_json_values(value, &fresh, settled, true).await;
+    } else {
+        let plaintexts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
+        // Infallible contract: undecryptable values pass through unchanged.
+        let settled = cipher
+            .decode_many(&plaintexts)
+            .await
+            .map_err(|e| anyhow::anyhow!("cdr decipher failed: {e}"))?;
+        let refs: Vec<&(String, String)> = batch.iter().collect();
+        apply_record_json_values(value, &refs, settled, false).await;
+    }
+    Ok(())
+}
+
+/// Serialize a CDR record with its sensitive fields enveloped by `cipher`.
+/// Encryption failures degrade to the plaintext serialization — a CDR file
+/// is never lost to a crypto outage.
+pub async fn format_call_record_ciphered(
+    record: &CallRecord,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
+) -> Result<String> {
+    match async {
+        let mut value = serde_json::to_value(record)?;
+        transform_record_json_values(&mut value, cipher, true).await?;
+        Ok::<_, anyhow::Error>(serde_json::to_string(&value)?)
+    }
+    .await
+    {
+        Ok(content) => Ok(content),
+        Err(error) => {
+            tracing::warn!(%error, "cdr file encipher failed; storing plaintext");
+            format_call_record(record)
+        }
+    }
+}
+
+/// Parse a stored CDR JSON file, reversing [`format_call_record_ciphered`].
+/// Legacy plaintext files and undecryptable envelopes pass through, so both
+/// generations of files load side by side.
+pub async fn parse_call_record_ciphered(
+    raw: &str,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
+) -> Result<CallRecord> {
+    let mut value: serde_json::Value = serde_json::from_str(raw)?;
+    transform_record_json_values(&mut value, cipher, false).await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+/// Decipher the sensitive columns of database rows in place (one batched
+/// cipher call per page; legacy plaintext rows cost nothing). The mirror of
+/// the persist-path column enciphering.
+pub async fn decipher_call_record_models(
+    models: &mut [rustpbx_models::call_record::Model],
+    cipher: &dyn rustpbx_crypto::FieldCipher,
+) {
+    // Fixed field order per row mirrors the persist path: from, to,
+    // rewrite_from, rewrite_to, caller_uri, callee_uri.
+    let mut slots: Vec<[Option<String>; 6]> = Vec::with_capacity(models.len());
+    let mut batch: Vec<String> = Vec::new();
+    for model in models.iter() {
+        let mut slot: [Option<String>; 6] = Default::default();
+        for (position, value) in [
+            model.from_number.clone(),
+            model.to_number.clone(),
+            model.rewrite_original_from.clone(),
+            model.rewrite_original_to.clone(),
+            model.caller_uri.clone(),
+            model.callee_uri.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(text) = value {
+                if !text.is_empty() {
+                    batch.push(text);
+                    slot[position] = Some(String::new());
+                }
+            }
+        }
+        slots.push(slot);
+    }
+    if batch.is_empty() {
+        return;
+    }
+    let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+    // Infallible contract: undecryptable values pass through unchanged.
+    let settled = match cipher.decode_many(&refs).await {
+        Ok(settled) => settled,
+        Err(error) => {
+            tracing::warn!(%error, "cdr decipher failed; rows returned as stored");
+            return;
+        }
+    };
+    let mut cursor = settled.into_iter();
+    for (model, slot) in models.iter_mut().zip(slots) {
+        for (position, marker) in slot.into_iter().enumerate() {
+            if marker.is_none() {
+                continue;
+            }
+            let settled = cursor.next();
+            match position {
+                0 => model.from_number = settled,
+                1 => model.to_number = settled,
+                2 => model.rewrite_original_from = settled,
+                3 => model.rewrite_original_to = settled,
+                4 => model.caller_uri = settled,
+                _ => model.callee_uri = settled,
+            }
+        }
+    }
+}
+
 pub fn format_file_name(root: &str, record: &CallRecord) -> String {
     let trimmed_root = root.trim_end_matches('/');
     let file_name = default_cdr_file_name(record);
@@ -760,6 +984,7 @@ pub struct CallRecordManagerBuilder {
     overflow_handler: Option<Arc<dyn CallRecordOverflowHandler>>,
     main_db: Option<DatabaseConnection>,
     pool_config: Option<DatabasePoolConfig>,
+    cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 impl Default for CallRecordManagerBuilder {
@@ -779,7 +1004,15 @@ impl CallRecordManagerBuilder {
             overflow_handler: None,
             main_db: None,
             pool_config: None,
+            cipher: Arc::new(rustpbx_crypto::IdentityCipher),
         }
+    }
+
+    /// Scope-bound [`rustpbx_crypto::FieldCipher`] for persisted CDR fields.
+    /// Defaults to the identity passthrough (encryption off).
+    pub fn with_cipher(mut self, cipher: Arc<dyn rustpbx_crypto::FieldCipher>) -> Self {
+        self.cipher = cipher;
+        self
     }
 
     pub fn with_main_db(mut self, db: DatabaseConnection) -> Self {
@@ -835,6 +1068,7 @@ impl CallRecordManagerBuilder {
             overflow_handler,
             main_db,
             pool_config,
+            cipher,
         } = self;
         let cancel_token = cancel_token.unwrap_or_default();
         let channel_capacity = channel_capacity
@@ -859,7 +1093,7 @@ impl CallRecordManagerBuilder {
                 let db = main_db.ok_or_else(|| {
                     anyhow::anyhow!("main_db is required when [callrecord] is not configured")
                 })?;
-                Box::new(BuiltinDatabaseSaver { db })
+                Box::new(BuiltinDatabaseSaver { db, cipher })
             }
             // [callrecord] type = "database" with default settings → SeaORM path
             Some(CallRecordStorageConfig::Database {
@@ -871,7 +1105,7 @@ impl CallRecordManagerBuilder {
                 let db = main_db.ok_or_else(|| {
                     anyhow::anyhow!("main_db is required for default call record storage")
                 })?;
-                Box::new(BuiltinDatabaseSaver { db })
+                Box::new(BuiltinDatabaseSaver { db, cipher })
             }
             // Database variant with custom settings → raw SQL
             Some(CallRecordStorageConfig::Database {
@@ -940,7 +1174,7 @@ impl CallRecordManagerBuilder {
                         }
                     }
                 }
-                Box::new(LocalCallRecordSaver { root })
+                Box::new(LocalCallRecordSaver { root, cipher })
             }
             Some(CallRecordStorageConfig::S3 {
                 root,
@@ -976,6 +1210,7 @@ impl CallRecordManagerBuilder {
                     bucket,
                     endpoint,
                     storage,
+                    cipher,
                 })
             }
             Some(config @ CallRecordStorageConfig::Http { .. }) => {
@@ -984,6 +1219,7 @@ impl CallRecordManagerBuilder {
                 })?;
                 Box::new(HttpCallRecordSaver {
                     storage: crate::storage::Storage::from_http(http_config)?,
+                    cipher,
                 })
             }
         };
@@ -1013,6 +1249,7 @@ impl CallRecordSaver for NoopCallRecordSaver {
 
 struct LocalCallRecordSaver {
     root: String,
+    cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 #[async_trait::async_trait]
@@ -1020,7 +1257,7 @@ impl CallRecordSaver for LocalCallRecordSaver {
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>> {
         try_join_all(records.iter().map(|record| async move {
             let start = std::time::Instant::now();
-            let file_content = format_call_record(record)?;
+            let file_content = format_call_record_ciphered(record, self.cipher.as_ref()).await?;
             let file_name = format_file_name(&self.root, record);
 
             if let Some(parent) = Path::new(&file_name).parent() {
@@ -1045,13 +1282,15 @@ impl CallRecordSaver for LocalCallRecordSaver {
 
 struct HttpCallRecordSaver {
     storage: crate::storage::Storage,
+    cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 #[async_trait::async_trait]
 impl CallRecordSaver for HttpCallRecordSaver {
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>> {
         try_join_all(records.iter().map(|record| async move {
-            let call_log_json = format_call_record(record)?;
+            let call_log_json =
+                format_call_record_ciphered(record, self.cipher.as_ref()).await?;
             let key = format!("{}.json", record.call_id);
             // The payload is sent as the configured text form field (default
             // `calllog.json`) to preserve the historical wire format.
@@ -1075,6 +1314,7 @@ struct S3CallRecordSaver {
     bucket: String,
     endpoint: Option<String>,
     storage: crate::storage::Storage,
+    cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 #[async_trait::async_trait]
@@ -1082,7 +1322,8 @@ impl CallRecordSaver for S3CallRecordSaver {
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>> {
         try_join_all(records.iter().map(|record| async move {
             let start_time = Instant::now();
-            let call_log_json = format_call_record(record)?;
+            let call_log_json =
+                format_call_record_ciphered(record, self.cipher.as_ref()).await?;
             let filename = format_file_name(&self.root, record);
             let buf_size = call_log_json.len();
             match self.storage.write(&filename, call_log_json.into()).await {
@@ -1248,12 +1489,14 @@ impl CallRecordRow {
 /// SeaORM-based saver for the built-in `rustpbx_call_records` table.
 pub(crate) struct BuiltinDatabaseSaver {
     pub db: DatabaseConnection,
+    pub cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 #[async_trait::async_trait]
 impl CallRecordSaver for BuiltinDatabaseSaver {
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>> {
-        database::persist_call_records(&self.db, records).await?;
+        database::persist_call_records_with_cipher(&self.db, records, self.cipher.as_ref())
+            .await?;
         Ok(records
             .iter()
             .map(|record| format!("rustpbx_call_records/{}", record.call_id))
@@ -1261,7 +1504,10 @@ impl CallRecordSaver for BuiltinDatabaseSaver {
     }
 
     async fn save_batch(&self, records: &mut [CallRecord]) -> Result<Vec<String>> {
-        if let Err(error) = database::persist_call_record_batch(&self.db, records).await {
+        if let Err(error) =
+            database::persist_call_record_batch_with_cipher(&self.db, records, self.cipher.as_ref())
+                .await
+        {
             for record in records {
                 record.extensions.insert(DatabaseSaveFailed);
             }

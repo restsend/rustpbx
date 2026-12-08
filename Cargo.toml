@@ -8,6 +8,7 @@ members = [
     "crates/rustpbx-sipflow",
     "crates/rustpbx-media",
     "crates/rustpbx-record-common",
+    "crates/rustpbx-crypto",
 ]
 
 [package]
@@ -232,6 +233,7 @@ arc-swap = "1.9.2"
 # Workspace crates
 rustpbx-models = { path = "crates/rustpbx-models", version = "0.5.2-rc" }
 rustpbx-storage = { path = "crates/rustpbx-storage", version = "0.5.2-rc" }
+rustpbx-crypto = { path = "crates/rustpbx-crypto", version = "0.5.2-rc" }
 rustpbx-http-util = { path = "crates/rustpbx-http-util", version = "0.5.2-rc" }
 rustpbx-sipflow = { path = "crates/rustpbx-sipflow", version = "0.5.2-rc" }
 rustpbx-media = { path = "crates/rustpbx-media", version = "0.5.2-rc" }

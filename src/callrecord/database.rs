@@ -144,6 +144,138 @@ where
     }
 }
 
+use rustpbx_crypto::FieldCipher;
+
+/// Enciphered column values for one record, aligned with the fixed collection
+/// order of [`encipher_cdr_fields`]. `None` keeps the field absent in the row.
+#[derive(Default)]
+pub(crate) struct CdrEnciphered {
+    from_number: Option<String>,
+    to_number: Option<String>,
+    rewrite_original_from: Option<String>,
+    rewrite_original_to: Option<String>,
+    caller_uri: Option<String>,
+    callee_uri: Option<String>,
+}
+
+const FROM_NUMBER_COLUMN_LEN: usize = 64;
+const REWRITE_COLUMN_LEN: usize = 128;
+
+/// One batched cipher call for the whole persist batch. Never fails: a
+/// crypto outage degrades the batch to plaintext (availability over
+/// confidentiality for the call path), exactly like the width fallback.
+async fn encipher_cdr_fields(
+    records: &[CallRecord],
+    cipher: &dyn FieldCipher,
+) -> Vec<CdrEnciphered> {
+    let identity = || {
+        records
+            .iter()
+            .map(|record| CdrEnciphered::from_record(record))
+            .collect::<Vec<_>>()
+    };
+    // Fixed field order per record: from, to, rewrite_from, rewrite_to,
+    // caller_uri, callee_uri. Only `Some` values enter the batch.
+    let mut slots: Vec<[Option<String>; 6]> = Vec::with_capacity(records.len());
+    let mut batch: Vec<(String, usize)> = Vec::new();
+    for record in records {
+        let details = &record.details;
+        let mut slot: [Option<String>; 6] = Default::default();
+        for (position, value) in [
+            details.from_number.clone(),
+            details.to_number.clone(),
+            (!details.rewrite.caller_original.is_empty())
+                .then(|| details.rewrite.caller_original.clone()),
+            (!details.rewrite.callee_original.is_empty())
+                .then(|| details.rewrite.callee_original.clone()),
+            rustpbx_models::call_record::normalize_endpoint_uri(&record.caller),
+            rustpbx_models::call_record::normalize_endpoint_uri(&record.callee),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(text) = value {
+                if !text.is_empty() {
+                    let max_len = if position < 2 {
+                        FROM_NUMBER_COLUMN_LEN
+                    } else if position < 4 {
+                        REWRITE_COLUMN_LEN
+                    } else {
+                        usize::MAX
+                    };
+                    batch.push((text.clone(), max_len));
+                    slot[position] = Some(text);
+                }
+            }
+        }
+        slots.push(slot);
+    }
+    let refs: Vec<(&str, usize)> = batch.iter().map(|(v, cap)| (v.as_str(), *cap)).collect();
+    let encoded = match rustpbx_crypto::walk::encode_many_fitting(cipher, &refs).await {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                count = records.len(),
+                "cdr encipher unavailable; storing the batch as plaintext"
+            );
+            return identity();
+        }
+    };
+    // Redistribute the settled values back into their per-record slots.
+    let mut cursor = encoded.into_iter();
+    slots
+        .into_iter()
+        .map(|slot| {
+            let mut enciphered = CdrEnciphered::default();
+            for (position, value) in slot.into_iter().enumerate() {
+                // The fallback inside encode_many_fitting may return the
+                // original plaintext; both cases are stored as-is.
+                let settled = value.map(|original| cursor.next().unwrap_or(original));
+                match position {
+                    0 => enciphered.from_number = settled,
+                    1 => enciphered.to_number = settled,
+                    2 => enciphered.rewrite_original_from = settled,
+                    3 => enciphered.rewrite_original_to = settled,
+                    4 => enciphered.caller_uri = settled,
+                    _ => enciphered.callee_uri = settled,
+                }
+            }
+            enciphered
+        })
+        .collect()
+}
+
+impl CdrEnciphered {
+    fn from_record(record: &CallRecord) -> Self {
+        let details = &record.details;
+        Self {
+            from_number: details.from_number.clone(),
+            to_number: details.to_number.clone(),
+            rewrite_original_from: (!details.rewrite.caller_original.is_empty())
+                .then(|| details.rewrite.caller_original.clone()),
+            rewrite_original_to: (!details.rewrite.callee_original.is_empty())
+                .then(|| details.rewrite.callee_original.clone()),
+            caller_uri: rustpbx_models::call_record::normalize_endpoint_uri(&record.caller),
+            callee_uri: rustpbx_models::call_record::normalize_endpoint_uri(&record.callee),
+        }
+    }
+}
+
+/// Retain the canonical root row while storing later, physically disjoint
+/// episodes under their own existing call_id key.
+pub(super) async fn persist_call_record_batch_with_cipher(
+    db: &DatabaseConnection,
+    records: &mut [CallRecord],
+    cipher: &dyn FieldCipher,
+) -> anyhow::Result<()> {
+    let episode_ids = persist_records(db, records, OWNER_ROW_WAIT_BUDGET, true, cipher).await?;
+    for (index, id) in episode_ids {
+        records[index].extensions.insert(super::StoredCallRecordId(id));
+    }
+    Ok(())
+}
+
 fn is_foreign_key_violation(error: &anyhow::Error) -> bool {
     use sea_orm::{DbErr, RuntimeErr::SqlxError};
 
@@ -175,6 +307,7 @@ fn has_any_fk_id(records: &[CallRecord]) -> bool {
 fn build_active_model(
     record: &CallRecord,
     valid_fks: Option<&ValidatedFkIds>,
+    enciphered: &CdrEnciphered,
 ) -> rustpbx_models::call_record::ActiveModel {
     use rustpbx_models::call_record::ActiveModel;
 
@@ -182,8 +315,8 @@ fn build_active_model(
 
     let direction = details.direction.trim().to_ascii_lowercase();
     let status = details.status.trim().to_ascii_lowercase();
-    let from_number = details.from_number.clone();
-    let to_number = details.to_number.clone();
+    let from_number = enciphered.from_number.clone();
+    let to_number = enciphered.to_number.clone();
     let caller_name = details.caller_name.clone();
     let agent_name = details.agent_name.clone();
     let queue = details.queue.clone();
@@ -207,16 +340,8 @@ fn build_active_model(
     };
     let sip_gateway = details.sip_gateway.clone();
 
-    let rewrite_original_from = if !details.rewrite.caller_original.is_empty() {
-        Some(details.rewrite.caller_original.clone())
-    } else {
-        None
-    };
-    let rewrite_original_to = if !details.rewrite.callee_original.is_empty() {
-        Some(details.rewrite.callee_original.clone())
-    } else {
-        None
-    };
+    let rewrite_original_from = enciphered.rewrite_original_from.clone();
+    let rewrite_original_to = enciphered.rewrite_original_to.clone();
 
     let recording_url = details
         .recording_url
@@ -232,8 +357,8 @@ fn build_active_model(
         .map(|answer_time| (record.end_time - answer_time).num_seconds().max(0) as i32)
         .unwrap_or(0);
 
-    let caller_uri = rustpbx_models::call_record::normalize_endpoint_uri(&record.caller);
-    let callee_uri = rustpbx_models::call_record::normalize_endpoint_uri(&record.callee);
+    let caller_uri = enciphered.caller_uri.clone();
+    let callee_uri = enciphered.callee_uri.clone();
 
     let transcript_status_str = transcript_status
         .clone()
@@ -342,7 +467,7 @@ pub(super) async fn persist_call_record_batch(
     db: &DatabaseConnection,
     records: &mut [CallRecord],
 ) -> anyhow::Result<()> {
-    let episode_ids = persist_records(db, records, OWNER_ROW_WAIT_BUDGET, true).await?;
+    let episode_ids = persist_records(db, records, OWNER_ROW_WAIT_BUDGET, true, &rustpbx_crypto::IdentityCipher).await?;
     for (index, id) in episode_ids {
         records[index].extensions.insert(super::StoredCallRecordId(id));
     }
@@ -456,10 +581,22 @@ pub async fn persist_call_records(
     db: &DatabaseConnection,
     records: &[CallRecord],
 ) -> anyhow::Result<()> {
+    persist_call_records_with_cipher(db, records, &rustpbx_crypto::IdentityCipher).await
+}
+
+/// Persist rows, enciphering sensitive fields through `cipher`. One batched
+/// cipher call covers the whole batch.
+pub async fn persist_call_records_with_cipher(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    cipher: &dyn FieldCipher,
+) -> anyhow::Result<()> {
     // InnoDB rolls back the deadlocked statement. Rebuild the batch on each retry.
     let mut backoff_ms = [5, 10, 20].into_iter();
     loop {
-        let result = persist_call_records_waiting(db, records, OWNER_ROW_WAIT_BUDGET).await;
+        let result =
+            persist_call_records_waiting_with_cipher(db, records, OWNER_ROW_WAIT_BUDGET, cipher)
+                .await;
         if let Err(error) = &result
             && is_mysql_deadlock(error)
             && let Some(delay) = backoff_ms.next()
@@ -471,14 +608,25 @@ pub async fn persist_call_records(
     }
 }
 
-/// [`persist_call_records`] with an explicit wait for the rows this node
-/// does not write; for tests.
+/// [`persist_call_records_with_cipher`] with an explicit wait for the rows
+/// this node does not write; for tests.
+#[cfg(test)]
 pub(crate) async fn persist_call_records_waiting(
     db: &DatabaseConnection,
     records: &[CallRecord],
     owner_wait: Duration,
 ) -> anyhow::Result<()> {
-    persist_records(db, records, owner_wait, false).await?;
+    persist_call_records_waiting_with_cipher(db, records, owner_wait, &rustpbx_crypto::IdentityCipher)
+        .await
+}
+
+pub(crate) async fn persist_call_records_waiting_with_cipher(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    owner_wait: Duration,
+    cipher: &dyn FieldCipher,
+) -> anyhow::Result<()> {
+    persist_records(db, records, owner_wait, false, cipher).await?;
     Ok(())
 }
 
@@ -487,6 +635,7 @@ async fn persist_records(
     records: &[CallRecord],
     owner_wait: Duration,
     split_episodes: bool,
+    cipher: &dyn FieldCipher,
 ) -> anyhow::Result<Vec<(usize, String)>> {
     if records.is_empty() {
         return Ok(Vec::new());
@@ -498,6 +647,11 @@ async fn persist_records(
     // still reach the completed hooks after it — those update the row in
     // place (recording URL, signaling fragment, trace) — so return only
     // once the owner's row is there for them to update.
+    // One batched cipher call for the whole batch (one round-trip for remote
+    // implementations), before any row model is built.
+    let enciphered = encipher_cdr_fields(records, cipher).await;
+    // Only the row owner inserts. Carrying nodes wait for its row before
+    // their completed hooks update recording and signaling fragments.
     let mut owned = Vec::new();
     let mut carried = Vec::new();
     let mut roots = Vec::new();
@@ -508,7 +662,7 @@ async fn persist_records(
                 roots.push(owned.len());
             }
             owned.push(index);
-            models.push(build_active_model(record, None));
+            models.push(build_active_model(record, None, &enciphered[index]));
         } else {
             carried.push(record);
         }
@@ -536,8 +690,11 @@ async fn persist_records(
                 let valid_fks = ValidatedFkIds::resolve(db, records).await;
                 let retry_models: Vec<_> = records
                     .iter()
-                    .filter(|record| record.owns_cdr_row())
-                    .map(|record| build_active_model(record, Some(&valid_fks)))
+                    .enumerate()
+                    .filter(|(_, record)| record.owns_cdr_row())
+                    .map(|(index, record)| {
+                        build_active_model(record, Some(&valid_fks), &enciphered[index])
+                    })
                     .collect();
                 upsert_call_record_models(db, retry_models).await?;
                 Vec::new()
@@ -556,8 +713,11 @@ async fn persist_records(
                 let valid_fks = ValidatedFkIds::resolve(db, records).await;
                 let retry_models: Vec<_> = records
                     .iter()
-                    .filter(|record| record.owns_cdr_row())
-                    .map(|record| build_active_model(record, Some(&valid_fks)))
+                    .enumerate()
+                    .filter(|(_, record)| record.owns_cdr_row())
+                    .map(|(index, record)| {
+                        build_active_model(record, Some(&valid_fks), &enciphered[index])
+                    })
                     .collect();
                 upsert_call_record_models(db, retry_models).await?;
                 Vec::new()

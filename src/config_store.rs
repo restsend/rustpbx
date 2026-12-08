@@ -4,6 +4,7 @@ use sea_orm::{
     QuerySelect, Set,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::Config;
 use crate::models::config_entry;
@@ -33,6 +34,80 @@ impl GeneratedConfigStore {
         }
     }
 
+    /// The config-scoped cipher for this store: whatever the process-wide
+    /// runtime holds at construction time (identity when encryption is off).
+    fn cipher(&self) -> Arc<dyn rustpbx_crypto::FieldCipher> {
+        rustpbx_crypto::shared_runtime().handles().config
+    }
+
+    /// Decrypt a stored document. Parses it as TOML first, then JSON; the
+    /// walk is byte-faithful — content with nothing to decrypt is returned
+    /// untouched.
+    async fn decipher_content(
+        &self,
+        cipher: &Arc<dyn rustpbx_crypto::FieldCipher>,
+        content: String,
+    ) -> Result<String> {
+        if let Ok(mut doc) = toml::from_str::<toml::Value>(&content) {
+            if rustpbx_crypto::walk::decode_toml_values(
+                cipher.as_ref(),
+                rustpbx_crypto::CipherScope::Config,
+                &mut doc,
+            )
+            .await?
+            {
+                return Ok(toml::to_string_pretty(&doc)?);
+            }
+            return Ok(content);
+        }
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&content) {
+            if rustpbx_crypto::walk::decode_json_values(
+                cipher.as_ref(),
+                rustpbx_crypto::CipherScope::Config,
+                &mut doc,
+            )
+            .await?
+            {
+                return Ok(serde_json::to_string(&doc)?);
+            }
+        }
+        Ok(content)
+    }
+
+    /// Encrypt sensitive values before persisting a document. Crypto
+    /// failures FAIL the write: a config save must not silently store
+    /// plaintext secrets (availability-first applies to CDRs, not here).
+    async fn encipher_content(
+        &self,
+        cipher: &Arc<dyn rustpbx_crypto::FieldCipher>,
+        content: &str,
+    ) -> Result<String> {
+        if let Ok(mut doc) = toml::from_str::<toml::Value>(content) {
+            if rustpbx_crypto::walk::encode_toml_values(
+                cipher.as_ref(),
+                rustpbx_crypto::CipherScope::Config,
+                &mut doc,
+            )
+            .await?
+            {
+                return Ok(toml::to_string_pretty(&doc)?);
+            }
+            return Ok(content.to_string());
+        }
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(content) {
+            if rustpbx_crypto::walk::encode_json_values(
+                cipher.as_ref(),
+                rustpbx_crypto::CipherScope::Config,
+                &mut doc,
+            )
+            .await?
+            {
+                return Ok(serde_json::to_string(&doc)?);
+            }
+        }
+        Ok(content.to_string())
+    }
+
     /// Parse a virtual config-store URI of the form `db://<category>/<name>`.
     /// Returns `Some((category, name))` when the prefix matches and both
     /// segments are non-empty, or `None` otherwise.
@@ -52,7 +127,7 @@ impl GeneratedConfigStore {
     }
 
     pub async fn read(&self, category: &str, name: &str) -> Result<Option<String>> {
-        match self {
+        let content = match self {
             Self::FileSystem { root } => {
                 let path = root.join(category).join(name);
                 match tokio::fs::read_to_string(&path).await {
@@ -71,10 +146,19 @@ impl GeneratedConfigStore {
                     .map_err(|e| anyhow!("db config read error: {e}"))?;
                 Ok(result.map(|m| m.content))
             }
+        }?;
+        match content {
+            Some(content) => {
+                let cipher = self.cipher();
+                Ok(Some(self.decipher_content(&cipher, content).await?))
+            }
+            None => Ok(None),
         }
     }
 
     pub async fn write(&self, category: &str, name: &str, content: &str) -> Result<()> {
+        let cipher = self.cipher();
+        let content = self.encipher_content(&cipher, content).await?;
         match self {
             Self::FileSystem { root } => {
                 let path = root.join(category).join(name);
@@ -88,7 +172,7 @@ impl GeneratedConfigStore {
                     .with_context(|| format!("failed to write config file {}", path.display()))?;
                 Ok(())
             }
-            Self::Database { db } => self.write_inner(db, category, name, content).await,
+            Self::Database { db } => self.write_inner(db, category, name, &content).await,
         }
     }
 
@@ -477,5 +561,115 @@ mod tests {
             !store.is_db(),
             "should use FileSystem variant when generated_db=false"
         );
+    }
+}
+
+#[cfg(test)]
+mod cipher_tests {
+    use super::*;
+    use sea_orm::Database;
+
+    /// Config-scope envelope fake: `e1.cfg.<value>`.
+    pub(crate) struct CfgCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for CfgCipher {
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    if v.is_empty() {
+                        String::new()
+                    } else {
+                        format!("e1.cfg.{v}")
+                    }
+                })
+                .collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix("e1.cfg.")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+    }
+
+    const TRUNK_DOC: &str = r#"
+name = "trunk-a"
+host = "sip.example.com"
+auth_password = "hunter2"
+"#;
+
+    /// Crypto-outage fake: encode fails, decode passthrough.
+    pub(crate) struct DeadCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for DeadCipher {
+        async fn encode_many(&self, _values: &[&str]) -> anyhow::Result<Vec<String>> {
+            anyhow::bail!("cipher service unavailable")
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values.iter().map(|v| v.to_string()).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn write_enciphers_sensitive_keys_and_read_deciphers() {
+        let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
+        let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
+
+        let stored = store.encipher_content(&cipher, TRUNK_DOC).await.unwrap();
+        // Sensitive keys map to envelopes; structure stays plaintext.
+        assert!(stored.contains("auth_password = \"e1.cfg.hunter2\""));
+        assert!(stored.contains("host = \"sip.example.com\""));
+
+        let roundtripped = store.decipher_content(&cipher, stored.clone()).await.unwrap();
+        assert!(roundtripped.contains("auth_password = \"hunter2\""));
+
+        // Idempotent: re-decrypting the stored doc succeeds, and the
+        // deciphered doc is semantically the original (key order may differ
+        // after re-serialization).
+        let again = store.decipher_content(&cipher, roundtripped).await.unwrap();
+        let parsed: toml::Value = toml::from_str(&again).unwrap();
+        let original: toml::Value = toml::from_str(TRUNK_DOC).unwrap();
+        assert_eq!(parsed, original);
+    }
+
+    #[tokio::test]
+    async fn decipher_passes_legacy_plaintext_docs_through() {
+        let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
+        let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
+        let out = store.decipher_content(&cipher, TRUNK_DOC.to_string())
+            .await
+            .unwrap();
+        assert_eq!(out, TRUNK_DOC);
+    }
+
+    #[tokio::test]
+    async fn encipher_failure_fails_the_write_closed() {
+        let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
+        let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(DeadCipher);
+        // Security-first policy for config docs: an outage must fail the
+        // save instead of silently storing plaintext secrets.
+        let result = store.encipher_content(&cipher, TRUNK_DOC).await;
+        assert!(result.is_err(), "doc write must fail closed on crypto outage");
+    }
+
+    #[tokio::test]
+    async fn json_docs_roundtrip_through_the_same_walk() {
+        let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
+        let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
+        let doc = r#"{"name":"rel","storage":{"access_key":"AKIA","bucket":"cdrs"}}"#;
+        let stored = store.encipher_content(&cipher, doc).await.unwrap();
+        assert!(stored.contains("e1.cfg.AKIA"));
+        assert!(stored.contains("\"bucket\":\"cdrs\""));
+        let roundtripped = store.decipher_content(&cipher, stored).await.unwrap();
+        assert!(roundtripped.contains("AKIA"));
     }
 }
