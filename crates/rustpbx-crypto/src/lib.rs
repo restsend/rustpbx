@@ -1,5 +1,5 @@
 //! Field-level encryption for persisted sensitive values (CDR columns, CDR
-//! JSON files, config secrets).
+//! JSON files, config secrets, static credentials).
 //!
 //! The abstraction is intentionally narrow: callers hold a scope-bound
 //! [`FieldCipher`] handle and treat persisted strings as opaque. Values that
@@ -34,10 +34,11 @@
 //! ```
 
 pub mod http;
+pub mod masking;
 pub mod reload;
 pub mod walk;
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -49,12 +50,16 @@ use crate::http::{CipherHttpConfig, HttpFieldCipher};
 /// separate keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CipherScope {
-    /// CDR persisted fields: `rustpbx_call_records` row columns and CDR JSON
-    /// files in storage.
+    /// CDR persisted fields: `rustpbx_call_records` row columns, CDR JSON
+    /// files in storage, and the cc domain's call rows (same sensitivity).
     Cdr,
     /// Config secrets: generated config documents (FS or `config_entries`)
     /// and static `config.toml` values.
     Config,
+    /// Static credentials: SIP passwords, trunk auth credentials, MFA
+    /// secrets, voicemail PINs. Separate key domain from Config so a
+    /// config-document compromise does not expose SIP credentials.
+    Credential,
 }
 
 impl CipherScope {
@@ -63,6 +68,7 @@ impl CipherScope {
         match self {
             CipherScope::Cdr => "cdr",
             CipherScope::Config => "cfg",
+            CipherScope::Credential => "cred",
         }
     }
 }
@@ -131,93 +137,26 @@ impl FieldCipher for IdentityCipher {
     }
 }
 
-/// Delegating handle whose target can be swapped on config reload. The `Arc`
-/// stays valid for the process lifetime, so long-lived owners (the call
-/// record manager, savers) never need rebuilding when `[cipher.http]`
-/// changes. `encode_many`/`decode_many` take one snapshot of the target per
-/// call, so a swap never tears a batch.
-pub struct ReloadableFieldCipher {
-    current: RwLock<Arc<dyn FieldCipher>>,
-}
-
-impl ReloadableFieldCipher {
-    pub fn new(initial: Arc<dyn FieldCipher>) -> Arc<Self> {
-        Arc::new(Self {
-            current: RwLock::new(initial),
-        })
-    }
-
-    /// Atomically retarget the handle. In-flight batches keep the target they
-    /// started with.
-    pub fn swap(&self, next: Arc<dyn FieldCipher>) {
-        *self.current.write().expect("cipher target lock poisoned") = next;
-    }
-
-    pub fn target(&self) -> Arc<dyn FieldCipher> {
-        self.current.read().expect("cipher target lock poisoned").clone()
-    }
-}
-
-#[async_trait]
-impl FieldCipher for ReloadableFieldCipher {
-    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
-        self.target().encode_many(values).await
-    }
-
-    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
-        self.target().decode_many(values).await
-    }
-}
-
 /// One handle per [`CipherScope`], sharing a single HTTP client. Held by the
-/// application state and threaded into the call record pipeline and the
-/// config store.
+/// application state and threaded into the call record pipeline, the config
+/// store and the credential backends.
 #[derive(Clone)]
 pub struct CipherHandles {
     pub cdr: Arc<dyn FieldCipher>,
     pub config: Arc<dyn FieldCipher>,
+    /// Static credentials (SIP passwords, trunk auth, MFA secrets, mailbox
+    /// PINs). Distinct key domain from `config`.
+    pub credential: Arc<dyn FieldCipher>,
 }
 
 impl CipherHandles {
-    /// Both scopes passthrough (encryption globally off).
+    /// All scopes passthrough (encryption globally off).
     pub fn identity() -> Self {
         Self {
             cdr: Arc::new(IdentityCipher),
             config: Arc::new(IdentityCipher),
+            credential: Arc::new(IdentityCipher),
         }
-    }
-}
-
-/// [`CipherHandles`] wrapped in reloadable targets: the runtime owns stable
-/// `Arc`s that survive `[cipher.http]` reloads (swap, never rebuild).
-#[derive(Clone)]
-pub struct CipherRuntime {
-    pub cdr: Arc<ReloadableFieldCipher>,
-    pub config: Arc<ReloadableFieldCipher>,
-}
-
-impl CipherRuntime {
-    pub fn new(handles: CipherHandles) -> Self {
-        Self {
-            cdr: ReloadableFieldCipher::new(handles.cdr),
-            config: ReloadableFieldCipher::new(handles.config),
-        }
-    }
-
-    /// The current targets as plain handles, for wiring call sites that
-    /// expect `Arc<dyn FieldCipher>`.
-    pub fn handles(&self) -> CipherHandles {
-        CipherHandles {
-            cdr: self.cdr.target(),
-            config: self.config.target(),
-        }
-    }
-
-    /// Retarget both scopes (config reload). In-flight batches keep the
-    /// target they started with.
-    pub fn swap(&self, handles: CipherHandles) {
-        self.cdr.swap(handles.cdr);
-        self.config.swap(handles.config);
     }
 }
 
@@ -236,9 +175,14 @@ pub fn build_from_config(config: Option<&CipherHttpConfig>) -> anyhow::Result<Ci
             CipherScope::Cdr,
         )),
         config: Arc::new(HttpFieldCipher::new(
-            client,
+            client.clone(),
             config.clone(),
             CipherScope::Config,
+        )),
+        credential: Arc::new(HttpFieldCipher::new(
+            client,
+            config.clone(),
+            CipherScope::Credential,
         )),
     })
 }

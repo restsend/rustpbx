@@ -15,6 +15,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::num::NonZeroUsize;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 use tracing::warn;
@@ -66,6 +67,10 @@ pub struct ConsoleState {
     callrecord_cfg: Option<CallRecordConfig>,
     /// Connection cache for daily rotated SQLite files.
     cdr_conn_cache: Arc<DashMap<String, DatabaseConnection>>,
+    /// Per-operator sliding window for the call-record reveal-phone
+    /// endpoint. Bounded LRU on purpose (no unbounded global map); per-app
+    /// instance, never a process global.
+    reveal_rate_limiter: Arc<Mutex<lru::LruCache<String, VecDeque<std::time::Instant>>>>,
 }
 
 /// Trait for addon state types that can be stored in ConsoleState.
@@ -103,6 +108,9 @@ impl ConsoleState {
             addon_extensions: Arc::new(std::sync::RwLock::new(http::Extensions::new())),
             callrecord_cfg,
             cdr_conn_cache: Arc::new(DashMap::new()),
+            reveal_rate_limiter: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(4096).expect("non-zero cap"),
+            ))),
         }))
     }
 

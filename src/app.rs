@@ -69,10 +69,11 @@ pub struct CoreContext {
     /// console for on-demand presigned download URLs. Resolves to no storage
     /// outside S3 mode (or when unconfigured).
     pub sipflow_upload: Option<Arc<SipFlowUploadRuntime>>,
-    /// Field cipher runtime (`[cipher.http]`, or builder-injected).
-    /// Reloadable: config reloads swap targets; long-lived consumers keep
-    /// their `Arc`s.
-    pub cipher: rustpbx_crypto::CipherRuntime,
+    /// Field cipher handles (`[cipher.http]`, or builder-injected).
+    pub cipher: rustpbx_crypto::CipherHandles,
+    /// Display masking of sensitive CDR values on console read paths.
+    /// `None` = masking disabled (values pass through as-is).
+    pub masking: Option<Arc<rustpbx_crypto::masking::DefaultMasker>>,
     pub rwi_auth: Option<crate::rwi::RwiAuthRef>,
     pub rwi_gateway: Option<crate::rwi::RwiGatewayRef>,
     pub rwi_call_registry: Option<Arc<ActiveProxyCallRegistry>>,
@@ -123,13 +124,6 @@ pub struct AppStateBuilder {
 }
 
 impl AppStateInner {
-    /// Swap the cipher targets after a config reload. Long-lived consumers
-    /// (call record manager, savers) hold the same reloadable `Arc`s and see
-    /// the new targets without any rebuild.
-    pub fn update_cipher(&self, handles: rustpbx_crypto::CipherHandles) {
-        self.core.cipher.swap(handles);
-    }
-
     /// Update the cluster config in-memory (used after save to enable backfill on refresh).
     pub fn update_cluster_config(&self, config: Option<ClusterConfig>) {
         *self.cluster_config.write().unwrap() = config;
@@ -316,12 +310,18 @@ impl AppStateBuilder {
         let config: Arc<Config> = Arc::new(self.config.unwrap_or_default());
         // Cipher resolution: embedder injection wins; otherwise the built-in
         // HTTP backend from `[cipher.http]`; absent section → identity.
-        let cipher = rustpbx_crypto::CipherRuntime::new(match self.cipher {
+        let cipher = match self.cipher {
             Some(handles) => handles,
             None => rustpbx_crypto::build_from_config(
                 config.cipher.as_ref().and_then(|c| c.http.as_ref()),
             )?,
-        });
+        };
+        let masking = config
+            .cipher
+            .as_ref()
+            .and_then(|c| c.masking.as_ref())
+            .filter(|m| m.enabled)
+            .map(|_| Arc::new(rustpbx_crypto::masking::DefaultMasker));
         let http_client = crate::http_util::build_keepalive_client(None, None)?;
         let storage_config = config.storage.clone().unwrap_or_default();
         let storage = crate::storage::Storage::new(&storage_config)?;
@@ -518,6 +518,7 @@ impl AppStateBuilder {
             rwi_gateway: rwi_gateway.clone(),
             rwi_call_registry: None,
             cipher: cipher.clone(),
+            masking: masking.clone(),
         });
 
         let sip_server = match self.proxy_builder {
@@ -525,6 +526,7 @@ impl AppStateBuilder {
                 .with_http_client(http_client.clone())
                 .with_sipflow_config_slot(sipflow_config_slot.clone())
                 .with_recording_policy_slot(recording_policy_slot.clone())
+                .with_credential_cipher(cipher.credential.clone())
                 .build()
                 .await,
             None => {
@@ -623,6 +625,8 @@ impl AppStateBuilder {
                 );
 
                 builder = builder.finalize_dialplan_inspectors(&config);
+                builder = builder
+                    .with_credential_cipher(cipher.credential.clone());
 
                 builder.build().await
             }
@@ -669,6 +673,7 @@ impl AppStateBuilder {
                 rwi_gateway: core.rwi_gateway.clone(),
                 rwi_call_registry: Some(registry),
                 cipher: core.cipher.clone(),
+                masking: core.masking.clone(),
             });
         }
 
@@ -1548,3 +1553,4 @@ mod ice_servers_tests {
         assert_eq!(&body[..], b"Invalid TURN REST configuration");
     }
 }
+

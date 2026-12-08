@@ -8483,7 +8483,7 @@ async fn builtin_app_factory_creates_ivr_from_db_store() {
     .unwrap();
 
     // Write a valid IVR entry into the DB store
-    let store = crate::config_store::GeneratedConfigStore::Database { db: db.clone() };
+    let store = crate::config_store::GeneratedConfigStore::Database { db: db.clone(), cipher: None };
     let ivr_toml = r#"
 [ivr]
 name = "test-ivr"

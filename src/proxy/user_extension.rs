@@ -14,23 +14,34 @@ use super::user::UserBackend;
 pub type ExtensionCache = LruCache<(String, Option<String>), (Option<SipUser>, Instant)>;
 
 pub struct ExtensionUserBackend {
+    /// Credential-scope cipher for `sip_password`. `None` = passthrough.
+    credential_cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
     db: DatabaseConnection,
     cache: Arc<Mutex<ExtensionCache>>,
     ttl: Duration,
 }
 
 impl ExtensionUserBackend {
-    pub fn new(db: DatabaseConnection, ttl_secs: u64) -> Self {
+    pub fn new(
+        db: DatabaseConnection,
+        ttl_secs: u64,
+        credential_cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+    ) -> Self {
         Self {
             db,
             cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(10000).unwrap()))),
+            credential_cipher,
             ttl: Duration::from_secs(ttl_secs),
         }
     }
 
-    pub async fn connect(database_url: &str, ttl_secs: u64) -> Result<Self> {
+    pub async fn connect(
+        database_url: &str,
+        ttl_secs: u64,
+        credential_cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+    ) -> Result<Self> {
         let db = crate::models::connect_db(database_url, None).await?;
-        Ok(Self::new(db, ttl_secs))
+        Ok(Self::new(db, ttl_secs, credential_cipher))
     }
 
     async fn fetch_extension(
@@ -110,7 +121,36 @@ impl UserBackend for ExtensionUserBackend {
             .fetch_extension(username)
             .await
             .map_err(AuthError::from)?;
-        let user = if let Some((model, departments)) = result {
+        let user = if let Some((mut model, departments)) = result {
+            // Credential scope is fail-closed: an undecryptable SIP password
+            // fails authentication for this extension (no plaintext/garbage
+            // credential ever reaches the registrar).
+            if let Some(cipher) = self.credential_cipher.as_ref() {
+                if let Some(stored) = model.sip_password.as_deref() {
+                    if rustpbx_crypto::is_envelope_for(
+                        stored,
+                        rustpbx_crypto::CipherScope::Credential,
+                    ) {
+                        let plain = cipher
+                            .decode(stored)
+                            .await
+                            .map_err(|err| {
+                                AuthError::Other(anyhow::anyhow!(
+                                    "sip_password decrypt failed: {err}"
+                                ))
+                            })?;
+                        if rustpbx_crypto::is_envelope_for(
+                            &plain,
+                            rustpbx_crypto::CipherScope::Credential,
+                        ) {
+                            return Err(AuthError::Other(anyhow::anyhow!(
+                                "sip_password could not be decrypted by the cipher service"
+                            )));
+                        }
+                        model.sip_password = Some(plain);
+                    }
+                }
+            }
             Some(Self::build_sip_user(model, departments, realm))
         } else {
             None
@@ -167,7 +207,7 @@ mod tests {
         .await
         .expect("insert extension");
 
-        let backend = ExtensionUserBackend::new(db.clone(), 30);
+        let backend = ExtensionUserBackend::new(db.clone(), 30, None);
 
         let user = backend
             .get_user("1001", Some("rustpbx.com"), None)
@@ -185,7 +225,7 @@ mod tests {
     #[tokio::test]
     async fn missing_user_returns_none() {
         let db = setup_db().await;
-        let backend = ExtensionUserBackend::new(db, 30);
+        let backend = ExtensionUserBackend::new(db, 30, None);
         assert!(
             backend
                 .get_user("2001", None, None)
@@ -213,7 +253,7 @@ mod tests {
         .await
         .unwrap();
 
-        let backend = ExtensionUserBackend::new(db, 30);
+        let backend = ExtensionUserBackend::new(db, 30, None);
         let user = backend
             .get_user("2001", None, None)
             .await
@@ -242,7 +282,7 @@ mod tests {
         .await
         .unwrap();
 
-        let backend = ExtensionUserBackend::new(db, 30);
+        let backend = ExtensionUserBackend::new(db, 30, None);
         let user = backend
             .get_user("3001", None, None)
             .await
@@ -271,7 +311,7 @@ mod tests {
         .await
         .unwrap();
 
-        let backend = ExtensionUserBackend::new(db, 30);
+        let backend = ExtensionUserBackend::new(db, 30, None);
         let user = backend
             .get_user("4001", None, None)
             .await

@@ -672,7 +672,7 @@ fn main() -> Result<()> {
         };
 
         // Cipher reload policy: every boot (including a reload boot) rebuilds
-        // the app, and the rebuilt app owns a fresh CipherRuntime built from
+        // the app, and the rebuilt app owns a fresh cipher runtime built from
         // this config — enabling/retargeting is adopted simply by loading the
         // new section. Disabling a running cipher is refused by restoring the
         // previous section into the config: identity decoding would orphan
@@ -689,7 +689,7 @@ fn main() -> Result<()> {
             );
             config.cipher = active_cipher_section
                 .clone()
-                .map(|http| rustpbx::config::CipherConfig { http: Some(http) });
+                .map(|http| rustpbx::config::CipherConfig { http: Some(http), masking: None });
         } else {
             active_cipher_section = new_cipher_section;
         }

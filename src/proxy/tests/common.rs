@@ -113,7 +113,7 @@ async fn create_test_server_with_dependencies(
     let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
     // Create server inner directly
     let data_context = Arc::new(
-        ProxyDataContext::new(config.clone(), None)
+        ProxyDataContext::new(config.clone(), None, None)
             .await
             .expect("failed to init proxy data context for tests"),
     );

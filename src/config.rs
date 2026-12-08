@@ -681,6 +681,28 @@ pub struct CipherConfig {
     /// cipher via reload is refused (see `rustpbx_crypto::reload`).
     #[serde(default)]
     pub http: Option<rustpbx_crypto::http::CipherHttpConfig>,
+    /// Display masking of sensitive CDR values on console read paths
+    /// (`[cipher.masking]`). Independent of the storage cipher: it also
+    /// masks plaintext deployments. See `MaskingConfig`.
+    #[serde(default)]
+    pub masking: Option<MaskingConfig>,
+}
+
+/// `[cipher.masking]` section: bulk/default console reads surface masked
+/// numbers; the reveal-phone endpoint is the only plaintext exit.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MaskingConfig {
+    /// Mask sensitive CDR values on console read paths (list / CSV /
+    /// detail / cdr-json download). Default false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Per-operator reveal-phone rate limit (requests per minute).
+    #[serde(default = "default_reveal_rate_limit_per_min")]
+    pub reveal_rate_limit_per_min: u32,
+}
+
+fn default_reveal_rate_limit_per_min() -> u32 {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -210,6 +210,9 @@ pub struct SipServerBuilder {
     /// lets the app share one live config handle between the server, the
     /// upload hooks and the console.
     sipflow_config_slot: Option<crate::callrecord::sipflow_upload::SipFlowConfigSlot>,
+    /// Credential-scope cipher for trunk auth values (DB columns + generated
+    /// trunks doc). Threaded from the app state; `None` = passthrough.
+    credential_cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
     /// Shared recording policy slot; the upload hook observes reloads through
     /// the same handle the server stores to.
     recording_policy_slot: Option<crate::callrecord::recording_upload::RecordingPolicySlot>,
@@ -267,6 +270,7 @@ impl SipServerBuilder {
             storage: None,
             sipflow_config: None,
             sipflow_config_slot: None,
+            credential_cipher: None,
             recording_policy_slot: None,
             sipflow_backend: None,
             no_bind: false,
@@ -307,6 +311,15 @@ impl SipServerBuilder {
     /// Share a live sipflow config slot (takes precedence over
     /// `with_sipflow_config`). Hot-reloads that store into this slot are
     /// observed by the upload hooks and the console.
+    /// Attach the credential-scope cipher (from `CipherHandles.credential`).
+    pub fn with_credential_cipher(
+        mut self,
+        cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
+    ) -> Self {
+        self.credential_cipher = Some(cipher);
+        self
+    }
+
     pub fn with_sipflow_config_slot(
         mut self,
         slot: crate::callrecord::sipflow_upload::SipFlowConfigSlot,
@@ -541,7 +554,7 @@ impl SipServerBuilder {
         let user_backend = if let Some(backend) = self.user_backend {
             backend
         } else {
-            match build_user_backend(self.config.as_ref()).await {
+            match build_user_backend(self.config.as_ref(), self.credential_cipher.clone()).await {
                 Ok(backend) => backend,
                 Err(e) => {
                     warn!(
@@ -559,7 +572,7 @@ impl SipServerBuilder {
             if jwt_cfg.enabled {
                 let validator = JwtValidator::new(jwt_cfg);
                 let local_ub = if jwt_cfg.check_local_user {
-                    match build_user_backend(self.config.as_ref()).await {
+                    match build_user_backend(self.config.as_ref(), self.credential_cipher.clone()).await {
                         Ok(ub) => Some(ub),
                         Err(e) => {
                             warn!("failed to create user backend for JWT auth: {}", e);
@@ -1101,7 +1114,11 @@ impl SipServerBuilder {
             context.clone()
         } else {
             let dc = Arc::new(
-                ProxyDataContext::new(self.config.clone(), database.clone())
+                ProxyDataContext::new(
+                    self.config.clone(),
+                    database.clone(),
+                    self.credential_cipher.clone(),
+                )
                     .await
                     .map_err(|err| anyhow!("failed to initialize proxy data context: {err}"))?,
             );

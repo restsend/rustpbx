@@ -21,7 +21,7 @@ use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{self, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, patch},
+    routing::{get, patch, post},
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use sea_orm::sea_query::Order;
@@ -189,6 +189,14 @@ pub fn urls() -> Router<Arc<ConsoleState>> {
             "/call-records/{id}/cdr-json",
             get(download_call_record_cdr_json),
         )
+        .route(
+            "/call-records/{id}/reveal-phone",
+            post(reveal_call_record_phone),
+        )
+        .route(
+            "/call-records/masking",
+            get(get_call_record_masking).put(update_call_record_masking),
+        )
         .route("/call-records/{id}/recording", get(stream_call_recording))
         .route(
             "/call-records/by-session/{session_id}/artifacts",
@@ -218,6 +226,14 @@ pub fn api_urls() -> Router<Arc<ConsoleState>> {
         .route(
             "/call-records/{id}/cdr-json",
             get(download_call_record_cdr_json),
+        )
+        .route(
+            "/call-records/{id}/reveal-phone",
+            post(reveal_call_record_phone),
+        )
+        .route(
+            "/call-records/masking",
+            get(get_call_record_masking).put(update_call_record_masking),
         )
         .route("/call-records/{id}/recording", get(stream_call_recording))
         .route(
@@ -271,7 +287,7 @@ pub(crate) async fn export_call_records_csv(
             break;
         }
         let mut batch = batch;
-        decipher_record_views(&state, &mut batch).await;
+        decipher_and_mask_record_views(&state, &mut batch).await;
         for r in &batch {
             last_id = r.id;
             exported += 1;
@@ -393,7 +409,7 @@ async fn download_call_record_cdr_json(
         Ok(record) => record,
         Err(response) => return response,
     };
-    decipher_record_views(&state, std::slice::from_mut(&mut record)).await;
+    decipher_and_mask_record_views(&state, std::slice::from_mut(&mut record)).await;
 
     let (raw, filename) = if let Some((raw, path, _storage)) = read_cdr_raw(&state, &record).await {
         let filename = Path::new(&path)
@@ -403,15 +419,24 @@ async fn download_call_record_cdr_json(
             .to_string();
         // Deliver the deciphered document (legacy plaintext passes through).
         let raw = match state.app_state() {
-            Some(app) => crate::callrecord::parse_call_record_ciphered(
-                &raw,
-                app.core.cipher.handles().cdr.as_ref(),
-            )
-            .await
-            .and_then(|parsed| {
-                serde_json::to_string_pretty(&parsed).map_err(anyhow::Error::from)
-            })
-            .unwrap_or(raw),
+            Some(app) => {
+                let parsed = crate::callrecord::parse_call_record_ciphered(
+                    &raw,
+                    app.core.cipher.cdr.as_ref(),
+                )
+                .await;
+                let masked = parsed.map(|mut record| {
+                    if let Some(masker) = app.core.masking.as_ref() {
+                        crate::callrecord::mask_call_record(&mut record, masker);
+                    }
+                    record
+                });
+                masked
+                    .and_then(|record| {
+                        serde_json::to_string_pretty(&record).map_err(anyhow::Error::from)
+                    })
+                    .unwrap_or(raw)
+            }
             None => raw,
         };
         (raw, filename)
@@ -2368,23 +2393,25 @@ pub struct CdrData {
 }
 
 /// Decipher one row view (clone + batch decipher; identity → unchanged).
-async fn decipher_record_view(state: &ConsoleState, record: &CallRecordModel) -> CallRecordModel {
+async fn decipher_and_mask_record_view(
+    state: &ConsoleState,
+    record: &CallRecordModel,
+) -> CallRecordModel {
     let mut model = record.clone();
-    decipher_record_views(state, std::slice::from_mut(&mut model)).await;
+    decipher_and_mask_record_views(state, std::slice::from_mut(&mut model)).await;
     model
 }
 
 /// Decipher a page of row views through the process cipher (identity when
 /// encryption is off).
-async fn decipher_record_views(state: &ConsoleState, records: &mut [CallRecordModel]) {
+async fn decipher_and_mask_record_views(state: &ConsoleState, records: &mut [CallRecordModel]) {
     let Some(app) = state.app_state() else {
         return;
     };
-    crate::callrecord::decipher_call_record_models(
-        records,
-        app.core.cipher.handles().cdr.as_ref(),
-    )
-    .await;
+    crate::callrecord::decipher_call_record_models(records, app.core.cipher.cdr.as_ref()).await;
+    if let Some(masker) = app.core.masking.as_ref() {
+        crate::callrecord::mask_call_record_models(records, masker);
+    }
 }
 
 async fn build_record_payload(
@@ -2395,7 +2422,7 @@ async fn build_record_payload(
 ) -> Value {
     // Detail/list views must show plaintext numbers: decipher a local copy
     // (identity cipher → byte-identical clone).
-    let record = decipher_record_view(state, record).await;
+    let record = decipher_and_mask_record_view(state, record).await;
     let record = &record;
     let tags = extract_tags(&record.tags);
     let extension_number = record
@@ -2968,14 +2995,19 @@ pub async fn load_cdr_data(state: &ConsoleState, record: &CallRecordModel) -> Op
         Some(app) => {
             crate::callrecord::parse_call_record_ciphered(
                 &raw,
-                app.core.cipher.handles().cdr.as_ref(),
+                app.core.cipher.cdr.as_ref(),
             )
             .await
         }
         None => serde_json::from_str::<CallRecord>(&raw).map_err(anyhow::Error::from),
     };
     match parsed {
-        Ok(parsed) => {
+        Ok(mut parsed) => {
+            if let Some(app) = state.app_state()
+                && let Some(masker) = app.core.masking.as_ref()
+            {
+                crate::callrecord::mask_call_record(&mut parsed, masker);
+            }
             return Some(CdrData {
                 record: parsed,
                 raw_content: raw,
@@ -3116,10 +3148,10 @@ async fn build_detail_payload(
 ) -> Value {
     // Views show plaintext numbers: decipher local copies (identity cipher →
     // unchanged clones). The CDR file payload (cdr) is deciphered at parse.
-    let record = decipher_record_view(state, record).await;
+    let record = decipher_and_mask_record_view(state, record).await;
     let record = &record;
     let mut child_legs_owned = child_legs.to_vec();
-    decipher_record_views(state, &mut child_legs_owned).await;
+    decipher_and_mask_record_views(state, &mut child_legs_owned).await;
     let child_legs = &child_legs_owned;
     let root = std::iter::once(record)
         .chain(child_legs.iter())
@@ -5612,6 +5644,7 @@ mod cipher_view_tests {
         rustpbx_crypto::CipherHandles {
             cdr: Arc::new(FixtureCipher),
             config: Arc::new(rustpbx_crypto::IdentityCipher),
+            credential: Arc::new(rustpbx_crypto::IdentityCipher),
         }
     }
 
@@ -5808,6 +5841,538 @@ mod cipher_view_tests {
             .expect("legacy file must load");
         assert_eq!(cdr_plain.record.caller, record.caller);
     }
+
+    // ── Reveal-phone narrow exit + masking toggle ─────────────────────────
+
+    /// Masking ENABLED: payload and CSV must surface masked values, while a
+    /// legacy plaintext row keeps its short extension readable.
+    #[tokio::test]
+    async fn masking_enabled_masks_payload_and_csv_values() {
+        let fixture = new_masked_fixture_with_limit(30).await;
+        let db = fixture.state.db().clone();
+        let enveloped = insert_enveloped_row(&db, "msk-enc-1", "+1234567890", "+0987654321").await;
+        let mut plain_active: call_record::ActiveModel = insert_enveloped_row(
+            &db,
+            "msk-plain-1",
+            "+1234567890",
+            "+0987654321",
+        )
+        .await
+        .into();
+        plain_active.from_number = Set(Some("1001".into()));
+        plain_active.to_number = Set(Some("2002".into()));
+        plain_active.updated_at = Set(Utc::now());
+        let plain = plain_active.update(&db).await.unwrap();
+
+        let related = load_related_context(&db, &[enveloped.clone(), plain.clone()])
+            .await
+            .expect("related context");
+
+        let payload = build_record_payload(&enveloped, &related, &fixture.state, None).await;
+        assert_eq!(payload["from"], "123*****90");
+        assert_eq!(payload["to"], "098*****21");
+        assert_eq!(payload["caller_uri"], "sip:+123*****90@pbx");
+
+        let payload_plain = build_record_payload(&plain, &related, &fixture.state, None).await;
+        // Short extension stays readable (≤6 digits pass through).
+        assert_eq!(payload_plain["from"], "1001");
+
+        let response = export_call_records_csv(
+            State(fixture.state.clone()),
+            AuthRequired(superuser()),
+            Query(QueryCallRecordFilters::default()),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let csv = String::from_utf8_lossy(&body).to_string();
+        assert!(csv.contains("123*****90"), "csv must be masked: {csv}");
+        assert!(!csv.contains("+1234567890"), "csv must not leak: {csv}");
+    }
+
+    #[tokio::test]
+    async fn reveal_requires_dedicated_permission() {
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        insert_enveloped_row(&db, "rv-perm-1", "+1234567890", "+0987654321").await;
+        let response = reveal_call_record_phone(
+            AxumPath("rv-perm-1".into()),
+            State(fixture.state.clone()),
+            AuthRequired(unprivileged_user()),
+            Json(RevealPhoneBody { field: RevealField::FromNumber }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn reveal_returns_plaintext_and_never_cache_headers() {
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        insert_enveloped_row(&db, "rv-plain-1", "+1234567890", "+0987654321").await;
+        let response = reveal_call_record_phone(
+            AxumPath("rv-plain-1".into()),
+            State(fixture.state.clone()),
+            AuthRequired(superuser()),
+            Json(RevealPhoneBody { field: RevealField::FromNumber }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .map(|v| v.to_str().unwrap()),
+            Some("no-store, private")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["field"], "from_number");
+        assert_eq!(value["value"], "+1234567890");
+    }
+
+    /// Fixture with `[cipher.masking] enabled` and a tiny reveal budget.
+    async fn new_masked_fixture_with_limit(limit: u32) -> CipheredViewFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.database_url =
+            format!("sqlite://{}/console.db?mode=rwc", dir.path().to_string_lossy());
+        config.callrecord = Some(crate::config::CallRecordConfig {
+            channel_capacity: 16,
+            batch_size: 8,
+            track_queue_latency: false,
+            storage: crate::config::CallRecordStorageConfig::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+        });
+        config.cipher = Some(crate::config::CipherConfig {
+            http: None,
+            masking: Some(crate::config::MaskingConfig {
+                enabled: true,
+                reveal_rate_limit_per_min: limit,
+            }),
+        });
+        let app = AppStateBuilder::new()
+            .with_config(config)
+            .with_skip_sip_bind()
+            .with_cipher(fixture_handles())
+            .build()
+            .await
+            .unwrap();
+        let db = app.db().clone();
+        Migrator::up(&db, None).await.unwrap();
+        let state = ConsoleState::initialize(db, ConsoleConfig::default(), None)
+            .await
+            .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        CipheredViewFixture { state, _dir: dir }
+    }
+
+    #[tokio::test]
+    async fn reveal_rate_limit_blocks_burst() {
+        let fixture = new_masked_fixture_with_limit(2).await;
+        let db = fixture.state.db().clone();
+        insert_enveloped_row(&db, "rv-rate-1", "+1234567890", "+0987654321").await;
+        for _ in 0..2 {
+            let response = reveal_call_record_phone(
+                AxumPath("rv-rate-1".into()),
+                State(fixture.state.clone()),
+                AuthRequired(superuser()),
+                Json(RevealPhoneBody { field: RevealField::FromNumber }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = reveal_call_record_phone(
+            AxumPath("rv-rate-1".into()),
+            State(fixture.state.clone()),
+            AuthRequired(superuser()),
+            Json(RevealPhoneBody { field: RevealField::FromNumber }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// The audit line must carry the who/what facts and must never contain
+    /// the revealed value itself.
+    #[tokio::test]
+    async fn reveal_audit_line_omits_the_value() {
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = log.clone();
+        // Keep callsite interest dynamic while parallel tests use other
+        // dispatches (process-global interest cache) — see the sibling
+        // sipflow capture test for the full rationale.
+        let _interest = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false).without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || LogWriter(output.clone())).finish();
+        let _log_guard = tracing::subscriber::set_default(subscriber);
+        // Defeat the process-global callsite interest cache: a sibling test
+        // may have executed the audit callsite without a subscriber first,
+        // caching it as Never for every later dispatch.
+        tracing::callsite::rebuild_interest_cache();
+
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        insert_enveloped_row(&db, "rv-audit-1", "+1234567890", "+0987654321").await;
+        let response = reveal_call_record_phone(
+            AxumPath("rv-audit-1".into()),
+            State(fixture.state.clone()),
+            AuthRequired(superuser()),
+            Json(RevealPhoneBody { field: RevealField::FromNumber }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let captured = String::from_utf8_lossy(&log.lock().unwrap().clone()).to_string();
+        assert!(captured.contains("audit::reveal_phone"), "{captured}");
+        assert!(captured.contains("operator_username=admin"), "{captured}");
+        assert!(captured.contains("field=\"from_number\""), "{captured}");
+        assert!(!captured.contains("+1234567890"), "audit must not contain the value: {captured}");
+    }
+
+    /// Protocol-level batch rejection: an array body must be rejected by the
+    /// deserializer before any handler logic runs.
+    #[tokio::test]
+    async fn reveal_rejects_batch_body() {
+        use crate::console::middleware::ApiTokenAuth;
+        use axum::{Extension, body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        insert_enveloped_row(&db, "rv-batch-1", "+1234567890", "+0987654321").await;
+        let router = urls()
+            .with_state(fixture.state.clone())
+            .layer(Extension(ApiTokenAuth(superuser())));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/call-records/rv-batch-1/reveal-phone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!([
+                            {"field": "from_number"},
+                            {"field": "to_number"}
+                        ])
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_client_error(),
+            "batch reveal must be rejected: {}",
+            response.status()
+        );
+    }
+
+    /// The console toggle persists `[cipher.masking].enabled` into the
+    /// on-disk raw document and preserves cipher envelopes byte-for-byte.
+    #[tokio::test]
+    async fn masking_toggle_persists_and_preserves_envelopes() {
+        use crate::console::middleware::ApiTokenAuth;
+        use axum::{Extension, body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[proxy]\naddr = \"127.0.0.1\"\n\n[console]\nsession_secret = \"e1.cfg.sk-real\"\n",
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.database_url =
+            format!("sqlite://{}/console.db?mode=rwc", dir.path().to_string_lossy());
+        let app = AppStateBuilder::new()
+            .with_config(config)
+            .with_skip_sip_bind()
+            .with_config_metadata(
+                Some(config_path.to_string_lossy().into_owned()),
+                Utc::now(),
+            )
+            .build()
+            .await
+            .unwrap();
+        let db = app.db().clone();
+        Migrator::up(&db, None).await.unwrap();
+        let state = ConsoleState::initialize(db, ConsoleConfig::default(), None)
+            .await
+            .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+
+        let router = urls()
+            .with_state(state.clone())
+            .layer(Extension(ApiTokenAuth(superuser())));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/call-records/masking")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "enabled": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let edited = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            edited.contains("enabled = true"),
+            "toggle must persist on disk: {edited}"
+        );
+        assert!(
+            edited.contains("e1.cfg.sk-real"),
+            "envelope must survive the toggle: {edited}"
+        );
+    }
 }
 
+}
+
+// ── Reveal-phone narrow exit + masking toggle ─────────────────────────────
+// Bulk reads never surface plaintext numbers (see
+// `decipher_and_mask_record_views`); this section is the single audited
+// plaintext exit. 0.5.1 has no DDL: the audit trail is a structured log
+// line (target = "audit::reveal_phone"), never a table, and it never
+// contains the revealed value.
+
+/// Fields a single reveal request may target. Deserialized strictly: an
+/// array body, unknown fields or multiple fields are rejected by serde.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum RevealField {
+    FromNumber,
+    ToNumber,
+    CallerUri,
+    CalleeUri,
+}
+
+impl RevealField {
+    fn as_str(self) -> &'static str {
+        match self {
+            RevealField::FromNumber => "from_number",
+            RevealField::ToNumber => "to_number",
+            RevealField::CallerUri => "caller_uri",
+            RevealField::CalleeUri => "callee_uri",
+        }
+    }
+
+    fn column(&self, record: &CallRecordModel) -> Option<String> {
+        match self {
+            RevealField::FromNumber => record.from_number.clone(),
+            RevealField::ToNumber => record.to_number.clone(),
+            RevealField::CallerUri => record.caller_uri.clone(),
+            RevealField::CalleeUri => record.callee_uri.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevealPhoneBody {
+    field: RevealField,
+}
+
+/// Per-operator sliding window (requests in the last 60s) against the
+/// configured per-minute limit. State lives on the ConsoleState instance —
+/// bounded LRU, never a process global.
+fn check_reveal_rate_limit(
+    state: &ConsoleState,
+    operator: &str,
+    limit_per_min: u32,
+) -> Option<Response> {
+    let mut cache = state
+        .reveal_rate_limiter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    let window = cache
+        .get_or_insert_mut(operator.to_string(), std::collections::VecDeque::new);
+    while let Some(front) = window.front() {
+        if now.duration_since(*front) > std::time::Duration::from_secs(60) {
+            window.pop_front();
+        } else {
+            break;
+        }
+    }
+    if window.len() as u32 >= limit_per_min.max(1) {
+        return Some(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "message": format!(
+                        "reveal-phone rate limit exceeded ({} per minute)",
+                        limit_per_min
+                    )
+                })),
+            )
+                .into_response(),
+        );
+    }
+    window.push_back(now);
+    None
+}
+
+/// The single audited plaintext exit: returns ONE field of ONE record to an
+/// operator holding the dedicated `call_records/reveal_phone` permission,
+/// rate-limited per operator, never cached.
+async fn reveal_call_record_phone(
+    AxumPath(identifier): AxumPath<String>,
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+    Json(body): Json<RevealPhoneBody>,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "call_records", "reveal_phone").await {
+        return resp;
+    }
+    let Some(app) = state.app_state() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "message": "Application state is unavailable." })),
+        )
+            .into_response();
+    };
+    let limit = app
+        .config()
+        .cipher
+        .as_ref()
+        .and_then(|c| c.masking.as_ref())
+        .map(|m| m.reveal_rate_limit_per_min)
+        .unwrap_or(30);
+    if let Some(resp) = check_reveal_rate_limit(&state, &user.username, limit) {
+        return resp;
+    }
+    let mut record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
+        Ok(record) => record,
+        Err(response) => return response,
+    };
+    let Some(stored) = body.field.column(&record).filter(|v| !v.is_empty()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": format!("no value stored for {}", body.field.as_str()) })),
+        )
+            .into_response();
+    };
+    // Cipher on: decrypt this single envelope (one round-trip). Cipher off /
+    // legacy plaintext: decode passes through unchanged.
+    let plain = app
+        .core
+        .cipher
+        .cdr
+        .decode(&stored)
+        .await
+        .unwrap_or_else(|_| stored.clone());
+    // Audit: the revealed value must never appear here.
+    tracing::info!(
+        target: "audit::reveal_phone",
+        operator_id = user.id,
+        operator_username = %user.username,
+        record_id = record.id,
+        call_id = %record.call_id,
+        field = body.field.as_str(),
+        "call-record phone revealed"
+    );
+    let mut response = (
+        Json(json!({ "field": body.field.as_str(), "value": plain })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store, private"),
+        );
+    response
+}
+
+/// Current masking state (from the running config).
+async fn get_call_record_masking(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "system", "read").await {
+        return resp;
+    }
+    let (enabled, limit) = state
+        .config()
+        .cipher
+        .as_ref()
+        .and_then(|c| c.masking.as_ref())
+        .map(|m| (m.enabled, m.reveal_rate_limit_per_min))
+        .unwrap_or((false, 30));
+    (
+        [(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store, private"),
+        )],
+        Json(json!({ "enabled": enabled, "reveal_rate_limit_per_min": limit })),
+    )
+        .into_response()
+}
+
+/// Toggle display masking. Persists `[cipher.masking].enabled` into the
+/// on-disk raw document (cipher envelopes preserved — see the
+/// `envelope_preservation_tests`) and triggers the reload that rebuilds the
+/// app with the new masker.
+async fn update_call_record_masking(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "system", "write").await {
+        return resp;
+    }
+    let enabled = match body.get("enabled").and_then(Value::as_bool) {
+        Some(v) => v,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "message": "expected {\"enabled\": bool}" })),
+            )
+                .into_response();
+        }
+    };
+    let path = match crate::console::config_helpers::get_config_path(&state) {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    let mut doc = match crate::console::config_helpers::load_document(&path) {
+        Ok(doc) => doc,
+        Err(response) => return response,
+    };
+    doc["cipher"]["masking"]["enabled"] = toml_edit::value(enabled);
+    if let Err(response) = crate::console::config_helpers::persist_document(&path, doc.to_string()) {
+        return response;
+    }
+    if let Some(app) = state.app_state() {
+        app.reload_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    (
+        [(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store, private"),
+        )],
+        Json(json!({ "enabled": enabled, "reloading": true })),
+    )
+        .into_response()
 }

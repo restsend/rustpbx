@@ -22,13 +22,30 @@ async fn load_mfa_user_or_redirect(
     state: &Arc<ConsoleState>,
     user_id: i64,
 ) -> Result<crate::models::user::Model, Response> {
-    match crate::models::user::Entity::find_by_id(user_id)
+    let mut user = match crate::models::user::Entity::find_by_id(user_id)
         .one(&state.db)
         .await
     {
-        Ok(Some(user)) => Ok(user),
-        _ => Err(Redirect::to(&state.url_for("/login")).into_response()),
+        Ok(Some(user)) => user,
+        _ => return Err(Redirect::to(&state.url_for("/login")).into_response()),
+    };
+    // Credential-scope dual-read: an enveloped MFA secret is decrypted back
+    // to Base32 for TOTP verification; legacy plaintext passes through.
+    // Fail-closed: an undecryptable envelope sends the operator back to
+    // login (the code cannot verify anyway).
+    if let Some(stored) = user.mfa_secret.as_deref()
+        && rustpbx_crypto::is_envelope_for(stored, rustpbx_crypto::CipherScope::Credential)
+        && let Some(cipher) = state
+            .app_state()
+            .map(|app| app.core.cipher.credential.clone())
+    {
+        let decoded = cipher.decode(stored).await.unwrap_or_else(|_| stored.to_string());
+        if rustpbx_crypto::is_envelope_for(&decoded, rustpbx_crypto::CipherScope::Credential) {
+            return Err(Redirect::to(&state.url_for("/login")).into_response());
+        }
+        user.mfa_secret = Some(decoded);
     }
+    Ok(user)
 }
 
 fn is_secure_request(headers: &HeaderMap) -> bool {

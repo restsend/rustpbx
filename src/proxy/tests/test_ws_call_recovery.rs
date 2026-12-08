@@ -397,7 +397,7 @@ async fn exercise_outbound_connection_loss(loss: FlowLoss) {
         .await
         .unwrap();
     let data_context = Arc::new(
-        crate::proxy::data::ProxyDataContext::new(config.clone(), None)
+        crate::proxy::data::ProxyDataContext::new(config.clone(), None, None)
             .await
             .unwrap(),
     );

@@ -1525,7 +1525,7 @@ fn config_store(state: &ConsoleState) -> GeneratedConfigStore {
     // config-scoped cipher when the app is reachable.
     let cipher = state
         .app_state()
-        .map(|app| app.core.cipher.handles().config);
+        .map(|app| app.core.cipher.config.clone());
     let store = match state.app_state() {
         Some(app) => GeneratedConfigStore::from_config(&app.config(), app.db()),
         None => GeneratedConfigStore::db(state.db().clone()),

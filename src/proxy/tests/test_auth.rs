@@ -478,7 +478,7 @@ async fn test_guest_call_allowed_extension() {
     let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
 
     let data_context = Arc::new(
-        ProxyDataContext::new(config.clone(), None)
+        ProxyDataContext::new(config.clone(), None, None)
             .await
             .expect("failed to init proxy data context for auth test"),
     );
