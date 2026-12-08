@@ -131,7 +131,7 @@ audio-codec = "0.4.14"
 # and the copy are retired now.
 rsipstack = "0.8.12"
 # Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
-rustrtc = "0.6.12"
+rustrtc = "0.6.15"
 reqwest = { version = "0.13.4", default-features = false, features = [
     "json",
     "stream",
