@@ -2838,6 +2838,18 @@ async fn test_single_ip_no_profile_ws_webrtc_agent_matrix_impl() -> Result<()> {
                 .ok_or_else(|| {
                     anyhow::anyhow!("missing media endpoint in offer_to_bob:\n{offer_to_bob}")
                 })?;
+            let expected_rtp_ip: std::net::IpAddr = match case {
+                ExtCase::Unset | ExtCase::SameAsHostNic => srv.nic_ip,
+                ExtCase::PublicNatWithPortRange => "203.0.113.10".parse()?,
+            };
+            anyhow::ensure!(
+                pbx_rtp_addr.ip() == expected_rtp_ip,
+                "outbound offer_to_bob should advertise {expected_rtp_ip}, got {pbx_rtp_addr}:\n{offer_to_bob}"
+            );
+            // Under 1:1 NAT (`external_ip = 203.0.113.10`) without a LAN profile,
+            // plain-RTP SDP strictly advertises `external_ip` while the PBX socket
+            // binds `srv.nic_ip`; simulate 1:1 NAT DNAT when sending from `bob`.
+            let pbx_rtp_send_addr = std::net::SocketAddr::new(srv.nic_ip, pbx_rtp_addr.port());
             let bob_sent = patterned_pcmu_payloads(80, 0x60);
             for (i, p) in bob_sent.iter().enumerate() {
                 let pkt = RtpPacket::new(
@@ -2847,7 +2859,7 @@ async fn test_single_ip_no_profile_ws_webrtc_agent_matrix_impl() -> Result<()> {
                     0x12345678,
                     p.clone(),
                 );
-                bob_sock.send_to(&pkt.encode(), pbx_rtp_addr).await?;
+                bob_sock.send_to(&pkt.encode(), pbx_rtp_send_addr).await?;
                 sleep(Duration::from_millis(20)).await;
             }
             let bob_sent_set: std::collections::HashSet<&Vec<u8>> = bob_sent.iter().collect();
@@ -2916,6 +2928,15 @@ async fn test_single_ip_no_profile_ws_webrtc_agent_matrix_impl() -> Result<()> {
                 .ok_or_else(|| {
                     anyhow::anyhow!("missing media endpoint in bob_answer_sdp:\n{bob_answer_sdp}")
                 })?;
+            let expected_rtp_ip: std::net::IpAddr = match case {
+                ExtCase::Unset | ExtCase::SameAsHostNic => srv.nic_ip,
+                ExtCase::PublicNatWithPortRange => "203.0.113.10".parse()?,
+            };
+            anyhow::ensure!(
+                pbx_rtp_addr.ip() == expected_rtp_ip,
+                "inbound bob_answer_sdp should advertise {expected_rtp_ip}, got {pbx_rtp_addr}:\n{bob_answer_sdp}"
+            );
+            let pbx_rtp_send_addr = std::net::SocketAddr::new(srv.nic_ip, pbx_rtp_addr.port());
 
             ws_agent.wait_connected_and_tap().await?;
 
@@ -2939,7 +2960,7 @@ async fn test_single_ip_no_profile_ws_webrtc_agent_matrix_impl() -> Result<()> {
                     0x87654321,
                     p.clone(),
                 );
-                bob_sock.send_to(&pkt.encode(), pbx_rtp_addr).await?;
+                bob_sock.send_to(&pkt.encode(), pbx_rtp_send_addr).await?;
                 sleep(Duration::from_millis(20)).await;
             }
             let bob_sent_set: std::collections::HashSet<&Vec<u8>> = bob_sent.iter().collect();
