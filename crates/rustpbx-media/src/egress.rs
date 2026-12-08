@@ -37,6 +37,7 @@
 //! only holds the push side. This keeps the pipeline unit-testable without a
 //! real PeerConnection.
 
+use crate::spawn_inherited;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -290,7 +291,7 @@ impl EgressPipeline {
             transcode_in_dtx: false,
             transcode_sid_silence_pending: false,
         };
-        tokio::spawn(task.run(cmd_rx, ptime, cancel.clone()).with_current_subscriber());
+        spawn_inherited(task.run(cmd_rx, ptime, cancel.clone()).with_current_subscriber());
 
         Self {
             cmd_tx,

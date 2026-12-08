@@ -370,6 +370,12 @@ pub struct SipSession {
     /// Mutex because the member-left emitter runs on `&self` teardown paths.
     local_three_way: parking_lot::Mutex<Option<LocalThreeWayRoom>>,
     pub meta: crate::proxy::proxy_call::call_meta::CallMeta,
+    /// This session's `call_leg` correlation span: `spanid` binds to the
+    /// session id at creation, `traceid` is recorded once the logical root is
+    /// confirmed (and re-recorded on adoption). `Span::none()` when the
+    /// session was not created under an instrumented entry (RWI originate
+    /// drives its own task). Log renderers read these fields.
+    pub call_span: tracing::Span,
     pub media: crate::proxy::proxy_call::media_state::MediaState,
     /// The dialed target's passthrough rule, reused for the custom headers
     /// copied from its 18x/2xx back to the caller.
@@ -1912,6 +1918,7 @@ impl SipSession {
             call_record_sender,
             cancel_token,
             meta,
+            call_span: tracing::Span::current(),
             media: crate::proxy::proxy_call::media_state::MediaState::new(caller_offer),
             response_header_passthrough: None,
             session_timers: crate::proxy::proxy_call::session_timer::SessionTimers::default(),
@@ -1964,6 +1971,21 @@ impl SipSession {
             )
             .detail(session.context.dialplan.snapshot_json()),
         );
+
+        // Record the correlation facts on the session's call span — the
+        // data plane log renderers read; no line rendering here.
+        let root = session
+            .meta
+            .root_session_id
+            .clone()
+            .unwrap_or_else(|| session.context.session_id.clone());
+        if let Some(field) = session
+            .call_span
+            .metadata()
+            .and_then(|meta| meta.fields().field("traceid"))
+        {
+            session.call_span.record(&field, root);
+        }
 
         (session, sip_handle, cmd_rx)
     }
@@ -2140,6 +2162,30 @@ impl SipSession {
         cancel_token: CancellationToken,
         call_record_sender: Option<CallRecordSender>,
     ) -> Result<()> {
+        use tracing::Instrument;
+        // The session's correlation span: `spanid` binds to the session id,
+        // `traceid` is recorded once the logical root is confirmed. Child
+        // tasks inherit it through the spawn helpers. Lifetime = this
+        // future, so the span data is freed when the session ends — no
+        // global registry.
+        let span = tracing::info_span!(
+            target: "call",
+            "call_leg",
+            traceid = tracing::field::Empty,
+            spanid = %context.session_id
+        );
+        Self::serve_inner(server, context, tx, cancel_token, call_record_sender)
+            .instrument(span)
+            .await
+    }
+
+    async fn serve_inner(
+        server: SipServerRef,
+        context: CallContext,
+        tx: &mut rsipstack::transaction::transaction::Transaction,
+        cancel_token: CancellationToken,
+        call_record_sender: Option<CallRecordSender>,
+    ) -> Result<()> {
         let session_id = context.session_id.clone();
         info!(session_id = %session_id, "Starting unified SIP session");
 
@@ -2207,6 +2253,21 @@ impl SipSession {
             context: session.context.clone(),
             call_record_sender: session.call_record_sender.clone(),
         });
+
+        // Mark the moment this leg joined its logical call (the
+        // leg-establishment record point). Root-less sessions are their own
+        // root and stay silent.
+        if let Some(root) = session.meta.root_session_id.as_ref()
+            && *root != session_id
+        {
+            info!(
+                target: "call.leg",
+                event = "leg_bind",
+                session_id = %session_id,
+                root = %root,
+                "call leg bound to its logical call"
+            );
+        }
 
         if use_media_proxy {
             let offer_sdp =

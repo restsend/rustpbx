@@ -19,6 +19,7 @@
 //! (which requires lifetime RX == 0): this watcher only arms after the leg
 //! HAS received media, so the two can never double-report the same fact.
 
+use crate::spawn_inherited;
 use crate::ingress_tap::IngressTap;
 use crate::leg_stats::LegRtcpStats;
 use rustrtc::PeerConnection;
@@ -339,7 +340,7 @@ pub(crate) fn spawn_ingress_watch(
             }
         }
     };
-    tokio::spawn(watcher.with_current_subscriber())
+    spawn_inherited(watcher.with_current_subscriber())
 }
 
 #[cfg(test)]

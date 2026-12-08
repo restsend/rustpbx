@@ -5,6 +5,7 @@
 //! a time. File and Sipflow recording therefore share the same RTP queue and
 //! task lifecycle without exposing recorder mutation on the RTP hot path.
 
+use crate::spawn_inherited;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1775,7 +1776,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(8);
             let (command_tx, command_rx) = mpsc::unbounded_channel();
             let (finished_tx, _finished_rx) = mpsc::unbounded_channel();
-            let task = tokio::spawn(RecorderTask::new(rx, command_rx, finished_tx).run());
+            let task = spawn_inherited(RecorderTask::new(rx, command_rx, finished_tx).run());
             let handle = RecorderHandle { tx: command_tx };
             handle.set_recorder(Box::new(FileRecorder::new(
                 RecorderOption {

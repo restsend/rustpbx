@@ -251,7 +251,35 @@ pub async fn log_requests(
     let client_addr = ClientAddr::from_http_parts(req.uri(), req.headers(), connect_info);
     let client_ip = client_addr.ip().to_string();
 
-    let mut response = next.run(req).await;
+    // Request correlation span: logs emitted by the handler (and by child
+    // tasks spawned through the spawn helpers) carry `request_id`, so they
+    // can be attributed to the API call that produced them. Lifetime = the
+    // handler future; subscriber-owned storage, no global state.
+    let request_span =
+        tracing::info_span!(target: "http", "http_request", request_id = %request_id);
+
+    // Pluggable renderer seam: an embedder-configured renderer rides the
+    // request extension (injected at router build). Absent = legacy format,
+    // byte-for-byte.
+    let renderer = req
+        .extensions()
+        .get::<crate::handler::middleware::access_log::AccessLogRenderer>()
+        .map(|handle| crate::handler::middleware::access_log::AccessLogRenderer(Arc::clone(&handle.0)));
+    let skipped = should_skip_logging(&request_path, skip_paths.as_slice());
+    if let Some(handle) = renderer.as_ref().filter(|_| !skipped) {
+        let facts = crate::handler::middleware::access_log::RequestFacts {
+            request_id: request_id.as_str(),
+            method: method.as_str(),
+            uri: uri.as_str(),
+            client_ip: client_ip.as_str(),
+        };
+        crate::handler::middleware::access_log::emit_rendered_lines(handle.0.on_request(&facts));
+    }
+
+    let mut response = {
+        use tracing::Instrument;
+        next.run(req).instrument(request_span).await
+    };
     response
         .headers_mut()
         .insert("x-request-id", request_header);
@@ -263,19 +291,36 @@ pub async fn log_requests(
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_string())
         .unwrap_or_else(|| "-".to_string());
-    let cost_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
 
-    if !should_skip_logging(&request_path, skip_paths.as_slice()) {
-        info!(
-            target: "http.access",
-            method = method.as_str(),
-            status = status.as_u16(),
-            body_len = body_len.as_str(),
-            cost_ms = cost_ms,
-            uri = uri.as_str(),
-            client_ip = client_ip.as_str(),
-            request_id = request_id.as_str(),
-        );
+    if !skipped {
+        if let Some(handle) = renderer.as_ref() {
+            let template = response
+                .extensions()
+                .get::<crate::handler::middleware::access_log::RouteTemplate>()
+                .map(|template| template.0.clone());
+            let facts = crate::handler::middleware::access_log::ResponseFacts {
+                request_id: request_id.as_str(),
+                method: method.as_str(),
+                status: status.as_u16(),
+                body_len: body_len.as_str(),
+                cost: started_at.elapsed(),
+                uri: uri.as_str(),
+                route_template: template.as_deref(),
+            };
+            crate::handler::middleware::access_log::emit_rendered_lines(handle.0.on_response(&facts));
+        } else {
+            let cost_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
+            info!(
+                target: "http.access",
+                method = method.as_str(),
+                status = status.as_u16(),
+                body_len = body_len.as_str(),
+                cost_ms = cost_ms,
+                uri = uri.as_str(),
+                client_ip = client_ip.as_str(),
+                request_id = request_id.as_str(),
+            );
+        }
     }
 
     response
