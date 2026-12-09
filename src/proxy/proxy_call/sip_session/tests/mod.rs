@@ -9794,13 +9794,21 @@ fn test_resolve_audio_file_path_falls_back_to_core_sounds_outside_checkout() {
     // test in a child process from an empty directory so the parent's working
     // directory is left alone.
     if std::env::var_os("RP_AUDIO_OUTSIDE_CHECKOUT").is_some() {
-        let expected = format!("{}/config/sounds/phone-calling.wav", env!("CARGO_MANIFEST_DIR"));
+        // Compare as paths: component-wise, so `/` vs `\` on Windows is equal.
+        let expected = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config")
+            .join("sounds")
+            .join("phone-calling.wav");
         assert_eq!(
-            SipSession::resolve_audio_file_path(crate::call::DEFAULT_QUEUE_HOLD_AUDIO),
+            std::path::Path::new(&SipSession::resolve_audio_file_path(
+                crate::call::DEFAULT_QUEUE_HOLD_AUDIO
+            )),
             expected
         );
         assert_eq!(
-            SipSession::resolve_audio_file_path("config/sounds/phone-calling.wav"),
+            std::path::Path::new(&SipSession::resolve_audio_file_path(
+                "config/sounds/phone-calling.wav"
+            )),
             expected
         );
         assert_eq!(
