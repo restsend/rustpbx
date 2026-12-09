@@ -76,6 +76,41 @@ impl Default for DatabasePoolConfig {
     }
 }
 
+/// Bring a Windows file path inside a `sqlite:` URL into URL form.
+///
+/// `database_url` comes from the configuration, where a Windows user writes
+/// `sqlite://C:\data\rustpbx.db`. `sea_orm::Database::connect` validates the
+/// string as a URL first and rejects that (it reads `C` as the host and
+/// `\data\…` as the port). Windows accepts `/` as a path separator, so the
+/// path part is rewritten to `C:/data/rustpbx.db`; the query string is kept.
+///
+/// On other platforms a backslash is an ordinary file-name character, so the
+/// URL is returned unchanged.
+pub fn normalize_sqlite_url(database_url: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    if database_url.starts_with("sqlite:") {
+        let (path, query) = match database_url.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (database_url, None),
+        };
+        if path.contains('\\') {
+            let mut url = path.replace('\\', "/");
+            if let Some(query) = query {
+                url.push('?');
+                url.push_str(query);
+            }
+            return std::borrow::Cow::Owned(url);
+        }
+    }
+    std::borrow::Cow::Borrowed(database_url)
+}
+
+/// `sqlite://` URL for a database file, valid on every platform.
+/// Append a query such as `?mode=rwc` as needed.
+pub fn sqlite_url(path: &std::path::Path) -> String {
+    normalize_sqlite_url(&format!("sqlite://{}", path.display())).into_owned()
+}
+
 pub async fn prepare_sqlite_database(database_url: &str) -> Result<()> {
     let Some(path_part) = database_url.strip_prefix("sqlite://") else {
         return Ok(());
@@ -159,6 +194,7 @@ pub async fn connect_db(
     database_url: &str,
     pool_config: Option<&DatabasePoolConfig>,
 ) -> Result<DatabaseConnection> {
+    let database_url = &*normalize_sqlite_url(database_url);
     if database_url.starts_with("sqlite://") {
         prepare_sqlite_database(database_url).await.map_err(|e| {
             tracing::error!("failed to prepare SQLite database {database_url} {:?}", e);
@@ -255,6 +291,7 @@ pub async fn create_db(
     database_url: &str,
     pool_config: Option<&DatabasePoolConfig>,
 ) -> Result<DatabaseConnection> {
+    let database_url = &*normalize_sqlite_url(database_url);
     if database_url.starts_with("sqlite://") {
         prepare_sqlite_database(database_url).await.map_err(|e| {
             tracing::error!("failed to prepare SQLite database {database_url} {:?}", e);
@@ -289,6 +326,33 @@ mod tests {
     use sea_orm::{ActiveValue, EntityTrait};
     use sea_orm_migration::seaql_migrations;
 
+    #[test]
+    fn normalize_sqlite_url_leaves_portable_urls_alone() {
+        for url in [
+            "sqlite::memory:",
+            "sqlite://rustpbx.sqlite3",
+            "sqlite:///var/lib/rustpbx/db.sqlite3?mode=rwc",
+            "mysql://user:pass@host/db",
+        ] {
+            assert_eq!(normalize_sqlite_url(url), url);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_sqlite_url_converts_windows_paths() {
+        assert_eq!(
+            normalize_sqlite_url(r"sqlite://C:\data\rustpbx.db?mode=rwc"),
+            "sqlite://C:/data/rustpbx.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_sqlite_url(r"sqlite:C:\data\x.db"),
+            "sqlite:C:/data/x.db"
+        );
+    }
+
+    // On Windows `temp_db_url` yields `sqlite://C:\…`, so the tests below that
+    // call `connect_db` also cover the normalization end to end.
     fn temp_db_url() -> String {
         // pid + nanos + a process-wide sequence: tests run in parallel and
         // two calls in the same nanosecond must not share one SQLite file
