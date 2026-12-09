@@ -93,6 +93,7 @@ async fn test_call_queue_routing_e2e() -> Result<()> {
         E2eTestServerInject {
             bans: None,
             queue_enricher: None,
+            rtp_config: None,
             users: vec![
                 SipUser {
                     id: 1,

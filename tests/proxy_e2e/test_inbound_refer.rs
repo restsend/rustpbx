@@ -438,6 +438,7 @@ async fn test_inbound_refer_to_queue_route() {
             E2eTestServerInject {
             bans: None,
                 queue_enricher: None,
+                rtp_config: None,
                 users: vec![
                     SipUser {
                         id: 1,
