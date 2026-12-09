@@ -1005,7 +1005,11 @@ impl SipServerBuilder {
                         .await
                         .map_err(|e| anyhow!("Failed to create WS connection: {}", e))?;
                 info!("start proxy, ws port: {}", ws_conn.get_addr());
-                transport_layer.add_transport(ws_conn.into());
+                let conn: SipConnection = ws_conn.into();
+                if self.rolling.is_some() {
+                    bound_transports.push(conn.clone());
+                }
+                transport_layer.add_transport(conn);
                 local_addrs.insert(local_addr);
             }
         }
