@@ -11,7 +11,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use crate::file_identity;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, OnceLock,
@@ -199,17 +203,16 @@ fn changed() -> SearchError {
     )
 }
 
-fn identity(metadata: &fs::Metadata) -> String {
-    format!("{}-{}", metadata.dev(), metadata.ino())
-}
-
 fn open_regular(path: &Path) -> Result<File, SearchError> {
     #[cfg(target_os = "linux")]
     const NO_FOLLOW: i32 = 0x20000;
     #[cfg(target_os = "macos")]
     const NO_FOLLOW: i32 = 0x100;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     const NO_FOLLOW: i32 = 0;
+    // FILE_FLAG_OPEN_REPARSE_POINT: open a symlink itself instead of its target.
+    #[cfg(windows)]
+    const NO_FOLLOW: u32 = 0x0020_0000;
     let before = fs::symlink_metadata(path)?;
     if !before.is_file() || before.file_type().is_symlink() {
         return Err(SearchError(
@@ -217,12 +220,13 @@ fn open_regular(path: &Path) -> Result<File, SearchError> {
             "Log search requires regular files",
         ));
     }
+    let before_identity = file_identity::of_path(path, &before)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(NO_FOLLOW)
         .open(path)?;
     let after = file.metadata()?;
-    if !after.is_file() || identity(&before) != identity(&after) {
+    if !after.is_file() || before_identity != file_identity::of_file(&file, &after)? {
         return Err(changed());
     }
     Ok(file)
@@ -275,10 +279,16 @@ fn candidate(path: PathBuf, priority: u8) -> Result<Option<Candidate>, SearchErr
             "Log search refuses symbolic links",
         ));
     }
+    // Windows reads the identity through a handle, so the file can vanish here too.
+    let identity = match file_identity::of_path(&path, &metadata) {
+        Ok(identity) => identity,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     Ok(Some(Candidate {
         path,
         snapshot: FileSnapshot {
-            identity: identity(&metadata),
+            identity,
             len: metadata.len(),
         },
         priority,
@@ -621,7 +631,9 @@ fn search(
         }
         let handle = open_regular(&file.path)?;
         let metadata = handle.metadata()?;
-        if identity(&metadata) != snapshot.identity || metadata.len() < snapshot.len {
+        if file_identity::of_file(&handle, &metadata)? != snapshot.identity
+            || metadata.len() < snapshot.len
+        {
             return Err(changed());
         }
         let mut reader = BufReader::with_capacity(

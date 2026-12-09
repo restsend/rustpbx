@@ -4277,7 +4277,6 @@ mod tests {
     #[tokio::test]
     async fn log_follow_resumes_rotated_files_and_reports_actual_loss() {
         use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
         use tower::ServiceExt;
         async fn router_for(path: &std::path::Path) -> (crate::app::AppState, axum::Router) {
             let app = crate::app::AppStateBuilder::new()
@@ -4346,7 +4345,7 @@ mod tests {
             }
             std::fs::write(&base, "old-prefix\n").expect("write old prefix");
             let metadata = std::fs::metadata(&base).expect("old metadata");
-            let identity = format!("{}-{}", metadata.dev(), metadata.ino());
+            let identity = crate::file_identity::of_path(&base, &metadata).expect("identity");
             let position = metadata.len();
             let (_app, router) = router_for(&base).await;
             let recent = get(&router, None, 1, None).await;
@@ -4418,7 +4417,7 @@ mod tests {
             let base = dir.path().join("runtime.log");
             std::fs::write(&base, "old-prefix-that-is-longer-than-new-file\n").expect("write old");
             let metadata = std::fs::metadata(&base).expect("metadata");
-            let identity = format!("{}-{}", metadata.dev(), metadata.ino());
+            let identity = crate::file_identity::of_path(&base, &metadata).expect("identity");
             if loss != "file_truncated" {
                 let archive = dir.path().join("runtime.log.2026-10-04-08");
                 std::fs::rename(&base, &archive).expect("rotate old");
@@ -4851,9 +4850,13 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::OK, "the stopped worker must release capacity");
             });
         }).join().unwrap();
-        std::os::unix::fs::symlink(&path, dir.path().join("runtime.log.2026-10-04.1")).unwrap();
-        let response = router.oneshot(request(search_url(""))).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a discovered symlink must never be followed");
+        // Creating symlinks on Windows needs extra privileges, so this check runs on Unix only.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&path, dir.path().join("runtime.log.2026-10-04.1")).unwrap();
+            let response = router.oneshot(request(search_url(""))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a discovered symlink must never be followed");
+        }
     }
 
     #[tokio::test]

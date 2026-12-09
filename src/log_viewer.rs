@@ -11,7 +11,6 @@ pub use crate::log_search::{SearchQuery, search_response};
 use serde_json::{Value as JsonValue, json};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -70,7 +69,7 @@ pub fn read_recent_log_lines(path: &str, limit: usize) -> io::Result<FollowReadR
 fn read_log_tail(mut file: File, limit: usize) -> io::Result<FollowReadResult> {
     let metadata = file.metadata()?;
     let end = metadata.len();
-    let file_identity = log_file_identity(&metadata);
+    let file_identity = crate::file_identity::of_file(&file, &metadata)?;
     let mut position = end;
     let mut chunks = Vec::new();
     let mut bytes = 0;
@@ -138,8 +137,8 @@ fn read_log_tail(mut file: File, limit: usize) -> io::Result<FollowReadResult> {
     })
 }
 
-fn log_file_identity(metadata: &fs::Metadata) -> String {
-    format!("{}-{}", metadata.dev(), metadata.ino())
+fn log_file_identity(file: &File) -> io::Result<String> {
+    crate::file_identity::of_file(file, &file.metadata()?)
 }
 
 pub fn valid_file_identity(value: &str) -> bool {
@@ -192,19 +191,20 @@ fn archived_log_files(path: &Path, identity: &str) -> io::Result<Option<Vec<Path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid log file name"))?;
-    let inode = identity
+    let index = identity
         .split_once('-')
-        .and_then(|(_, inode)| inode.parse::<u64>().ok())
+        .and_then(|(_, index)| index.parse::<u64>().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid log file identity"))?;
     let deadline = Instant::now() + LOG_DIRECTORY_TIMEOUT;
     let mut current = None;
     // Directory inodes locate the retained cursor without opening every historical archive.
+    // Where directory entries carry no file index (Windows), every archive is checked by handle.
     for entry in fs::read_dir(directory)? {
         if Instant::now() >= deadline {
             return Ok(None);
         }
         let entry = entry?;
-        if entry.ino() != inode {
+        if crate::file_identity::dir_entry_index(&entry).is_some_and(|entry_index| entry_index != index) {
             continue;
         }
         let order = entry
@@ -213,7 +213,7 @@ fn archived_log_files(path: &Path, identity: &str) -> io::Result<Option<Vec<Path
             .and_then(|name| archive_order(name, base));
         if order.is_some()
             && entry.file_type()?.is_file()
-            && log_file_identity(&entry.metadata()?) == identity
+            && crate::file_identity::of_path(&entry.path(), &entry.metadata()?)? == identity
         {
             current = order;
             break;
@@ -261,12 +261,7 @@ pub fn read_follow_log_lines(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let base_identity = base
-        .as_ref()
-        .map(File::metadata)
-        .transpose()?
-        .as_ref()
-        .map(log_file_identity);
+    let base_identity = base.as_ref().map(log_file_identity).transpose()?;
     if file_identity.is_none() || file_identity == base_identity.as_deref() {
         return read_follow_file(
             base.take().ok_or_else(|| {
@@ -302,7 +297,7 @@ pub fn read_follow_log_lines(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        if log_file_identity(&file.metadata()?) != identity {
+        if log_file_identity(&file)? != identity {
             continue;
         }
         let end = file.metadata()?.len();
@@ -314,7 +309,7 @@ pub fn read_follow_log_lines(
                     let file = File::open(next).map_err(|error| {
                         io::Error::other(format!("Next log segment is unavailable: {error}"))
                     })?;
-                    Some(log_file_identity(&file.metadata()?))
+                    Some(log_file_identity(&file)?)
                 }
                 None => base_identity,
             };
@@ -346,7 +341,7 @@ fn read_follow_file(
 ) -> io::Result<FollowReadResult> {
     let metadata = file.metadata()?;
     let end = metadata.len();
-    let file_identity = log_file_identity(&metadata);
+    let file_identity = crate::file_identity::of_file(&file, &metadata)?;
     let reset = position > end;
     if reset {
         position = 0;

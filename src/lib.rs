@@ -18,6 +18,7 @@ pub mod config_store;
 #[cfg(feature = "console")]
 pub mod console;
 pub mod db_report;
+pub mod file_identity;
 pub mod handler;
 pub mod license;
 #[cfg(test)]
