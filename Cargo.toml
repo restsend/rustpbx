@@ -240,6 +240,12 @@ rustpbx-media = { path = "crates/rustpbx-media", version = "0.5.2-rc" }
 # Required by the `e2e-testing` feature (proxy::tests helpers pick free ports).
 portpicker = { version = "0.1.1", optional = true }
 
+# Log file identity (volume serial + file index) for the log viewer/search.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
 
 [[test]]
 name = "e2e_core"
