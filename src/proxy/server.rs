@@ -1750,18 +1750,19 @@ impl SipServer {
                 continue;
             }
             // Graceful shutdown (drain): while draining, reject ALL
-            // out-of-dialog requests (new INVITE / SUBSCRIBE / OPTIONS / ...)
+            // out-of-dialog requests (new INVITE / SUBSCRIBE / ...)
             // so no new calls are accepted. In-dialog requests (To-tag
             // present, e.g. BYE / re-INVITE / ACK) keep flowing so active
             // calls can finish cleanly. Health probes answer 500 to signal
             // the draining state to the load balancer.
             //
-            // REGISTER is exempt — but ONLY in master/worker mode: a
-            // registration refresh is not a new call, and refusing it would
-            // let bindings expire while this generation is still draining
-            // (hours on a long call) — the cross-gen relay resolves
-            // dispatches through those bindings. Standalone keeps the
-            // historical reject-everything drain behavior.
+            // REGISTER is exempt in ALL modes: a registration refresh is
+            // not a new call, and refusing it during a rolling handover
+            // strands every WebSocket agent — their periodic re-registers
+            // land on the draining generation (flow affinity), get 503'd,
+            // and the agent is offline until the successor takes over and
+            // they reconnect (dev-1 2026-12-09 10:49:58: REGISTER 503'd
+            // mid-window on the xwork UA).
             if crate::shutdown::is_draining() {
                 let to_tag = tx
                     .original
@@ -1769,7 +1770,7 @@ impl SipServer {
                     .and_then(|to| to.tag())
                     .ok()
                     .flatten();
-                if to_tag.is_none() {
+                if to_tag.is_none() && tx.original.method != rsipstack::sip::Method::Register {
                     let code = if tx.original.method == rsipstack::sip::Method::Options {
                         rsipstack::sip::StatusCode::ServerInternalError
                     } else {

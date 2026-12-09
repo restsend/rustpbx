@@ -503,6 +503,143 @@ async fn eviction_loop_gates_on_queue_waiters() -> Result<()> {
 // ── AMI forward: a hangup for a dialog living on the PREDECESSOR arrives
 // at the SUCCESSOR's AMI and is proxied to the predecessor's loopback
 // listener, tearing the old call down. ───────────────────────────────────
+// ── Regression (dev-1 2026-12-09 10:49:54): the eviction loop evicted the
+// xwork UA's live-dialog WebSocket connection at engage+0.4s. The busy set
+// matches the dialog's Contact (a random RFC 7118 DOMAIN for WS UAs)
+// against the connection's peer ip:port — a match that can never succeed
+// for domain contacts. The evicted connection's token cancelled mid-call,
+// every later in-dialog request (UPDATE) was abandoned in its spawned
+// task, and the call died via rtpTimeout ~57s later. ─────────────────────
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eviction_loop_skips_domain_contact_dialogs() -> Result<()> {
+    let _serial = E2E_SERIALIZER.lock().await;
+
+    let http_port = free_port();
+    let sip_port = free_udp_port(&[]);
+    let predecessor_port = free_port();
+    let dir = tempfile::Builder::new()
+        .prefix("rolling-domain")
+        .tempdir()
+        .unwrap();
+    let cfg = gen_config(
+        http_port,
+        sip_port,
+        predecessor_port,
+        22000,
+        &dir.path().join("domain.db"),
+    );
+    let rolling = rustpbx::rolling::RollingRuntime::new(
+        cfg.rolling.clone().unwrap(),
+        &cfg.http_addr,
+    );
+    let mut builder = AppStateBuilder::new().with_config(cfg.clone());
+    builder.rolling = Some(rolling.clone());
+    let state = builder.build().await?;
+
+    // A live dialog whose Contact host is a DOMAIN — exactly what a
+    // RFC 7118 WebSocket UA puts in Contact (xwork/JsSIP:
+    // `seucvg5hr4h2.invalid;transport=WS`).
+    let endpoint_inner = state.sip_server().inner.endpoint.inner.clone();
+    let via = rsipstack::sip::headers::Via::new(
+        "SIP/2.0/WS seucvg5hr4h2.invalid:80;branch=z9hG4bK-domain-test",
+    );
+    let call_id = rsipstack::sip::headers::CallId::new("domain-contact-test");
+    let from = rsipstack::sip::typed::From {
+        display_name: None,
+        uri: "sip:wssbot2@127.0.0.1;transport=WS".parse().unwrap(),
+        params: vec![rsipstack::sip::Param::Tag(rsipstack::sip::param::Tag::new(
+            "ua-tag",
+        ))],
+    };
+    let to = rsipstack::sip::typed::To {
+        display_name: None,
+        uri: "sip:52001@pbx.test.weixuntech-inc.com".parse().unwrap(),
+        params: vec![],
+    };
+    let cseq = rsipstack::sip::headers::typed::CSeq {
+        seq: 1u32,
+        method: rsipstack::sip::Method::Invite,
+    };
+    let request = rsipstack::sip::Request {
+        method: rsipstack::sip::Method::Invite,
+        uri: "sip:52001@pbx.test.weixuntech-inc.com".parse().unwrap(),
+        version: rsipstack::sip::Version::V2,
+        headers: vec![
+            from.into(),
+            to.into(),
+            via.into(),
+            call_id.into(),
+            cseq.into(),
+            rsipstack::sip::headers::Contact::new(
+                "sip:agent@seucvg5hr4h2.invalid;transport=WS",
+            )
+            .into(),
+        ]
+        .into(),
+        body: vec![],
+    };
+    let key = rsipstack::transaction::key::TransactionKey::from_request(
+        &request,
+        rsipstack::transaction::key::TransactionRole::Server,
+    )?;
+    let tx = rsipstack::transaction::Transaction::new_server(
+        key,
+        request.clone(),
+        endpoint_inner,
+        None,
+    );
+    let (state_sender, _states) = tokio::sync::mpsc::unbounded_channel();
+    let domain_contact = rsipstack::sip::Uri {
+        scheme: Some(rsipstack::sip::Scheme::Sip),
+        auth: Some(rsipstack::sip::Auth {
+            user: "agent".to_string(),
+            password: None,
+        }),
+        host_with_port: rsipstack::sip::HostWithPort {
+            host: rsipstack::rsip::Host::Domain("seucvg5hr4h2.invalid".to_string().into()),
+            port: None,
+        },
+        params: vec![rsipstack::sip::Param::Transport(
+            rsipstack::sip::Transport::Ws,
+        )],
+        headers: vec![],
+    };
+    let dialog = state
+        .sip_server()
+        .inner
+        .dialog_layer
+        .get_or_create_server_invite(&tx, state_sender, None, Some(domain_contact))?;
+    assert!(matches!(
+        rsipstack::dialog::dialog::Dialog::Invite(dialog.clone())
+            .remote_contact()
+            .unwrap()
+            .host(),
+        rsipstack::rsip::Host::Domain(_)
+    ));
+
+    // The WS connection that carries the dialog (real_close registered by
+    // ws.rs for bridged/native WebSocket sessions — peer 10.7.0.3:5060).
+    let (tx1, rx1) = std::sync::mpsc::channel::<()>();
+    let a1: std::net::SocketAddr = "10.7.0.3:5060".parse()?;
+    let t1 = tx1.clone();
+    rolling.register_real_close("Ws", a1, Arc::new(move || { let _ = t1.send(()); }));
+
+    rolling.start_eviction_loop(&state);
+
+    // Several eviction rounds: the domain-contact dialog is unattributable
+    // (its Contact host is not the connection's peer), so the whole round
+    // must be SKIPPED — the live connection must NOT be evicted.
+    sleep(Duration::from_millis(6500)).await;
+    assert!(
+        rx1.try_recv().is_err(),
+        "a live-dialog connection must NOT be evicted when its dialog Contact is a domain (unattributable)"
+    );
+    Ok(())
+}
+
+// ── AMI forward: a hangup for a dialog living on the PREDECESSOR arrives
+// at the SUCCESSOR's AMI and is proxied to the predecessor's loopback
+// listener, tearing the old call down. ───────────────────────────────────
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ami_forward_hangup_reaches_predecessor() -> Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
