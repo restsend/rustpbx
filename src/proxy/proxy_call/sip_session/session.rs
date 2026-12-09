@@ -12388,6 +12388,7 @@ if self.meta.transferred
         self.server
             .active_call_registry
             .remove_if_current(&self.context.session_id, self.registry_instance);
+        self.end_dialog_events();
 
         // Emit hangup webhook with Display (lowercase) reason and actual SIP status.
         let hangup_reason_str = self.meta.hangup_reason.clone().map(|r| r.to_string());
@@ -18125,6 +18126,97 @@ impl SipSession {
             self.state = new_state;
             self.update_snapshot_cache();
         }
+        self.publish_dialog_events();
+    }
+
+    /// Key of this session instance in the RFC 4235 dialog event store. A
+    /// REFER-Replaces replacement inherits the session id while the replaced
+    /// session is still alive, so the id alone is not unique.
+    fn dialog_events_key(&self) -> String {
+        format!("{}#{}", self.context.session_id, self.registry_instance)
+    }
+
+    /// Report this session's legs to the RFC 4235 dialog event package.
+    /// Each leg facing a user is one INVITE dialog of that user; the manager
+    /// diffs against the previous report and notifies only on change.
+    fn publish_dialog_events(&self) {
+        let dialogs = self
+            .legs
+            .iter()
+            .filter_map(|(id, leg)| self.leg_dialog_info(id, leg))
+            .collect();
+        self.server
+            .presence_manager
+            .dialog_events()
+            .update_session(&self.dialog_events_key(), dialogs);
+    }
+
+    fn end_dialog_events(&self) {
+        self.server
+            .presence_manager
+            .dialog_events()
+            .end_session(&self.dialog_events_key());
+    }
+
+    /// The leg as an INVITE dialog of the party it faces, from that party's
+    /// point of view: the `caller` slot is the user who sent the INVITE, every
+    /// other leg is a user the PBX invited.
+    fn leg_dialog_info(
+        &self,
+        id: &LegId,
+        leg: &Leg,
+    ) -> Option<crate::proxy::dialog_event::LegDialog> {
+        use crate::proxy::dialog_event::{
+            DialogDirection, DialogInfoState, LegDialog, identity_uri, normalize_entity,
+        };
+        let is_caller = id.as_str() == "caller";
+        let party = if is_caller {
+            Some(self.context.original_caller.as_str())
+        } else {
+            leg.endpoint.as_deref()
+        }?;
+        let entity = normalize_entity(party)?;
+        let peer = if is_caller {
+            leg_peer_or(&self.meta.connected_callee, &self.context.original_callee)
+        } else {
+            self.context.original_caller.as_str()
+        };
+        let state = match leg.state {
+            // The PBX answers an incoming INVITE with 100 Trying at once.
+            LegState::Initializing if is_caller => DialogInfoState::Proceeding,
+            LegState::Initializing => DialogInfoState::Trying,
+            LegState::Ringing | LegState::EarlyMedia => DialogInfoState::Early,
+            LegState::Connected | LegState::Hold => DialogInfoState::Confirmed,
+            LegState::Ending | LegState::Ended => DialogInfoState::Terminated,
+        };
+        // The PBX's remote tag is the tag the party's own UA chose.
+        let (call_id, local_tag, remote_tag) = match self.legs.get_dialog(id) {
+            Some(dialog) => {
+                let dialog_id = dialog.id();
+                let non_empty = |tag: String| (!tag.is_empty()).then_some(tag);
+                (
+                    Some(dialog_id.call_id),
+                    non_empty(dialog_id.remote_tag),
+                    non_empty(dialog_id.local_tag),
+                )
+            }
+            None => (None, None, None),
+        };
+        Some(LegDialog {
+            id: leg.lifecycle_id.simple().to_string(),
+            entity,
+            direction: if is_caller {
+                DialogDirection::Initiator
+            } else {
+                DialogDirection::Recipient
+            },
+            state,
+            call_id,
+            local_tag,
+            remote_tag,
+            local_uri: identity_uri(party),
+            remote_uri: identity_uri(peer),
+        })
     }
 
     /// Resolve when playback finishes (natural EOF or interrupted), or when
@@ -18839,6 +18931,11 @@ impl SipSession {
 }
 
 
+/// The connected callee when known, else the dialed one.
+fn leg_peer_or<'a>(connected: &'a Option<String>, fallback: &'a str) -> &'a str {
+    connected.as_deref().unwrap_or(fallback)
+}
+
 impl Drop for SipSession {
     fn drop(&mut self) {
         self.cancel_token.cancel();
@@ -18909,6 +19006,7 @@ impl Drop for SipSession {
         self.server
             .active_call_registry
             .remove_if_current(&self.context.session_id, self.registry_instance);
+        self.end_dialog_events();
 
         // Safety net: release any concurrency slots still held (cleanup() takes
         // them on the happy path, so this is empty in that case). Drop can't
