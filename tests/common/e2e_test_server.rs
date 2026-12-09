@@ -46,6 +46,9 @@ pub struct E2eTestServerInject {
     /// test needs inbound source-trunk resolution — `is_from_trunk_context`
     /// lives there and attaches the `TrunkContext` the matcher merges).
     pub register_acl: bool,
+    /// RTP/media settings installed via `with_rtp_config` (e.g. to opt in to
+    /// `inband_dtmf`, which defaults to `off`). `None` keeps the server default.
+    pub rtp_config: Option<rustpbx::config::RtpConfig>,
 }
 
 
@@ -59,6 +62,7 @@ impl Default for E2eTestServerInject {
             queue_enricher: None,
             bans: None,
             register_acl: false,
+            rtp_config: None,
         }
     }
 }
@@ -335,6 +339,9 @@ impl E2eTestServer {
         }
         if let Some(gateway) = &inject.rwi_gateway {
             builder = builder.with_rwi_gateway(gateway.clone());
+        }
+        if let Some(rtp_config) = &inject.rtp_config {
+            builder = builder.with_rtp_config(rtp_config.clone());
         }
         Ok((builder, cdr_capture, cancel_token))
     }

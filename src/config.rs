@@ -1679,7 +1679,7 @@ pub struct RtpConfig {
     #[serde(default)]
     pub volume_stats: crate::media::volume_stats::VolumeStatsConfig,
     /// In-band audio DTMF detection policy (`auto` | `on` | `off`, default
-    /// `auto`): `auto` runs the Goertzel detector on every leg that
+    /// `off`): `auto` runs the Goertzel detector on every leg that
     /// negotiated NO `telephone-event` (old phones / PSTN), so IVR /
     /// voicemail flows still receive key presses. Detected digits are tagged
     /// `source=inband` on the RWI `dtmf` event.
@@ -1729,7 +1729,7 @@ pub struct MediaSection {
     #[serde(default)]
     pub volume_stats: crate::media::volume_stats::VolumeStatsConfig,
     /// In-band audio DTMF detection policy override (see
-    /// `RtpConfig::inband_dtmf`). Defaults to `auto`.
+    /// `RtpConfig::inband_dtmf`). Defaults to `off`.
     #[serde(default)]
     pub inband_dtmf: crate::media::inband_dtmf::InbandDtmfMode,
 }
@@ -3291,7 +3291,7 @@ impl Config {
             quality_stats: media.map(|m| m.quality_stats.clone()).unwrap_or_default(),
             volume_stats: media.map(|m| m.volume_stats.clone()).unwrap_or_default(),
             // The media section may override the platform default; absent →
-            // `auto` (serde default of `InbandDtmfMode`).
+            // `off` (serde default of `InbandDtmfMode`).
             inband_dtmf: media
                 .map(|m| m.inband_dtmf)
                 .unwrap_or_default(),
