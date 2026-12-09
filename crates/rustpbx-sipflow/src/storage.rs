@@ -522,18 +522,53 @@ impl StorageManager {
 
         // Advisory exclusive lock to prevent multi-process write corruption.
         // Acquire BEFORE reading the file size so the initial offset is accurate.
+        //
+        // BLOCKING flock (with a bounded wait), not LOCK_NB-continue: during a
+        // rolling handover the predecessor process still holds this lock while
+        // the successor starts writing the same shard. With LOCK_NB the
+        // successor used to log an error and keep writing with its own
+        // in-memory offset — the two processes overwrote each other's records
+        // (field 2026-12-09 shard-3: 21 corrupted records, 100% inside the
+        // 18:21:47–18:24:41 handover window, surfacing as mojibake rows in the
+        // exported sipflow jsonl). Blocking here just queues the successor's
+        // flushes behind the predecessor's drain; queries are unaffected (they
+        // use read-only connections).
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
             let fd = file.as_raw_fd();
-            let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if ret != 0 {
-                tracing::error!(
-                    path = %raw_path.display(),
-                    pid = std::process::id(),
-                    errno = %std::io::Error::last_os_error(),
-                    "data.raw is locked by another process — offset tracking may be unreliable"
-                );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let mut warned = false;
+            loop {
+                let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+                if ret == 0 {
+                    if warned {
+                        tracing::info!(
+                            path = %raw_path.display(),
+                            wait_secs = 120 - deadline.elapsed().as_secs().max(0),
+                            "data.raw lock acquired after waiting for the previous writer"
+                        );
+                    }
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    // Two minutes without the predecessor releasing: refuse to
+                    // write with an untracked offset (silent corruption is
+                    // worse than buffered data waiting for the next rotation).
+                    return Err(anyhow::anyhow!(
+                        "data.raw {} stayed locked by another process for 120s — refusing untracked writes",
+                        raw_path.display()
+                    ));
+                }
+                if !warned {
+                    warned = true;
+                    tracing::warn!(
+                        path = %raw_path.display(),
+                        pid = std::process::id(),
+                        "data.raw locked by another process (rolling handover?) — blocking until released"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }
 

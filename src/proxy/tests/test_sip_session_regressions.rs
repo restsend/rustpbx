@@ -7698,3 +7698,141 @@ fn media_legs_forward_on_the_configured_runtime() {
     }))
     .unwrap();
 }
+
+/// Regression (field 2026-12-09, call u9au4ifmda8ponobmn1l): concurrent
+/// hangup paths must never re-queue a dialog whose BYE has already been
+/// sent. The RTP-inactivity watchdog fired first and the drain sent BYE
+/// (CSeq 6) to the callee; the remote's own BYE arrived mid-teardown and
+/// the second hangup path re-queued the same dialog, so the drain emitted
+/// a second BYE with a fresh CSeq (CSeq 7) — the remote processed the pair
+/// out of order and answered CSeq 6 with `481 Call/Transaction Does Not
+/// Exist` (visible on the AI leg's sipflow as a red 481 row).
+#[tokio::test]
+async fn concurrent_hangup_never_requeues_a_bye_sent_dialog() {
+    use crate::call::domain::HangupCommand;
+    use std::collections::HashSet;
+
+    let mut session = build_session(build_dialplan_with_mode(MediaProxyMode::Bypass)).await;
+    session.bridge.active = true;
+    let caller_dialog_id = session.caller_dialog_id();
+
+    // Path 1: the RTP-inactivity watchdog (first hangup path).
+    let result = session
+        .execute_command(CallCommand::Hangup(HangupCommand::all(None, None)), None)
+        .await;
+    assert!(result.success, "first hangup must succeed");
+    assert!(
+        session.pending_hangup.contains(&caller_dialog_id),
+        "first hangup must queue the caller dialog for BYE"
+    );
+
+    // Main-loop drain: the BYE goes on the wire — mark it as sent.
+    let drained: HashSet<_> = session.pending_hangup.drain().collect();
+    assert!(drained.contains(&caller_dialog_id));
+    for d in &drained {
+        session.bye_sent.insert(d.clone());
+    }
+
+    // Path 2: the remote's own BYE arrives mid-teardown — a second hangup
+    // path with the same cascade.
+    let result2 = session
+        .execute_command(CallCommand::Hangup(HangupCommand::all(None, None)), None)
+        .await;
+    assert!(result2.success, "concurrent hangup must not error");
+
+    // Invariant: a BYE-sent dialog may never be re-queued for a second BYE.
+    for d in &session.pending_hangup {
+        assert!(
+            !session.bye_sent.contains(d),
+            "dialog {d:?} re-queued after its BYE was already sent (would draw a 481)"
+        );
+    }
+}
+
+/// Regression (field 2026-12-09): after a fast-path relay arm failure the
+/// session used to stay "connected" but silent until the generic RTP
+/// watchdog (~70 s) — the caller heard nothing while the AI leg kept the
+/// call alive. Now handling `RelayArmFailure` arms a shortened 30 s
+/// inactivity watchdog, so a media-less call hangs up with the standard
+/// `rtpTimeout` semantics in half the time.
+#[tokio::test]
+async fn relay_arm_failure_arms_short_media_watchdog() {
+    use crate::call::domain::HangupCommand;
+    use crate::media::leg::{LegConfig, LegInner};
+    use crate::media::media_bridge::MediaBridge;
+
+    let dialplan =
+        build_dialplan_with_mode(MediaProxyMode::Auto).with_application("ivr".to_string(), None, true);
+    let (mut session, _handle, mut cmd_rx) = build_session_with_cmd_rx(dialplan).await;
+
+    // Two negotiated-but-stopped legs: no RTP will ever flow, which is the
+    // exact field condition (browser with only private host candidates).
+    let mut mb = MediaBridge::new("relay-arm-grace-test");
+    for (side, name) in [(crate::media::media_bridge::LegSide::A, "caller"),
+                         (crate::media::media_bridge::LegSide::B, "callee")] {
+        let local = LegInner::new(name, &LegConfig::rtp_pcmu(), None).unwrap();
+        let remote = LegInner::new(format!("remote-{name}"), &LegConfig::rtp_pcmu(), None).unwrap();
+        let offer = local.create_offer().await.unwrap();
+        let answer = remote.answer(&offer).await.unwrap();
+        local.apply_remote_sdp(&answer, rustrtc::SdpType::Answer).await.unwrap();
+        remote.stop();
+        mb.replace_leg(side, local).await;
+    }
+    mb.accept(crate::media::media_bridge::LegSide::A).await;
+    mb.accept(crate::media::media_bridge::LegSide::B).await;
+    for (id, side) in [("caller", crate::media::media_bridge::LegSide::A),
+                       ("callee", crate::media::media_bridge::LegSide::B)] {
+        let id = LegId::from(id);
+        let media_leg_id = if side == crate::media::media_bridge::LegSide::A {
+            crate::media::leg_id::LegId::from("caller")
+        } else {
+            crate::media::leg_id::LegId::from("callee")
+        };
+        session
+            .legs
+            .set_media_leg(&id, mb.leg_for_id(&media_leg_id).unwrap());
+        session.update_leg_state(&id, LegState::Connected);
+    }
+    session.media.bridge = Some(mb);
+    session.update_leg_state(&LegId::from("caller"), LegState::Connected);
+    session.update_leg_state(&LegId::from("callee"), LegState::Connected);
+
+    let result = session
+        .execute_command(CallCommand::RelayArmFailure, None)
+        .await;
+    assert!(result.success, "RelayArmFailure must handle cleanly");
+    assert!(session.meta.relay_arm_failure_handled, "transcode latch set");
+    assert!(
+        session.meta.relay_arm_grace_armed,
+        "the 30 s media grace watchdog must be armed on arm failure"
+    );
+
+    // The watchdog fires within its 30 s grace (+tick slack) and tears the
+    // session down with rtpTimeout semantics.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    let mut hangup_seen = false;
+    while std::time::Instant::now() < deadline {
+        let cmd = match tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            cmd_rx.recv(),
+        ).await {
+            Ok(Some(cmd)) => cmd,
+            _ => break,
+        };
+        if let CallCommand::Hangup(_) = &cmd {
+            hangup_seen = true;
+            let result = session.execute_command(cmd, None).await;
+            assert!(result.success);
+            break;
+        }
+        let _ = session.execute_command(cmd, None).await;
+    }
+    assert!(hangup_seen, "30 s grace watchdog must send a Hangup for the silent legs");
+    assert!(
+        session.meta.hangup_reason
+            == Some(crate::callrecord::CallRecordHangupReason::RtpTimeout)
+            || session.meta.rtp_timeout_fired,
+        "hangup must carry rtpTimeout semantics, got {:?}",
+        session.meta.hangup_reason
+    );
+}

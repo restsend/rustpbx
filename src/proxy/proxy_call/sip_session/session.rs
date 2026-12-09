@@ -328,6 +328,12 @@ pub struct SipSession {
 
     pub cancel_token: CancellationToken,
     pub pending_hangup: HashSet<DialogId>,
+    /// Dialogs whose BYE has already been sent (queued through the drain) but
+    /// which have not reached `Terminated` yet. Re-hangup paths (RTP watchdog
+    /// racing the remote's own BYE, repeated cascades) consult this before
+    /// re-queueing, so a dialog never receives two independently-CSeq'd BYEs
+    /// (the second one is answered 481 by the remote on out-of-order drain).
+    pub bye_sent: HashSet<DialogId>,
     /// Commands received during dial setup that require an established leg
     /// (e.g. Hold, Transfer, caller-preserving Hangup) and are replayed at the
     /// start of `run_main_loop`.
@@ -1903,6 +1909,7 @@ impl SipSession {
                 lr
             },
             pending_hangup: HashSet::new(),
+            bye_sent: HashSet::new(),
             deferred_setup_commands: std::collections::VecDeque::new(),
             blind_release_byes: HashMap::new(),
             pending_media_plays: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2779,6 +2786,10 @@ impl SipSession {
                         .and_then(|release| super::transfer::blind_release_reason_header(&release))
                         .map(|header| vec![header]);
                     let dialog = dialog.clone();
+                    // Mark BEFORE the future runs: the BYE is on its way, so
+                    // any concurrent hangup path re-queuing this dialog (RTP
+                    // watchdog vs remote BYE race) must be filtered out.
+                    self.bye_sent.insert(dialog_id.clone());
                     hangup_futures.push(async move {
                         let res = dialog.hangup_with_headers(headers).await;
                         res.map(|_| dialog_id)
@@ -6611,6 +6622,7 @@ if self.meta.transferred
                     .callee_dialogs
                     .iter()
                     .map(|entry| entry.key().clone())
+                    .filter(|id| !self.bye_sent.contains(id))
                     .collect();
                 self.pending_hangup.extend(callee_ids);
                 // If an app (voicemail / IVR record / csat) is recording when the
@@ -7446,7 +7458,9 @@ if self.meta.transferred
                     self.meta
                         .hangup_reason
                         .get_or_insert(CallRecordHangupReason::ByRefer);
-                    self.pending_hangup.insert(self.caller_dialog_id());
+                    if !self.bye_sent.contains(&self.caller_dialog_id()) {
+                        self.pending_hangup.insert(self.caller_dialog_id());
+                    }
                     info!(session_id = %self.id,
                         session_id = %self.context.session_id,
                         sip_status = %sip_status,
@@ -12912,7 +12926,35 @@ impl SipSession {
                 }
                 self.meta.relay_arm_failure_handled = true;
                 info!(session_id = %self.id, "fast-path relay arming failed — falling back to transcoding");
-                Self::ok_or_failure(self.handle_relay_arm_failure().await)
+                let result = Self::ok_or_failure(self.handle_relay_arm_failure().await);
+
+                // Fast-fail watchdog: transcoding only helps if media
+                // eventually flows. Field 2026-12-09: a browser with only
+                // private host candidates kept a call "connected" but silent
+                // for 70 s until the generic RTP watchdog; the worst healthy
+                // DTLS startup observed was ~25 s, so a 30 s grace after an
+                // arm failure keeps recoverable calls alive while cutting the
+                // silent window by more than half. Reuses the standard
+                // inactivity watchdog (same CDR `rtpTimeout` semantics).
+                if !self.meta.relay_arm_grace_armed {
+                    self.meta.relay_arm_grace_armed = true;
+                    const RELAY_ARM_MEDIA_GRACE: std::time::Duration =
+                        std::time::Duration::from_secs(30);
+                    if let Some(mb) = self.media.bridge.as_ref() {
+                        Self::arm_bridged_rtp_timeouts(
+                            mb,
+                            Some(RELAY_ARM_MEDIA_GRACE),
+                            self.cmd_tx.clone(),
+                            self.id.to_string().as_str(),
+                        );
+                        info!(
+                            session_id = %self.id,
+                            grace_secs = 30,
+                            "30 s media grace watchdog armed after relay arm failure — call hangs up with rtpTimeout if no media flows"
+                        );
+                    }
+                }
+                result
             }
 
             CallCommand::Hold { leg_id, music } => {
@@ -15232,9 +15274,17 @@ impl SipSession {
         // without this the cancel token only fires a 3s shutdown drain (or
         // never, when the remote hangs up first). Include legs already marked
         // Ended: a conference-detached peer's remote still needs the BYE.
+        //
+        // Skip dialogs whose BYE already went out (bye_sent): a concurrent
+        // hangup path (RTP-inactivity watchdog vs the remote's own BYE
+        // arriving mid-teardown) used to re-queue the same dialog before its
+        // first BYE reached `Terminated`, producing a second BYE with a fresh
+        // CSeq — the remote processes the two out of order and answers the
+        // first with 481 (field 2026-12-09 u9au4ifmda, CSeq 6/7 race).
         for leg_id in &ended_legs {
             if let Some(dialog) = self.legs.get_dialog(leg_id)
                 && !dialog.state().is_terminated()
+                && !self.bye_sent.contains(&dialog.id())
             {
                 self.pending_hangup.insert(dialog.id());
             }
@@ -15246,7 +15296,10 @@ impl SipSession {
         if ended_legs.iter().any(|id| id.0 == "caller")
             || self.legs.values().all(|leg| leg.state == LegState::Ended)
         {
-            self.pending_hangup.insert(self.caller_dialog_id());
+            let caller_dialog_id = self.caller_dialog_id();
+            if !self.bye_sent.contains(&caller_dialog_id) {
+                self.pending_hangup.insert(caller_dialog_id);
+            }
         }
 
         self.sync_state();
