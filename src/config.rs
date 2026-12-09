@@ -2622,6 +2622,13 @@ pub struct RollingConfig {
     /// 3× this window. Default 2s.
     #[serde(default = "default_rolling_hello_interval_secs")]
     pub hello_interval_secs: u64,
+    /// How long the PREDECESSOR keeps serving its handed-over calls during
+    /// the drain window before hanging them up and finishing the handover.
+    /// Hitting the cap hangs up the remaining live calls through their
+    /// sessions so every CDR completes before exit — the in-flight record
+    /// is never orphaned. Default 3600s (== the per-call max duration).
+    #[serde(default = "default_rolling_drain_cap_secs")]
+    pub drain_cap_secs: u64,
 }
 
 /// Rolling handover is disabled by default. Opt in with `[rolling] enabled = true`.
@@ -2642,6 +2649,10 @@ fn default_rolling_bind_wait_secs() -> u64 {
     60
 }
 
+fn default_rolling_drain_cap_secs() -> u64 {
+    3600
+}
+
 fn default_rolling_hello_interval_secs() -> u64 {
     2
 }
@@ -2654,6 +2665,7 @@ impl Default for RollingConfig {
             bind_wait_secs: default_rolling_bind_wait_secs(),
             handoff_registrations: false,
             hello_interval_secs: default_rolling_hello_interval_secs(),
+            drain_cap_secs: default_rolling_drain_cap_secs(),
         }
     }
 }
