@@ -133,7 +133,7 @@ audio-codec = "0.4.14"
 rsipstack = "0.8.12"
 # Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
 # >=0.6.12 registers direct RTP sockets on the configured media runtime handle.
-rustrtc = "0.6.15"
+rustrtc = "0.6.16"
 reqwest = { version = "0.13.4", default-features = false, features = [
     "json",
     "stream",
