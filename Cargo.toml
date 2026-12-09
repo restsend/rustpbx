@@ -125,7 +125,11 @@ chrono-tz = "0.10.4"
 # emitted as non-standard codes, adding audible quantization noise ("hiss")
 # on recordings when decoded by standard players/peers.
 audio-codec = "0.4.14"
-rsipstack = "0.8.11"
+# rsipstack: 0.8.12 ships the WaitAck in-dialog tolerance (F1 fix, upstream
+# commit 7115e1d, published 2026-12-04). rustpbx-stable used a frozen local
+# copy (../rsipstack-0.8.11-fix) until the version hit crates.io; the path pin
+# and the copy are retired now.
+rsipstack = "0.8.12"
 # Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
 rustrtc = "0.6.12"
 reqwest = { version = "0.13.4", default-features = false, features = [
