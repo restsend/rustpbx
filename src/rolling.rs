@@ -1144,6 +1144,16 @@ impl RollingRuntime {
                             debug!("rolling: eviction paused — queue has waiters (busy gate active)");
                             continue;
                         }
+                        // RFC 7118 §5.2: WebSocket UAs put a random (often
+                        // DOMAIN) host in Contact — such a dialog cannot be
+                        // attributed to a connection by address. If any live
+                        // dialog is unattributable, skip the whole round:
+                        // evicting blind here is what killed the xwork call
+                        // on dev-1 (2026-12-09 10:49:54: both UA connections
+                        // evicted at engage+0.4s while a call was live; the
+                        // next UPDATE was never dispatched and the call died
+                        // via rtpTimeout at +57s).
+                        let mut domain_contact_dialogs = 0usize;
                         let busy: HashSet<(String, u16)> = sip
                             .dialog_layer
                             .all_dialog_ids()
@@ -1151,12 +1161,30 @@ impl RollingRuntime {
                             .filter_map(|id| {
                                 let dialog = sip.dialog_layer.get_dialog_with(id)?;
                                 let contact = dialog.remote_contact()?;
-                                Some((
-                                    contact.host().to_string(),
-                                    contact.host_with_port.port.map(|p| p.0).unwrap_or(0),
-                                ))
+                                if !matches!(
+                                    contact.host(),
+                                    rsipstack::rsip::Host::Domain(_)
+                                ) {
+                                    return Some((
+                                        contact.host().to_string(),
+                                        contact
+                                            .host_with_port
+                                            .port
+                                            .map(|p| p.0)
+                                            .unwrap_or(0),
+                                    ));
+                                }
+                                domain_contact_dialogs += 1;
+                                None
                             })
                             .collect();
+                        if domain_contact_dialogs > 0 {
+                            info!(
+                                domain_contact_dialogs,
+                                "rolling: eviction skipped — live dialog Contact host is a domain (unattributable to a connection; evicting blind would kill its call)"
+                            );
+                            continue;
+                        }
                         // Paced eviction: at most EVICT_BATCH_CAP connections
                         // per round, each with a small random gap — a mass
                         // disconnect would thundering-herd the successor with
