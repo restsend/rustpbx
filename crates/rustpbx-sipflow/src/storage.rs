@@ -2375,4 +2375,94 @@ mod tests {
             .expect("query media");
         assert_eq!(media.len(), 20, "legacy single-file data must round-trip");
     }
+    /// Regression (field 2026-12-09, shard-3): during a rolling handover the
+    /// predecessor process held the data.raw flock while the successor opened
+    /// the same shard, failed LOCK_NB, logged an error and **kept writing with
+    /// its own in-memory offset** — 21 records corrupted, 100% inside the
+    /// handover window, surfacing as unreadable rows in the exported jsonl.
+    /// The successor must now BLOCK on the flock (bounded) and only write
+    /// after the predecessor releases, so offsets never overlap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn second_storage_manager_blocks_on_flock_instead_of_overwriting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_path = dir.path().to_path_buf();
+        let (mut predecessor, _flusher_a) = new_test_storage(&dir_path).await;
+
+        // Predecessor writes a record and holds the fd (flock acquired on
+        // first raw-file use).
+        predecessor
+            .write_processed(make_rtp_processed(
+                1796821500808000,
+                "pred",
+                0,
+                "127.0.0.1:4000",
+                &[0xAB; 64],
+            ))
+            .await
+            .expect("predecessor write");
+        predecessor.force_flush().await.expect("flush");
+
+        // Locate data.raw (subdir layout may nest by date).
+        fn walk_data_raw(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        walk_data_raw(&p, out);
+                    } else if p.file_name().map(|f| f == "data.raw").unwrap_or(false) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let mut found: Vec<std::path::PathBuf> = Vec::new();
+        walk_data_raw(&dir_path, &mut found);
+        assert!(!found.is_empty(), "predecessor must have created data.raw");
+        let raw_path = found.remove(0);
+        let raw_len_before = std::fs::metadata(&raw_path).unwrap().len();
+
+        // Successor opens the SAME shard while the predecessor still holds
+        // the lock. Old behavior: LOCK_NB fails, log, keep writing with an
+        // untracked offset (data corruption). New behavior: block until the
+        // predecessor releases, then pick up the true file length.
+        let successor = tokio::spawn(async move {
+            let (mut successor, _flusher_b) = new_test_storage(&dir_path).await;
+            successor
+                .write_processed(make_rtp_processed(
+                    1796821500808001,
+                    "succ",
+                    1,
+                    "127.0.0.1:4001",
+                    &[0xCD; 48],
+                ))
+                .await
+                .expect("successor write must succeed after lock release");
+            successor.force_flush().await.expect("flush");
+        });
+
+        // Give the successor a moment: it must be BLOCKED, not writing.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        // Predecessor releases (drop closes the fd → flock released).
+        drop(predecessor);
+        successor.await.expect("successor task must complete");
+
+        // Invariants: successor bytes appended after predecessor bytes; both
+        // payloads intact (the old bug overwrote the predecessor's region).
+        let after = std::fs::metadata(&raw_path).unwrap().len();
+        assert!(
+            after > raw_len_before,
+            "successor record must be appended after the predecessor's (len went {raw_len_before} -> {after})"
+        );
+        let bytes = std::fs::read(&raw_path).unwrap();
+        assert!(
+            bytes.windows(64).any(|w| w == [0xABu8; 64]),
+            "predecessor payload must be intact"
+        );
+        assert!(
+            bytes.windows(48).any(|w| w == [0xCDu8; 48]),
+            "successor payload must be intact (not overwritten)"
+        );
+    }
+
 }
