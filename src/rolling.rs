@@ -880,7 +880,15 @@ impl RollingRuntime {
 
         // 6. Drain: same predicate as the plain SIGTERM path.
         let sip = state.sip_server();
-        let timeout = state.config().graceful_shutdown_timeout();
+        // Rolling handover: the predecessor MUST outlive every call it
+        // handed over — capping the drain force-kills live calls at the
+        // timeout (dev-1 2026-12-09 14:46:02: a call that outlived the
+        // 300s graceful_shutdown_timeout cap was force-exited mid-call;
+        // the UA then hit 481s on the successor and the in-flight CDR was
+        // lost). The successor already serves new traffic; this process
+        // exits as soon as its last handed-over call ends (the drain
+        // predicate below), so no unbounded hang is possible.
+        let timeout: Option<Duration> = None;
         let outcome = crate::shutdown::wait_until_drained(
             || {
                 sip.inner.active_call_registry.count() == 0
