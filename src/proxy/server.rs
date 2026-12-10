@@ -1083,6 +1083,15 @@ impl SipServerBuilder {
         }
 
         let endpoint_local_addrs = transport_layer.get_addrs();
+        // Snapshot the configured bind form for the listener-address
+        // snapshot below (`config` itself is moved into a spawn task).
+        let config_bind_addr = config.addr.clone();
+        let config_listen_ports = [
+            config.udp_port,
+            config.tcp_port,
+            config.tls_port,
+            config.ws_port,
+        ];
         let mut endpoint_builder = endpoint_builder
             .with_cancel_token(cancel_token.clone())
             .with_option(endpoint_option)
@@ -1464,10 +1473,29 @@ impl SipServerBuilder {
             callrecord_sender: self.callrecord_sender,
             callrecord_overflow: self.callrecord_overflow,
             endpoint,
-            local_listen_addrs: endpoint_local_addrs
-                .iter()
-                .map(|a| (a.addr.host.to_string(), a.addr.port.map(|p| p.value())))
-                .collect(),
+            local_listen_addrs: {
+                let mut addrs: Vec<(String, Option<u16>)> = endpoint_local_addrs
+                    .iter()
+                    .map(|a| (a.addr.host.to_string(), a.addr.port.map(|p| p.value())))
+                    .collect();
+                // rsipstack resolves an unspecified bind to the first
+                // enumerated non-127.x interface address, which on
+                // multi-address hosts can be an unrelated address (e.g. a
+                // dummy address parked on `lo` for VM slirp access). The
+                // listener snapshot must preserve the configured bind form
+                // so realm matching keeps its `0.0.0.0` wildcard contract.
+                if config_bind_addr == "0.0.0.0" || config_bind_addr == "::" {
+                    for port in config_listen_ports.into_iter().flatten() {
+                        if !addrs
+                            .iter()
+                            .any(|(h, p)| *p == Some(port) && h == config_bind_addr.as_str())
+                        {
+                            addrs.push((config_bind_addr.clone(), Some(port)));
+                        }
+                    }
+                }
+                addrs
+            },
             dialog_layer,
             dialplan_inspectors: Arc::new(parking_lot::RwLock::new(self.dialplan_inspectors)),
             create_route_invites: self.create_route_invites,
