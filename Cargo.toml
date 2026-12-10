@@ -73,7 +73,7 @@ addon-wholesale = [
 ]
 addon-archive = ["console", "dep:async-compression", "dep:csv-async"]
 addon-transcript = ["console"]
-addon-voicemail = ["console", "dep:url"]
+addon-voicemail = ["console"]
 addon-ivr-editor = ["console", "dep:hex"]
 addon-cc = ["console"]
 
@@ -131,11 +131,12 @@ parking_lot = "0.12"
 dashmap = "6"
 tokio-util = "0.7.18"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+bytemuck = "1"
 tracing = "0.1.43"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
 tracing-appender = "0.2.5"
 tracing-panic = "0.1.2"
-url = { version = "2.5.8", optional = true }
+url = { version = "2.5.8" }
 uuid = { version = "1.23.3", features = ["v4"] }
 clap = { version = "4.6.1", features = ["derive"] }
 toml = "1.1"

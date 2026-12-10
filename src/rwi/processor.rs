@@ -1798,6 +1798,7 @@ impl RwiCommandProcessor {
                                                     Ok(_) => {
                                                         tracing::debug!(%call_id, "Early media SDP applied to caller leg");
                                                         caller_early_sdp = Some(sdp);
+                                                        session.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::EarlyMedia).await;
 
                                                         if !originate_recording_started
                                                             && let Some(config) = originate_ringing_config.as_ref()

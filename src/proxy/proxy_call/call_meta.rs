@@ -67,6 +67,8 @@ pub struct CallMeta {
     pub ring_time: Option<Instant>,
     pub answer_time: Option<Instant>,
     pub hangup_reason: Option<CallRecordHangupReason>,
+    /// Diagnostics from the command that ended this call, persisted only in End.detail.
+    pub hangup_trace_detail: Option<serde_json::Value>,
     /// Which dialog sent the FIRST BYE of the terminal hangup, plus whether
     /// that dialog's REMOTE party is a CC agent — attribution context for the
     /// RWI `call_hangup.hangup_by` normalization (and the CDR / `cc_calls`

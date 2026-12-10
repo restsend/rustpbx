@@ -8,7 +8,7 @@ mod session;
 mod util;
 
 mod conference;
-mod live_transcription;
+mod live_quality;
 mod refer;
 mod supervisor;
 mod transfer;

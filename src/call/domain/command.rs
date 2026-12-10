@@ -473,16 +473,16 @@ pub enum CallCommand {
         reply: oneshot::Sender<Option<(String, std::net::SocketAddr, String)>>,
     },
 
-    /// Start live transcription. Reference-counted: the transcription pump
-    /// starts on the first request and runs until the matching number of
-    /// `StopTranscription` commands (or call end).
-    StartTranscription {
-        /// Optional language override (provider-specific BCP-47 tag).
-        language: Option<String>,
+    /// Explicitly start enabled quality inspection; idempotent when running.
+    StartQualityCheck,
+    /// Explicitly stop inspection. CC subtitle subscribers never issue this.
+    StopQualityCheck,
+    /// Re-target the running inspection's audio sides (quality service
+    /// `{"type":"switch"}`): stop removed sides, connect missing ones.
+    /// Requires the inspection to be running; missing media legs are skipped.
+    QualitySwitchSides {
+        sides: crate::call::quality::QualitySides,
     },
-
-    /// Stop one live-transcription reference (see `StartTranscription`).
-    StopTranscription,
 
     /// Append an event to the session's call trace timeline.
     ///
@@ -1053,7 +1053,8 @@ impl CallCommand {
             self,
             CallCommand::Play { .. }
                 | CallCommand::StartRecording { .. }
-                | CallCommand::StartTranscription { .. }
+                | CallCommand::StartQualityCheck
+                | CallCommand::QualitySwitchSides { .. }
                 | CallCommand::SupervisorListen { .. }
                 | CallCommand::SupervisorWhisper { .. }
                 | CallCommand::SupervisorBarge { .. }
