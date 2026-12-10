@@ -239,6 +239,29 @@ When omitted, the id is derived from `call_id`. Non-hex values correlate
 through events / CDR only — they are not stamped on the wire via the
 `Session-ID` header / UUI (see `session_id_correlation.md`).
 
+**Click-to-dial (third-party call control):**
+
+Ring the user's own phone first and dial the destination once it answers. With
+RWI, originate to the phone, wait for `call_answered`, then blind-transfer the
+call to the destination:
+
+```json
+{ "action": "call.originate", "action_id": "c2d-1",
+  "params": { "call_id": "c2d_1001", "destination": "sip:1001@pbx.local", "caller_id": "4000" } }
+```
+
+```json
+{ "action": "call.transfer", "action_id": "c2d-2",
+  "params": { "call_id": "c2d_1001", "target": "sip:+4930123456@pbx.local" } }
+```
+
+The transfer dials the destination in-session (B2BUA) and connects it to the
+phone; the session keeps its call id, CDR and recording. With
+`blind_transfer_use_refer = true` the phone receives a REFER instead, and a
+phone that rejects it (405/420/501) falls back to the in-session dial. The HTTP
+outbound API does both steps in one request with `"on_answer": {"type": "dial",
+"destination": "..."}`.
+
 **Bridge two calls:**
 
 ```json
@@ -1025,5 +1048,3 @@ rules = ["maintain_call", "log_cdr"]
 4. **Presence**: Agent presence state is not managed in RWI. Use a separate Presence service.
 
 5. **Supervisor audio**: MediaMixer framework is in place but actual audio stream mixing is not yet connected.
-
-6. **3PCC Originate**: TransferController 3PCC fallback integration with originate is TODO (marked in code).

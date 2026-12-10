@@ -127,6 +127,8 @@ async fn dispatch_inner(
             queue, priority, ..
         } => dispatch_enqueue(processor, call_id, queue, *priority).await,
 
+        OnAnswer::Dial { destination } => dispatch_dial(processor, call_id, destination).await,
+
         OnAnswer::Webhook(action) => {
             dispatch_webhook(
                 processor,
@@ -204,6 +206,40 @@ async fn dispatch_bridge(
             DispatchOutcome {
                 success: false,
                 detail: format!("bridge failed: {}", e),
+            }
+        }
+    }
+}
+
+/// Click-to-dial: hand the answered leg to `destination`. A blind transfer
+/// dials the target in-session (B2BUA) unless `blind_transfer_use_refer` is
+/// set; a REFER the phone rejects (405/420/501) falls back to the in-session
+/// dial as well.
+async fn dispatch_dial(
+    processor: &RwiCommandProcessor,
+    call_id: &str,
+    destination: &str,
+) -> DispatchOutcome {
+    if destination.trim().is_empty() {
+        return DispatchOutcome {
+            success: false,
+            detail: "dial failed: empty destination".to_string(),
+        };
+    }
+    let cmd = RwiCommandPayload::Transfer {
+        call_id: call_id.to_string(),
+        target: destination.to_string(),
+    };
+    match processor.process_command(cmd).await {
+        Ok(_) => DispatchOutcome {
+            success: true,
+            detail: format!("dial:{}", destination),
+        },
+        Err(e) => {
+            warn!(%call_id, %destination, error = %e, "click-to-dial failed");
+            DispatchOutcome {
+                success: false,
+                detail: format!("dial failed: {}", e),
             }
         }
     }
