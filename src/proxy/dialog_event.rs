@@ -88,6 +88,10 @@ pub struct LegDialog {
     pub remote_tag: Option<String>,
     pub local_uri: Option<String>,
     pub remote_uri: Option<String>,
+    /// The dialog's media is on hold. Reported as `+sip.rendering="no"` on
+    /// the local target (RFC 4235 §4.1.6.2), the signal BLF keys show as
+    /// "held"; the dialog state itself stays `confirmed`.
+    pub held: bool,
 }
 
 /// A dialog as it appears in a dialog-info document.
@@ -534,11 +538,15 @@ pub fn build_dialog_info_body(entity_uri: &str, version: u32, dialogs: &[DialogI
             let _ = writeln!(xml, "    <duration>{}</duration>", entry.duration_secs);
         }
         if let Some(local) = &dialog.local_uri {
-            let _ = writeln!(
-                xml,
-                "    <local><identity>{}</identity></local>",
-                escape_xml(local)
-            );
+            let local = escape_xml(local);
+            if dialog.held && dialog.state == DialogInfoState::Confirmed {
+                let _ = writeln!(
+                    xml,
+                    "    <local><identity>{local}</identity><target uri=\"{local}\"><param pname=\"+sip.rendering\" pvalue=\"no\"/></target></local>"
+                );
+            } else {
+                let _ = writeln!(xml, "    <local><identity>{local}</identity></local>");
+            }
         }
         if let Some(remote) = &dialog.remote_uri {
             let _ = writeln!(
@@ -584,6 +592,7 @@ mod tests {
             remote_tag: Some("pbx-tag".to_string()),
             local_uri: Some(format!("sip:{entity}@pbx.test")),
             remote_uri: Some("sip:1001@pbx.test".to_string()),
+            held: false,
         }
     }
 
@@ -861,14 +870,52 @@ mod tests {
     }
 
     #[test]
+    fn hold_is_pushed_and_rendered_as_sip_rendering_no() {
+        let manager = DialogEventManager::new();
+        let (sub, mut rx) = subscriber("2000", "sub-1");
+        manager.add_subscriber("1002", sub);
+        rx.try_recv().unwrap();
+
+        let talking = leg("d1", "1002", DialogInfoState::Confirmed);
+        let held = LegDialog {
+            held: true,
+            ..talking.clone()
+        };
+        manager.update_session("s1", vec![talking.clone()]);
+        manager.update_session("s1", vec![held]);
+        manager.update_session("s1", vec![talking]);
+
+        let notifies: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let held_flags: Vec<bool> = notifies.iter().map(|n| n.dialogs[0].dialog.held).collect();
+        assert_eq!(held_flags, vec![false, true, false], "hold and resume each notify");
+
+        let held_body = build_dialog_info_body("sip:1002@pbx.test", 1, &notifies[1].dialogs);
+        assert!(held_body.contains("<state>confirmed</state>"));
+        assert!(held_body.contains(
+            "<local><identity>sip:1002@pbx.test</identity><target uri=\"sip:1002@pbx.test\"><param pname=\"+sip.rendering\" pvalue=\"no\"/></target></local>"
+        ));
+        let resumed_body = build_dialog_info_body("sip:1002@pbx.test", 2, &notifies[2].dialogs);
+        assert!(!resumed_body.contains("+sip.rendering"));
+    }
+
+    #[test]
     fn dialog_info_body_is_well_formed_xml() {
         let body = build_dialog_info_body(
             "sip:1002@pbx.test",
             1,
-            &[DialogInfoEntry {
-                dialog: leg("d1", "1002", DialogInfoState::Early),
-                duration_secs: 5,
-            }],
+            &[
+                DialogInfoEntry {
+                    dialog: leg("d1", "1002", DialogInfoState::Early),
+                    duration_secs: 5,
+                },
+                DialogInfoEntry {
+                    dialog: LegDialog {
+                        held: true,
+                        ..leg("d2", "1002", DialogInfoState::Confirmed)
+                    },
+                    duration_secs: 9,
+                },
+            ],
         );
         let mut reader = quick_xml::Reader::from_str(&body);
         loop {

@@ -220,6 +220,7 @@ async fn call_dialogs_reported_by_sessions_are_visible_per_entity() {
         remote_tag: Some("pbx-tag".into()),
         local_uri: Some("sip:alice@rustpbx.com".into()),
         remote_uri: Some("sip:bob@rustpbx.com".into()),
+        held: false,
     };
     let callee = LegDialog {
         id: "leg-b".into(),
@@ -231,6 +232,7 @@ async fn call_dialogs_reported_by_sessions_are_visible_per_entity() {
         remote_tag: None,
         local_uri: Some("sip:bob@rustpbx.com".into()),
         remote_uri: Some("sip:alice@rustpbx.com".into()),
+        held: false,
     };
     events.update_session("session-1", vec![caller, callee]);
 

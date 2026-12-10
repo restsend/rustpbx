@@ -18216,6 +18216,7 @@ impl SipSession {
             remote_tag,
             local_uri: identity_uri(party),
             remote_uri: identity_uri(peer),
+            held: leg.state == LegState::Hold,
         })
     }
 
