@@ -200,8 +200,8 @@ Some commands support aliases for convenience:
 | `call.transfer.attended` | Attended transfer (consult first) |
 | `call.transfer.complete` | Complete attended transfer |
 | `call.transfer.cancel` | Cancel attended transfer |
-| `call.hold` | Hold call (with optional music) |
-| `call.unhold` | Unhold call |
+| `call.hold` | Hold a leg: re-INVITE with `a=sendonly`, then hold music (optional `music`, else the hold-music chain) |
+| `call.unhold` | Resume a held leg: re-INVITE with `a=sendrecv` and restore the bridged media |
 | `call.set_ringback_source` | Set ringback source |
 | `call.set_var` / `call.get_var` | Set / read a call variable |
 | `call.set_userdata` / `call.get_userdata` | Replace / read the session user data object (see below) |
@@ -659,6 +659,8 @@ Valid `mode` values:
 | `call.transfer.accepted` | REFER target accepted |
 | `call.transfer.failed` | REFER target failed |
 | `call.hangup` | Call ended |
+| `call_held` | A leg was put on hold — by `call.hold` or by the endpoint's own re-INVITE (`sendonly` / `inactive`). Carries `call_id`, `leg_id`, `leg_role` |
+| `call_unheld` | A held leg was resumed — by `call.unhold` or by the endpoint's re-INVITE back to `sendrecv`. Same fields as `call_held` |
 | `call.no_answer` | Outbound leg timed out |
 | `call.busy` | Outbound leg returned 486 Busy |
 | `call_userdata_updated` | Session user data was replaced (carries the full new `user_data` object) |
@@ -889,8 +891,6 @@ context = "ivr_bot"
 2. **Conference Muting**: `conference.mute` / `conference.unmute` emit events but do not actually mute audio in the mixer.
 
 3. **PCM Stream**: `media.stream_start` / `media.inject_start` were removed. Real-time bidirectional PCM is provided by `call.transfer` to a `voip_bridge:` / `bridge:` WebSocket endpoint (works for inbound and outbound calls).
-
-4. **SDP Renegotiation**: Hold/reinvite SDP renegotiation is TODO.
 
 ---
 
