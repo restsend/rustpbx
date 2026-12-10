@@ -1344,15 +1344,22 @@ pub fn create_router_with_access_log(
     // Merge call and WebSocket handlers with static file serving
     let call_routes = crate::handler::ami_router(state.clone()).with_state(state.clone());
     #[allow(unused_mut)]
-    let mut router = router
-        .route(
-            "/api/config/phone",
-            get(phone_config_handler).with_state(state.clone()),
-        )
-        .route(
+    let mut router = router.route(
+        "/api/config/phone",
+        get(phone_config_handler).with_state(state.clone()),
+    );
+    // An enabled addon may take over the ICE servers endpoint; when it does,
+    // the addon's router registers the same configured path and core's static
+    // handler is skipped entirely.
+    if let Some(ice_route) = state.addon_registry.get_ice_servers_route(state.clone()) {
+        router = router.merge(ice_route);
+    } else {
+        router = router.route(
             &ice_servers_path,
             get(iceservers_handler).with_state(state.config().clone()),
-        )
+        );
+    }
+    router = router
         .merge(state.addon_registry.get_routers(state.clone()))
         .nest_service(&static_path, static_files_service)
         .merge(call_routes)
