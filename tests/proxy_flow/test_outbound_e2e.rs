@@ -125,8 +125,8 @@ async fn test_outbound_enqueue_starts_queue_and_rings_agent() -> Result<()> {
         E2eTestServer::start_with_inject(
             cfg,
             E2eTestServerInject {
-            bans: None,
-            queue_enricher: None,
+                bans: None,
+                queue_enricher: None,
                 rwi_gateway: Some(gateway.clone()),
                 ..Default::default()
             },
@@ -258,7 +258,9 @@ async fn test_outbound_click_to_dial_rings_own_phone_then_destination() -> Resul
 
     let gateway: rustpbx::rwi::RwiGatewayRef =
         Arc::new(parking_lot::RwLock::new(rustpbx::rwi::RwiGateway::new()));
-    let mut cfg = test_proxy_config(15061);
+    let proxy_port =
+        portpicker::pick_unused_port().ok_or_else(|| anyhow::anyhow!("no free SIP port"))?;
+    let mut cfg = test_proxy_config(proxy_port);
     cfg.media_proxy = MediaProxyMode::All;
     let server = Arc::new(
         E2eTestServer::start_with_inject(
