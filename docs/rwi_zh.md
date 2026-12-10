@@ -204,8 +204,8 @@ RWI 命令使用 JSON 带标签联合格式。`action` 标识命令类型，`par
 | `call.transfer.attended` | 咨询转接（先咨询） |
 | `call.transfer.complete` | 完成咨询转接 |
 | `call.transfer.cancel` | 取消咨询转接 |
-| `call.hold` | 保持通话（可带音乐） |
-| `call.unhold` | 取消保持 |
+| `call.hold` | 保持某一路：发送 `a=sendonly` 的 re-INVITE，然后播放保持音乐（可选 `music`，否则使用保持音乐链） |
+| `call.unhold` | 恢复保持的一路：发送 `a=sendrecv` 的 re-INVITE 并恢复桥接媒体 |
 | `call.set_ringback_source` | 设置回铃音来源 |
 | `call.set_var` / `call.get_var` | 设置/读取通话变量 |
 | `call.set_userdata` / `call.get_userdata` | 全量替换/读取会话用户数据对象（见下） |
@@ -557,6 +557,8 @@ RWI 命令使用 JSON 带标签联合格式。`action` 标识命令类型，`par
 | `call.transfer.accepted` | REFER 目标接受 |
 | `call.transfer.failed` | REFER 目标失败 |
 | `call.hangup` | 通话结束 |
+| `call_held` | 某一路被保持——由 `call.hold` 或终端自身的 re-INVITE（`sendonly` / `inactive`）触发。包含 `call_id`、`leg_id`、`leg_role` |
+| `call_unheld` | 被保持的一路已恢复——由 `call.unhold` 或终端回到 `sendrecv` 的 re-INVITE 触发。字段同 `call_held` |
 | `call.no_answer` | 出站腿超时 |
 | `call.busy` | 出站腿返回 486 Busy |
 | `call_userdata_updated` | 会话用户数据被全量替换（携带全量新 `user_data` 对象） |
@@ -781,7 +783,6 @@ no_answer_transfer_target = "sip:voicemail@local"
 1. **轨道静音**：通过 Console REST API 提供（`/api/calls/{id}/command` 的 `mute` / `unmute` 动作），不通过 RWI WebSocket 提供。
 2. **会议静音**：`conference.mute` / `conference.unmute` 发出事件，但没有真正静音混音器音频。
 3. **PCM 流**：`media.stream_start` / `media.inject_start` 已移除。通过 `call.transfer` 到 `voip_bridge:` / `bridge:` WebSocket 端点提供实时双向 PCM，支持呼入和外呼。
-4. **SDP 重新协商**：保持/re-INVITE 的 SDP 重新协商仍为 TODO。
 
 ---
 
