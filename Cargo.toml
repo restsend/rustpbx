@@ -68,13 +68,12 @@ addon-wholesale = [
     "dep:async-stream",
     "dep:async-compression",
     "dep:country-emoji",
-    "dep:hex",
     "dep:iso_currency",
 ]
 addon-archive = ["console", "dep:async-compression", "dep:csv-async"]
 addon-transcript = ["console"]
 addon-voicemail = ["console", "dep:url"]
-addon-ivr-editor = ["console", "dep:hex"]
+addon-ivr-editor = ["console"]
 addon-cc = ["console"]
 
 addon-observability = ["metrics-exporter-prometheus"]
@@ -143,7 +142,7 @@ toml_edit = { version = "0.25.12", features = ["serde"] }
 rand = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10.4"
-hex = { version = "0.4.3", optional = true }
+hex = "0.4.3"
 rsipstack = "=0.8.9"
 # 0.4.11 fixes a G.711 µ-law (PCMU) encoder bug: ~12% of samples were
 # emitted as non-standard codes, adding audible quantization noise ("hiss")
