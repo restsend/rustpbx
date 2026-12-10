@@ -1361,6 +1361,13 @@ impl CallModule {
             dialplan.extensions.insert(registration);
         }
 
+        // Cluster child legs (the peer declared the root id and this node
+        // adopted it) keep their quality inspection on the ROOT session at
+        // the dispatching node — see [`crate::call::cookie::ClusterChildLeg`].
+        if Self::inherited_child_session_id(&self.inner.server, cookie, original).is_some() {
+            dialplan.extensions.insert(crate::call::cookie::ClusterChildLeg);
+        }
+
         // Resolve the original-header passthrough rule for the (direct) callee
         // target(s) before moving `targets` into the dialplan. Internal
         // destinations (same realm / registered / home proxy) always

@@ -128,6 +128,7 @@ struct AssignRolesPayload {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ProxySettingsPayload {
+    pub quality: Option<crate::call::quality::QualityConfig>,
     pub realms: Option<Vec<String>>,
     pub registrar_expires: Option<u32>,
     pub max_registrar_expires: Option<u32>,
@@ -566,6 +567,7 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
                 "sip_contact_always_bind": config.sip_contact_always_bind,
             },
             "user_backends": config.proxy.user_backends.clone(),
+            "quality": config.proxy.quality.clone().unwrap_or_default(),
             "locator_webhook": config.proxy.locator_webhook.clone(),
             "rwi_webhook": config.rwi_webhook.clone(),
             "http_router": config.proxy.http_router.clone(),
@@ -2319,6 +2321,29 @@ pub(crate) async fn update_proxy_settings(
     let mut rwi_webhook_value = None;
     let mut remove_rwi_webhook = false;
     let table = ensure_table_mut(&mut doc, "proxy");
+
+    if let Some(quality) = payload.quality {
+        if quality.receive_timeout_secs == 0 {
+            return json_error(StatusCode::BAD_REQUEST, "Quality receive timeout must be positive");
+        }
+        if quality.enabled || !quality.url.is_empty() {
+            match url::Url::parse(&quality.url) {
+                Ok(url) if matches!(url.scheme(), "ws" | "wss") && url.host_str().is_some() => {},
+                _ => return json_error(StatusCode::BAD_REQUEST, "Quality URL must be a ws:// or wss:// endpoint"),
+            }
+        }
+        for (name, value) in &quality.headers {
+            if axum::http::HeaderName::try_from(name.as_str()).is_err()
+                || axum::http::HeaderValue::try_from(value.as_str()).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, "Invalid quality request header");
+            }
+        }
+        match serialize_to_item(&quality, "quality") {
+            Ok(item) => table["quality"] = item,
+            Err(resp) => return resp,
+        }
+        modified = true;
+    }
 
     if let Some(realms) = payload.realms {
         set_string_array(table, "realms", realms);

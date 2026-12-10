@@ -458,6 +458,89 @@ pub async fn routed_op_on_owner(
     }
 }
 
+/// Outcome of a streaming (SSE) owner-routed forward.
+#[derive(Debug)]
+pub enum OwnerStreamOutcome {
+    /// This node hosts the session (or no peers are configured) — the caller
+    /// applies its local handler.
+    ApplyLocally,
+    /// The owner node answered — pipe the response (status + byte stream)
+    /// through to the client unchanged.
+    Streaming(reqwest::Response),
+    /// The registry has no record of the call. Callers fall through to their
+    /// local handler (which answers 404 with its own semantics).
+    UnknownCall,
+    /// The registry backend failed — retryable, never a misleading 404.
+    RegistryUnavailable(String),
+    /// The owner was resolved but no peer matched its node id.
+    OwnerUnreachable,
+}
+
+/// Locate the session's owner and proxy a long-lived GET stream (SSE) from
+/// there — the transcript event tap lives on the node hosting the session.
+///
+/// Same owner-resolution contract as [`routed_op_on_owner`], with two stream
+/// specific differences: the response is piped through as a byte stream (no
+/// buffering, no forward timeout), and there is deliberately NO fan-out
+/// fallback — a stream must come from THE owner; probing every peer would
+/// open empty streams on non-owner nodes. Loop safety: the forwarded request
+/// carries `forwarded_header`, and the peer's handler MUST treat its
+/// presence as "apply locally" (terminal, never re-resolves) — single hop by
+/// construction.
+pub async fn proxy_stream_on_owner(
+    registry: &SessionRegistryRef,
+    peers: &[ClusterPeer],
+    self_node_id: Option<&str>,
+    base_path: &str,
+    client: &reqwest::Client,
+    call_id: &str,
+    relative_path: &str,
+    forwarded_header: (&str, String),
+    authorization: Option<String>,
+) -> OwnerStreamOutcome {
+    if peers.is_empty() {
+        return OwnerStreamOutcome::UnknownCall;
+    }
+    // The client's call_id is passed through verbatim — the owner's handler
+    // applies the same resolution/filter semantics as the local one.
+
+    match locate_owner(registry, call_id).await {
+        OwnerLocation::Unavailable(e) => OwnerStreamOutcome::RegistryUnavailable(e),
+        OwnerLocation::Unknown => OwnerStreamOutcome::UnknownCall,
+        OwnerLocation::Found(owner) => {
+            // Invariant: never HTTP ourselves — apply locally instead.
+            if self_node_id.is_some_and(|self_id| self_id == owner) {
+                return OwnerStreamOutcome::ApplyLocally;
+            }
+            let Some(peer) = peer_for_node_id(peers, &owner) else {
+                return OwnerStreamOutcome::OwnerUnreachable;
+            };
+            let url = format!(
+                "{}/{}",
+                peer_ami_base(peer, base_path),
+                relative_path
+            );
+            let mut req = client.get(&url);
+            if let Some(auth) = authorization {
+                req = req.header(reqwest::header::AUTHORIZATION, auth);
+            }
+            req = req.header(forwarded_header.0, forwarded_header.1);
+            match req.send().await {
+                Ok(resp) => OwnerStreamOutcome::Streaming(resp),
+                Err(error) => {
+                    tracing::warn!(
+                        %call_id,
+                        owner = %owner,
+                        %error,
+                        "streaming forward to owner failed"
+                    );
+                    OwnerStreamOutcome::OwnerUnreachable
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

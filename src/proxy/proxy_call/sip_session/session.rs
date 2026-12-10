@@ -7,7 +7,7 @@ use super::util::{
     parse_dial_target, parse_dtmf_digit, parse_sipfrag_status, route_outbound_leg,
     sip_status_to_hangup_reason, trunk_host_port,
 };
-use super::{live_transcription, transfer};
+use super::{live_quality, transfer};
 use crate::call::app::queue::QueueSignal;
 use crate::call::{DialDirection, OutboundTrunkContext, TrunkContext};
 use crate::proxy::call::parse_allowed_codecs;
@@ -429,8 +429,8 @@ pub struct SipSession {
     /// duration + interruption. `record_play_end` is idempotent via `remove`.
     active_plays: std::collections::HashMap<String, crate::proxy::proxy_call::state::ActivePlay>,
 
-    /// Live transcription state; `None` while nobody subscribes.
-    pub(crate) live_transcription: Option<live_transcription::LiveTranscription>,
+    /// Inspection state, owned by call policy or explicit administrative commands.
+    pub(crate) live_quality: Option<live_quality::LiveQuality>,
 
     /// Currently active mid-call / auto recording (if any).
     active_recording: Option<crate::callrecord::ActiveRecording>,
@@ -1075,41 +1075,29 @@ impl SipSession {
         Ok(Some(sender))
     }
 
-    /// Auto-start live transcription when `[proxy.transcript.remote]
-    /// auto_start = true` **or** the dialplan carries a per-call
-    /// [`TranscriptionPlan`]. Best-effort: failures are logged, never fatal.
-    /// No-op while a transcription is already running — unlike the
-    /// `StartTranscription` command executor, a direct re-run here would
-    /// silently REPLACE the provider and reset its reference count.
-    async fn maybe_autostart_live_transcription(&mut self, at: &'static str) {
-        if self.live_transcription.is_some() {
+    /// Effective enable policy owns inspection; subtitle subscriptions are passive.
+    pub(crate) async fn maybe_autostart_live_quality(&mut self, at: crate::call::quality::QualityStartWhen) {
+        if self.live_quality.is_some() { return; }
+        // Cluster child legs never inspect: the root session at the
+        // dispatching node already streams both sides — a second tap here
+        // would double-bill ASR and duplicate transcripts under one id.
+        if self.context.dialplan.extensions.get::<crate::call::cookie::ClusterChildLeg>().is_some() {
+            debug!(session_id = %self.id, "cluster child leg: quality inspection stays on the root session");
             return;
         }
-        let globally_enabled = self
-            .server
-            .proxy_config
-            .load()
-            .transcript
-            .as_ref()
-            .and_then(|t| t.remote.as_ref())
-            .and_then(|r| r.auto_start)
-            .unwrap_or(false);
-        let per_call_plan = self
-            .context
-            .dialplan
-            .extensions
-            .get::<crate::call::transcription::TranscriptionPlan>()
-            .is_some();
-        if !globally_enabled && !per_call_plan {
-            return;
+        let mut config = self.server.proxy_config.load().quality.clone().unwrap_or_default();
+        if let Some(plan) = self.context.dialplan.extensions.get::<crate::call::quality::QualityPlan>() {
+            config.apply(plan);
         }
-        if let Err(error) = self.start_live_transcription(None).await {
-            warn!(
-                session_id = %self.id,
-                at,
-                %error,
-                "Auto start live transcription failed"
-            );
+        if !config.enabled { return; }
+        if at == crate::call::quality::QualityStartWhen::EarlyMedia
+            && config.start_when != crate::call::quality::QualityStartWhen::EarlyMedia
+        { return; }
+        if let Err(error) = self.start_live_quality().await {
+            warn!(session_id = %self.id, ?at, %error, "Auto start quality inspection failed");
+            self.emit_transcript_rwi_event(&crate::rwi::TranscriptError {
+                call_id: self.context.session_id.clone(), side: None, error: error.to_string(),
+            });
         }
     }
 
@@ -2196,7 +2184,7 @@ impl SipSession {
             dialog_registry_guards: HashMap::new(),
             dtmf_digits: Vec::new(),
             active_plays: std::collections::HashMap::new(),
-            live_transcription: None,
+            live_quality: None,
             active_recording: None,
             completed_recording_segments: Vec::new(),
             recording_seq: 0,
@@ -3904,7 +3892,7 @@ impl SipSession {
         self.legs.set_dialog(caller_id.clone(), dialog_enum);
 
         self.set_auto_recorder_traced(None).await;
-        self.maybe_autostart_live_transcription("originate_answer")
+        self.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::Accepted)
             .await;
         // The caller dialog is already answered when it is attached. Its
         // Confirmed state may have been consumed by the originate setup loop
@@ -10612,6 +10600,7 @@ impl SipSession {
                 warn!(session_id = %self.context.session_id, error = %e, "Failed to send 183 Session Progress");
             } else {
                 info!(session_id = %self.context.session_id, "Sent 183 Session Progress with early media");
+                self.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::EarlyMedia).await;
             }
         }
 
@@ -11479,6 +11468,7 @@ impl SipSession {
                                         );
                                     }
                                     }
+                                    self.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::EarlyMedia).await;
                                 } else {
                                     if let Some(dialog) = self.caller_dialog.as_ref() {
                                         if let Err(e) = dialog.ringing(
@@ -12339,7 +12329,6 @@ impl SipSession {
         // The answer timing installs its recorder immediately before 200 OK.
         self.set_auto_recorder_traced(Some(crate::config::RecordingAutoStartAt::Answer))
             .await;
-        self.maybe_autostart_live_transcription("call_answer").await;
 
         if let Some(answer_sdp) = answer_sdp {
             let mut headers = Self::sdp_headers();
@@ -12371,6 +12360,9 @@ impl SipSession {
         if let Some(peer) = self.media_leg(&LegId::from("caller")) {
             peer.accept();
         }
+
+        // PCM taps need the committed caller profile, not the provisional offer.
+        self.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::Accepted).await;
 
         // A call has been answered (real callee or app) — any in-progress
         // blind transfer is over. Reconcile the watchdog: it is suppressed
@@ -13744,8 +13736,8 @@ impl SipSession {
         // and Drop.
         self.cancel_token.cancel();
 
-        // Stop live transcription (closes ASR streams, emits transcript_ended).
-        self.stop_live_transcription("call_ended").await;
+        // Stop inspection connections and emit transcript_ended.
+        self.stop_live_quality("call_ended").await;
 
         // Flush any in-flight media plays that finished naturally (without an
         // explicit stop) so the trace shows their full duration + completion.
@@ -15145,6 +15137,7 @@ impl SipSession {
                 // The End event is pushed directly (not via record_trace), so
                 // stamp its timestamp explicitly or it would render as "+0ms".
                 let mut end = end;
+                end.detail = self.meta.hangup_trace_detail.clone();
                 end.ts = self.context.start_time.elapsed().as_millis() as i64;
                 trace.push(end);
             }
@@ -16435,17 +16428,13 @@ impl SipSession {
                 Self::ok_or_failure(self.media.recording.resume_recording())
             }
 
-            CallCommand::StartTranscription { language } => {
-                // Reference-counted: bump the count when already running.
-                if let Some(lt) = self.live_transcription.as_mut() {
-                    lt.refs += 1;
-                    return CommandResult::success();
-                }
-                match self.start_live_transcription(language).await {
+            CallCommand::StartQualityCheck => {
+                if self.live_quality.is_some() { return CommandResult::success(); }
+                match self.start_live_quality().await {
                     Ok(_) => CommandResult::success(),
                     Err(e) => {
                         // Surface the failure to subscribers (SSE / webhook).
-                        self.emit_typed_rwi_event(&crate::rwi::TranscriptError {
+                        self.emit_transcript_rwi_event(&crate::rwi::TranscriptError {
                             call_id: self.context.session_id.clone(),
                             side: None,
                             error: e.to_string(),
@@ -16455,16 +16444,17 @@ impl SipSession {
                 }
             }
 
-            CallCommand::StopTranscription => match self.live_transcription.as_mut() {
-                None => CommandResult::success(),
-                Some(lt) => {
-                    lt.refs = lt.refs.saturating_sub(1);
-                    if lt.refs == 0 {
-                        self.stop_live_transcription("stopped").await;
-                    }
-                    CommandResult::success()
+            CallCommand::StopQualityCheck => {
+                self.stop_live_quality("stopped").await;
+                CommandResult::success()
+            }
+
+            CallCommand::QualitySwitchSides { sides } => {
+                match self.switch_quality_sides(sides).await {
+                    Ok(()) => CommandResult::success(),
+                    Err(e) => CommandResult::failure(e.to_string()),
                 }
-            },
+            }
 
             CallCommand::Transfer {
                 leg_id,
@@ -18210,6 +18200,9 @@ impl SipSession {
         if cmd.reason.is_some() && self.meta.hangup_reason.is_none() {
             self.meta.hangup_reason = cmd.reason.clone();
         }
+        if cmd.trace_detail.is_some() && self.meta.hangup_trace_detail.is_none() {
+            self.meta.hangup_trace_detail = cmd.trace_detail.clone();
+        }
 
         // RTP-inactivity watchdog: surface exactly which side went silent in
         // the call trace and CDR metadata. Recorded unconditionally (even when
@@ -18627,6 +18620,19 @@ impl SipSession {
     }
 
     /// Emit a typed call lifecycle event via the new generic gateway API.
+    /// Transcript-family events (started/segment/final/error/ended) also fan
+    /// out to context subscribers: any RWI session that subscribed to the
+    /// call id mirrors the stream alongside the owner. Owner delivery and
+    /// cache/webhook behavior are unchanged (single dispatch pass).
+    /// (0.5.1 deviation: main's `refresh_rwi_meta()` pre-step is omitted —
+    /// the typed event-sections machinery it feeds does not exist here yet.)
+    pub(crate) fn emit_transcript_rwi_event<E: crate::rwi::RwiEventSpec>(&self, event: &E) {
+        if let Some(ref gw) = self.server.rwi_gateway {
+            let g = gw.read();
+            g.send_to_owner_and_fan_out(event);
+        }
+    }
+
     pub(crate) fn emit_typed_rwi_event<E: crate::rwi::RwiEventSpec>(&self, event: &E) {
         if let Some(ref gw) = self.server.rwi_gateway {
             let g = gw.read();
