@@ -566,7 +566,7 @@ impl PresenceManager {
         state: PresenceState,
         source: &EventSource,
     ) -> Option<PresenceState> {
-        self.update_state_internal(identity, state, source, false, |_| true)
+        self.update_state_internal(identity, state, source, false, |_, _| true)
             .await
     }
 
@@ -577,7 +577,18 @@ impl PresenceManager {
         state: PresenceState,
         source: &EventSource,
     ) -> Option<PresenceState> {
-        self.update_state_internal(identity, state, source, true, |_| true)
+        self.update_projected_state_if(identity, state, source, |_, _| true)
+            .await
+    }
+
+    pub(crate) async fn update_projected_state_if(
+        &self,
+        identity: &str,
+        state: PresenceState,
+        source: &EventSource,
+        can_update: impl FnOnce(Option<&PresenceState>, &PresenceState) -> bool,
+    ) -> Option<PresenceState> {
+        self.update_state_internal(identity, state, source, true, can_update)
             .await
     }
 
@@ -587,13 +598,13 @@ impl PresenceManager {
         mut state: PresenceState,
         source: &EventSource,
         preserve_publication: bool,
-        can_update: impl FnOnce(Option<&PresenceState>) -> bool,
+        can_update: impl FnOnce(Option<&PresenceState>, &PresenceState) -> bool,
     ) -> Option<PresenceState> {
         let old_state = {
             let mut map = self.states.write();
             // Recheck implicit registration recovery against the latest business
             // state under the same lock that installs the recovered state.
-            if !can_update(map.get(identity)) {
+            if !can_update(map.get(identity), &state) {
                 return None;
             }
             if preserve_publication && state.status != PresenceStatus::Offline {
@@ -1102,7 +1113,7 @@ impl PresenceManager {
                         next.note = st.note;
                     }
 
-                    self.update_state_internal(&user, next, source, false, |latest| {
+                    self.update_state_internal(&user, next, source, false, |latest, _| {
                         header_status.is_some()
                             || latest.map_or(!is_refresh, |state| {
                                 state.status == PresenceStatus::Offline

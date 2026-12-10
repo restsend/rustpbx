@@ -227,6 +227,20 @@ pub trait Locator: Send + Sync {
     fn set_event_lock(&self, _lock: Option<LocatorEventLock>) {}
     async fn register(&self, username: &str, realm: Option<&str>, location: Location)
     -> Result<()>;
+    /// Persist a registration and return its refresh status under the local
+    /// event lock. The caller keeps the guard until the matching event is sent.
+    async fn register_serialized(
+        &self,
+        username: &str,
+        realm: Option<&str>,
+        location: Location,
+        event_lock: &LocatorEventLock,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, bool)> {
+        let guard = event_lock.clone().lock_owned().await;
+        let refresh = location.expires > 0 && self.has_active_bindings(username, realm).await?;
+        self.register(username, realm, location).await?;
+        Ok((guard, refresh))
+    }
     async fn has_active_bindings(&self, username: &str, realm: Option<&str>) -> Result<bool>;
     /// True when `username` still has at least one non-expired binding.
     ///
@@ -256,6 +270,17 @@ pub trait Locator: Send + Sync {
         _local_lock: &LocatorEventLock,
     ) -> Result<ActiveRegistrationSnapshot> {
         Ok(ActiveRegistrationSnapshot::default())
+    }
+
+    /// Pin registration absence for the same identities as
+    /// `has_active_binding_for_user`, across all realms, until the caller
+    /// commits its decision. An unsupported backend cannot prove absence.
+    async fn lock_active_registrations_for_users(
+        &self,
+        _users: &[String],
+        _local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        anyhow::bail!("locator does not support locking registration absence")
     }
 
     async fn unregister(&self, username: &str, realm: Option<&str>) -> Result<()>;
@@ -1119,6 +1144,25 @@ impl Locator for MemoryLocator {
             _local_lock: Some(lock),
             ..Default::default()
         })
+    }
+
+    async fn lock_active_registrations_for_users(
+        &self,
+        users: &[String],
+        local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        let lock = local_lock.clone().try_lock_owned()?;
+        let mut snapshot = ActiveRegistrationSnapshot {
+            _local_lock: Some(lock),
+            ..Default::default()
+        };
+        for user in users {
+            snapshot.bindings.extend(self.active_bindings_for_user(user).await?);
+            if !snapshot.bindings.is_empty() {
+                break;
+            }
+        }
+        Ok(snapshot)
     }
 
     /// Full scan: a registration may be keyed under ANY realm
