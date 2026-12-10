@@ -753,6 +753,12 @@ impl RollingRuntime {
 
     pub fn unregister_real_close(&self, kind: &str, peer: SocketAddr) {
         self.real_closes.remove(&(kind.to_string(), peer));
+        // Drop the Call-ID attributions that pointed at this connection —
+        // otherwise the table grows once per Call-ID for the life of the
+        // process, and a recycled peer address inherits stale ownership.
+        self.callid_owners.retain(|_, owner| {
+            !(owner.0 == kind && owner.1 == peer)
+        });
     }
 
     /// Record that `callid` (wire format, as seen in the SIP frame) travels
@@ -1276,6 +1282,9 @@ impl RollingRuntime {
                         for key in batch {
                             if let Some((_, close_fn)) = runtime.real_closes.remove(&key) {
                                 debug!(peer = %key.1, kind = %key.0, "rolling: evicting idle connection");
+                                runtime
+                                    .callid_owners
+                                    .retain(|_, owner| !(owner.0 == key.0 && owner.1 == key.1));
                                 close_fn();
                                 evicted += 1;
                                 // Spread the disconnects inside the round.
@@ -2149,6 +2158,54 @@ pub async fn ami_forward_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callid_owner_registration_and_cleanup() {
+        let rt = test_runtime();
+        let a1: SocketAddr = "10.7.0.3:5060".parse().unwrap();
+        let a2: SocketAddr = "10.7.0.4:5060".parse().unwrap();
+
+        rt.register_call_owner("call-one", "Ws", a1);
+        rt.register_call_owner("call-two", "Ws", a1);
+        rt.register_call_owner("call-three", "Ws", a2);
+        assert_eq!(rt.callid_owners.len(), 3);
+
+        // Re-register same Call-ID (idempotent, ownership moves).
+        rt.register_call_owner("call-one", "Ws", a2);
+        assert_eq!(rt.callid_owners.len(), 3);
+        assert_eq!(
+            rt.callid_owners.get("call-one").map(|e| e.1),
+            Some(a2)
+        );
+
+        // Unregistering a connection drops only the attributions that point
+        // at it — call-one was MOVED to a2, so it survives; call-two still
+        // points at a1 and is dropped.
+        rt.unregister_real_close("Ws", a1);
+        assert!(
+            rt.callid_owners.contains_key("call-one"),
+            "call-one moved to a2 — must survive a1's unregister"
+        );
+        assert!(
+            !rt.callid_owners.contains_key("call-two"),
+            "call-two owned by a1 — must be dropped with a1"
+        );
+        assert!(rt.callid_owners.contains_key("call-three"));
+    }
+
+    #[test]
+    fn connection_has_live_dialog_matches_owner() {
+        let rt = test_runtime();
+        let a1: SocketAddr = "10.7.0.3:5060".parse().unwrap();
+        let a2: SocketAddr = "10.7.0.4:5060".parse().unwrap();
+        rt.register_call_owner("live-call", "Ws", a1);
+
+        let live = vec!["live-call".to_string()];
+        assert!(rt.connection_has_live_dialog("Ws", &a1, &live));
+        assert!(!rt.connection_has_live_dialog("Ws", &a2, &live));
+        assert!(!rt.connection_has_live_dialog("Ws", &a1, &[]));
+    }
+
 
     fn test_runtime() -> Arc<RollingRuntime> {
         RollingRuntime::new(RollingConfig::default(), "0.0.0.0:18081")

@@ -1846,16 +1846,20 @@ impl SipServer {
             //   agent is offline until the successor takes over and they
             //   reconnect (dev-1 2026-12-09 10:49:58: REGISTER 503'd
             //   mid-window on the xwork UA).
-            // - INVITE (2026-12-10 lc2enl4en): a NEW call placed by an
-            //   agent whose WebSocket still belongs to the draining
-            //   generation used to be rejected 503 — the idle-connection
-            //   eviction reconnects idle agents onto the successor, but a
-            //   connection WITH a live call is kept, and a second call
-            //   placed on that kept connection was unreachable from the
-            //   successor. Accepting the INVITE lets the draining
+            // - INVITE and its CANCEL (2026-12-10 lc2enl4en): a NEW call
+            //   placed by an agent whose WebSocket still belongs to the
+            //   draining generation used to be rejected 503 — the
+            //   idle-connection eviction reconnects idle agents onto the
+            //   successor, but a connection WITH a live call is kept, and a
+            //   second call placed on that kept connection was unreachable
+            //   from the successor. Accepting the INVITE lets the draining
             //   generation serve it normally; the drain cap
             //   (rolling.rs drain_cap_secs) still bounds its lifetime, so
             //   the handover completes even with continuing call volume.
+            //   CANCEL rides along: a CANCEL's To header carries no tag
+            //   (the cancelled INVITE has no final response yet), so
+            //   rejecting CANCEL here would make the hangup button dead
+            //   during the drain window while the INVITE kept ringing.
             if crate::shutdown::is_draining() {
                 let to_tag = tx
                     .original
@@ -1864,7 +1868,8 @@ impl SipServer {
                     .ok()
                     .flatten();
                 let exempt = tx.original.method == rsipstack::sip::Method::Register
-                    || tx.original.method == rsipstack::sip::Method::Invite;
+                    || tx.original.method == rsipstack::sip::Method::Invite
+                    || tx.original.method == rsipstack::sip::Method::Cancel;
                 if to_tag.is_none() && !exempt {
                     let code = if tx.original.method == rsipstack::sip::Method::Options {
                         rsipstack::sip::StatusCode::ServerInternalError
