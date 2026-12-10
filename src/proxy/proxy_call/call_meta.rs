@@ -1,10 +1,27 @@
-use crate::call::domain::{ReturnAppSpec, RtpTimeoutSide, TransferOutcome};
+use crate::call::domain::{ReturnAppSpec, RtpTimeoutSide, TransferOutcome, TransferTimeouts};
 use crate::callrecord::CallRecordHangupReason;
 use crate::proxy::proxy_call::state::SessionHangupMessage;
 use rsipstack::dialog::DialogId;
 use rsipstack::sip::StatusCode;
 use std::collections::HashSet;
 use std::time::Instant;
+
+/// One outstanding synchronous transfer and its connected-segment deadline.
+pub struct PendingTransfer {
+    pub outcome: TransferOutcome,
+    pub timeouts: TransferTimeouts,
+    pub deadline: Option<tokio::time::Instant>,
+}
+
+impl PendingTransfer {
+    pub fn new(timeouts: TransferTimeouts) -> Self {
+        Self {
+            outcome: TransferOutcome::NotConnected,
+            timeouts,
+            deadline: None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct CallMeta {
@@ -18,14 +35,6 @@ pub struct CallMeta {
     pub root_session_id: Option<String>,
     /// Verified business parent of a device-dialed consultation.
     pub consult_parent_session_id: Option<String>,
-    /// Main-call direction captured when the consultation parent was
-    /// verified. The synthesized local-3-way conference family attributes
-    /// its business facts to the MAIN call, so its events must carry the
-    /// parent's direction, not the consult leg's `outbound` (2026-12-02
-    /// vendor report). `None` when the parent's meta was not resolvable at
-    /// consult setup — the event then falls back to the meta-level
-    /// enrichment like today.
-    pub consult_parent_direction: Option<String>,
     /// Originator's consultation ID for business events on the receiving node.
     pub consult_session_id: Option<String>,
     /// Declared dial intent inherited from the dispatching node when this
@@ -126,6 +135,9 @@ pub struct CallMeta {
     /// return is one-shot.
     pub transfer_return_app: Option<ReturnAppSpec>,
     pub pending_transfer_outcome: Option<TransferOutcome>,
+    /// Outstanding synchronous transfer with its connect/max-duration
+    /// deadlines (0.5.1 awaited-transfer contract).
+    pub pending_transfer: Option<PendingTransfer>,
     /// Ordered diagnostic timeline of the call (ring → answer → ivr → queue →
     /// transfer → bridge → hold/resume → plays → hangup). Persisted into the
     /// call-record `metadata["trace"]` array by `record_snapshot`.
@@ -221,5 +233,13 @@ mod tests {
             effective_queue_name(&meta).as_deref(),
             Some("Sales Hotline")
         );
+    }
+}
+
+impl CallMeta {
+    pub(crate) fn set_transfer_outcome(&mut self, outcome: TransferOutcome) {
+        self.pending_transfer
+            .get_or_insert_with(|| PendingTransfer::new(TransferTimeouts::default()))
+            .outcome = outcome;
     }
 }

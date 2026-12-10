@@ -1157,7 +1157,7 @@ impl RwiGateway {
             let serde_json::Value::Object(mut map) = payload else {
                 unreachable!("event payloads are objects by construction");
             };
-            merge_event_context(&mut map, Some(ctx));
+            merge_event_context(&mut map, Some(&ctx));
             if let Some(source) = own_transfer_stash {
                 map.entry("transfer_source".to_string()).or_insert(
                     serde_json::to_value(&source).unwrap_or(serde_json::Value::Null),
@@ -1800,7 +1800,7 @@ mod tests {
         });
         gw.send_to_owner(&crate::rwi::CallTransferred {
             call_id: "call-transfer".into(), transfer_target: Some("sip:1002@example.test".into()),
-            transfer_target_type: Some("sip".into()), transfer_source: None,
+            transfer_target_type: Some("sip".into()), transfer_source: None, direction: None,
         });
         gw.meta_store.insert("call-transfer".into(), crate::rwi::proto::CallMeta {
             agent_id: Some("1002".into()),
@@ -1841,6 +1841,7 @@ mod tests {
 
         gw.send_to_owner(&crate::rwi::CallTransferred {
             call_id: "c1".into(),
+            direction: None,
             transfer_target: Some("sip:1003@rustpbx.com".into()),
             transfer_target_type: Some("sip".into()),
             transfer_source: Some(crate::rwi::TransferSource {
@@ -2966,6 +2967,7 @@ mod tests {
         });
         let transfer = crate::rwi::CallTransferred {
             call_id: "root".into(),
+            direction: Some("inbound".into()),
             transfer_target: Some("sip:1003@example.test".into()),
             transfer_target_type: Some("sip".into()),
             transfer_source: Some(crate::rwi::TransferSource {

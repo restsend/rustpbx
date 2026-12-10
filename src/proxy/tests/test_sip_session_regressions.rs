@@ -6739,6 +6739,7 @@ async fn toivr_transfer_from_queue_agent_detaches_old_leg_and_redacts_event() {
             ("X-Route-Metadata".to_string(), "workflow=feedback".to_string()),
             ("X-Trace-Context".to_string(), "trace-test".to_string()),
         ]),
+        crate::call::domain::TransferTimeouts::default(),
     ).await;
     assert!(result.is_ok(), "toivr transfer should succeed: {:?}", result);
     assert_eq!(

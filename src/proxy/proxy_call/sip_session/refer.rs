@@ -242,6 +242,10 @@ impl SipSession {
                         .meta_store
                         .get_sync(&original_session_id)
                         .and_then(|m| m.transfer_source),
+                    direction: g
+                        .meta_store
+                        .get_sync(&original_session_id)
+                        .and_then(|m| m.direction),
                 });
             }
         });
@@ -680,8 +684,11 @@ impl SipSession {
             self.stash_transfer_source(source.clone());
             self.mark_transferred_with(Some(serde_json::json!({"target": target_uri, "kind": "sip"})));
             let transfer = crate::rwi::CallTransferred {
-                call_id: self.context.session_id.clone(), transfer_target: Some(target_uri.to_string()),
-                transfer_target_type: Some("sip".into()), transfer_source: source,
+                call_id: self.context.session_id.clone(),
+                transfer_target: Some(target_uri),
+                transfer_target_type: Some("sip".into()),
+                transfer_source: source,
+                direction: self.transfer_event_direction(),
             };
             if let Some(gateway) = self.server.rwi_gateway.as_ref() {
                 self.refresh_rwi_meta();

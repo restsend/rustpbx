@@ -470,6 +470,10 @@ impl TransferController {
                 .meta_store
                 .get_sync(&call_id)
                 .and_then(|m| m.transfer_source),
+            direction: gw
+                .meta_store
+                .get_sync(&call_id)
+                .and_then(|m| m.direction),
         });
 
         Ok(transaction)
@@ -650,6 +654,10 @@ impl TransferController {
                             .meta_store
                             .get_sync(&completed_tx.call_id)
                             .and_then(|m| m.transfer_source),
+                        direction: gw
+                            .meta_store
+                            .get_sync(&completed_tx.call_id)
+                            .and_then(|m| m.direction),
                     });
                     return Some(completed_tx);
                 }

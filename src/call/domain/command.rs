@@ -110,6 +110,8 @@ pub enum TransferOutcome {
     NotConnected,
     /// Target connected and later ended (caller may resume IVR).
     TargetEnded,
+    /// Connected target was ended by its configured segment-duration limit.
+    MaxDuration,
     /// CPA: callee busy / rejected the call (SIP 486/600/603…).
     Busy,
     /// CPA: ring timeout / temporarily unavailable (SIP 408/480…).
@@ -118,6 +120,13 @@ pub enum TransferOutcome {
     Failed,
     /// CPA: request cancelled before answer (SIP 487).
     Cancelled,
+}
+
+/// Optional deadlines for a synchronous SIP transfer; omitted values preserve existing policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferTimeouts {
+    pub connect_timeout_ms: Option<std::num::NonZeroU64>,
+    pub max_duration_ms: Option<std::num::NonZeroU64>,
 }
 
 impl TransferOutcome {
@@ -270,6 +279,8 @@ pub enum CallCommand {
         leg_id: LegId,
         target: String,
         headers: HashMap<String, String>,
+        #[serde(default)]
+        timeouts: Option<TransferTimeouts>,
     },
 
     /// Customer-anchored blind transfer (CC `POST /cc/calls/{id}/transfer`).

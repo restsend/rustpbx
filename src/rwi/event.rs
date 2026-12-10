@@ -147,7 +147,7 @@ impl RwiEvent {
             other => unreachable!("event envelope must serialize to a JSON object, got: {other:?}"),
         };
         let mut payload = payload;
-        merge_event_context(&mut payload, ctx.cloned());
+        merge_event_context(&mut payload, ctx);
         RwiEvent {
             event_type: E::TYPE,
             kind: E::KIND,
@@ -165,53 +165,73 @@ impl RwiEvent {
 /// extend this list — the wire contract tests catch a missing field.
 pub fn merge_event_context(
     payload: &mut serde_json::Map<String, serde_json::Value>,
-    ctx: Option<EventCallContext>,
+    ctx: Option<&EventCallContext>,
 ) {
     let Some(ctx) = ctx else { return };
     let put = |map: &mut serde_json::Map<String, serde_json::Value>,
                    key: &'static str,
                    value: Option<serde_json::Value>| {
         if let Some(value) = value {
+            // Identity pairing (2026-12-08 vendor contract): an event that
+            // names its own `agent_id` must never inherit ANOTHER agent's
+            // `agent_name` from the call context — the name stays absent
+            // instead (the consumer requires same-person or blank). The
+            // consultation origin events carry the chairman's id while the
+            // consult session's context has already moved to the consulted
+            // agent. Field order guarantees `agent_id` is decided first.
+            if key == "agent_name" {
+                let event_agent = map
+                    .get("agent_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let ctx_agent = ctx.agent_id.as_deref();
+                if matches!(
+                    (event_agent, ctx_agent),
+                    (Some(a), Some(c)) if a != c
+                ) {
+                    return;
+                }
+            }
             map.entry(key.to_string()).or_insert(value);
         }
     };
-    put(payload, "session_id", ctx.session_id.map(serde_json::Value::String));
+    put(payload, "session_id", ctx.session_id.clone().map(serde_json::Value::String));
     // Control session of a split trunk re-entry (present only when the visit
     // runs on a session distinct from its trusted business root).
     put(
         payload,
         "routing_session_id",
-        ctx.routing_session_id.map(serde_json::Value::String),
+        ctx.routing_session_id.clone().map(serde_json::Value::String),
     );
     put(
         payload,
         "consult_parent_session_id",
-        ctx.consult_parent_session_id.map(serde_json::Value::String),
+        ctx.consult_parent_session_id.clone().map(serde_json::Value::String),
     );
     put(
         payload,
         "consult_session_id",
-        ctx.consult_session_id.map(serde_json::Value::String),
+        ctx.consult_session_id.clone().map(serde_json::Value::String),
     );
-    put(payload, "caller", ctx.caller.map(serde_json::Value::String));
-    put(payload, "callee", ctx.callee.map(serde_json::Value::String));
-    put(payload, "caller_name", ctx.caller_name.map(serde_json::Value::String));
-    put(payload, "callee_name", ctx.callee_name.map(serde_json::Value::String));
-    put(payload, "direction", ctx.direction.map(serde_json::Value::String));
-    put(payload, "trunk", ctx.trunk.map(serde_json::Value::String));
-    put(payload, "app_id", ctx.app_id.map(serde_json::Value::String));
+    put(payload, "caller", ctx.caller.clone().map(serde_json::Value::String));
+    put(payload, "callee", ctx.callee.clone().map(serde_json::Value::String));
+    put(payload, "caller_name", ctx.caller_name.clone().map(serde_json::Value::String));
+    put(payload, "callee_name", ctx.callee_name.clone().map(serde_json::Value::String));
+    put(payload, "direction", ctx.direction.clone().map(serde_json::Value::String));
+    put(payload, "trunk", ctx.trunk.clone().map(serde_json::Value::String));
+    put(payload, "app_id", ctx.app_id.clone().map(serde_json::Value::String));
     put(
         payload,
         "routing_target",
-        ctx.routing_target.map(serde_json::Value::String),
+        ctx.routing_target.clone().map(serde_json::Value::String),
     );
-    put(payload, "agent_id", ctx.agent_id.map(serde_json::Value::String));
-    put(payload, "agent_name", ctx.agent_name.map(serde_json::Value::String));
-    put(payload, "queue_id", ctx.queue_id.map(serde_json::Value::String));
-    if let Some(root) = ctx.root {
+    put(payload, "agent_id", ctx.agent_id.clone().map(serde_json::Value::String));
+    put(payload, "agent_name", ctx.agent_name.clone().map(serde_json::Value::String));
+    put(payload, "queue_id", ctx.queue_id.clone().map(serde_json::Value::String));
+    if let Some(root) = ctx.root.clone() {
         put(payload, "root", Some(serde_json::json!(root)));
     }
-    for (key, val) in ctx.sections {
+    for (key, val) in ctx.sections.clone() {
         payload.entry(key).or_insert(val);
     }
 }
@@ -857,6 +877,13 @@ pub struct CallTransferred {
     /// call was in, or the agent / REFER party that initiated the transfer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_source: Option<TransferSource>,
+    /// Main call flow direction captured at emission from the owning call.
+    /// The transfer executes on the dispatch node, whose RWI meta may carry
+    /// a realm-based classification that disagrees with the business flow —
+    /// the CCF maps the transfer release (65) callType from this field, so
+    /// it must not depend on per-node enrichment (vendor A2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
 }
 rwi_event!(CallTransferred, "call_transferred", kind: lifecycle | transfer, fields: transfer_target | transfer_source);
 
@@ -971,6 +998,53 @@ impl RwiEventSpec for CallConsultationOutcome<'_> {
     }
 }
 
+/// One consulted seat's independent consultation ended because it joined
+/// the chairman's client-side local conference (2026-12-08 vendor
+/// feedback, acceptance #1). Emitted per released seat BEFORE the
+/// conference room events, so the consumer records the `callType=4`
+/// release for each agent at the join instant; the later real BYE keeps
+/// its own facts (marked `consult_released_at_merge`).
+///
+/// `agent_id`/`agent_name` name the released seat itself: the chairman's
+/// seat for the originator's dialog, the consulted agent for its dispatch
+/// leg — never a different seat.
+///
+/// The wire names are mode-independent on purpose: `release_reason` is
+/// `"conference_merge"` and the echo marker is
+/// `consult_released_at_merge`. The contract is defined by the business
+/// action — a consult seat released at the merge edge — so a server-mixed
+/// 3-way can emit the very same events; only `conference_mode` on the room
+/// events tells who mixes.
+#[derive(Debug, Clone, Serialize)]
+pub struct CallConsultationReleased {
+    /// The consult connection the released seat belonged to.
+    pub call_id: String,
+    pub session_id: String,
+    pub consult_session_id: String,
+    /// The main call the local conference belongs to.
+    pub consult_parent_session_id: String,
+    /// The released seat's own agent identity.
+    pub agent_id: String,
+    /// Always paired with `agent_id`; empty when the seat's display name
+    /// cannot be resolved (never another seat's name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    /// Leg of the released seat on the consult connection (`caller` for
+    /// the chairman's dialog, the dispatched leg id for the consulted
+    /// agent).
+    pub leg_id: String,
+    /// `chairman` (originator's dialog) or `consulted` (the dispatched /
+    /// consulted leg).
+    pub leg_role: String,
+    /// The main call's direction; omitted when unresolvable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    /// Why the independent consultation ended.
+    pub release_reason: String,
+}
+rwi_event!(CallConsultationReleased, "call_consultation_released");
+
+/// An answered SIP handoff that originated in a route-point jump.
 /// An answered SIP handoff that originated in a route-point jump (`_ivr_resume`).
 /// Shares the `call_transferred` wire type; `handoff_id` correlates the jump
 /// with the JumpIvr invocation that requested it.
@@ -1250,26 +1324,33 @@ rwi_event!(CallBridged, "call_bridged", none);
 #[derive(Debug, Clone, Serialize)]
 pub struct ConferenceCreated {
     pub conf_id: String,
-    /// Root call id when the room is created for a specific call (e.g. the
-    /// client-side local 3-way merge synthesized from the
-    /// `consult-state=merged` marker). Without it `call_id()` is `None` and
-    /// `RwiGateway::send_to_owner` drops the event before any subscriber or
-    /// webhook sees it; the plain RWI `conference.create` command path keeps
-    /// it absent (broadcast, unenriched — historical wire shape).
+    /// The local 3-way room hangs on the MAIN call: the envelope `call_id`
+    /// is the main call id, so the consumer attributes the room (and its
+    /// `conference_mode`) to the main call instead of classifying it as a
+    /// consult fact (2026-12-08 vendor feedback P0-3). Without it
+    /// `call_id()` is `None` and `RwiGateway::send_to_owner` drops the event
+    /// before any subscriber or webhook sees it; the plain RWI
+    /// `conference.create` command path keeps it absent (broadcast,
+    /// unenriched — historical wire shape).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
-    /// Business actor of the room creation — the consultation originator
-    /// (chairman), not the consulted agent the synthesized session's meta
-    /// carries. The meta-level `agent_id` enrichment only fills absent keys,
-    /// so an explicit value here always wins (2026-12-02 vendor report).
+    /// Explicit local-conference mode, agreed with the consumer
+    /// (`client_local`). Presence tells the consumer to treat the room as a
+    /// device-side mix on the main call instead of a server-side merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-    /// Main-call direction of the business fact. The synthesized session is
-    /// the outbound consult leg, so the meta-level `direction` enrichment
-    /// would report the consult's direction; the conference add belongs to
-    /// the main call.
+    pub conference_mode: Option<String>,
+    /// The consult connection the room was merged from (the third party's
+    /// membership leg lives here). Explicit so the consumer can relate the
+    /// room back to the consult connection without string conventions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub direction: Option<String>,
+    pub consult_session_id: Option<String>,
+    /// The main call the local-3-way room hangs on (the parent of the
+    /// consult connection). Required by the consumer's contract so the
+    /// room face carries the full four-id linkage (2026-12-08 vendor
+    /// timing spec 2.2); absent on the plain RWI `conference.create`
+    /// command path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_parent_session_id: Option<String>,
 }
 rwi_event!(ConferenceCreated, "conference_created", option: call_id);
 
@@ -1560,22 +1641,34 @@ rwi_event!(ConferenceError, "conference_error", none);
 pub struct ConferenceMemberJoined {
     pub conf_id: String,
     pub call_id: String,
-    /// Session-local leg identity + role snapshot for synthesized members
-    /// (client-side local 3-way merge). Absent on the RWI
+    /// The consult connection the third party's membership leg lives on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_session_id: Option<String>,
+    /// The main call the local-3-way room hangs on (see
+    /// [`ConferenceCreated::consult_parent_session_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_parent_session_id: Option<String>,
+    /// The third party's leg on the consult connection (a dispatched agent
+    /// leg, or the external callee leg). Absent on the RWI
     /// `conference.add` command path (whole-call membership, historical
     /// wire shape).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leg_id: Option<String>,
+    /// Plain role of the third-party leg: `"agent"` (consulted agent) or
+    /// `"callee"` (external third party).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leg_role: Option<String>,
-    /// See [`ConferenceCreated::agent_id`] — the join is the chairman's
-    /// business action, so synthesized joins carry the chairman even when
-    /// the session meta attributes the call to the consulted agent.
+    /// Exactly one member add per local-3-way merge, attributed to the
+    /// chairman (the meta-level `agent_id`/`agent_name`/`direction`
+    /// enrichment of the MAIN call fills the rest consistently).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-    /// See [`ConferenceCreated::direction`].
+    pub member_role: Option<String>,
+    /// The consulted agent's own identity (absent for an external third
+    /// party, whose membership is identified by `leg_id` + `callee`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub direction: Option<String>,
+    pub member_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conference_mode: Option<String>,
 }
 rwi_event!(ConferenceMemberJoined, "conference_member_joined");
 
@@ -1583,20 +1676,58 @@ rwi_event!(ConferenceMemberJoined, "conference_member_joined");
 pub struct ConferenceMemberLeft {
     pub conf_id: String,
     pub call_id: String,
+    /// The consult connection the ended membership leg lived on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_session_id: Option<String>,
+    /// The main call the local-3-way room hangs on (see
+    /// [`ConferenceCreated::consult_parent_session_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_parent_session_id: Option<String>,
+    /// The main call's direction, snapshotted at merge time. Carried
+    /// explicitly because the deletion can fire after the main call's
+    /// session (and its meta enrichment source) is already gone — the
+    /// chairman-exit / parent-end deletions in particular.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    /// The main call id as `session_id` (same reason and value as
+    /// `direction` / `call_id`: the room hangs on the main call, and the
+    /// enrichment that would otherwise fill it is gone once the main call
+    /// has ended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// See [`ConferenceMemberJoined::leg_id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leg_id: Option<String>,
+    /// See [`ConferenceMemberJoined::leg_role`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leg_role: Option<String>,
-    /// Deletion attribution: the removed member's own agent identity when
-    /// the member is an agent, else the chairman (external third parties
-    /// have no agent identity — the decrease is recorded under the
-    /// chairman, 2026-12-02 vendor report).
+    /// Which business action ended the membership — one left event per
+    /// action, so the consumer publishes exactly one deletion (2026-12-08
+    /// vendor feedback P0-2):
+    /// * `third_party_removed` — the chairman removed the third party (the
+    ///   main call stays up); attributed to the third party's agent when it
+    ///   is an agent, else to the chairman;
+    /// * `third_party_left` — the third party hung up on its own;
+    /// * `chairman_exit` — the chairman hung up the whole call;
+    /// * `parent_call_ended` — the main call ended first and the server
+    ///   tore the consult legs down (safety net).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_reason: Option<String>,
+    /// Deletion attribution: the removed third party's agent when it is an
+    /// agent, else the chairman (external third parties have none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
-    /// See [`ConferenceCreated::direction`].
+    /// Always paired with `agent_id` (same person) — never left to the
+    /// meta-level enrichment, which would name a different seat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub direction: Option<String>,
+    pub agent_name: Option<String>,
+    /// Which membership ended: `third_party` (stage: the chairman removed
+    /// the consulted party) or `chairman` (stage: the chairman / the main
+    /// call ended the whole room).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conference_mode: Option<String>,
 }
 rwi_event!(ConferenceMemberLeft, "conference_member_left");
 
@@ -2137,11 +2268,13 @@ mod tests {
                     agent_id: None,
                     agent_name: None,
                 }),
+                direction: Some("inbound".into()),
             },
             None,
         );
 
         assert_eq!(payload["transfer_target_type"], "queue");
+        assert_eq!(payload["direction"], "inbound");
         assert_eq!(payload["transfer_source"]["source_type"], "ivr");
         assert_eq!(payload["transfer_source"]["name"], "main-ivr");
         assert_eq!(payload["transfer_source"]["ivr_node_id"], "menu-2");
@@ -2169,10 +2302,12 @@ mod tests {
                     agent_id: Some("1001".into()),
                     agent_name: Some("Alice".into()),
                 }),
+                direction: Some("outbound".into()),
             },
             None,
         );
 
+        assert_eq!(payload["direction"], "outbound");
         assert_eq!(payload["transfer_source"]["source_type"], "agent");
         assert_eq!(payload["transfer_source"]["agent_id"], "1001");
         assert_eq!(payload["transfer_source"]["agent_name"], "Alice");
@@ -2190,6 +2325,7 @@ mod tests {
                 transfer_target: Some("sip:1001@rustpbx.com".into()),
                 transfer_target_type: Some("sip".into()),
                 transfer_source: None,
+                direction: None,
             },
             None,
         );
@@ -2198,6 +2334,10 @@ mod tests {
         assert!(
             payload.get("transfer_source").is_none(),
             "missing transfer_source must be omitted entirely"
+        );
+        assert!(
+            payload.get("direction").is_none(),
+            "absent direction must be omitted entirely"
         );
     }
 
@@ -2248,6 +2388,7 @@ mod tests {
                 call_id: "c1".into(),
                 transfer_target: Some("1003".into()),
                 transfer_target_type: Some("sip".into()),
+                direction: None,
                 transfer_source: Some(TransferSource {
                     source_type: "agent".into(),
                     name: None,
@@ -2515,17 +2656,18 @@ mod tests {
         assert_eq!(QueueLeft::TYPE, "queue_left");
     }
 
-    /// The synthesized local-3-way family carries explicit `agent_id` /
-    /// `direction` attribution that must WIN over the meta-level
-    /// enrichment (the synthesized session's meta attributes the call to
-    /// the consulted agent with the consult's direction — 2026-12-02
-    /// vendor report). Absent fields must keep falling back to the meta.
+    /// The local-3-way family hangs on the MAIN call: the meta-level
+    /// enrichment of the main call id names the chairman and the main
+    /// direction consistently, so no typed attribution is needed on the
+    /// events (2026-12-08 vendor feedback P0-3: events on the consult
+    /// connection were misclassified as consult facts).
     #[test]
-    fn local_three_way_family_overrides_meta_enrichment() {
+    fn local_three_way_family_enriches_from_the_main_call_meta() {
         let ctx = EventCallContext {
             session_id: Some("root-call".into()),
-            agent_id: Some("consulted-agent".into()),
-            direction: Some("outbound".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
             consult_parent_session_id: Some("root-call".into()),
             ..Default::default()
         };
@@ -2533,61 +2675,175 @@ mod tests {
         let created = to_flat_payload(
             &ConferenceCreated {
                 conf_id: "consult-call-1".into(),
-                call_id: Some("call-1".into()),
-                agent_id: Some("chairman".into()),
-                direction: Some("inbound".into()),
+                call_id: Some("root-call".into()),
+                consult_session_id: Some("call-1".into()),
+                consult_parent_session_id: Some("root-call".into()),
+                conference_mode: Some("client_local".into()),
             },
             Some(&ctx),
         );
-        assert_eq!(created["agent_id"], "chairman", "explicit attribution wins");
-        assert_eq!(created["direction"], "inbound", "explicit direction wins");
+        assert_eq!(created["agent_id"], "1001", "chairman via main-call meta: {created:?}");
+        assert_eq!(created["direction"], "inbound");
+        assert_eq!(created["conference_mode"], "client_local");
+        assert_eq!(created["consult_session_id"], "call-1");
         assert_eq!(created["consult_parent_session_id"], "root-call");
 
         let joined = to_flat_payload(
             &ConferenceMemberJoined {
                 conf_id: "consult-call-1".into(),
-                call_id: "call-1".into(),
-                leg_id: Some("caller".into()),
-                leg_role: Some("caller".into()),
-                agent_id: Some("chairman".into()),
-                direction: Some("inbound".into()),
+                call_id: "root-call".into(),
+                consult_session_id: Some("call-1".into()),
+                consult_parent_session_id: Some("root-call".into()),
+                leg_id: Some("34a97828-d43b-4828-946d-a36ae4dec99a".into()),
+                leg_role: Some("agent".into()),
+                member_role: Some("third_party".into()),
+                member_agent_id: Some("1002".into()),
+                conference_mode: Some("client_local".into()),
             },
             Some(&ctx),
         );
-        assert_eq!(joined["agent_id"], "chairman");
+        assert_eq!(joined["agent_id"], "1001");
+        assert_eq!(joined["member_agent_id"], "1002", "the member's own identity");
         assert_eq!(joined["direction"], "inbound");
 
-        // Deletion attribution: the removed member's own agent identity.
+        // Removal attributed to the removed third party's agent when it is
+        // an agent (the chairman keeps the call); paired agent_name, never
+        // another seat's name.
         let left = to_flat_payload(
             &ConferenceMemberLeft {
                 conf_id: "consult-call-1".into(),
-                call_id: "call-1".into(),
-                leg_id: Some("consult-x".into()),
-                leg_role: Some("agent".into()),
-                agent_id: Some("consulted-agent".into()),
+                call_id: "root-call".into(),
+                consult_session_id: Some("call-1".into()),
+                consult_parent_session_id: Some("root-call".into()),
                 direction: Some("inbound".into()),
+                session_id: Some("root-call".into()),
+                leg_id: Some("34a97828-d43b-4828-946d-a36ae4dec99a".into()),
+                leg_role: Some("agent".into()),
+                member_role: Some("third_party".into()),
+                left_reason: Some("third_party_removed".into()),
+                agent_id: Some("1002".into()),
+                agent_name: Some("Agent 1002".into()),
+                conference_mode: Some("client_local".into()),
+            },
+            Some(&ctx),
+        );
+        assert_eq!(left["agent_id"], "1002");
+        assert_eq!(left["agent_name"], "Agent 1002", "paired with agent_id: {left:?}");
+        // Self-contained: the deletion can fire after the main call's meta
+        // (the enrichment source) is gone — every contract field is on the
+        // event itself (vendor contract 2: call_id / session_id /
+        // consult_session_id + direction).
+        assert_eq!(left["session_id"], "root-call");
+        assert_eq!(left["call_id"], "root-call");
+        assert_eq!(left["direction"], "inbound");
+
+        // External third party: no agent identity — the deletion is
+        // attributed to the chairman, and the meta fills the name.
+        let left_external = to_flat_payload(
+            &ConferenceMemberLeft {
+                conf_id: "consult-call-1".into(),
+                call_id: "root-call".into(),
+                consult_session_id: Some("call-1".into()),
+                consult_parent_session_id: Some("root-call".into()),
+                direction: Some("inbound".into()),
+                session_id: Some("root-call".into()),
+                leg_id: Some("callee".into()),
+                leg_role: Some("callee".into()),
+                member_role: Some("third_party".into()),
+                left_reason: Some("third_party_removed".into()),
+                agent_id: Some("1001".into()),
+                agent_name: Some("Agent 1001".into()),
+                conference_mode: Some("client_local".into()),
             },
             Some(&ctx),
         );
         assert_eq!(
-            left["agent_id"], "consulted-agent",
-            "the removed member's agent identity wins over the chairman"
+            left_external["agent_id"], "1001",
+            "external removal attributes to the chairman"
+        );
+    }
+
+    /// Identity pairing at the enrichment layer: an event naming its own
+    /// `agent_id` never inherits another agent's `agent_name` from the call
+    /// context (the name stays absent — same person or blank, vendor
+    /// contract 3). Same-agent and no-agent-id events keep enriching.
+    #[test]
+    fn enrichment_never_pairs_an_event_agent_with_another_agents_name() {
+        let consulted = EventCallContext {
+            session_id: Some("consult-1".into()),
+            agent_id: Some("1002".into()),
+            agent_name: Some("Agent 1002".into()),
+            ..Default::default()
+        };
+        let chairman_origin = serde_json::json!({
+            "event_type": "call_consultation_origin",
+            "agent_id": "1001",
+        });
+        let mut payload = chairman_origin.as_object().cloned().unwrap();
+        merge_event_context(&mut payload, Some(&consulted));
+        assert_eq!(payload["agent_id"], "1001", "the event's own id wins");
+        assert!(
+            payload.get("agent_name").is_none(),
+            "another agent's name must not be attached: {payload:?}"
         );
 
-        // Unresolvable attribution stays absent from the wire payload so the
-        // meta-level enrichment keeps filling it (today's face).
-        let bare = to_flat_payload(
-            &ConferenceMemberJoined {
-                conf_id: "consult-call-1".into(),
-                call_id: "call-1".into(),
-                leg_id: Some("caller".into()),
-                leg_role: Some("caller".into()),
-                agent_id: None,
-                direction: None,
-            },
-            Some(&ctx),
-        );
-        assert_eq!(bare["agent_id"], "consulted-agent", "enrichment fills absent keys");
-        assert_eq!(bare["direction"], "outbound", "enrichment fills absent keys");
+        // Same agent: the name is filled as before.
+        let mut same = serde_json::json!({ "agent_id": "1002" }).as_object().cloned().unwrap();
+        merge_event_context(&mut same, Some(&consulted));
+        assert_eq!(same["agent_name"], "Agent 1002");
+
+        // No agent_id on the event: the context attributes as before.
+        let mut bare = serde_json::json!({ "event_type": "call_hangup" }).as_object().cloned().unwrap();
+        merge_event_context(&mut bare, Some(&consulted));
+        assert_eq!(bare["agent_id"], "1002");
+        assert_eq!(bare["agent_name"], "Agent 1002");
+
+        // Context without an agent id: nothing to disagree with.
+        let mut unnamed = chairman_origin.as_object().cloned().unwrap();
+        let ctx = EventCallContext {
+            session_id: Some("consult-1".into()),
+            agent_name: Some("Loose Name".into()),
+            ..Default::default()
+        };
+        merge_event_context(&mut unnamed, Some(&ctx));
+        assert_eq!(unnamed["agent_name"], "Loose Name");
     }
+
+    /// The symmetric seat-release event (`call_consultation_released`):
+    /// serialization face — one per released seat, with the main call
+    /// linkage and the merge reason. The seat's own name rides along when
+    /// resolvable and is omitted otherwise (the meta-level enrichment has
+    /// no stable name for these).
+    #[test]
+    fn call_consultation_released_serializes_seat_and_linkage() {
+        let released = to_flat_payload(
+            &CallConsultationReleased {
+                call_id: "call-1".into(),
+                session_id: "call-1".into(),
+                consult_session_id: "call-1".into(),
+                consult_parent_session_id: "root-call".into(),
+                agent_id: "1002".into(),
+                agent_name: None,
+                leg_id: "34a97828-d43b-4828-946d-a36ae4dec99a".into(),
+                leg_role: "agent".into(),
+                direction: Some("outbound".into()),
+                release_reason: "conference_merge".into(),
+            },
+            Some(&EventCallContext {
+                session_id: Some("root-call".into()),
+                agent_id: Some("1002".into()),
+                direction: Some("outbound".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(released["agent_id"], "1002");
+        assert_eq!(released["leg_role"], "agent");
+        assert_eq!(released["release_reason"], "conference_merge");
+        assert_eq!(released["consult_parent_session_id"], "root-call");
+        assert_eq!(
+            released["direction"], "outbound",
+            "the release face carries the consult's own direction, not the main direction"
+        );
+    }
+
 }
