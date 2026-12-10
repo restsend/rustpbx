@@ -1567,6 +1567,7 @@ impl CallModule {
                 dialplan.busy_wait = Some(busy_wait.to_plan());
             }
             dialplan.diversion_policy = hints.diversion_policy;
+            dialplan.support_prack = hints.support_prack;
             dialplan
                 .extensions
                 .extend(std::mem::take(&mut hints.extensions));

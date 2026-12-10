@@ -218,11 +218,12 @@ async fn match_invite_impl(
     {
         merge_trunk_media_hints(&mut source_hints, trunk);
         if let Some(hints) = source_hints.as_mut() {
-            // Source-trunk media network settings belong to the caller leg
-            // (`Dialplan::caller_media_network`), not the callee leg.
+            // Source-trunk media network and outbound-signaling settings belong
+            // to the caller leg / destination trunk, not the callee leg.
             hints.network_profile_id = None;
             hints.external_ip = None;
             hints.bind_ip = None;
+            hints.support_prack = None;
         }
     }
 
@@ -1565,6 +1566,7 @@ pub fn merge_trunk_media_hints(hints: &mut Option<DialplanHints>, trunk: &TrunkC
         && trunk.profile.is_none()
         && trunk.diversion_headers.is_none()
         && trunk.history_info.is_none()
+        && trunk.support_prack.is_none()
     {
         return;
     }
@@ -1572,6 +1574,9 @@ pub fn merge_trunk_media_hints(hints: &mut Option<DialplanHints>, trunk: &TrunkC
     let hints = hints.get_or_insert_with(DialplanHints::default);
     if trunk.profile.is_some() {
         hints.network_profile_id = trunk.profile.clone();
+    }
+    if let Some(v) = trunk.support_prack {
+        hints.support_prack = Some(v);
     }
     if trunk.diversion_headers.is_some() || trunk.history_info.is_some() {
         let policy = hints
@@ -1848,6 +1853,52 @@ mod apply_trunk_config_tests {
             option.callee.to_string(),
             "sip:+15550100@registrar.carrier.example:5080"
         );
+    }
+
+    #[test]
+    fn support_prack_defaults_off_and_propagates_through_hints_and_dial_attempt() {
+        let default_trunk = TrunkConfig {
+            dest: "sip:carrier.example".to_string(),
+            ..Default::default()
+        };
+        let mut opt = option();
+        let mut hints = None;
+        stamp_trunk(&mut opt, &mut hints, "default", &default_trunk).unwrap();
+        assert_eq!(hints.as_ref().and_then(|h| h.support_prack), None);
+
+        let enabled_trunk: TrunkConfig = toml::from_str(r#"
+            dest = "sip:ims.example"
+            support_prack = true
+        "#).unwrap();
+        let mut opt = option();
+        let mut hints = None;
+        stamp_trunk(&mut opt, &mut hints, "ims", &enabled_trunk).unwrap();
+        assert_eq!(hints.as_ref().and_then(|h| h.support_prack), Some(true));
+
+        // Wholesale-style path: `merge_trunk_media_hints` populates `DialplanHints`.
+        let mut wholesale_hints = None;
+        merge_trunk_media_hints(&mut wholesale_hints, &enabled_trunk);
+        let attempt = crate::call::DialAttempt::from(crate::config::RouteTarget::new(
+            option(),
+            wholesale_hints,
+        ));
+        assert_eq!(attempt.hints.as_ref().and_then(|h| h.support_prack), Some(true));
+
+        // Explicit trunk disable (`support_prack = false`) must stay
+        // `Some(false)` so it overrides a global `proxy.support_prack = true`.
+        let disabled_trunk: TrunkConfig = toml::from_str(r#"
+            dest = "sip:legacy.example"
+            support_prack = false
+        "#).unwrap();
+        let mut opt = option();
+        let mut hints = None;
+        stamp_trunk(&mut opt, &mut hints, "legacy", &disabled_trunk).unwrap();
+        assert_eq!(hints.as_ref().and_then(|h| h.support_prack), Some(false));
+        let attempt = crate::call::DialAttempt::from(crate::config::RouteTarget::new(
+            option(),
+            hints,
+        ));
+        assert_eq!(attempt.hints.as_ref().and_then(|h| h.support_prack), Some(false));
     }
 }
 

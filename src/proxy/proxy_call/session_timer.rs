@@ -22,6 +22,7 @@ pub const HEADER_SESSION_EXPIRES: &str = "Session-Expires";
 pub const HEADER_MIN_SE: &str = "Min-SE";
 pub const HEADER_SUPPORTED: &str = "Supported";
 pub const TIMER_TAG: &str = "timer";
+pub const PRACK_TAG: &str = "100rel";
 
 /// Default session expiration interval (30 minutes per RFC 4028 recommendation)
 pub const DEFAULT_SESSION_EXPIRES: u64 = 1800;

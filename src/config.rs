@@ -2120,6 +2120,10 @@ pub struct ProxyConfig {
     pub session_timer_always: bool,
     #[serde(default)]
     pub session_expires: Option<u64>,
+    /// Advertise `Supported: 100rel` (RFC 3262 / PRACK) on outbound INVITEs by
+    /// default. Disabled by default; per-trunk `support_prack` overrides this.
+    #[serde(default)]
+    pub support_prack: bool,
     #[serde(default = "default_rtp_timeout")]
     pub rtp_timeout: Option<u64>,
     #[serde(default = "default_session_cmd_channel_capacity")]
@@ -2514,6 +2518,9 @@ pub struct DialplanHints {
     /// stamped during routing. `None` when no trunk/route policy applies —
     /// the session then falls back to the global proxy config.
     pub diversion_policy: Option<crate::proxy::routing::DiversionPolicy>,
+    /// Per-trunk override to advertise `Supported: 100rel` (RFC 3262 / PRACK)
+    /// on outbound INVITEs. `None` inherits global `proxy.support_prack`.
+    pub support_prack: Option<bool>,
     /// Concurrency slots acquired during routing policy enforcement. The
     /// session releases them on hangup to avoid leaking the concurrency budget.
     pub concurrency_holds: Vec<crate::call::policy::ConcurrencyHold>,
@@ -2544,6 +2551,7 @@ impl std::fmt::Debug for DialplanHints {
             )
             .field("busy_wait", &self.busy_wait)
             .field("diversion_policy", &self.diversion_policy)
+            .field("support_prack", &self.support_prack)
             .finish()
     }
 }
@@ -3070,6 +3078,7 @@ impl Default for ProxyConfig {
             session_timer: true,
             session_timer_always: false,
             session_expires: Some(600),
+            support_prack: false,
             rtp_timeout: default_rtp_timeout(),
             session_cmd_channel_capacity: default_session_cmd_channel_capacity(),
             session_state_channel_capacity: default_session_state_channel_capacity(),
@@ -4349,6 +4358,18 @@ bucket = "default-recordings"
 
         config.session_timer = false;
         assert_eq!(config.session_timer_mode(), SessionTimerMode::Off);
+    }
+
+    #[test]
+    fn test_support_prack_defaults_off_and_deserializes() {
+        assert!(!ProxyConfig::default().support_prack);
+
+        let omitted: ProxyConfig = toml::from_str("addr = \"127.0.0.1\"").unwrap();
+        assert!(!omitted.support_prack);
+
+        let enabled: ProxyConfig =
+            toml::from_str("addr = \"127.0.0.1\"\nsupport_prack = true").unwrap();
+        assert!(enabled.support_prack);
     }
 
     #[test]

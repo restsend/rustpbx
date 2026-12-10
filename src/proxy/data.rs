@@ -100,6 +100,12 @@ impl ProxyDataContext {
             .or_else(|| crate::call::session_id::settings().source_header.clone())
     }
 
+    /// Per-trunk `support_prack` override for a named outbound trunk (`None`
+    /// means inherit the global `proxy.support_prack` setting).
+    pub fn support_prack_for(&self, trunk: Option<&str>) -> Option<bool> {
+        trunk.and_then(|name| self.trunks.get(name).and_then(|t| t.support_prack))
+    }
+
     /// Same as [`Self::session_id_header_for`], resolved from the destination
     /// (host:port) when no trunk name is available — direct-to-trunk dialing,
     /// legacy REFER execution, or dynamic legs built without routing hints.
@@ -1349,6 +1355,7 @@ pub fn sbc_config_from_metadata(meta: &serde_json::Value) -> TrunkConfig {
 
     TrunkConfig {
         send_p_asserted_identity: from_bool(sbc.and_then(|s| s.get("send_p_asserted_identity"))),
+        support_prack: from_bool(sbc.and_then(|s| s.get("support_prack"))),
         call_id_mode: from_str(sbc.and_then(|s| s.get("call_id_mode"))).and_then(|s| {
             match s.as_str() {
                 "transparent" => Some(CallIdMode::Transparent),
@@ -1494,6 +1501,7 @@ pub fn convert_trunk(model: sip_trunk::Model) -> Option<(String, TrunkConfig)> {
         if meta.get("sbc").is_some() {
             let sbc = sbc_config_from_metadata(meta);
             trunk.send_p_asserted_identity = sbc.send_p_asserted_identity;
+            trunk.support_prack = sbc.support_prack;
             if sbc.call_id_mode.is_some() {
                 trunk.call_id_mode = sbc.call_id_mode;
             }
@@ -2650,6 +2658,23 @@ file = "db://ivr/lf-step-ivr.generated.toml"
             };
             let (_, trunk) = convert_trunk(model).unwrap();
             assert_eq!(trunk.send_p_asserted_identity, setting);
+        }
+    }
+
+    #[test]
+    fn convert_trunk_support_prack_option() {
+        for setting in [None, Some(false), Some(true)] {
+            let metadata = setting.map(|enabled| serde_json::json!({
+                "sbc": {"support_prack": enabled}
+            }));
+            let model = sip_trunk::Model {
+                name: "ims".into(),
+                sip_server: Some("ims.example.com".into()),
+                metadata,
+                ..Default::default()
+            };
+            let (_, trunk) = convert_trunk(model).unwrap();
+            assert_eq!(trunk.support_prack, setting);
         }
     }
 
