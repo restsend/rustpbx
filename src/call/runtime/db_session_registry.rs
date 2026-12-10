@@ -493,18 +493,17 @@ mod tests {
             "session-registry-test-{}.sqlite3",
             uuid::Uuid::new_v4()
         ));
-        // sqlite won't create the file itself on this setup — mirror the
-        // production `prepare_sqlite_database` behaviour.
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .expect("create test db file");
-        let url = format!("sqlite://{}", path.display());
-        let mut opt = sea_orm::ConnectOptions::new(url);
-        opt.max_connections(1);
-        let db = sea_orm::Database::connect(opt).await.expect("connect");
+        // Hand sqlx the path itself rather than a `sqlite://…` URL: a Windows
+        // path such as `C:\Users\…` is not a valid URL authority.
+        let options = sea_orm::sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = sea_orm::sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("connect");
+        let db = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
         crate::models::cluster_session::Migration
             .up(&SchemaManager::new(&db))
             .await

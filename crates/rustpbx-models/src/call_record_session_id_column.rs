@@ -106,7 +106,7 @@ mod tests {
             "rustpbx-session-id-mig-{}-{nanos}-{seq}.sqlite3",
             std::process::id()
         ));
-        let url = format!("sqlite://{}", path.display());
+        let url = crate::sqlite_url(&path);
         crate::prepare_sqlite_database(&url)
             .await
             .expect("prepare sqlite file");

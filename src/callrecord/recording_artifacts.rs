@@ -26,11 +26,13 @@ impl RecordingSubdir {
         }
     }
 
-    /// Directory relative to the recording root for `at`.
-    pub fn relative_dir(&self, at: DateTime<Utc>) -> String {
+    /// Directory relative to the recording root for `at`, built from path
+    /// components so it uses the platform's separator.
+    pub fn relative_dir(&self, at: DateTime<Utc>) -> PathBuf {
+        let day = PathBuf::from(at.format("%Y%m%d").to_string());
         match self {
-            Self::Daily => at.format("%Y%m%d").to_string(),
-            Self::Hourly => at.format("%Y%m%d/%H").to_string(),
+            Self::Daily => day,
+            Self::Hourly => day.join(at.format("%H").to_string()),
         }
     }
 }
@@ -446,7 +448,10 @@ mod tests {
         );
         assert_eq!(
             predicted_archive_path(root, src, RecordingSubdir::Daily, at),
-            "/sipflow/20260907/call-1.wav"
+            Path::new("/sipflow")
+                .join("20260907")
+                .join("call-1.wav")
+                .to_string_lossy()
         );
     }
 

@@ -180,6 +180,12 @@ pub struct CallMeta {
     /// One-shot: the `RelayArmFailure` command was already handled (bridge
     /// forced into transcode mode). Duplicate commands are ignored.
     pub relay_arm_failure_handled: bool,
+    /// One-shot: the shortened RTP watchdog (30 s) was armed after a relay
+    /// arm failure. Transcoding only helps if media eventually flows —
+    /// without this watchdog a call whose peer never produces usable ICE
+    /// (field 2026-12-09: browser with only private host candidates) stayed
+    /// "connected" but silent for 70 s until the generic RTP watchdog.
+    pub relay_arm_grace_armed: bool,
     /// One-shot: the media-health snapshot monitor has been spawned for this
     /// session's bridge (writes `media_health` trace entries + fires
     /// `proxy.media_stalled`).

@@ -62,7 +62,7 @@ use rsipstack::transport::{
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
@@ -200,6 +200,11 @@ pub struct RollingRuntime {
     /// successor side: when the public listeners were taken over (ms epoch).
     /// Gates the takeover grace window — see `in_takeover_grace`.
     bind_ms: AtomicI64,
+    /// Rolling drain cap (secs): how long the predecessor waits for its
+    /// handed-over calls before hanging them up and exiting. 3600s == the
+    /// per-call max duration; hitting the cap hangs up the remaining calls
+    /// so their CDRs complete (never orphaned). Test-overridable.
+    drain_cap_secs: AtomicU64,
     /// successor side: wired by the builder once the SIP server exists (the
     /// ingress inspector needs local-dialog checks). Released by the
     /// successor's stream-listener repair once the predecessor is gone —
@@ -243,6 +248,7 @@ impl RollingRuntime {
             .next()
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or(8080);
+        let drain_cap_secs = config.drain_cap_secs;
         Arc::new(Self {
             config,
             http_port,
@@ -257,6 +263,7 @@ impl RollingRuntime {
             udp_sockets: std::sync::Mutex::new(Vec::new()),
             pending: std::sync::Mutex::new(Vec::new()),
             bind_ms: AtomicI64::new(0),
+            drain_cap_secs: AtomicU64::new(drain_cap_secs),
             sip: std::sync::Mutex::new(None),
             udp_relays: std::sync::Mutex::new(Vec::new()),
             real_closes: dashmap::DashMap::new(),
@@ -281,6 +288,17 @@ impl RollingRuntime {
 
     pub fn is_predecessor_role(&self) -> bool {
         self.is_predecessor()
+    }
+
+    /// Test-only: shrink the rolling drain cap so the drain-timeout path
+    /// (hang up remaining calls -> CDRs complete -> exit) runs in seconds.
+    #[cfg(test)]
+    pub(crate) fn set_drain_cap_for_tests(&self, secs: u64) {
+        self.drain_cap_secs.store(secs, Ordering::SeqCst);
+    }
+
+    fn drain_cap(&self) -> Duration {
+        Duration::from_secs(self.drain_cap_secs.load(Ordering::SeqCst))
     }
 
     /// Wire the local SIP server (called by the builder after the AppState
@@ -880,20 +898,58 @@ impl RollingRuntime {
 
         // 6. Drain: same predicate as the plain SIGTERM path.
         let sip = state.sip_server();
-        let timeout = state.config().graceful_shutdown_timeout();
-        let outcome = crate::shutdown::wait_until_drained(
-            || {
-                sip.inner.active_call_registry.count() == 0
-                    && !sip.inner.dialog_layer.all_dialog_ids().iter().any(|id| {
-                        matches!(
-                            sip.inner.dialog_layer.get_dialog_with(id),
-                            Some(rsipstack::dialog::dialog::Dialog::Invite(_))
-                        )
-                    })
-            },
-            timeout,
-        )
-        .await;
+        // Rolling handover: the predecessor MUST outlive every call it
+        // handed over. The drain cap is configurable ([rolling]
+        // drain_cap_secs, default 3600s == the per-call max duration) — a
+        // call that outlives it has already exceeded the per-call max
+        // duration itself. Hitting the cap HANGS UP the remaining live
+        // calls (below) so their CDRs complete before exit — force-exiting
+        // orphans the in-flight call and loses its CDR (dev-1 2026-12-09
+        // 14:46:02: 'Drain timeout reached; force exiting with active
+        // calls remaining' -> UA 481s on the successor, CDR lost).
+        let timeout = Some(self.drain_cap());
+        let drain_pred = || {
+            sip.inner.active_call_registry.count() == 0
+                && !sip.inner.dialog_layer.all_dialog_ids().iter().any(|id| {
+                    matches!(
+                        sip.inner.dialog_layer.get_dialog_with(id),
+                        Some(rsipstack::dialog::dialog::Dialog::Invite(_))
+                    )
+                })
+        };
+        let mut outcome = crate::shutdown::wait_until_drained(drain_pred, timeout).await;
+        if outcome == crate::shutdown::DrainOutcome::Timeout {
+            // Hard cap reached: hang up the remaining live calls THROUGH
+            // their sessions so every CDR completes before exit — a bare
+            // force-exit orphans the in-flight call and loses its record.
+            warn!(
+                cap_secs = self.drain_cap().as_secs(),
+                "rolling: drain cap reached — hanging up remaining live calls so their CDRs complete"
+            );
+            for id in sip.inner.dialog_layer.all_dialog_ids() {
+                if let Some(handle) = sip.inner.active_call_registry.get_handle_by_dialog(&id) {
+                    handle.send_command(crate::call::domain::CallCommand::Hangup(
+                        crate::call::domain::HangupCommand {
+                            leg_id: None,
+                            cascade: crate::call::domain::HangupCascade::All,
+                            initiator: crate::call::domain::HangupInitiator::System {
+                                reason: crate::call::domain::SystemHangupReason::InternalError,
+                                details: Some("rolling drain cap reached".into()),
+                            },
+                            reason: Some(crate::callrecord::CallRecordHangupReason::BySystem),
+                            code: None,
+                            rtp_timeout_side: None,
+                            trace_detail: None,
+                        },
+                    ));
+                }
+            }
+            // Let the teardowns complete and the sessions queue their
+            // records; a short bounded re-drain, then the normal exit path
+            // (token.cancel) lets the app flush the call-record queue.
+            outcome = crate::shutdown::wait_until_drained(drain_pred, Some(Duration::from_secs(30)))
+                .await;
+        }
         crate::shutdown::log_drain_outcome(outcome);
         self.token.cancel();
         info!(

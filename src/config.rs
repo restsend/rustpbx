@@ -1028,6 +1028,13 @@ fn default_locales() -> std::collections::HashMap<String, LocaleInfo> {
             native_name: "中文".to_string(),
         },
     );
+    m.insert(
+        "de".to_string(),
+        LocaleInfo {
+            name: "German".to_string(),
+            native_name: "Deutsch".to_string(),
+        },
+    );
     m
 }
 
@@ -1694,7 +1701,7 @@ pub struct RtpConfig {
     #[serde(default)]
     pub volume_stats: crate::media::volume_stats::VolumeStatsConfig,
     /// In-band audio DTMF detection policy (`auto` | `on` | `off`, default
-    /// `auto`): `auto` runs the Goertzel detector on every leg that
+    /// `off`): `auto` runs the Goertzel detector on every leg that
     /// negotiated NO `telephone-event` (old phones / PSTN), so IVR /
     /// voicemail flows still receive key presses. Detected digits are tagged
     /// `source=inband` on the RWI `dtmf` event.
@@ -1744,7 +1751,7 @@ pub struct MediaSection {
     #[serde(default)]
     pub volume_stats: crate::media::volume_stats::VolumeStatsConfig,
     /// In-band audio DTMF detection policy override (see
-    /// `RtpConfig::inband_dtmf`). Defaults to `auto`.
+    /// `RtpConfig::inband_dtmf`). Defaults to `off`.
     #[serde(default)]
     pub inband_dtmf: crate::media::inband_dtmf::InbandDtmfMode,
 }
@@ -2644,6 +2651,13 @@ pub struct RollingConfig {
     /// 3× this window. Default 2s.
     #[serde(default = "default_rolling_hello_interval_secs")]
     pub hello_interval_secs: u64,
+    /// How long the PREDECESSOR keeps serving its handed-over calls during
+    /// the drain window before hanging them up and finishing the handover.
+    /// Hitting the cap hangs up the remaining live calls through their
+    /// sessions so every CDR completes before exit — the in-flight record
+    /// is never orphaned. Default 3600s (== the per-call max duration).
+    #[serde(default = "default_rolling_drain_cap_secs")]
+    pub drain_cap_secs: u64,
 }
 
 /// Rolling handover is disabled by default. Opt in with `[rolling] enabled = true`.
@@ -2664,6 +2678,10 @@ fn default_rolling_bind_wait_secs() -> u64 {
     60
 }
 
+fn default_rolling_drain_cap_secs() -> u64 {
+    3600
+}
+
 fn default_rolling_hello_interval_secs() -> u64 {
     2
 }
@@ -2676,6 +2694,7 @@ impl Default for RollingConfig {
             bind_wait_secs: default_rolling_bind_wait_secs(),
             handoff_registrations: false,
             hello_interval_secs: default_rolling_hello_interval_secs(),
+            drain_cap_secs: default_rolling_drain_cap_secs(),
         }
     }
 }
@@ -3294,7 +3313,7 @@ impl Config {
             quality_stats: media.map(|m| m.quality_stats.clone()).unwrap_or_default(),
             volume_stats: media.map(|m| m.volume_stats.clone()).unwrap_or_default(),
             // The media section may override the platform default; absent →
-            // `auto` (serde default of `InbandDtmfMode`).
+            // `off` (serde default of `InbandDtmfMode`).
             inband_dtmf: media
                 .map(|m| m.inband_dtmf)
                 .unwrap_or_default(),

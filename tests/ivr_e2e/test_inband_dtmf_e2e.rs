@@ -233,6 +233,12 @@ async fn start_harness(capture: &WebhookCapture, ivr_file: &Path) -> Result<E2eT
         E2eTestServerInject {
             users,
             rwi_gateway: Some(gateway),
+            // `inband_dtmf` defaults to `off` (2c2aa574); this scenario needs
+            // the `auto` policy that arms the detector without telephone-event.
+            rtp_config: Some(rustpbx::config::RtpConfig {
+                inband_dtmf: rustpbx::media::inband_dtmf::InbandDtmfMode::Auto,
+                ..Default::default()
+            }),
             ..Default::default()
         },
     )
@@ -339,8 +345,8 @@ async fn test_inband_dtmf_audio_reaches_app_with_source_marker() -> Result<()> {
     caller.start().await?;
     let pump = spawn_caller_pump(caller.clone());
 
-    // Offer WITHOUT telephone-event (PCMU/PCMA only) — this is what arms
-    // the leg's in-band detector (`inband_dtmf = "auto"` default).
+    // Offer WITHOUT telephone-event (PCMU/PCMA only) — with the `auto`
+    // policy set in `start_harness`, this is what arms the in-band detector.
     let caller_rtp_port = portpicker::pick_unused_port().unwrap_or(33000);
     let offer = create_test_sdp("127.0.0.1", caller_rtp_port, false);
     let dialog = caller.make_call(IVR_NUMBER, Some(offer)).await?;

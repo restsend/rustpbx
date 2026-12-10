@@ -1920,17 +1920,21 @@ pub fn derive_daily_url(base_url: &str, date: &str) -> String {
     } else {
         "sqlite:"
     };
-    let p = std::path::Path::new(path);
+    // Swap only the file name and keep the directory text as written, so the
+    // URL keeps its own separators (`Path::join` would add `\` on Windows).
+    let (dir, file) = match path.rfind(std::path::is_separator) {
+        Some(index) => path.split_at(index + 1),
+        None => ("", path),
+    };
+    let p = std::path::Path::new(file);
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
     let ext = p.extension().unwrap_or_default().to_string_lossy();
-    let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
     let filename = if ext.is_empty() {
         format!("{}-{}", stem, date)
     } else {
         format!("{}-{}.{}", stem, date, ext)
     };
-    let full = parent.join(&filename);
-    format!("{}{}", prefix, full.display())
+    format!("{}{}{}", prefix, dir, filename)
 }
 
 impl CallRecordManager {

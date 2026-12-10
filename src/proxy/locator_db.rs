@@ -276,7 +276,7 @@ impl DbLocator {
     }
 
     pub async fn new_with_migrate(url: String, migrate: bool) -> Result<Self> {
-        let db = Database::connect(&url)
+        let db = Database::connect(&*rustpbx_models::normalize_sqlite_url(&url))
             .await
             .map_err(|e| anyhow::anyhow!("Database connection error: {}", e))?;
         let db_locator = Self {
@@ -2014,7 +2014,7 @@ mod tests {
     async fn goodbye_race_locator(
         dir: &tempfile::TempDir,
     ) -> (std::sync::Arc<DbLocator>, DatabaseConnection) {
-        let url = format!("sqlite://{}?mode=rwc", dir.path().join("locator.db").display());
+        let url = format!("{}?mode=rwc", rustpbx_models::sqlite_url(&dir.path().join("locator.db")));
         let writer = Database::connect(&url).await.unwrap();
         writer.execute_unprepared("PRAGMA journal_mode=WAL").await.unwrap();
         let locator = std::sync::Arc::new(DbLocator::new_with_migrate(url, true).await.unwrap());

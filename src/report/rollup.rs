@@ -477,7 +477,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}/busy.db?mode=rwc", dir.display());
+        let url = format!("{}?mode=rwc", rustpbx_models::sqlite_url(&dir.join("busy.db")));
 
         let db = Database::connect(&url).await.unwrap();
         crate::models::migration::Migrator::up(&db, None).await.unwrap();
