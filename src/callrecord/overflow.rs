@@ -185,7 +185,7 @@ pub fn send_call_record(
     record.extensions.insert(RecordEnqueuedAt(Instant::now()));
     match sender.try_send(record) {
         Ok(()) => crate::metrics::cdr::enqueued(),
-        Err(tokio::sync::mpsc::error::TrySendError::Full(rec)) => {
+        Err(tokio::sync::mpsc::error::TrySendError::Full(mut rec)) => {
             crate::metrics::cdr::dropped();
             warn!(
                 call_id = %rec.call_id,
@@ -196,10 +196,11 @@ pub fn send_call_record(
                 "call record channel full; dropping record to bound memory"
             );
             if let Some(handler) = overflow {
+                crate::callrecord::stamp_node_identity(&mut rec);
                 handler.on_overflow(rec);
             }
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(rec)) => {
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(mut rec)) => {
             crate::metrics::cdr::dropped();
             warn!(
                 call_id = %rec.call_id,
@@ -210,6 +211,7 @@ pub fn send_call_record(
                 "call record channel closed; dropping record"
             );
             if let Some(handler) = overflow {
+                crate::callrecord::stamp_node_identity(&mut rec);
                 handler.on_overflow(rec);
             }
         }
@@ -402,12 +404,12 @@ mod tests {
         }
 
         struct RecordingOverflow {
-            records: Mutex<Vec<String>>,
+            records: Mutex<Vec<CallRecord>>,
             flushes: AtomicUsize,
         }
         impl CallRecordOverflowHandler for RecordingOverflow {
             fn on_overflow(&self, record: CallRecord) {
-                self.records.lock().unwrap().push(record.call_id);
+                self.records.lock().unwrap().push(record);
             }
             fn flush(&self) {
                 self.flushes.fetch_add(1, Ordering::SeqCst);
@@ -465,7 +467,27 @@ mod tests {
             .copied()
             .filter(|id| primary_dir.join(format!("20261202/{id}.json")).exists())
             .collect();
-        let overflow_ids = overflow.records.lock().unwrap().clone();
+        let overflow_records = overflow.records.lock().unwrap();
+        let overflow_ids: Vec<String> = overflow_records.iter().map(|r| r.call_id.clone()).collect();
+        for rec in overflow_records.iter() {
+            let meta = rec
+                .details
+                .metadata
+                .as_ref()
+                .expect("shutdown-drained overflow record should have metadata");
+            assert!(
+                meta.get("self_ip")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty()),
+                "self_ip must be stamped on shutdown-drained overflow record"
+            );
+            assert!(
+                meta.get("hostname")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty()),
+                "hostname must be stamped on shutdown-drained overflow record"
+            );
+        }
 
         assert!(
             primary_ids.len() < all_ids.len(),
@@ -485,5 +507,51 @@ mod tests {
             1,
             "overflow.flush() must be called once before serve() exits"
         );
+    }
+
+    #[test]
+    fn overflowed_records_have_node_identity_stamped() {
+        struct Capture(std::sync::Mutex<Vec<CallRecord>>);
+        impl CallRecordOverflowHandler for Capture {
+            fn on_overflow(&self, record: CallRecord) {
+                self.0.lock().unwrap().push(record);
+            }
+        }
+
+        let handler = Capture(std::sync::Mutex::new(Vec::new()));
+
+        // Full channel path
+        let (tx_full, _rx_full) = tokio::sync::mpsc::channel::<CallRecord>(1);
+        tx_full.try_send(sample_record("queued-1")).unwrap();
+        send_call_record(&tx_full, Some(&handler), sample_record("overflow-full"));
+
+        // Closed channel path
+        let (tx_closed, rx_closed) = tokio::sync::mpsc::channel::<CallRecord>(1);
+        drop(rx_closed);
+        send_call_record(&tx_closed, Some(&handler), sample_record("overflow-closed"));
+
+        let captured = handler.0.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        for rec in captured.iter() {
+            let meta = rec
+                .details
+                .metadata
+                .as_ref()
+                .expect("overflowed record should have metadata");
+            assert!(
+                meta.get("self_ip")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty()),
+                "self_ip must be stamped on {}",
+                rec.call_id
+            );
+            assert!(
+                meta.get("hostname")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty()),
+                "hostname must be stamped on {}",
+                rec.call_id
+            );
+        }
     }
 }
