@@ -9842,6 +9842,192 @@ if self.meta.transferred
         );
         let mut caller_end_check = tokio::time::interval(Duration::from_millis(100));
 
+        while !fork_set.is_empty() {
+            let outcome = tokio::select! {
+                _ = caller_end_check.tick() => {
+                    if self.caller_dialog.as_ref().is_none_or(|d| d.state().is_terminated()) {
+                        info!(session_id = %self.id,
+                            session_id = %self.context.session_id,
+                            "Caller dialog terminated while parallel callee INVITEs were pending"
+                        );
+                        self.cancel_token.cancel();
+                        return Err(into_callee_err(
+                            &StatusCode::RequestTerminated,
+                            Some("Caller cancelled".to_string()),
+                        ));
+                    }
+                    continue;
+                }
+                _ = self.cancel_token.cancelled() => {
+                    return Err(into_callee_err(
+                        &StatusCode::RequestTerminated,
+                        Some("Caller cancelled".to_string()),
+                    ));
+                }
+                command = Self::recv_setup_command(&mut cmd_rx) => {
+                    if let Some(err) = Box::pin(self.execute_setup_command(command, callee_state_rx)).await {
+                        return Err(err);
+                    }
+                    continue;
+                }
+                outcome = fork_set.next() => match outcome {
+                    Some(outcome) => outcome,
+                    None => break,
+                },
+            };
+
+            match outcome {
+                (winner_idx, Ok((dialog, response)), callee_uri) => {
+                    if let Some(ref resp) = response {
+                        if resp.status_code.kind() == StatusCodeKind::Successful {
+                            info!(session_id = %self.id,
+                                fork = winner_idx,
+                                callee_uri = %callee_uri,
+                                "fork_targets_parallel: target answered first"
+                            );
+
+                            self.meta.routed_caller = self
+                                .context
+                                .dialplan
+                                .caller
+                                .as_ref()
+                                .map(|uri| uri.to_string());
+                            // Store original target AOR, not resolved contact.
+                            let winner_aor = targets
+                                .get(winner_idx)
+                                .map(|t| t.aor.to_string())
+                                .unwrap_or_else(|| callee_uri.to_string());
+                            self.meta.routed_callee = Some(winner_aor);
+
+                            // Drop all remaining `do_invite` futures so rsipstack
+                            // sends CANCEL (or finishes ACK + BYE if a 2xx already
+                            // arrived on a loser branch).
+                            drop(fork_set);
+
+                            let dialog_id = dialog.id();
+                            let callee_guard = ClientDialogGuard::new(
+                                self.server.dialog_layer.clone(),
+                                dialog_id.clone(),
+                            );
+
+                            // Clean up leftover fork legs
+                            for cleanup_idx in 0..targets.len() {
+                                if cleanup_idx != winner_idx {
+                                    let leg_to_remove = LegId::from(format!("fork-{cleanup_idx}"));
+                                    self.legs.remove(&leg_to_remove);
+                                }
+                            }
+
+                            // Rename the winning fork leg to "callee".
+                            // remove_preserve_media, NOT remove(): the latter
+                            // stops the media peer and kills the winner's RTP
+                            // transport.
+                            let win_leg = LegId::from(format!("fork-{winner_idx}"));
+                            let winner_media_peer = self.legs.media_leg(&win_leg);
+                            if let Some(mut leg) = self.legs.remove_preserve_media(&win_leg) {
+                                leg.id = LegId::from("callee");
+                                self.legs.insert(LegId::from("callee"), leg);
+                            }
+                            // Per-fork mode (Anchored only): rebind the winning
+                            // fork's media peer to "callee". The per-fork peers
+                            // carry the UDP port advertised in the INVITE, so
+                            // the winner's RTP lands on THIS peer.
+                            if let Some(peer) = winner_media_peer
+                                .filter(|_| self.media_profile.path == MediaPathMode::Anchored)
+                            {
+                                self.attach_media_leg(&LegId::from("callee"), peer);
+                                info!(
+                                    session_id = %self.id,
+                                    fork = winner_idx,
+                                    "Fork winner: rebound media peer to 'callee'"
+                                );
+                            }
+                            // Per-fork mode skipped the shared create_callee_track,
+                            // so the MediaBridge was never created AND the
+                            // caller media peer was never ensured (that path
+                            // also lives in create_callee_track). Do both now.
+                            if self.media_profile.path == MediaPathMode::Anchored {
+                                if self.media.bridge.is_none() {
+                                    self.media.bridge =
+                                        Some(crate::media::media_bridge::MediaBridge::new_with_quality_stats(
+                                            self.id.to_string(),
+                                            self.context.dialplan.media.quality_stats.clone(),
+                                        ));
+                                    info!(
+                                        session_id = %self.id,
+                                        "Fork winner: created MediaBridge (per-fork mode)"
+                                    );
+                                }
+                                if self.media_leg(&LegId::from("caller")).is_none() {
+                                    if let Err(e) = self.ensure_caller_leg().await {
+                                        warn!(
+                                            session_id = %self.id,
+                                            error = %e,
+                                            "Fork winner: failed to ensure caller leg"
+                                        );
+                                    }
+                                }
+                            }
+
+                            // Stop the early-media ringback playback: its loop
+                            // keeps writing into the caller leg's egress
+                            // pipeline and contends with the caller<->winner
+                            // relay (SPSC) — the relay starves after a few
+                            // packets and the caller hears nothing.
+                            if let Some(peer) = self.media_leg(&LegId::from("caller")) {
+                                peer.stop_playback().await.ok();
+                            }
+
+                            return self
+                                .finalize_callee_connection(
+                                    dialog_id,
+                                    callee_guard,
+                                    response,
+                                    callee_uri,
+                                    &InviteOption::default(),
+                                    default_expires,
+                                )
+                                .await;
+                        }
+                    }
+                    // Non-success response (4xx/5xx)
+                    let code = response
+                        .as_ref()
+                        .map(|r| r.status_code.code())
+                        .unwrap_or(StatusCode::TemporarilyUnavailable.code());
+                    let text = response
+                        .as_ref()
+                        .map(|r| r.status_code.text().to_string())
+                        .unwrap_or_else(|| StatusCode::TemporarilyUnavailable.text().to_string());
+                    warn!(session_id = %self.id,
+                        fork = winner_idx,
+                        code = code,
+                        text = %text,
+                        "fork_targets_parallel: target rejected"
+                    );
+                    failures += 1;
+                    last_error = (code, text, None);
+                }
+                (_idx, Err(e), _callee_uri) => {
+                    warn!(session_id = %self.id,
+                        fork = _idx,
+                        error = %e,
+                        "fork_targets_parallel: target errored"
+                    );
+                    failures += 1;
+                    last_error = into_callee_err(
+                        &StatusCode::ServerInternalError,
+                        Some(format!("Target fork failed: {e}")),
+                    );
+                }
+            }
+
+            // If all forks completed and none succeeded, we're done
+            if fork_set.is_empty() {
+                info!(session_id = %self.id, failures, "fork_targets_parallel: all targets failed");
+                return Err(last_error);
+            }
+        }
 
         Err(last_error)
     }
