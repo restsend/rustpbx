@@ -1938,23 +1938,36 @@ pub fn derive_daily_url(base_url: &str, date: &str) -> String {
 }
 
 impl CallRecordManager {
-    pub async fn serve(&mut self) {
-        let token = self.cancel_token.clone();
-        let batch_size = self.batch_size.max(1);
-        let track_queue_latency = self.track_queue_latency;
+    pub async fn serve(self) {
+        let CallRecordManager {
+            batch_size,
+            sender,
+            overflow,
+            stats: _,
+            channel_capacity,
+            track_queue_latency,
+            cancel_token: token,
+            mut receiver,
+            saver,
+            hooks,
+        } = self;
+        // Drop the manager's own sender handle so the channel closes naturally
+        // once all external producers (AppState/SipServer on shutdown + active
+        // call sessions) have dropped their clones.
+        drop(sender);
+        let batch_size = batch_size.max(1);
         info!(
             batch_size,
-            channel_capacity = self.channel_capacity,
+            channel_capacity,
             track_queue_latency,
             "CallRecordManager serving"
         );
-        crate::metrics::cdr::set_queue_size(self.channel_capacity);
+        crate::metrics::cdr::set_queue_size(channel_capacity);
         crate::metrics::cdr::set_queue_current(0);
         let mut gauge_interval = tokio::time::interval(Duration::from_secs(5));
         gauge_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let receiver = &mut self.receiver;
-        let saver = self.saver.as_ref();
-        let hooks = &self.hooks;
+        let saver = saver.as_ref();
+        let hooks = &hooks;
         // Identity of the node processing this call — stamped into every
         // record's metadata so the console can tell which machine handled a
         // CDR in multi-node deployments. Reuses the Contact-advertising
@@ -2088,7 +2101,7 @@ impl CallRecordManager {
             }
         }
         receiver.close();
-        if let Some(ref overflow) = self.overflow {
+        if let Some(ref overflow) = overflow {
             let mut drained = 0usize;
             while let Ok(record) = receiver.try_recv() {
                 overflow.on_overflow(record);

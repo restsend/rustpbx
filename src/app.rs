@@ -58,7 +58,7 @@ pub struct CoreContext {
     pub db: DatabaseConnection,
     pub http_client: reqwest::Client,
     pub token: CancellationToken,
-    pub callrecord_sender: Option<CallRecordSender>,
+    pub callrecord_sender: Arc<arc_swap::ArcSwapOption<CallRecordSender>>,
     pub callrecord_stats: Option<Arc<crate::callrecord::CallRecordStats>>,
     pub storage: crate::storage::Storage,
     /// Late-bound `[recording]` policy + upload storage, shared with the
@@ -114,6 +114,10 @@ pub struct AppStateInner {
     /// `Some` in both the successor (waiting) and predecessor (draining)
     /// generations; see `crate::rolling`.
     pub rolling: Option<Arc<crate::rolling::RollingRuntime>>,
+    /// Background `CallRecordManager::serve` task handle, awaited during
+    /// shutdown before `addon_registry.shutdown_all()` so queued CDRs finish
+    /// draining and overflow handlers flush before addons tear down.
+    pub(crate) callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 pub type AppState = Arc<AppStateInner>;
@@ -544,7 +548,9 @@ impl AppStateBuilder {
             db: db_conn.clone(),
             http_client: http_client.clone(),
             token: token.clone(),
-            callrecord_sender: callrecord_sender.clone(),
+            callrecord_sender: Arc::new(arc_swap::ArcSwapOption::new(
+                callrecord_sender.map(Arc::new),
+            )),
             callrecord_stats: callrecord_stats.clone(),
             storage: storage.clone(),
             recording_upload: Some(recording_upload_runtime.clone()),
@@ -623,7 +629,7 @@ impl AppStateBuilder {
                     .with_cluster_peers(cluster_peers)
                     .with_rolling(self.rolling.clone())
                     .with_cancel_token(core.token.child_token())
-                    .with_callrecord_sender(core.callrecord_sender.clone())
+                    .with_callrecord_sender_slot(core.callrecord_sender.clone())
                     .with_callrecord_overflow(callrecord_overflow.clone())
                     .with_rtp_config(config.rtp_config())
                     .with_sip_contact_config(config.sip_contact_config())
@@ -770,6 +776,7 @@ impl AppStateBuilder {
                 .as_ref()
                 .filter(|c| c.enabled)
                 .map(|c| Arc::new(tokio::sync::Semaphore::new(c.max_concurrent.max(1)))),
+            callrecord_handle: tokio::sync::Mutex::new(None),
         });
 
         // Register SIP TLS reloader if TLS is enabled
@@ -794,10 +801,11 @@ impl AppStateBuilder {
             });
         }
 
-        if let Some(mut manager) = callrecord_manager {
-            crate::utils::spawn(async move {
+        if let Some(manager) = callrecord_manager {
+            let handle = crate::utils::spawn(async move {
                 manager.serve().await;
             });
+            *app_state.callrecord_handle.lock().await = Some(handle);
         }
 
         // Start RWI webhook handler if configured.
@@ -1442,6 +1450,25 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
         #[allow(deprecated)] // address-scoped removal is exactly what we want on shutdown
         for addr in transport_layer.get_addrs() {
             transport_layer.del_connection(&addr);
+        }
+    }
+
+    // Ensure cancellation is signalled and drop the shared long-lived
+    // CallRecordSender slot so CallRecordManager::serve exits as soon as all
+    // in-flight call sessions finish sending their final CDRs and drop their
+    // sender clones (0 ms when idle, still bounded by the 5 s hard cap).
+    token.cancel();
+    state.core.callrecord_sender.store(None);
+
+    // Wait for CallRecordManager to finish draining queued CDRs and flushing
+    // overflow before shutting down addons (which may own the overflow handler).
+    if let Some(handle) = state.callrecord_handle.lock().await.take()
+        && let Err(err) = handle.await
+    {
+        if err.is_cancelled() {
+            warn!("CallRecordManager task was cancelled during shutdown");
+        } else {
+            tracing::error!(error = %err, "CallRecordManager task failed during shutdown");
         }
     }
 

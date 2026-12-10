@@ -1241,7 +1241,7 @@ impl RwiCommandProcessor {
             crate::rwi::RwiCallRecordGuard::new(&self.gateway, call_id.clone());
 
         // CDR data for call completion reporting
-        let cdr_sender = server.callrecord_sender.clone();
+        let cdr_sender = server.callrecord_sender();
         let cdr_overflow = server.callrecord_overflow.clone();
         let cdr_start_time = chrono::Utc::now();
 

@@ -3491,3 +3491,34 @@ async fn enabled_cipher_end_to_end_normal_flow() {
     assert_ne!(enciphered, doc);
     assert_eq!(deciphered, doc);
 }
+
+#[tokio::test]
+async fn test_manager_shutdown_exits_immediately_when_external_senders_dropped() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let manager = CallRecordManagerBuilder::new()
+        .with_main_db(db)
+        .build()
+        .await
+        .unwrap();
+    let sender = manager.sender.clone();
+    let cancel = manager.cancel_token.clone();
+    let serve_handle = tokio::spawn(async move {
+        manager.serve().await;
+    });
+
+    tokio::task::yield_now().await;
+    let started = std::time::Instant::now();
+    cancel.cancel();
+    drop(sender);
+    tokio::time::timeout(Duration::from_millis(250), serve_handle)
+        .await
+        .expect("CallRecordManager::serve must exit immediately once external senders drop")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "shutdown drain should exit immediately instead of waiting 5s"
+    );
+}

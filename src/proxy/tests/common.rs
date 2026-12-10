@@ -162,7 +162,7 @@ async fn create_test_server_with_dependencies(
         registration_response_hook: None,
         call_router: None,
         locator,
-        callrecord_sender: None,
+        callrecord_sender: Arc::new(arc_swap::ArcSwapOption::empty()),
         callrecord_overflow: None,
         endpoint,
         // Test harness builds the server directly (no builder snapshot):

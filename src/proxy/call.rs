@@ -1958,7 +1958,7 @@ impl CallModule {
             return Ok(());
         }
         let builder = CallSessionBuilder::new(cookie, dialplan, max_forwards - 1)
-            .with_call_record_sender(self.inner.server.callrecord_sender.clone())
+            .with_call_record_sender(self.inner.server.callrecord_sender())
             .with_cancel_token(self.build_session_token(tx));
         builder.build_and_serve(self.inner.server.clone(), tx).await
     }
@@ -2149,7 +2149,7 @@ impl CallModule {
             dialplan = dialplan.with_extension(exts);
         }
         let proxy_call = CallSessionBuilder::new(cookie.clone(), dialplan, 70)
-            .with_call_record_sender(self.inner.server.callrecord_sender.clone());
+            .with_call_record_sender(self.inner.server.callrecord_sender());
         let _ = proxy_call.report_failure(self.inner.server.clone(), code, reason);
     }
 
@@ -2607,7 +2607,7 @@ impl CallModule {
                     }
                     let builder =
                         CallSessionBuilder::new(cookie.clone(), dialplan, max_forwards - 1)
-                            .with_call_record_sender(self.inner.server.callrecord_sender.clone())
+                            .with_call_record_sender(self.inner.server.callrecord_sender())
                             .with_cancel_token(self.build_session_token(tx));
                     // Capture the replacement session's Call-ID BEFORE the
                     // transaction is consumed by build_and_serve (the header
@@ -2695,7 +2695,7 @@ impl CallModule {
                     }
                     let builder =
                         CallSessionBuilder::new(cookie.clone(), dialplan, max_forwards - 1)
-                            .with_call_record_sender(self.inner.server.callrecord_sender.clone())
+                            .with_call_record_sender(self.inner.server.callrecord_sender())
                             .with_cancel_token(self.build_session_token(tx));
                     let result = builder.build_and_serve(server.clone(), tx).await;
 

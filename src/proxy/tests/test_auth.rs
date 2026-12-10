@@ -517,7 +517,7 @@ async fn test_guest_call_allowed_extension() {
         registration_response_hook: None,
         call_router: None,
         locator,
-        callrecord_sender: None,
+        callrecord_sender: Arc::new(arc_swap::ArcSwapOption::empty()),
         callrecord_overflow: None,
         endpoint,
         // Direct construction (no builder snapshot): empty listen list keeps

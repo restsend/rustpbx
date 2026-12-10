@@ -93,7 +93,7 @@ pub struct SipServerInner {
         >,
     >,
     pub locator: Arc<Box<dyn Locator>>,
-    pub callrecord_sender: Option<CallRecordSender>,
+    pub callrecord_sender: Arc<arc_swap::ArcSwapOption<CallRecordSender>>,
     pub callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     pub endpoint: Endpoint,
     /// Startup-only snapshot of this node's listener addresses (host
@@ -253,7 +253,7 @@ pub struct SipServerBuilder {
     call_router: Option<Box<dyn CallRouter>>,
     module_fns: HashMap<String, FnCreateProxyModule>,
     locator: Option<Box<dyn Locator>>,
-    callrecord_sender: Option<CallRecordSender>,
+    callrecord_sender: Option<Arc<arc_swap::ArcSwapOption<CallRecordSender>>>,
     callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     message_inspectors: Vec<Box<dyn MessageInspector>>,
     dialplan_inspectors: Vec<Arc<crate::proxy::routing::inspector_stack::OrderedDialplanInspector>>,
@@ -501,7 +501,17 @@ impl SipServerBuilder {
     }
 
     pub fn with_callrecord_sender(mut self, callrecord_sender: Option<CallRecordSender>) -> Self {
-        self.callrecord_sender = callrecord_sender;
+        self.callrecord_sender = Some(Arc::new(arc_swap::ArcSwapOption::new(
+            callrecord_sender.map(Arc::new),
+        )));
+        self
+    }
+
+    pub fn with_callrecord_sender_slot(
+        mut self,
+        callrecord_sender: Arc<arc_swap::ArcSwapOption<CallRecordSender>>,
+    ) -> Self {
+        self.callrecord_sender = Some(callrecord_sender);
         self
     }
 
@@ -1478,7 +1488,9 @@ impl SipServerBuilder {
             registration_response_hook: self.registration_response_hook,
             call_router,
             locator: locator.clone(),
-            callrecord_sender: self.callrecord_sender,
+            callrecord_sender: self
+                .callrecord_sender
+                .unwrap_or_else(|| Arc::new(arc_swap::ArcSwapOption::empty())),
             callrecord_overflow: self.callrecord_overflow,
             endpoint,
             local_listen_addrs: {
@@ -2221,6 +2233,10 @@ impl SipServerInner {
             sip_contact,
             rtp_external_ip,
         )
+    }
+
+    pub fn callrecord_sender(&self) -> Option<CallRecordSender> {
+        self.callrecord_sender.load().as_deref().cloned()
     }
 
     pub fn network_profile(&self, id: &str) -> Option<NetworkProfile> {
