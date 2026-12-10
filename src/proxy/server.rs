@@ -69,8 +69,11 @@ pub struct SipServerInner {
     pub http_client: reqwest::Client,
     pub rtp_config: ArcSwap<RtpConfig>,
     pub sip_contact_config: ArcSwap<SipContactConfig>,
+    /// Named `[[network_profile]]` overrides (for trunks and HTTP routes).
     pub network_profiles: ArcSwap<Vec<NetworkProfile>>,
-    pub default_network_profile_id: ArcSwap<String>,
+    /// Pre-resolved default network profile: either the named profile selected
+    /// by `default_network_profile`, or generated from top-level global config.
+    pub default_network_profile: ArcSwap<NetworkProfile>,
     pub media_proxy: ArcSwap<MediaProxyMode>,
     pub proxy_config: ArcSwap<ProxyConfig>,
     pub data_context: Arc<ProxyDataContext>,
@@ -200,6 +203,40 @@ pub type SipServerRef = Arc<SipServerInner>;
 pub struct SipServer {
     pub inner: SipServerRef,
     modules: Arc<Vec<Box<dyn ProxyModule>>>,
+}
+
+pub(crate) fn build_global_default_network_profile(
+    rtp: &RtpConfig,
+    sip: &SipContactConfig,
+) -> NetworkProfile {
+    NetworkProfile {
+        id: crate::config::DEFAULT_NETWORK_PROFILE_ID.to_string(),
+        label: Some("Default".to_string()),
+        description: Some("Derived from top-level RTP/SIP Contact settings".to_string()),
+        external_ip: rtp.external_ip.clone(),
+        auto_external_ip: rtp.auto_external_ip.clone(),
+        sip_external_ip: sip.sip_external_ip.clone(),
+        auto_sip_external_ip: sip.auto_sip_external_ip.clone(),
+        local_networks: sip.local_networks.iter().map(ToString::to_string).collect(),
+        contact_lan_use_bind: sip.contact_lan_use_bind,
+        sip_contact_always_bind: sip.sip_contact_always_bind,
+        bind_ip: rtp.bind_ip.clone(),
+        rtp_start_port: rtp.start_port,
+        rtp_end_port: rtp.end_port,
+    }
+}
+
+fn resolve_default_network_profile(
+    profiles: &[NetworkProfile],
+    default_id: Option<&str>,
+    rtp: &RtpConfig,
+    sip: &SipContactConfig,
+) -> NetworkProfile {
+    default_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| profiles.iter().find(|p| p.id == id).cloned())
+        .unwrap_or_else(|| build_global_default_network_profile(rtp, sip))
 }
 
 pub struct SipServerBuilder {
@@ -494,10 +531,10 @@ impl SipServerBuilder {
     pub fn with_network_profiles(
         mut self,
         profiles: Vec<NetworkProfile>,
-        default_id: String,
+        default_id: Option<String>,
     ) -> Self {
         self.network_profiles = Some(profiles);
-        self.default_network_profile_id = Some(default_id);
+        self.default_network_profile_id = default_id;
         self
     }
 
@@ -685,29 +722,8 @@ impl SipServerBuilder {
         let locator = Arc::new(locator);
         let mut rtp_config = self.rtp_config.unwrap_or_default();
         let mut sip_contact_config = self.sip_contact_config.unwrap_or_default();
-        let network_profiles = self.network_profiles.unwrap_or_else(|| {
-            vec![NetworkProfile {
-                id: "default".to_string(),
-                label: Some("Default".to_string()),
-                description: None,
-                external_ip: rtp_config.external_ip.clone(),
-                auto_external_ip: rtp_config.auto_external_ip.clone(),
-                sip_external_ip: sip_contact_config.sip_external_ip.clone(),
-                auto_sip_external_ip: sip_contact_config.auto_sip_external_ip.clone(),
-                local_networks: Vec::new(),
-                contact_lan_use_bind: sip_contact_config.contact_lan_use_bind,
-                sip_contact_always_bind: sip_contact_config.sip_contact_always_bind,
-                bind_ip: rtp_config.bind_ip.clone(),
-                rtp_start_port: rtp_config.start_port,
-                rtp_end_port: rtp_config.end_port,
-            }]
-        });
-        let default_network_profile_id = self.default_network_profile_id.unwrap_or_else(|| {
-            network_profiles
-                .first()
-                .map(|p| p.id.clone())
-                .unwrap_or_else(|| "default".to_string())
-        });
+        let network_profiles = self.network_profiles.unwrap_or_default();
+        let default_network_profile_id = self.default_network_profile_id;
         let cancel_token = self.cancel_token.unwrap_or_default();
         let config = self.config.clone();
         #[cfg(unix)]
@@ -1254,27 +1270,19 @@ impl SipServerBuilder {
         }
         let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
 
-        let database = self.database.clone();
-
-        let data_context = if let Some(ref context) = self.data_context {
-            context.clone()
-        } else {
-            let dc = Arc::new(
-                ProxyDataContext::new(
-                    self.config.clone(),
-                    database.clone(),
-                    self.credential_cipher.clone(),
-                )
-                    .await
-                    .map_err(|err| anyhow!("failed to initialize proxy data context: {err}"))?,
-            );
-            self.data_context = Some(dc.clone());
-            dc
-        };
+        // Resolve the active default profile AFTER probing auto_external_ip
+        // and auto_sip_external_ip so the global-derived default carries
+        // the detected public addresses automatically.
+        let default_network_profile = resolve_default_network_profile(
+            &network_profiles,
+            default_network_profile_id.as_deref(),
+            &rtp_config,
+            &sip_contact_config,
+        );
         // Wire up the SIP endpoint for trunk registration BEFORE reconciling,
         // so trunks with register_enabled=true are registered on startup.
         data_context.trunk_registrar().set_network_profiles(
-            network_profiles.clone(), default_network_profile_id.clone(), config.as_ref().clone(),
+            network_profiles.clone(), default_network_profile.clone(), config.as_ref().clone(),
         );
         data_context
             .trunk_registrar()
@@ -1456,7 +1464,7 @@ impl SipServerBuilder {
             rtp_config: ArcSwap::new(Arc::new(rtp_config)),
             sip_contact_config: ArcSwap::new(Arc::new(sip_contact_config)),
             network_profiles: ArcSwap::new(Arc::new(network_profiles)),
-            default_network_profile_id: ArcSwap::new(Arc::new(default_network_profile_id)),
+            default_network_profile: ArcSwap::new(Arc::new(default_network_profile)),
             media_proxy: ArcSwap::new(Arc::new(self.config.media_proxy)),
             proxy_config: ArcSwap::from_pointee(self.config.as_ref().clone()),
             cancel_token,
@@ -2074,15 +2082,36 @@ impl SipServerInner {
         destination: Option<IpAddr>,
         sip_contact: Option<&SipContactConfig>,
     ) -> Option<rsipstack::sip::Uri> {
+        self.contact_uri_for_transport_with_network(transport, destination, sip_contact, None)
+    }
+
+    pub fn contact_uri_for_transport_with_network(
+        &self,
+        transport: Transport,
+        destination: Option<IpAddr>,
+        sip_contact: Option<&SipContactConfig>,
+        rtp_external_ip: Option<&str>,
+    ) -> Option<rsipstack::sip::Uri> {
         let proxy = self.proxy_config.load();
-        let contact = sip_contact
+        let global_contact = self.sip_contact_config.load();
+        let mut contact = sip_contact
             .cloned()
-            .unwrap_or_else(|| self.sip_contact_config.load().as_ref().clone());
+            .unwrap_or_else(|| global_contact.as_ref().clone());
+        // An RTP-only profile (no sip_external_ip) must not clobber an
+        // explicitly configured global sip_external_ip with its RTP address.
+        if contact
+            .sip_external_ip
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            contact.sip_external_ip = global_contact.sip_external_ip.clone();
+        }
         let rtp = self.rtp_config.load();
+        let effective_rtp_ext = rtp_external_ip.or(rtp.external_ip.as_deref());
         let sip_addr = super::sip_contact::build_contact_sip_addr(
             &proxy,
             &contact,
-            rtp.external_ip.as_deref(),
+            effective_rtp_ext,
             transport,
             destination,
         )?;
@@ -2097,6 +2126,18 @@ impl SipServerInner {
     ///
     /// The incoming peer address selects LAN/WAN Contact advertisement.
     pub fn contact_uri_for_transaction(&self, tx: &Transaction) -> Option<rsipstack::sip::Uri> {
+        self.contact_uri_for_transaction_with_network(tx, None, None)
+    }
+
+    /// Build a Contact URI for a response to an inbound SIP transaction using
+    /// the caller leg's resolved SIP Contact policy and RTP external IP (falling
+    /// back to server defaults when unset).
+    pub fn contact_uri_for_transaction_with_network(
+        &self,
+        tx: &Transaction,
+        sip_contact: Option<&SipContactConfig>,
+        rtp_external_ip: Option<&str>,
+    ) -> Option<rsipstack::sip::Uri> {
         let connection = tx.connection.as_ref()?;
 
         // The HTTP WebSocket adapter stores the remote client's address.
@@ -2108,23 +2149,12 @@ impl SipServerInner {
         let transport = connection.transport();
         let peer_ip = connection.get_remote_addr()
             .and_then(|addr| super::sip_contact::ip_from_sip_host(&addr.addr.host.to_string()));
-        let proxy = self.proxy_config.load();
-
-        // A wildcard is only a listener instruction; generate the Contact from this flow's local IP.
-        let contact = self.sip_contact_config.load();
-        let rtp = self.rtp_config.load();
-        let sip_addr = super::sip_contact::build_contact_sip_addr(
-            &proxy,
-            &contact,
-            rtp.external_ip.as_deref(),
+        self.contact_uri_for_transport_with_network(
             transport,
             peer_ip,
-        )?;
-        Some(build_contact_uri(
-            &self.contact_username,
-            &sip_addr,
-            Some(transport),
-        ))
+            sip_contact,
+            rtp_external_ip,
+        )
     }
 
     /// Contact URI for an outbound leg toward `target`.
@@ -2132,7 +2162,7 @@ impl SipServerInner {
         &self,
         target: &crate::call::Location,
     ) -> Option<rsipstack::sip::Uri> {
-        self.contact_uri_for_location_with_sip_contact(target, None)
+        self.contact_uri_for_location_with_network(target, None, None)
     }
 
     pub fn contact_uri_for_location_with_sip_contact(
@@ -2140,11 +2170,40 @@ impl SipServerInner {
         target: &crate::call::Location,
         sip_contact: Option<&SipContactConfig>,
     ) -> Option<rsipstack::sip::Uri> {
-        let transport = target
-            .destination
-            .as_ref()
-            .and_then(|d| d.r#type)
-            .unwrap_or(Transport::Udp);
+        self.contact_uri_for_location_with_network(target, sip_contact, None)
+    }
+
+    pub fn contact_uri_for_location_with_network(
+        &self,
+        target: &crate::call::Location,
+        sip_contact: Option<&SipContactConfig>,
+        rtp_external_ip: Option<&str>,
+    ) -> Option<rsipstack::sip::Uri> {
+        self.contact_uri_for_location_with_network_for_hop(
+            target,
+            false,
+            sip_contact,
+            rtp_external_ip,
+        )
+    }
+
+    pub fn contact_uri_for_location_with_network_for_hop(
+        &self,
+        target: &crate::call::Location,
+        route_via_home_proxy: bool,
+        sip_contact: Option<&SipContactConfig>,
+        rtp_external_ip: Option<&str>,
+    ) -> Option<rsipstack::sip::Uri> {
+        let transport = if route_via_home_proxy {
+            target
+                .home_proxy
+                .as_ref()
+                .and_then(|hp| hp.r#type)
+                .or_else(|| target.destination.as_ref().and_then(|d| d.r#type))
+        } else {
+            target.destination.as_ref().and_then(|d| d.r#type)
+        }
+        .unwrap_or(Transport::Udp);
         // The HTTP WebSocket adapter uses the default UDP listener Contact.
         // This does not change the destination or the WebSocket connection.
         let transport = if matches!(transport, Transport::Ws | Transport::Wss)
@@ -2154,11 +2213,14 @@ impl SipServerInner {
         } else {
             transport
         };
-        let destination = target
-            .destination
-            .as_ref()
-            .and_then(|d| super::sip_contact::ip_from_sip_host(&d.addr.host.to_string()));
-        self.contact_uri_for_transport_with_sip_contact(transport, destination, sip_contact)
+        let destination =
+            super::sip_contact::destination_ip_from_location(target, route_via_home_proxy);
+        self.contact_uri_for_transport_with_network(
+            transport,
+            destination,
+            sip_contact,
+            rtp_external_ip,
+        )
     }
 
     pub fn network_profile(&self, id: &str) -> Option<NetworkProfile> {
@@ -2174,24 +2236,70 @@ impl SipServerInner {
     }
 
     pub fn default_network_profile(&self) -> NetworkProfile {
-        let default_id = self.default_network_profile_id.load();
-        self.network_profile(default_id.as_str())
-            .or_else(|| self.network_profiles.load().first().cloned())
-            .unwrap_or_else(|| NetworkProfile {
-                id: "default".to_string(),
-                label: Some("Default".to_string()),
-                description: None,
-                external_ip: self.rtp_config.load().external_ip.clone(),
-                auto_external_ip: self.rtp_config.load().auto_external_ip.clone(),
-                sip_external_ip: self.sip_contact_config.load().sip_external_ip.clone(),
-                auto_sip_external_ip: self.sip_contact_config.load().auto_sip_external_ip.clone(),
-                local_networks: Vec::new(),
-                contact_lan_use_bind: self.sip_contact_config.load().contact_lan_use_bind,
-                sip_contact_always_bind: self.sip_contact_config.load().sip_contact_always_bind,
-                bind_ip: self.rtp_config.load().bind_ip.clone(),
-                rtp_start_port: self.rtp_config.load().start_port,
-                rtp_end_port: self.rtp_config.load().end_port,
-            })
+        self.default_network_profile.load().as_ref().clone()
+    }
+
+    /// Resolve a `NetworkProfile` by optional `profile_id` (falling back to
+    /// `default_network_profile()`), then apply any explicit `external_ip` /
+    /// `bind_ip` overrides directly onto the profile.
+    pub fn resolve_network_profile(
+        &self,
+        profile_id: Option<&str>,
+        external_ip: Option<&str>,
+        bind_ip: Option<&str>,
+    ) -> NetworkProfile {
+        let mut profile = profile_id
+            .and_then(|id| self.network_profile(id))
+            .unwrap_or_else(|| self.default_network_profile());
+        if let Some(ip) = external_ip {
+            profile.external_ip = Some(ip.to_string());
+        }
+        if let Some(ip) = bind_ip {
+            profile.bind_ip = Some(ip.to_string());
+        }
+        profile
+    }
+
+    /// Resolve the `NetworkProfile` for a named trunk (trunk's `profile` or
+    /// `default_network_profile()`, plus any trunk `external_ip`/`bind_ip`
+    /// overrides).
+    pub fn network_profile_for_trunk(&self, trunk_name: &str) -> NetworkProfile {
+        match self.data_context.get_trunk(trunk_name) {
+            Some(trunk) => self.resolve_network_profile(
+                trunk.profile.as_deref(),
+                trunk.external_ip.as_deref(),
+                trunk.bind_ip.as_deref(),
+            ),
+            None => self.default_network_profile(),
+        }
+    }
+
+    /// Resolve RTP/SDP network settings (`MediaNetworkConfig`) directly from a
+    /// `NetworkProfile` without constructing a full `MediaConfig`.
+    pub fn media_network_for_profile(
+        &self,
+        profile: &NetworkProfile,
+    ) -> crate::call::MediaNetworkConfig {
+        let proxy_bind = self.proxy_config.load().addr.clone();
+        let rtp_cfg = self.rtp_config.load();
+        let external_ip = profile.external_ip.clone().or_else(|| {
+            profile
+                .auto_external_ip
+                .is_some()
+                .then(|| rtp_cfg.external_ip.clone())
+                .flatten()
+        });
+        let bind_ip = Some(
+            profile
+                .effective_bind_ip(&proxy_bind, rtp_cfg.bind_ip.as_deref())
+                .to_string(),
+        );
+        crate::call::MediaNetworkConfig {
+            external_ip,
+            bind_ip,
+            rtp_start_port: profile.rtp_start_port.or(rtp_cfg.start_port),
+            rtp_end_port: profile.rtp_end_port.or(rtp_cfg.end_port),
+        }
     }
 
     pub fn apply_network_profile_to_media(
@@ -2199,16 +2307,9 @@ impl SipServerInner {
         profile: &NetworkProfile,
         media: &mut crate::call::MediaConfig,
     ) {
-        let proxy_bind = self.proxy_config.load().addr.clone();
-        let rtp_bind = self.rtp_config.load().bind_ip.clone();
-        if let Some(ext) = profile.external_ip.clone() {
-            media.external_ip = Some(ext);
-        }
-        media.bind_ip = Some(
-            profile
-                .effective_bind_ip(&proxy_bind, rtp_bind.as_deref())
-                .to_string(),
-        );
+        let net = self.media_network_for_profile(profile);
+        media.external_ip = net.external_ip;
+        media.bind_ip = net.bind_ip;
         if let Some(start) = profile.rtp_start_port {
             media.rtp_start_port = Some(start);
         }
@@ -2241,10 +2342,8 @@ impl SipServerInner {
             .with_quality_stats(rtp.quality_stats.clone())
             .with_volume_stats(rtp.volume_stats.clone())
             .with_inband_dtmf(rtp.inband_dtmf);
-        if !self.network_profiles.load().is_empty() {
-            let profile = self.default_network_profile();
-            self.apply_network_profile_to_media(&profile, &mut media);
-        }
+        let profile = self.default_network_profile();
+        self.apply_network_profile_to_media(&profile, &mut media);
         media
     }
 
@@ -2287,8 +2386,6 @@ impl SipServerInner {
                 }
             }
         }
-        self.rtp_config.store(Arc::new(new_rtp));
-
         let mut new_sip_contact = config.sip_contact_config();
         if new_sip_contact.sip_external_ip.is_none() {
             if let Some(ref url) = new_sip_contact.auto_sip_external_ip {
@@ -2298,13 +2395,20 @@ impl SipServerInner {
                 }
             }
         }
+        let new_profiles = config.network_profiles.clone();
+        let new_default_profile = resolve_default_network_profile(
+            &new_profiles,
+            config.default_network_profile.as_deref(),
+            &new_rtp,
+            &new_sip_contact,
+        );
+        self.rtp_config.store(Arc::new(new_rtp));
         self.sip_contact_config.store(Arc::new(new_sip_contact));
-        self.network_profiles
-            .store(Arc::new(config.effective_network_profiles()));
-        self.default_network_profile_id
-            .store(Arc::new(config.default_network_profile_id()));
+        self.network_profiles.store(Arc::new(new_profiles.clone()));
+        self.default_network_profile
+            .store(Arc::new(new_default_profile.clone()));
         self.data_context.trunk_registrar().set_network_profiles(
-            config.effective_network_profiles(), config.default_network_profile_id(), config.proxy.clone(),
+            new_profiles, new_default_profile, config.proxy.clone(),
         );
         self.data_context.trunk_registrar().reconcile(&self.data_context.trunks_snapshot()).await;
         self.media_proxy.store(Arc::new(config.proxy.media_proxy));

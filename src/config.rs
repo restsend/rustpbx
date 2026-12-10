@@ -786,10 +786,13 @@ pub struct Config {
     /// When true, SIP Contact always uses `proxy.addr` (never RTP/public IP).
     #[serde(default)]
     pub sip_contact_always_bind: bool,
-    /// Named network profiles (public WAN, overlay, etc.). When empty, a
-    /// synthetic `default` profile is derived from the top-level fields above.
+    /// Named network profiles for trunk / route overrides (e.g. `wan`, `lan`,
+    /// `overlay`). When `default_network_profile` is unset, the default profile
+    /// is derived from the top-level global fields above.
     #[serde(default, rename = "network_profile", alias = "network_profiles")]
     pub network_profiles: Vec<NetworkProfile>,
+    /// Optional default network profile id. When unset (or empty), the built-in
+    /// `"default"` profile generated from top-level global config is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_network_profile: Option<String>,
     #[serde(default = "default_config_rtp_start_port")]
@@ -1583,10 +1586,19 @@ pub fn parse_local_networks(raw: &[String]) -> Vec<IpNet> {
     raw.iter().filter_map(|s| s.trim().parse().ok()).collect()
 }
 
+/// Reserved ID of the built-in default network profile generated from top-level
+/// global config. Extensions and unpinned trunks always use this profile.
+pub const DEFAULT_NETWORK_PROFILE_ID: &str = "default";
+
 #[derive(Clone, Debug)]
 pub struct SipContactConfig {
     pub sip_external_ip: Option<String>,
     pub auto_sip_external_ip: Option<String>,
+    /// RTP / interface bind IP from the network profile (NOT a separate SIP
+    /// listener bind address — RustPBX binds a single SIP listener on
+    /// `[proxy].addr`). Used only as the Contact host fallback when
+    /// `[proxy].addr` is `0.0.0.0` or `sip_contact_always_bind` is true.
+    pub rtp_bind_ip: Option<String>,
     pub local_networks: Vec<IpNet>,
     pub contact_lan_use_bind: bool,
     pub sip_contact_always_bind: bool,
@@ -1597,6 +1609,7 @@ impl Default for SipContactConfig {
         Self {
             sip_external_ip: None,
             auto_sip_external_ip: None,
+            rtp_bind_ip: None,
             local_networks: default_local_networks(),
             contact_lan_use_bind: true,
             sip_contact_always_bind: false,
@@ -1619,10 +1632,11 @@ pub struct NetworkProfile {
     pub auto_sip_external_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_networks: Vec<String>,
-    #[serde(default = "default_contact_lan_use_bind")]
+    #[serde(default)]
     pub contact_lan_use_bind: bool,
     #[serde(default)]
     pub sip_contact_always_bind: bool,
+    /// RTP socket bind IP for legs using this profile.
     pub bind_ip: Option<String>,
     pub rtp_start_port: Option<u16>,
     pub rtp_end_port: Option<u16>,
@@ -1633,6 +1647,7 @@ impl NetworkProfile {
         SipContactConfig {
             sip_external_ip: self.sip_external_ip.clone(),
             auto_sip_external_ip: self.auto_sip_external_ip.clone(),
+            rtp_bind_ip: self.bind_ip.clone(),
             local_networks: parse_local_networks(&self.local_networks),
             contact_lan_use_bind: self.contact_lan_use_bind,
             sip_contact_always_bind: self.sip_contact_always_bind,
@@ -3331,15 +3346,19 @@ impl Config {
         SipContactConfig {
             sip_external_ip: self.sip_external_ip.clone(),
             auto_sip_external_ip: self.auto_sip_external_ip.clone(),
+            rtp_bind_ip: None,
             local_networks: parse_local_networks(&self.local_networks),
             contact_lan_use_bind: self.contact_lan_use_bind,
             sip_contact_always_bind: self.sip_contact_always_bind,
         }
     }
 
-    pub fn synthetic_default_network_profile(&self) -> NetworkProfile {
+    /// Build the default network profile from top-level global RTP / SIP
+    /// Contact settings. Used when `default_network_profile` is unset (or does
+    /// not match any named `[[network_profile]]`).
+    pub fn default_network_profile(&self) -> NetworkProfile {
         NetworkProfile {
-            id: "default".to_string(),
+            id: DEFAULT_NETWORK_PROFILE_ID.to_string(),
             label: Some("Default".to_string()),
             description: Some("Derived from top-level RTP/SIP Contact settings".to_string()),
             external_ip: self.external_ip.clone(),
@@ -3355,42 +3374,35 @@ impl Config {
         }
     }
 
-    pub fn effective_network_profiles(&self) -> Vec<NetworkProfile> {
-        if self.network_profiles.is_empty() {
-            return vec![self.synthetic_default_network_profile()];
-        }
-        self.network_profiles.clone()
+    /// Resolve the active default network profile: if `default_network_profile`
+    /// names a configured `[[network_profile]]`, return it; otherwise build
+    /// the default profile from top-level global config.
+    pub fn resolved_default_network_profile(&self) -> NetworkProfile {
+        self.default_network_profile
+            .as_deref()
+            .and_then(|id| self.network_profile(id))
+            .unwrap_or_else(|| self.default_network_profile())
     }
 
     pub fn default_network_profile_id(&self) -> String {
         self.default_network_profile
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| {
-                self.network_profiles
-                    .first()
-                    .map(|p| p.id.clone())
-                    .unwrap_or_else(|| "default".to_string())
-            })
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(DEFAULT_NETWORK_PROFILE_ID)
+            .to_string()
     }
 
+    /// Look up a user-configured named `[[network_profile]]` by id.
     pub fn network_profile(&self, id: &str) -> Option<NetworkProfile> {
         let trimmed = id.trim();
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(found) = self
-            .network_profiles
+        self.network_profiles
             .iter()
             .find(|p| p.id == trimmed)
             .cloned()
-        {
-            return Some(found);
-        }
-        if trimmed == "default" && self.network_profiles.is_empty() {
-            return Some(self.synthetic_default_network_profile());
-        }
-        None
     }
 
     pub fn recorder_path(&self) -> String {
@@ -4449,6 +4461,7 @@ bucket = "default-recordings"
         let config: Config = toml::from_str(raw).unwrap();
         assert_eq!(config.network_profiles.len(), 2);
         assert_eq!(config.default_network_profile_id(), "wan");
+        assert_eq!(config.resolved_default_network_profile().id, "wan");
         let wan = config.network_profile("wan").unwrap();
         assert_eq!(wan.external_ip.as_deref(), Some("203.0.113.10"));
         assert_eq!(
@@ -4483,11 +4496,10 @@ bucket = "default-recordings"
     }
 
     #[test]
-    fn test_effective_network_profiles_synthetic_when_empty() {
+    fn test_resolved_default_network_profile_when_empty() {
         let config = Config::default();
-        let profiles = config.effective_network_profiles();
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].id, "default");
+        let profile = config.resolved_default_network_profile();
+        assert_eq!(profile.id, "default");
     }
 
     #[test]

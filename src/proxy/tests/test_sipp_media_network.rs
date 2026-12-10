@@ -74,7 +74,7 @@ async fn sipp_two_legs_media_network() {
             .with_user_backend(Box::new(MemoryUserBackend::new(None)))
             .with_locator(Box::new(MemoryLocator::new()))
             .with_rtp_config(RtpConfig { comfort_noise: false, ..Default::default() })
-            .with_network_profiles(profiles, "wan".into())
+            .with_network_profiles(profiles, Some("wan".into()))
             .register_module("acl", AclModule::create)
             .register_module("call", CallModule::create)
             .build().await.unwrap();

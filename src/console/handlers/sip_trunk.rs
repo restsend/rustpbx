@@ -636,10 +636,9 @@ async fn build_filters_payload(state: &ConsoleState) -> (Value, Vec<Value>) {
 
 fn network_profiles_payload(state: &ConsoleState) -> Value {
     let config = state.config();
-    let profiles = config.effective_network_profiles();
     json!({
         "default": config.default_network_profile_id(),
-        "profiles": profiles.iter().map(|p| {
+        "profiles": config.network_profiles.iter().map(|p| {
             json!({
                 "id": p.id,
                 "label": p.label,
