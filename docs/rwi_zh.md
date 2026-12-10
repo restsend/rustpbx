@@ -240,6 +240,22 @@ RWI 命令使用 JSON 带标签联合格式。`action` 标识命令类型，`par
 非静默生成;不传则按 `call_id` 派生。非 hex 形态走事件/CDR 关联,不带
 `Session-ID` 头/UUI 下发(关联模型见 `session_id_correlation.md`)。
 
+**点击拨号（第三方呼叫控制）：**
+
+先呼叫用户自己的话机，接听后再拨打目标号码。使用 RWI 时，先 `call.originate` 到话机，等待 `call_answered`，再将该通话盲转到目标：
+
+```json
+{ "action": "call.originate", "action_id": "c2d-1",
+  "params": { "call_id": "c2d_1001", "destination": "sip:1001@pbx.local", "caller_id": "4000" } }
+```
+
+```json
+{ "action": "call.transfer", "action_id": "c2d-2",
+  "params": { "call_id": "c2d_1001", "target": "sip:+4930123456@pbx.local" } }
+```
+
+转接在会话内（B2BUA）拨打目标并与话机接通，会话保留原 call id、CDR 和录音。若设置 `blind_transfer_use_refer = true`，话机会收到 REFER；话机拒绝（405/420/501）时回退为会话内拨号。HTTP 外呼 API 可用 `"on_answer": {"type": "dial", "destination": "..."}` 一次完成两步。
+
 **桥接两通通话：**
 
 ```json
@@ -913,4 +929,3 @@ rules = ["maintain_call", "log_cdr"]
 3. **外部 MCU**：外部会议后端需要集成 SIP MCU 服务器。
 4. **在线状态**：RWI 不管理坐席在线状态，使用单独的 Presence 服务。
 5. **督导音频**：MediaMixer 框架已就位，但实际音频流混音尚未接通。
-6. **3PCC 外呼**：TransferController 的 3PCC 回退与外呼集成仍为 TODO（代码中有标记）。
