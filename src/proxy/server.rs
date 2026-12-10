@@ -1831,20 +1831,31 @@ impl SipServer {
                     .ok();
                 continue;
             }
-            // Graceful shutdown (drain): while draining, reject ALL
-            // out-of-dialog requests (new INVITE / SUBSCRIBE / ...)
-            // so no new calls are accepted. In-dialog requests (To-tag
-            // present, e.g. BYE / re-INVITE / ACK) keep flowing so active
-            // calls can finish cleanly. Health probes answer 500 to signal
-            // the draining state to the load balancer.
+            // Graceful shutdown (drain): while draining, reject out-of-dialog
+            // requests so the node does not take on unbounded new work.
+            // In-dialog requests (To-tag present, e.g. BYE / re-INVITE /
+            // ACK) keep flowing so active calls can finish cleanly. Health
+            // probes answer 500 to signal the draining state to the load
+            // balancer.
             //
-            // REGISTER is exempt in ALL modes: a registration refresh is
-            // not a new call, and refusing it during a rolling handover
-            // strands every WebSocket agent — their periodic re-registers
-            // land on the draining generation (flow affinity), get 503'd,
-            // and the agent is offline until the successor takes over and
-            // they reconnect (dev-1 2026-12-09 10:49:58: REGISTER 503'd
-            // mid-window on the xwork UA).
+            // Exempted in ALL modes:
+            // - REGISTER: a registration refresh is not a new call, and
+            //   refusing it during a rolling handover strands every
+            //   WebSocket agent — their periodic re-registers land on the
+            //   draining generation (flow affinity), get 503'd, and the
+            //   agent is offline until the successor takes over and they
+            //   reconnect (dev-1 2026-12-09 10:49:58: REGISTER 503'd
+            //   mid-window on the xwork UA).
+            // - INVITE (2026-12-10 lc2enl4en): a NEW call placed by an
+            //   agent whose WebSocket still belongs to the draining
+            //   generation used to be rejected 503 — the idle-connection
+            //   eviction reconnects idle agents onto the successor, but a
+            //   connection WITH a live call is kept, and a second call
+            //   placed on that kept connection was unreachable from the
+            //   successor. Accepting the INVITE lets the draining
+            //   generation serve it normally; the drain cap
+            //   (rolling.rs drain_cap_secs) still bounds its lifetime, so
+            //   the handover completes even with continuing call volume.
             if crate::shutdown::is_draining() {
                 let to_tag = tx
                     .original
@@ -1852,7 +1863,9 @@ impl SipServer {
                     .and_then(|to| to.tag())
                     .ok()
                     .flatten();
-                if to_tag.is_none() && tx.original.method != rsipstack::sip::Method::Register {
+                let exempt = tx.original.method == rsipstack::sip::Method::Register
+                    || tx.original.method == rsipstack::sip::Method::Invite;
+                if to_tag.is_none() && !exempt {
                     let code = if tx.original.method == rsipstack::sip::Method::Options {
                         rsipstack::sip::StatusCode::ServerInternalError
                     } else {
