@@ -883,6 +883,8 @@ search_sip_trunks = "搜索SIP中继"
 [sip_trunk_detail]
 field_send_p_asserted_identity = "发送 P-Asserted-Identity"
 field_send_p_asserted_identity_hint = "默认关闭。启用后使用域名改写前的原始主叫 URI 追加 PAI，不依赖中继认证配置，并保留已有头部。"
+field_support_prack = "100rel (PRACK)"
+field_support_prack_hint = "默认继承全局 proxy.support_prack（默认关闭）。启用后在呼出 INVITE 的 Supported 头部中携带 100rel，以支持可靠临时响应 (RFC 3262)。"
 new_trunk = "新建中继"
 edit_trunk = "编辑中继"
 back_to_list = "返回SIP中继列表"

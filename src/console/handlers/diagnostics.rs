@@ -716,6 +716,10 @@ fn trunk_config_from_model(model: &sip_trunk::Model) -> Option<routing::TrunkCon
             .and_then(|meta| meta.get("sbc"))
             .and_then(|sbc| sbc.get("send_p_asserted_identity"))
             .and_then(|value| value.as_bool()),
+        support_prack: model.metadata.as_ref()
+            .and_then(|meta| meta.get("sbc"))
+            .and_then(|sbc| sbc.get("support_prack"))
+            .and_then(|value| value.as_bool()),
         call_id_mode: None,
         session_id_header: model
             .metadata

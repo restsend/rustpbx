@@ -4140,6 +4140,16 @@ impl SipSession {
     /// the resolved policy enables them. The whole chain is re-rendered (not
     /// appended-to) so chained forwards never duplicate headers; the outgoing
     /// target closes the History-Info branch with the next index.
+    fn resolve_support_prack(&self, target: &crate::call::Location) -> bool {
+        let trunk_override = target
+            .outbound_trunk
+            .as_ref()
+            .and_then(|trunk| self.server.data_context.support_prack_for(Some(&trunk.name)));
+        trunk_override
+            .or(self.context.dialplan.support_prack)
+            .unwrap_or_else(|| self.server.proxy_config.load().support_prack)
+    }
+
     fn append_diversion_headers(
         &self,
         headers: &mut Vec<rsipstack::sip::Header>,
@@ -4315,25 +4325,32 @@ impl SipSession {
             );
         }
 
-        let default_expires = self
-            .server
-            .proxy_config
-            .load()
+        let proxy_config = self.server.proxy_config.load();
+        let default_expires = proxy_config
             .session_expires
-            .unwrap_or(crate::proxy::proxy_call::session_timer::DEFAULT_SESSION_EXPIRES);
-        if self
-            .server
-            .proxy_config
-            .load()
-            .session_timer_mode()
-            .is_enabled()
-        {
-            headers.extend(
-                crate::proxy::proxy_call::session_timer::build_default_session_timer_headers(
-                    default_expires,
-                    crate::proxy::proxy_call::session_timer::MIN_MIN_SE,
-                ),
+            .unwrap_or(DEFAULT_SESSION_EXPIRES);
+        let mut supported = Vec::new();
+        if proxy_config.session_timer_mode().is_enabled() {
+            headers.push(
+                SessionExpires {
+                    interval: Duration::from_secs(default_expires),
+                    refresher: None,
+                }
+                .into_header(),
             );
+            headers.push(rsipstack::sip::Header::Other(
+                HEADER_MIN_SE.to_string(),
+                MIN_MIN_SE.to_string(),
+            ));
+            supported.push(TIMER_TAG);
+        }
+        if self.resolve_support_prack(target) {
+            supported.push(PRACK_TAG);
+        }
+        if !supported.is_empty() {
+            headers.push(rsipstack::sip::Header::Supported(
+                supported.join(", ").into(),
+            ));
         }
 
         headers.extend(Self::filter_location_headers(target, route_via_home_proxy));
@@ -7458,6 +7475,7 @@ if self
             plan.busy_wait = Some(busy_wait.to_plan());
         }
         plan.diversion_policy = hints.diversion_policy;
+        plan.support_prack = hints.support_prack;
         plan
     }
 
@@ -8742,41 +8760,16 @@ if self
                                                         )
                                                             || name.eq_ignore_ascii_case(HEADER_MIN_SE)
                                                 ));
-
-                                                for header in headers.iter_mut() {
-                                                    if let rsipstack::sip::Header::Supported(value) = header {
-                                                        let filtered: Vec<String> = value
-                                                            .to_string()
-                                                            .split(',')
-                                                            .map(str::trim)
-                                                            .filter(|entry| !entry.is_empty() && *entry != "timer")
-                                                            .map(ToString::to_string)
-                                                            .collect();
-                                                        *header = rsipstack::sip::Header::Other(
-                                                            HEADER_SUPPORTED.to_string(),
-                                                            filtered.join(", "),
-                                                        );
+                                                headers.push(
+                                                    SessionExpires {
+                                                        interval: min_se,
+                                                        refresher: None,
                                                     }
-                                                }
-
-                                                headers.retain(|header| match header {
-                                                    rsipstack::sip::Header::Other(name, value)
-                                                        if name.eq_ignore_ascii_case(HEADER_SUPPORTED) =>
-                                                    {
-                                                        !value.trim().is_empty()
-                                                    }
-                                                    rsipstack::sip::Header::Other(name, _) => {
-                                                        !name.eq_ignore_ascii_case(
-                                                            HEADER_SESSION_EXPIRES,
-                                                        ) && !name.eq_ignore_ascii_case(
-                                                            HEADER_MIN_SE,
-                                                        )
-                                                    }
-                                                    _ => true,
-                                                });
-                                                headers.extend(build_default_session_timer_headers(
-                                                    min_se.as_secs(),
-                                                    min_se.as_secs(),
+                                                    .into_header(),
+                                                );
+                                                headers.push(rsipstack::sip::Header::Other(
+                                                    HEADER_MIN_SE.to_string(),
+                                                    min_se.as_secs().to_string(),
                                                 ));
                                             }
                                             retry_count += 1;
@@ -8890,6 +8883,7 @@ if self
                                     }
                                     }
                                 } else {
+                                    self.media.callee_answer_sdp = Some(callee_sdp.clone());
                                     if let Some(dialog) = self.caller_dialog.as_ref() {
                                         if let Err(e) = dialog.ringing(
                                             Some(early_headers),
@@ -8899,6 +8893,65 @@ if self
                                                 session_id = %self.context.session_id,
                                                 error = %e,
                                                 "Failed to relay provisional SDP"
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if self.media.callee_answer_sdp.as_deref() != Some(callee_sdp.as_str()) {
+                                // Subsequent provisional response with updated SDP (e.g. a second
+                                // reliable 183 or carrier switching early-media RTP endpoint/codec).
+                                debug!(session_id = %self.id,
+                                    session_id = %self.context.session_id,
+                                    "Callee early-media SDP changed; updating early media transport"
+                                );
+                                if self.media_profile.path == MediaPathMode::Anchored {
+                                    let applied = if let Some(peer) = self.media_leg(&LegId::from("callee")) {
+                                        if peer.pc().signaling_state() == rustrtc::SignalingState::HaveLocalOffer {
+                                            match peer.apply_remote_sdp(&callee_sdp, rustrtc::SdpType::Pranswer).await {
+                                                Ok(()) => true,
+                                                Err(error) => {
+                                                    warn!(session_id = %self.id,
+                                                        session_id = %self.context.session_id,
+                                                        error = %error,
+                                                        "Failed to apply updated callee early-media SDP"
+                                                    );
+                                                    false
+                                                }
+                                            }
+                                        } else {
+                                            debug!(session_id = %self.id,
+                                                state = ?peer.pc().signaling_state(),
+                                                "Ignoring later provisional SDP because callee offer/answer is already settled"
+                                            );
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if applied {
+                                        self.media.callee_answer_sdp = Some(callee_sdp);
+                                        if let Err(error) = self.activate_callee_media(true).await {
+                                            warn!(session_id = %self.id,
+                                                session_id = %self.context.session_id,
+                                                error = %error,
+                                                "Failed to refresh callee early media after SDP update"
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    self.media.callee_answer_sdp = Some(callee_sdp.clone());
+                                    let mut early_headers = Self::sdp_headers();
+                                    let relayed = self.relayed_response_headers(response, &early_headers);
+                                    early_headers.extend(relayed);
+                                    if let Some(dialog) = self.caller_dialog.as_ref() {
+                                        if let Err(e) = dialog.ringing(
+                                            Some(early_headers),
+                                            Some(callee_sdp.into_bytes()),
+                                        ) {
+                                            warn!(session_id = %self.id,
+                                                session_id = %self.context.session_id,
+                                                error = %e,
+                                                "Failed to relay updated provisional SDP"
                                             );
                                         }
                                     }
@@ -14731,6 +14784,9 @@ impl SipSession {
             &location,
             &callee_uri,
         );
+        if self.resolve_support_prack(&location) {
+            headers.push(rsipstack::sip::Header::Supported(PRACK_TAG.into()));
+        }
         let invite_option = rsipstack::dialog::invitation::InviteOption {
             callee: callee_uri.clone(),
             caller: caller.clone(),

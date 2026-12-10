@@ -240,6 +240,16 @@ default('RustPBX') }}{% endblock %}
                             </select>
                             <p class="text-xs text-sky-600">{{ "sip_trunk_detail.field_nat_fix_hint" | t }}</p>
                         </label>
+                        <label class="flex flex-col gap-2 text-sm font-medium text-slate-700">
+                            {{ "sip_trunk_detail.field_support_prack" | t }}
+                            <select x-model="form.support_prack"
+                                class="rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
+                                <option value="">Default</option>
+                                <option value="true">Enabled</option>
+                                <option value="false">Disabled</option>
+                            </select>
+                            <p class="text-xs text-sky-600">{{ "sip_trunk_detail.field_support_prack_hint" | t }}</p>
+                        </label>
                         <div class="flex flex-col gap-2">
                             <span class="text-sm font-medium text-slate-700">{{ "sip_trunk_detail.field_active" | t
                                 }}</span>
@@ -737,6 +747,7 @@ default('RustPBX') }}{% endblock %}
                 audio_codecs: '',
                 video_codecs: '',
                 send_p_asserted_identity: false,
+                support_prack: '',
                 header_passthrough_mode: '',
                 header_passthrough_headers: '',
                 ringback_ring: '',
@@ -832,6 +843,7 @@ default('RustPBX') }}{% endblock %}
                     this.form.audio_codecs = Array.isArray(sbc.audio_codecs) ? sbc.audio_codecs.join('\n') : '';
                     this.form.video_codecs = Array.isArray(sbc.video_codecs) ? sbc.video_codecs.join('\n') : '';
                     this.form.send_p_asserted_identity = sbc.send_p_asserted_identity === true;
+                    this.form.support_prack = typeof sbc.support_prack === 'boolean' ? String(sbc.support_prack) : '';
                     const hp = sbc.header_passthrough;
                     if (hp && typeof hp === 'object') {
                         const whitelist = Array.isArray(hp.whitelist) ? hp.whitelist : [];
@@ -1147,6 +1159,13 @@ default('RustPBX') }}{% endblock %}
                         delete meta.sbc.video_codecs;
                     }
                     meta.sbc.send_p_asserted_identity = this.form.send_p_asserted_identity === true;
+                    if (this.form.support_prack === 'true') {
+                        meta.sbc.support_prack = true;
+                    } else if (this.form.support_prack === 'false') {
+                        meta.sbc.support_prack = false;
+                    } else {
+                        delete meta.sbc.support_prack;
+                    }
                     const hpMode = this.form.header_passthrough_mode;
                     if (hpMode) {
                         const hpHeaders = this.form.header_passthrough_headers.split('\n').map(s => s.trim()).filter(s => s);

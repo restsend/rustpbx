@@ -154,6 +154,11 @@ pub struct TrunkConfig {
     /// Disabled when unset, independently of authentication credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_p_asserted_identity: Option<bool>,
+    /// Per-trunk override of the global `proxy.support_prack`: advertise
+    /// `Supported: 100rel` (RFC 3262 / PRACK) on outbound INVITEs to this
+    /// trunk. Inherits global `proxy.support_prack` (default `false`) when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_prack: Option<bool>,
     /// Whether this trunk's UA executes REFER-with-Replaces (the standard
     /// attended-transfer transferee role: receive REFER(Refer-To with
     /// Replaces) → dial the Refer-To target with the Replaces header →
@@ -633,6 +638,7 @@ impl Default for TrunkConfig {
             register_extra_headers: None,
             rewrite_hostport: true,
             send_p_asserted_identity: None,
+            support_prack: None,
             call_id_mode: None,
             session_id_header: None,
             health_check_enabled: None,

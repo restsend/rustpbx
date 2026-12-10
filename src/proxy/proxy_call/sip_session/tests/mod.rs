@@ -16040,6 +16040,303 @@ async fn early_update_is_answered_while_invite_pending_and_preserves_new_media()
     session.cleanup().await;
 }
 
+#[tokio::test]
+async fn trunk_support_prack_advertises_100rel_and_updates_changed_early_sdp() {
+    use crate::call::{DialDirection, Dialplan, Location};
+    use crate::proxy::tests::common::{create_test_request, create_test_server};
+    use crate::proxy::tests::test_sip_session_regressions::{build_session_with_cmd_rx_on, setup_recording_test_media};
+    use rsipstack::sip::{Header, Method, SipMessage, StatusCode, prelude::HeadersExt};
+    use rsipstack::transport::udp::UdpConnection;
+
+    let (server, _) = create_test_server().await;
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let endpoint = server.endpoint.inner.clone();
+    for local in endpoint.transport_layer.get_addrs() {
+        endpoint.transport_layer.del_transport(&local);
+    }
+    endpoint.transport_layer.add_transport(UdpConnection::create_connection(
+        "127.0.0.1:0".parse().unwrap(), None, None,
+    ).await.unwrap().into());
+    let serving_endpoint = endpoint.clone();
+    let serving = tokio::spawn(async move { serving_endpoint.serve().await.unwrap(); });
+
+    let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let mut plan = Dialplan::new("prack-early-sdp-update".into(), request, DialDirection::Inbound)
+        .with_caller("sip:customer@example.test".parse().unwrap());
+    plan.media.proxy_mode = MediaProxyMode::All;
+    plan.support_prack = Some(true);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server.clone(), plan).await;
+    let caller_request = session.caller_dialog.as_ref().unwrap().initial_request();
+    let (caller_tx, _caller_endpoint) = crate::proxy::tests::common::create_transaction(caller_request).await;
+    let (caller_events, _caller_states) = mpsc::unbounded_channel();
+    let caller_dialog = server.dialog_layer.get_or_create_server_invite(&caller_tx, caller_events, None, None).unwrap();
+    session.legs.set_dialog(LegId::from("caller"), Dialog::Invite(caller_dialog.clone()));
+    session.caller_dialog = Some(caller_dialog);
+    let _cancel = session.cancel_token.clone().drop_guard();
+    setup_recording_test_media(&mut session).await;
+    let (state_tx, mut states) = mpsc::unbounded_channel();
+    session.callee_event_tx = Some(state_tx);
+
+    let responder = async move {
+        let mut buffer = [0u8; 65536];
+        let (size, source) = target.recv_from(&mut buffer).await.unwrap();
+        let SipMessage::Request(invite) = SipMessage::try_from(&buffer[..size]).unwrap() else {
+            panic!("expected INVITE");
+        };
+        assert!(
+            invite.header_contains_token("Supported", "100rel"),
+            "support_prack=true must advertise Supported: 100rel on outbound INVITE: {invite}"
+        );
+        let supported_headers: Vec<&str> = invite
+            .headers
+            .iter()
+            .filter(|h| h.name().eq_ignore_ascii_case("Supported"))
+            .map(|h| h.value())
+            .collect();
+        assert_eq!(
+            supported_headers,
+            vec!["timer, 100rel"],
+            "100rel and session timer must be merged onto one Supported header: {invite}"
+        );
+        let sdp1 = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 18494 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n";
+        let sdp2 = sdp1.replace("18494", "18532").replace("o=- 1 1", "o=- 1 2");
+        for (rseq, sdp) in [(1u32, sdp1), (2, sdp1), (3, sdp2.as_str())] {
+            let mut progress = endpoint.make_response(&invite, StatusCode::SessionProgress, None);
+            progress.headers.unique_push(Header::To(format!("<sip:target@{address}>;tag=ims").into()));
+            progress.headers.unique_push(Header::Contact(format!("<sip:target@{address}>").into()));
+            progress.headers.unique_push(Header::Require("100rel".into()));
+            progress.headers.unique_push(Header::RSeq(rseq.to_string().into()));
+            progress.headers.unique_push(Header::ContentType("application/sdp".into()));
+            progress.body = sdp.as_bytes().to_vec();
+            progress.headers.unique_push(Header::ContentLength(progress.body.len().to_string().into()));
+            target.send_to(progress.to_string().as_bytes(), source).await.unwrap();
+            loop {
+                let (size, _) = target.recv_from(&mut buffer).await.unwrap();
+                if let SipMessage::Request(prack) = SipMessage::try_from(&buffer[..size]).unwrap() {
+                    if prack.method == Method::PRack {
+                        assert_eq!(prack.rack_value().map(|(r, _, _)| r), Some(rseq));
+                        let ok = endpoint.make_response(&prack, StatusCode::OK, None);
+                        target.send_to(ok.to_string().as_bytes(), source).await.unwrap();
+                        break;
+                    }
+                }
+            }
+        }
+        // Final 200 OK carries no SDP — the callee leg must keep the updated
+        // early-media port (18532) from the third 183.
+        let mut accepted = endpoint.make_response(&invite, StatusCode::OK, None);
+        accepted.headers.unique_push(Header::To(format!("<sip:target@{address}>;tag=ims").into()));
+        accepted.headers.unique_push(Header::Contact(format!("<sip:target@{address}>").into()));
+        accepted.headers.unique_push(Header::ContentLength("0".into()));
+        target.send_to(accepted.to_string().as_bytes(), source).await.unwrap();
+    };
+
+    let location = Location {
+        aor: format!("sip:target@{address}").parse().unwrap(),
+        ..Default::default()
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            session.try_single_target(&location, &mut states, None, None, None, None),
+            responder,
+        )
+    }).await.expect("INVITE with support_prack and updated 183 SDP should complete");
+    serving.abort();
+    result.0.expect("INVITE should succeed");
+    let peer = session.media_leg(&LegId::from("callee")).unwrap();
+    assert_eq!(
+        peer.pc().remote_description().unwrap().media_sections[0].port,
+        18532,
+        "second 183 with changed SDP must update the callee media port"
+    );
+    session.cleanup().await;
+}
+
+#[tokio::test]
+async fn support_prack_global_default_trunk_override_and_single_supported_header() {
+    use crate::call::{DialDirection, Dialplan, Location};
+    use crate::proxy::tests::common::{create_test_request, create_test_server};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+    use rsipstack::sip::Method;
+
+    let cases: &[(bool, bool, Option<bool>, Option<&str>)] = &[
+        // (global_prack, session_timer, trunk_override, expected_supported_value)
+        (false, true, None, Some("timer")),
+        (false, false, None, None),
+        (true, true, None, Some("timer, 100rel")),
+        (true, false, None, Some("100rel")),
+        (true, true, Some(false), Some("timer")),
+        (false, true, Some(true), Some("timer, 100rel")),
+        (false, false, Some(true), Some("100rel")),
+    ];
+
+    for &(global_prack, session_timer, trunk_override, expected_supported) in cases {
+        let (server, _) = create_test_server().await;
+        let mut cfg = (**server.proxy_config.load()).clone();
+        cfg.support_prack = global_prack;
+        cfg.session_timer = session_timer;
+        server.proxy_config.store(Arc::new(cfg));
+
+        let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+        let mut plan = Dialplan::new("prack-header-matrix".into(), request, DialDirection::Inbound)
+            .with_caller("sip:customer@example.test".parse().unwrap());
+        plan.support_prack = trunk_override;
+        let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server.clone(), plan).await;
+
+        let target = Location {
+            aor: "sip:carrier@198.51.100.10:5060".parse().unwrap(),
+            ..Default::default()
+        };
+        let (option, _, _, _) = session
+            .build_target_invite_option(&target, None, None)
+            .await
+            .expect("build_target_invite_option");
+        assert!(
+            !option.support_prack,
+            "100rel must be merged into headers rather than setting InviteOption.support_prack"
+        );
+        let supported: Vec<&str> = option
+            .headers
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|h| h.name().eq_ignore_ascii_case("Supported"))
+            .map(|h| h.value())
+            .collect();
+        match expected_supported {
+            Some(expected) => assert_eq!(
+                supported,
+                vec![expected],
+                "case global={global_prack} timer={session_timer} trunk={trunk_override:?}"
+            ),
+            None => assert!(
+                supported.is_empty(),
+                "case global={global_prack} timer={session_timer} trunk={trunk_override:?}: {supported:?}"
+            ),
+        }
+        session.cleanup().await;
+    }
+
+    // Per-target `outbound_trunk` (e.g. blind transfer / dynamic leg routed to
+    // a different trunk) resolves its override from `data_context` without
+    // storing a `support_prack` field on `Location`.
+    let (server, _) = create_test_server().await;
+    server.data_context.trunks.insert(
+        "ims-trunk".to_string(),
+        crate::proxy::routing::TrunkConfig {
+            dest: "sip:ims.example:5060".to_string(),
+            support_prack: Some(true),
+            ..Default::default()
+        },
+    );
+    let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let plan = Dialplan::new("prack-outbound-trunk".into(), request, DialDirection::Inbound)
+        .with_caller("sip:customer@example.test".parse().unwrap());
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server.clone(), plan).await;
+    let target = Location {
+        aor: "sip:carrier@198.51.100.10:5060".parse().unwrap(),
+        outbound_trunk: Some(crate::call::OutboundTrunkContext {
+            id: None,
+            name: "ims-trunk".to_string(),
+            dest: None,
+            tenant_id: None,
+        }),
+        ..Default::default()
+    };
+    let (option, _, _, _) = session
+        .build_target_invite_option(&target, None, None)
+        .await
+        .expect("build_target_invite_option");
+    let supported: Vec<&str> = option
+        .headers
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("Supported"))
+        .map(|h| h.value())
+        .collect();
+    assert_eq!(supported, vec!["timer, 100rel"]);
+    session.cleanup().await;
+}
+
+#[tokio::test]
+async fn support_prack_multi_trunk_retry_list_isolates_per_attempt_overrides() {
+    use crate::call::{DialAttempt, DialDirection, Dialplan};
+    use crate::config::{DialplanHints, RouteTarget};
+    use crate::proxy::routing::TrunkConfig;
+    use crate::proxy::routing::matcher::merge_trunk_media_hints;
+    use crate::proxy::tests::common::{create_test_request, create_test_server};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+    use rsipstack::dialog::invitation::InviteOption;
+    use rsipstack::sip::Method;
+
+    let make_attempt = |callee: &str, setting: Option<bool>| {
+        let trunk = TrunkConfig {
+            dest: callee.to_string(),
+            support_prack: setting,
+            ..Default::default()
+        };
+        let mut hints = Some(DialplanHints::default());
+        merge_trunk_media_hints(&mut hints, &trunk);
+        DialAttempt::from(RouteTarget::new(
+            InviteOption {
+                callee: callee.try_into().unwrap(),
+                caller: "sip:customer@example.test".try_into().unwrap(),
+                ..Default::default()
+            },
+            hints,
+        ))
+    };
+
+    let attempts = [
+        make_attempt("sip:carrier-a@198.51.100.1:5060", Some(true)),
+        make_attempt("sip:carrier-b@198.51.100.2:5060", None),
+        make_attempt("sip:carrier-c@198.51.100.3:5060", Some(false)),
+    ];
+
+    for (global_prack, expected) in [
+        (false, ["timer, 100rel", "timer", "timer"]),
+        (true, ["timer, 100rel", "timer, 100rel", "timer"]),
+    ] {
+        let (server, _) = create_test_server().await;
+        let mut cfg = (**server.proxy_config.load()).clone();
+        cfg.support_prack = global_prack;
+        cfg.session_timer = true;
+        server.proxy_config.store(Arc::new(cfg));
+
+        let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+        let base_plan = Dialplan::new("prack-retry-list".into(), request, DialDirection::Inbound)
+            .with_caller("sip:customer@example.test".parse().unwrap());
+        let (mut session, _handle, _commands) =
+            build_session_with_cmd_rx_on(server.clone(), base_plan).await;
+        let base = session.context.dialplan.clone();
+
+        for (idx, attempt) in attempts.iter().enumerate() {
+            let plan = SipSession::plan_for_attempt(&server, &base, attempt);
+            session.activate_attempt(attempt, plan).await;
+            let (option, _, _, _) = session
+                .build_target_invite_option(&attempt.location, None, None)
+                .await
+                .expect("build_target_invite_option");
+            let supported: Vec<&str> = option
+                .headers
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|h| h.name().eq_ignore_ascii_case("Supported"))
+                .map(|h| h.value())
+                .collect();
+            assert_eq!(
+                supported,
+                vec![expected[idx]],
+                "global_prack={global_prack} attempt={idx}"
+            );
+        }
+        session.cleanup().await;
+    }
+}
+
 /// Run with SIPP_BIN=/path/to/sipp cargo test --lib sipp_early_update_after_183 -- --ignored.
 #[tokio::test]
 #[ignore = "requires the external SIPp executable (SIPP_BIN or sipp on PATH)"]

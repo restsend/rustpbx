@@ -1210,6 +1210,24 @@ impl RwiCommandProcessor {
             crate::call::session_id::set_correlation_header(headers, &name, &root);
         }
 
+        let support_prack = routed_hints
+            .as_ref()
+            .and_then(|h| h.support_prack)
+            .or_else(|| {
+                server
+                    .data_context
+                    .support_prack_for(originate_trunk_name.as_deref())
+            })
+            .unwrap_or_else(|| server.proxy_config.load().support_prack);
+        if support_prack {
+            invite_option
+                .headers
+                .get_or_insert_with(Vec::new)
+                .push(rsipstack::sip::Header::Supported(
+                    crate::proxy::proxy_call::session_timer::PRACK_TAG.into(),
+                ));
+        }
+
         let call_id = req.call_id.clone();
         let gateway = self.gateway.clone();
         let registry = self.call_registry.clone();
