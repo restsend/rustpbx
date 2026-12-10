@@ -52,6 +52,9 @@ pub struct ProxyDataContext {
     routes: RwLock<Vec<RouteRule>>,
     acl_rules: RwLock<Vec<String>>,
     db: Option<DatabaseConnection>,
+    /// Credential-scope cipher for trunk auth values (DB columns and the
+    /// generated trunks doc). `None` = passthrough (encryption off).
+    credential_cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
     trunk_registrar: Arc<TrunkRegistrar>,
     /// Debug routes — temporary overrides set by IVR Editor.
     pub debug_routes: DashMap<String, (String, Option<serde_json::Value>)>,
@@ -112,7 +115,11 @@ impl ProxyDataContext {
             .or_else(|| crate::call::session_id::settings().source_header.clone())
     }
 
-    pub async fn new(config: Arc<ProxyConfig>, db: Option<DatabaseConnection>) -> Result<Self> {
+    pub async fn new(
+        config: Arc<ProxyConfig>,
+        db: Option<DatabaseConnection>,
+        credential_cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+    ) -> Result<Self> {
         let trunk_registrar = Arc::new(TrunkRegistrar::new());
 
         let ctx = Self {
@@ -124,6 +131,7 @@ impl ProxyDataContext {
             routes: RwLock::new(Vec::new()),
             acl_rules: RwLock::new(Vec::new()),
             db,
+            credential_cipher,
             trunk_registrar,
             debug_routes: DashMap::new(),
         };
@@ -936,7 +944,8 @@ impl ProxyDataContext {
         let store = self.config_store();
         let entries;
         if store.is_db() {
-            let trunks = load_trunks_from_db(db).await?;
+            let trunks =
+                load_trunks_from_db(db, self.credential_cipher.as_deref()).await?;
             entries = trunks.len();
             let toml = serialize_trunks_toml(&trunks)?;
             store
@@ -954,7 +963,8 @@ impl ProxyDataContext {
             else {
                 return Ok(None);
             };
-            let trunks = load_trunks_from_db(db).await?;
+            let trunks =
+                load_trunks_from_db(db, self.credential_cipher.as_deref()).await?;
             entries = trunks.len();
             let backup = backup_existing_file(&target_path).await?;
             write_trunks_file(&target_path, &trunks).await?;
@@ -1248,7 +1258,10 @@ async fn write_routes_file(path: &Path, routes: &[RouteRule]) -> Result<()> {
     Ok(())
 }
 
-async fn load_trunks_from_db(db: &DatabaseConnection) -> Result<HashMap<String, TrunkConfig>> {
+async fn load_trunks_from_db(
+    db: &DatabaseConnection,
+    credential_cipher: Option<&dyn rustpbx_crypto::FieldCipher>,
+) -> Result<HashMap<String, TrunkConfig>> {
     let models = sip_trunk::Entity::find()
         .filter(sip_trunk::Column::IsActive.eq(true))
         .order_by_asc(sip_trunk::Column::Name)
@@ -1256,12 +1269,50 @@ async fn load_trunks_from_db(db: &DatabaseConnection) -> Result<HashMap<String, 
         .await?;
 
     let mut trunks = HashMap::new();
-    for model in models {
+    for mut model in models {
+        // Credential scope is fail-closed: a trunk whose credentials cannot
+        // be decrypted is skipped (it would fail registration anyway) —
+        // never stored with plaintext or garbage.
+        if let Err(error) = decrypt_trunk_credentials(&mut model, credential_cipher).await {
+            tracing::error!(
+                trunk = %model.name,
+                %error,
+                "trunk credentials could not be decrypted; skipping trunk (fail-closed)"
+            );
+            continue;
+        }
         if let Some((name, trunk)) = convert_trunk(model) {
             trunks.insert(name, trunk);
         }
     }
     Ok(trunks)
+}
+
+/// Decrypt `auth_username` / `auth_password` on a trunk entity read from the
+/// DB. Envelope-prefixed values are decrypted through the credential cipher;
+/// legacy plaintext values pass through unchanged (dual-read, zero
+/// migration). Fails closed on cipher errors.
+async fn decrypt_trunk_credentials(
+    model: &mut sip_trunk::Model,
+    credential_cipher: Option<&dyn rustpbx_crypto::FieldCipher>,
+) -> anyhow::Result<()> {
+    let Some(cipher) = credential_cipher else {
+        return Ok(());
+    };
+    let scope = rustpbx_crypto::CipherScope::Credential;
+    for slot in [&mut model.auth_username, &mut model.auth_password] {
+        if let Some(value) = slot.as_deref() {
+            if rustpbx_crypto::is_envelope_for(value, scope) {
+                let decoded = cipher.decode(value).await?;
+                if rustpbx_crypto::is_envelope_for(&decoded, scope) {
+                    // Service could not open its own envelope: fail closed.
+                    anyhow::bail!("credential could not be decrypted by the cipher service");
+                }
+                *slot = Some(decoded);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Extract SBC-specific config from `metadata.sbc` JSON blob.
@@ -1994,7 +2045,7 @@ mod tests {
         config.acl_rules = None;
         config.generated_dir = generated_dir.path().to_string_lossy().to_string();
 
-        let context = ProxyDataContext::new(Arc::new(config), Some(db))
+        let context = ProxyDataContext::new(Arc::new(config), Some(db), None)
             .await
             .expect("initialize proxy data without a generated trunk file");
         let trunks = context.trunks_snapshot();
@@ -2079,7 +2130,7 @@ mod tests {
             },
         ]);
 
-        let context = ProxyDataContext::new(Arc::new(config), None)
+        let context = ProxyDataContext::new(Arc::new(config), None, None)
             .await
             .expect("initialize proxy data");
         let route_names: Vec<_> = context
@@ -2568,7 +2619,7 @@ file = "db://ivr/lf-step-ivr.generated.toml"
         let generated_dir = tempfile::tempdir().unwrap();
         let mut config = ProxyConfig::default();
         config.generated_dir = generated_dir.path().to_string_lossy().to_string();
-        let context = ProxyDataContext::new(Arc::new(config), None).await.unwrap();
+        let context = ProxyDataContext::new(Arc::new(config), None, None).await.unwrap();
         for (name, setting) in [("default", None), ("on", Some(true)), ("off", Some(false))] {
             context.trunks.insert(name.into(), TrunkConfig {
                 dest: "sip:ims.example.com".into(),
@@ -2965,7 +3016,7 @@ file = "db://ivr/lf-step-ivr.generated.toml"
         config.acl_rules = None;
         config.generated_dir = generated_dir.path().to_string_lossy().to_string();
 
-        let context = ProxyDataContext::new(Arc::new(config), Some(db))
+        let context = ProxyDataContext::new(Arc::new(config), Some(db), None)
             .await
             .unwrap();
 
@@ -3001,7 +3052,7 @@ file = "db://ivr/lf-step-ivr.generated.toml"
         config.acl_rules = None;
         config.generated_dir = generated_dir.path().to_string_lossy().to_string();
 
-        let context = ProxyDataContext::new(Arc::new(config), Some(db))
+        let context = ProxyDataContext::new(Arc::new(config), Some(db), None)
             .await
             .unwrap();
 
@@ -3045,12 +3096,157 @@ file = "db://ivr/lf-step-ivr.generated.toml"
         config.acl_rules = None;
         config.generated_dir = generated_dir.path().to_string_lossy().to_string();
 
-        let context = ProxyDataContext::new(Arc::new(config), Some(db))
+        let context = ProxyDataContext::new(Arc::new(config), Some(db), None)
             .await
             .unwrap();
 
         // Should prefer .toml when no .generated.toml exists
         let uri = context.resolve_ivr_file("my-ivr").await;
         assert_eq!(uri, "db://ivr/my-ivr.toml");
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use rustpbx_crypto::FieldCipher;
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, Database};
+    use sea_orm_migration::{MigrationTrait, SchemaManager};
+
+    /// Deterministic credential fake: `e1.cred.<value>`; decode strips it.
+    struct FakeCredCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for FakeCredCipher {
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    if v.is_empty() {
+                        String::new()
+                    } else {
+                        format!("e1.cred.{v}")
+                    }
+                })
+                .collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix("e1.cred.")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+    }
+
+    /// Contract-violating fake: encode produces envelopes, decode returns the
+    /// envelope unchanged (service could not open it) — credential scope must
+    /// fail closed.
+    struct BrokenCredCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for BrokenCredCipher {
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values.iter().map(|v| format!("e1.cred.{v}")).collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values.iter().map(|v| v.to_string()).collect())
+        }
+    }
+
+    async fn trunk_db() -> DatabaseConnection {
+        let db = Database::connect("sqlite::memory:").await.expect("connect");
+        let manager = SchemaManager::new(&db);
+        sip_trunk::Migration.up(&manager).await.expect("migrate");
+        db
+    }
+
+    async fn insert_trunk(db: &DatabaseConnection, name: &str, user: &str, pass: &str) {
+        sip_trunk::ActiveModel {
+            name: Set(name.to_string()),
+            auth_username: Set(Some(user.to_string())),
+            auth_password: Set(Some(pass.to_string())),
+            is_active: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert trunk");
+    }
+
+    #[tokio::test]
+    async fn trunk_credentials_encrypt_at_rest_and_decrypt_on_load() {
+        let db = trunk_db().await;
+        // Row A: credentials stored as envelopes (console write path).
+        let encoded = FakeCredCipher
+            .encode_many(&["reg-user", "reg-secret"])
+            .await
+            .unwrap();
+        insert_trunk(&db, "cred-trunk", &encoded[0], &encoded[1]).await;
+        // Row B: legacy plaintext (pre-cipher) — dual-read.
+        insert_trunk(&db, "legacy-trunk", "legacy-user", "legacy-secret").await;
+
+        // Raw row A stays enveloped at rest.
+        let raw = sip_trunk::Entity::find().all(&db).await.unwrap();
+        let a = raw.iter().find(|t| t.name == "cred-trunk").unwrap();
+        assert_eq!(a.auth_password.as_deref(), Some("e1.cred.reg-secret"));
+
+        let generated_dir = tempfile::tempdir().unwrap();
+        let mut config = ProxyConfig::default();
+        config.acl_rules = None;
+        config.generated_dir = generated_dir.path().to_string_lossy().to_string();
+        let context = ProxyDataContext::new(
+            Arc::new(config),
+            Some(db),
+            Some(Arc::new(FakeCredCipher) as Arc<dyn rustpbx_crypto::FieldCipher>),
+        )
+        .await
+        .unwrap();
+        let trunks = context.trunks_snapshot();
+        assert_eq!(
+            trunks.get("cred-trunk").unwrap().password.as_deref(),
+            Some("reg-secret")
+        );
+        assert_eq!(
+            trunks.get("cred-trunk").unwrap().username.as_deref(),
+            Some("reg-user")
+        );
+        assert_eq!(
+            trunks.get("legacy-trunk").unwrap().password.as_deref(),
+            Some("legacy-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn trunk_with_undecryptable_credentials_is_skipped_fail_closed() {
+        let db = trunk_db().await;
+        // Written through a (now-dead) cipher service: envelope that cannot
+        // be opened any more.
+        insert_trunk(&db, "dead-trunk", "dead-user", "e1.cred.garbage").await;
+        // Legacy plaintext row must still load.
+        insert_trunk(&db, "live-trunk", "plain-user", "plain-secret").await;
+
+        let generated_dir = tempfile::tempdir().unwrap();
+        let mut config = ProxyConfig::default();
+        config.acl_rules = None;
+        config.generated_dir = generated_dir.path().to_string_lossy().to_string();
+        let context = ProxyDataContext::new(
+            Arc::new(config),
+            Some(db),
+            Some(Arc::new(BrokenCredCipher) as Arc<dyn rustpbx_crypto::FieldCipher>),
+        )
+        .await
+        .unwrap();
+        let trunks = context.trunks_snapshot();
+        // Fail-closed: the dead trunk is skipped entirely (registration with
+        // a garbage credential would fail anyway), the plaintext trunk loads.
+        assert!(!trunks.contains_key("dead-trunk"));
+        assert!(trunks.contains_key("live-trunk"));
     }
 }

@@ -273,6 +273,10 @@ async fn create_sip_trunk(
         ..Default::default()
     };
 
+    let mut form = form;
+    if let Err(response) = encipher_trunk_form_credentials(&state, &mut form).await {
+        return response;
+    }
     if let Err(response) = apply_form_to_active_model(&mut active, &form, now, false) {
         return response;
     }
@@ -317,6 +321,10 @@ async fn update_sip_trunk(
 
     let mut active: SipTrunkActiveModel = model.into();
     let now = Utc::now();
+    let mut form = form;
+    if let Err(response) = encipher_trunk_form_credentials(&state, &mut form).await {
+        return response;
+    }
     if let Err(response) = apply_form_to_active_model(&mut active, &form, now, true) {
         return response;
     }
@@ -641,6 +649,50 @@ fn network_profiles_payload(state: &ConsoleState) -> Value {
 }
 
 #[allow(clippy::result_large_err)]
+
+/// Encrypt `auth_username` / `auth_password` on an incoming trunk form
+/// before they reach the DB (credential scope, fail-closed: an encryption
+/// failure rejects the save instead of silently storing plaintext).
+/// Envelope-valued inputs (already encrypted) pass through unchanged.
+async fn encipher_trunk_form_credentials(
+    state: &ConsoleState,
+    form: &mut SipTrunkForm,
+) -> Result<(), Response> {
+    let Some(app) = state.app_state() else {
+        return Ok(());
+    };
+    let cipher = app.core.cipher.credential.as_ref();
+    for slot in [&mut form.auth_username, &mut form.auth_password] {
+        if let Some(value) = slot.as_deref() {
+            if value.is_empty()
+                || rustpbx_crypto::is_envelope_for(value, rustpbx_crypto::CipherScope::Credential)
+            {
+                continue;
+            }
+            match cipher.encode(value).await {
+                Ok(enciphered) if rustpbx_crypto::is_envelope_for(
+                    &enciphered,
+                    rustpbx_crypto::CipherScope::Credential,
+                ) =>
+                {
+                    *slot = Some(enciphered);
+                }
+                Err(error) => {
+                    return Err(crate::console::config_helpers::bad_request(format!(
+                        "failed to encrypt trunk credentials: {error}"
+                    )));
+                }
+                Ok(_) => {
+                    return Err(crate::console::config_helpers::bad_request(
+                        "cipher service returned a value without the credential envelope",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_form_to_active_model(
     active: &mut SipTrunkActiveModel,
     form: &SipTrunkForm,

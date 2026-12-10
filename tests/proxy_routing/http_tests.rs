@@ -33,7 +33,7 @@ mod tests {
     ) -> Arc<rustpbx::proxy::data::ProxyDataContext> {
         let config = rustpbx::config::ProxyConfig { trunks, ..Default::default() };
         Arc::new(
-            rustpbx::proxy::data::ProxyDataContext::new(Arc::new(config), None)
+            rustpbx::proxy::data::ProxyDataContext::new(Arc::new(config), None, None)
                 .await
                 .unwrap(),
         )

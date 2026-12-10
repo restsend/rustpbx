@@ -546,7 +546,7 @@ mod tests {
         config.acl_rules = None;
         config.generated_dir = generated_dir.path().to_string_lossy().to_string();
         config.trunks = carrier_trunks(Some(true));
-        let dc = ProxyDataContext::new(Arc::new(config.clone()), None)
+        let dc = ProxyDataContext::new(Arc::new(config.clone()), None, None)
             .await
             .unwrap();
 

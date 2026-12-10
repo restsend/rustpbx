@@ -2244,3 +2244,56 @@ pub fn extract_trunk_media_quality(
         None => (None, None, None),
     }
 }
+
+/// Mask the sensitive columns of database row views in place. Pure CPU —
+/// runs after deciphering, before the row is surfaced to the console.
+/// Mirror of [`decipher_call_record_models`]: same field set.
+pub fn mask_call_record_models(
+    models: &mut [rustpbx_models::call_record::Model],
+    masker: &rustpbx_crypto::masking::DefaultMasker,
+) {
+    for model in models.iter_mut() {
+        for slot in [
+            &mut model.from_number,
+            &mut model.to_number,
+            &mut model.rewrite_original_from,
+            &mut model.rewrite_original_to,
+            &mut model.caller_uri,
+            &mut model.callee_uri,
+        ] {
+            if let Some(text) = slot.as_deref() {
+                *slot = Some(masker.mask(text));
+            }
+        }
+    }
+}
+
+/// Mask the sensitive fields of a parsed [`CallRecord`] in place (CDR files
+/// and file-derived payloads). Same field set as the storage walk; the
+/// metadata bag is deliberately untouched.
+pub fn mask_call_record(record: &mut CallRecord, masker: &rustpbx_crypto::masking::DefaultMasker) {
+    record.caller = masker.mask(&record.caller);
+    record.callee = masker.mask(&record.callee);
+    if let Some(v) = record.details.from_number.as_mut() {
+        *v = masker.mask(v);
+    }
+    if let Some(v) = record.details.to_number.as_mut() {
+        *v = masker.mask(v);
+    }
+    for slot in [
+        &mut record.details.rewrite.caller_original,
+        &mut record.details.rewrite.caller_final,
+        &mut record.details.rewrite.callee_original,
+        &mut record.details.rewrite.callee_final,
+    ] {
+        *slot = masker.mask(slot);
+    }
+    for slot in [
+        &mut record.details.rewrite.contact,
+        &mut record.details.rewrite.destination,
+    ] {
+        if let Some(v) = slot.as_mut() {
+            *v = masker.mask(v);
+        }
+    }
+}

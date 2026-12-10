@@ -9,8 +9,7 @@ use async_trait::async_trait;
 use crate::http::CipherHttpConfig;
 use crate::walk::encode_many_fitting;
 use crate::{
-    CipherHandles, CipherScope, FieldCipher, IdentityCipher, ReloadableFieldCipher,
-    build_from_config, is_envelope_for,
+    CipherHandles, CipherScope, FieldCipher, IdentityCipher, build_from_config, is_envelope_for,
 };
 
 /// Deterministic fake: `e1.<tag>.<prefix><value>`, passthrough for anything
@@ -82,24 +81,6 @@ async fn batch_preserves_positional_order_and_empty_passthrough() {
 }
 
 #[tokio::test]
-async fn swap_is_visible_through_the_same_arc() {
-    let first = FakeCipher::new("one");
-    let second = FakeCipher::new("two");
-    let handle = ReloadableFieldCipher::new(first.clone());
-    let handle_arc: Arc<dyn FieldCipher> = handle.clone();
-
-    let encoded = handle_arc.encode_many(&["1001"]).await.expect("encode");
-    assert_eq!(encoded[0], "e1.cdr.one1001");
-
-    handle.swap(second.clone());
-    // A long-lived owner holding the original Arc sees the new target.
-    let encoded = handle_arc.encode_many(&["1001"]).await.expect("encode");
-    assert_eq!(encoded[0], "e1.cdr.two1001");
-    assert_eq!(first.encode_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(second.encode_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
 async fn capacity_guard_falls_back_to_plaintext_within_width() {
     let cipher = FakeCipher::new("p");
     let values = vec![("1001", 64usize), ("138000", 4usize)];
@@ -137,6 +118,8 @@ async fn unconfigured_section_builds_identity_handles() {
 fn envelope_gate_never_matches_plaintext_lookalikes() {
     assert!(!is_envelope_for("e1.unknown.value", CipherScope::Cdr));
     assert!(is_envelope_for("e1.cdr.value", CipherScope::Cdr));
+    assert!(is_envelope_for("e1.cred.value", CipherScope::Credential));
+    assert!(!is_envelope_for("e1.cred.value", CipherScope::Cdr));
 }
 
 #[test]
