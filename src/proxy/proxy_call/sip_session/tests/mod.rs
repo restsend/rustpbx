@@ -2410,6 +2410,127 @@ async fn ring_timeout_notifies_the_offered_leg_before_answer() {
     assert_eq!(event["event"], "ring_timeout");
 }
 
+/// `call.answer_device`: the ringing leg's device receives an out-of-dialog
+/// `NOTIFY` with `Event: talk`, addressed like the leg's INVITE.
+#[tokio::test]
+async fn answer_device_sends_talk_notify_to_the_ringing_leg() {
+    use rsipstack::sip::{HeadersExt, Method, SipMessage};
+    use rsipstack::transport::{SipAddr, channel::ChannelConnection, connection::TransportEvent};
+    let (mut session, _commands) = ivr_exec_test_session("answer-device-talk").await;
+    let endpoint = session.server.endpoint.inner.clone();
+    for addr in endpoint.transport_layer.get_addrs() {
+        endpoint.transport_layer.del_transport(&addr);
+    }
+    let mut local =
+        SipAddr::try_from(&"sip:127.0.0.1:5060".parse::<rsipstack::sip::Uri>().unwrap()).unwrap();
+    let mut target =
+        SipAddr::try_from(&"sip:127.0.0.1:5070".parse::<rsipstack::sip::Uri>().unwrap()).unwrap();
+    local.r#type = Some(rsipstack::sip::Transport::Udp);
+    target.r#type = Some(rsipstack::sip::Transport::Udp);
+    let (_incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel();
+    let channel = ChannelConnection::create_connection(incoming_rx, outgoing, local, None)
+        .await
+        .unwrap();
+    endpoint.transport_layer.add_transport(channel.into());
+
+    async fn next_request(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<TransportEvent>,
+        method: Method,
+    ) -> rsipstack::sip::Request {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(TransportEvent::Incoming(SipMessage::Request(request), _, _)) =
+                    rx.recv().await
+                {
+                    if request.method == method {
+                        break request;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("request must be sent")
+    }
+
+    assert!(
+        session.device_answer_target(None).is_err(),
+        "nothing was dialed yet"
+    );
+
+    let desk = LegId::from("desk-phone");
+    session
+        .legs
+        .insert(desk.clone(), crate::call::domain::Leg::new(desk.clone()));
+    let location = crate::call::Location {
+        aor: "sip:1002@127.0.0.1:5070".parse().unwrap(),
+        destination: Some(target.clone()),
+        ..Default::default()
+    };
+    session
+        .initiate_sip_leg(&desk, location, None, None)
+        .await
+        .unwrap();
+    let invite = next_request(&mut outgoing_rx, Method::Invite).await;
+
+    let device = session
+        .device_answer_target(None)
+        .expect("the only ringing leg is the target");
+    assert!(device.offer.is_none(), "the SDP offer is not kept");
+    let dialog_layer = session.server.dialog_layer.clone();
+    let notify_endpoint = endpoint.clone();
+    let sender = tokio::spawn(async move {
+        crate::call::sip::send_talk_notify(&dialog_layer, notify_endpoint, device).await
+    });
+    let notify = next_request(&mut outgoing_rx, Method::Notify).await;
+    sender.abort();
+
+    assert_eq!(notify.uri, invite.uri, "addressed like the INVITE");
+    assert_ne!(
+        notify.call_id_header().unwrap().value(),
+        invite.call_id_header().unwrap().value(),
+        "out-of-dialog request"
+    );
+    let event = notify.headers.iter().find_map(|h| match h {
+        rsipstack::sip::Header::Event(e) => Some(e.value().to_string()),
+        _ => None,
+    });
+    assert_eq!(event.as_deref(), Some("talk"));
+    assert!(notify.body.is_empty());
+    assert!(
+        !notify
+            .headers
+            .iter()
+            .any(|h| h.name().eq_ignore_ascii_case("Content-Type")),
+        "a bodiless NOTIFY carries no Content-Type"
+    );
+
+    // A second ringing leg makes the request ambiguous.
+    let other = LegId::from("softphone");
+    session
+        .legs
+        .insert(other.clone(), crate::call::domain::Leg::new(other.clone()));
+    let location = crate::call::Location {
+        aor: "sip:1002@127.0.0.1:5070".parse().unwrap(),
+        destination: Some(target.clone()),
+        ..Default::default()
+    };
+    session
+        .initiate_sip_leg(&other, location, None, None)
+        .await
+        .unwrap();
+    let error = session
+        .device_answer_target(None)
+        .err()
+        .expect("two ringing legs are ambiguous");
+    assert!(error.contains("desk-phone") && error.contains("softphone"), "{error}");
+    assert!(session.device_answer_target(Some("softphone")).is_ok());
+
+    // An answered leg no longer rings.
+    session.update_leg_state(&desk, crate::call::domain::LegState::Connected);
+    assert!(session.device_answer_target(Some("desk-phone")).is_err());
+}
+
 #[tokio::test]
 async fn ivr_exec_enqueue_failure_returns_error_and_releases_invocation() {
     use crate::proxy::proxy_call::ivr_exec_hook::IvrExecState;

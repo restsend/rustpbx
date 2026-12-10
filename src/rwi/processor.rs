@@ -685,6 +685,9 @@ impl RwiCommandProcessor {
                     .app_chain(call_id.as_str(), app_name.clone(), params.clone())
                     .await;
             }
+            RwiCommandPayload::AnswerDevice { call_id, leg_id } => {
+                return self.answer_device(call_id, leg_id.as_deref()).await;
+            }
             RwiCommandPayload::SipOptionsPing { call_id } => {
                 return self.sip_options_ping(call_id).await;
             }
@@ -3141,6 +3144,63 @@ impl RwiCommandProcessor {
             body: body.to_string(),
         });
         Ok(CommandResult::Success)
+    }
+
+    /// `call.answer_device`: resolve the ringing leg's device and send it a
+    /// `NOTIFY` with `Event: talk`. Waits outside the session loop for the
+    /// device's answer, so a phone without remote-answer support is reported
+    /// (e.g. `489 Bad Event`) instead of silently doing nothing.
+    async fn answer_device(
+        &self,
+        call_id: &str,
+        leg_id: Option<&str>,
+    ) -> Result<CommandResult, CommandError> {
+        let Some(server) = self.sip_server.clone() else {
+            return Err(CommandError::CommandFailed(
+                "SIP server not available".to_string(),
+            ));
+        };
+        let handle = self.get_handle(call_id).await?;
+        let (reply, target) = tokio::sync::oneshot::channel();
+        handle
+            .send_command(CallCommand::DeviceAnswerTarget {
+                leg_id: leg_id.map(str::to_string),
+                reply,
+            })
+            .map_err(|e| CommandError::CommandFailed(e.to_string()))?;
+        let target = target
+            .await
+            .map_err(|_| CommandError::CommandFailed("call ended".to_string()))?
+            .map_err(CommandError::CommandFailed)?
+            .0;
+        let device = target.callee.to_string();
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::call::sip::send_talk_notify(
+                &server.dialog_layer,
+                server.endpoint.inner.clone(),
+                target,
+            ),
+        )
+        .await;
+        match sent {
+            Ok(Ok(Some(response))) if response.status_code.kind()
+                == rsipstack::sip::StatusCodeKind::Successful =>
+            {
+                tracing::info!(%call_id, %device, status = %response.status_code, "Device accepted remote answer");
+                Ok(CommandResult::Success)
+            }
+            Ok(Ok(Some(response))) => Err(CommandError::CommandFailed(format!(
+                "device {device} rejected the talk event: {}",
+                response.status_code
+            ))),
+            Ok(Ok(None)) | Err(_) => Err(CommandError::CommandFailed(format!(
+                "device {device} did not answer the talk event"
+            ))),
+            Ok(Err(e)) => Err(CommandError::CommandFailed(format!(
+                "talk NOTIFY to {device} failed: {e}"
+            ))),
+        }
     }
 
     async fn sip_notify(

@@ -34,6 +34,7 @@ pub fn rwi_to_call_command(
         | RwiCommandPayload::SipMessage { .. }
         | RwiCommandPayload::SipNotify { .. }
         | RwiCommandPayload::SipOptionsPing { .. }
+        | RwiCommandPayload::AnswerDevice { .. }
         | RwiCommandPayload::SessionResume { .. }
         | RwiCommandPayload::CallResume { .. }
         | RwiCommandPayload::LegAdd { .. }

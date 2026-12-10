@@ -157,6 +157,18 @@ impl TransferOutcome {
 pub type CallCommandTx = mpsc::Sender<CallCommand>;
 pub type CallCommandRx = mpsc::Receiver<CallCommand>;
 
+/// Where an outgoing leg was dialed (its INVITE options), so a request can
+/// be sent to the same device outside the call's dialog.
+pub struct DeviceDialTarget(pub Box<rsipstack::dialog::invitation::InviteOption>);
+
+impl std::fmt::Debug for DeviceDialTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DeviceDialTarget")
+            .field(&self.0.callee.to_string())
+            .finish()
+    }
+}
+
 /// Unified command for session control
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -656,6 +668,16 @@ pub enum CallCommand {
         content_type: String,
         /// Notify body
         body: String,
+    },
+
+    /// Resolve where a ringing outgoing leg was dialed, so the caller can
+    /// ask the device itself to answer (`NOTIFY` with `Event: talk`).
+    /// `leg_id: None` picks the only ringing leg; several ringing legs are
+    /// ambiguous and rejected. Replies with the leg's dial options (no SDP).
+    #[serde(skip)]
+    DeviceAnswerTarget {
+        leg_id: Option<String>,
+        reply: oneshot::Sender<std::result::Result<DeviceDialTarget, String>>,
     },
 
     /// Join a conference mixer (for attended-transfer or 3-way calling)

@@ -124,6 +124,56 @@ pub(crate) async fn send_pager_message_awaiting_response(
     Ok(None)
 }
 
+/// Ask a ringing device to answer: an out-of-dialog `NOTIFY` with
+/// `Event: talk` — the remote-control event several desk-phone vendors
+/// implement (Yealink, Snom, Polycom/BroadSoft, Grandstream, often only after
+/// enabling it on the phone). Sent the way the leg's INVITE was (same request
+/// URI, destination and flow), without the INVITE's headers. Returns the
+/// device's final response; `None` when the transaction ended without one.
+pub(crate) async fn send_talk_notify(
+    dialog_layer: &DialogLayer,
+    endpoint: Arc<rsipstack::transaction::endpoint::EndpointInner>,
+    mut target: Box<rsipstack::dialog::invitation::InviteOption>,
+) -> anyhow::Result<Option<rsipstack::sip::Response>> {
+    use rsipstack::sip::{HeadersExt, ToTypedHeader};
+    use rsipstack::transaction::{
+        key::{TransactionKey, TransactionRole},
+        transaction::Transaction,
+    };
+    target.call_id = Some(uuid::Uuid::new_v4().to_string());
+    target.offer = None;
+    target.content_type = None;
+    target.headers = Some(vec![
+        rsipstack::sip::Header::Event(rsipstack::sip::headers::Event::new("talk")),
+        rsipstack::sip::Header::SubscriptionState(
+            rsipstack::sip::headers::SubscriptionState::new("active"),
+        ),
+    ]);
+    let mut request = dialog_layer.make_invite_request(&target)?;
+    request.body = Vec::new();
+    // The INVITE builder defaults to `Content-Type: application/sdp`; the
+    // talk NOTIFY has no body.
+    request
+        .headers
+        .retain(|h| !matches!(h, rsipstack::sip::Header::ContentType(_)));
+    request.method = rsipstack::sip::Method::Notify;
+    let mut cseq = request.cseq_header()?.typed()?;
+    cseq.method = rsipstack::sip::Method::Notify;
+    request.headers.unique_push(cseq.into());
+    let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
+    let mut tx = Transaction::new_client(key, request, endpoint, None);
+    tx.destination = target.destination;
+    tx.send().await?;
+    while let Some(message) = tx.receive().await {
+        if let rsipstack::sip::SipMessage::Response(response) = message
+            && response.status_code.code() >= 200
+        {
+            return Ok(Some(response));
+        }
+    }
+    Ok(None)
+}
+
 fn response_content_type(response: &rsipstack::sip::Response) -> Option<String> {
     response.headers.iter().find_map(|h| match h {
         rsipstack::sip::Header::ContentType(ct) => Some(ct.value().to_string()),
