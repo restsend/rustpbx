@@ -23,6 +23,8 @@ use std::{
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+mod mysql_locks;
+
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 // ... (rest of the model)
 #[sea_orm(table_name = "rustpbx_locations")]
@@ -54,6 +56,16 @@ pub struct DbLocator {
     realm_checker: Mutex<Option<RealmChecker>>,
     event_sender: Mutex<Option<LocatorEventSender>>,
     event_lock: Mutex<Option<LocatorEventLock>>,
+    mysql_registrations: Option<DatabaseConnection>,
+}
+
+struct PersistedRegistration {
+    row_id: i64,
+    username: String,
+    realm: String,
+    destination: String,
+    refreshed_epoch: i64,
+    is_refresh: bool,
 }
 
 #[derive(DeriveMigrationName)]
@@ -279,6 +291,7 @@ impl DbLocator {
             .await
             .map_err(|e| anyhow::anyhow!("Database connection error: {}", e))?;
         let db_locator = Self {
+            mysql_registrations: mysql_locks::registration_pool(&db),
             db,
             realm_checker: Mutex::new(None),
             event_sender: Mutex::new(None),
@@ -314,6 +327,263 @@ impl DbLocator {
             .await
             .map_err(|e| anyhow::anyhow!("Migration error (user_agent text): {}", e))?;
         Ok(())
+    }
+
+    async fn persist_registration(
+        &self,
+        conn: &impl ConnectionTrait,
+        username: &str,
+        realm: Option<&str>,
+        location: &Location,
+        user_agent: Option<String>,
+        check_refresh: bool,
+    ) -> Result<Option<PersistedRegistration>> {
+        // Default implementation for standard cases:
+        let aor = location.aor.to_string();
+        let expires = location.expires as i64;
+        let Some((username_key, realm_key)) = self.normalize_identity(username, realm).await else {
+            return Err(anyhow::anyhow!("Cannot register location without username"));
+        };
+        let destination = match &location.destination {
+            Some(dest) => dest,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "Cannot register location without destination"
+                ));
+            }
+        };
+        // Persist the actual network transport used by the destination address.
+        // For WebSocket clients this preserves WSS even if Contact uses transport=ws.
+        let SipAddr { r#type, addr } = destination;
+        let transport = r#type
+            .or(location.transport)
+            .unwrap_or(rsipstack::sip::transport::Transport::Udp);
+        let host = addr.to_string();
+
+        let now = now_epoch_secs();
+        let was_registered = if check_refresh && expires > 0 {
+            let locations = Entity::find()
+                .filter(Column::Username.eq(&username_key))
+                .filter(Column::Realm.eq(&realm_key))
+                .all(conn).await?;
+            locations.into_iter().any(|location| {
+                !is_location_expired(location.expires, location.last_modified, now)
+            })
+        } else {
+            false
+        };
+
+        if expires <= 0 {
+            Entity::delete_many()
+                .filter(Column::Username.eq(&username_key))
+                .filter(Column::Realm.eq(&realm_key))
+                .filter(Column::Aor.eq(&aor))
+                .exec(conn)
+                .await
+                .map_err(|e| anyhow::anyhow!("Database error on register delete: {}", e))?;
+            return Ok(None);
+        }
+
+        // If the location has an instance_id, find an existing registration
+        // with the same instance_id AND the same username/realm but a different
+        // AoR and update only its destination. The lookup is scoped to the same
+        // username/realm so that multi-line ATAs (e.g. Grandstream HT8xx) that
+        // reuse one +sip.instance UUID across all lines don't overwrite each
+        // other's destination (see issue #248).
+        if let Some(ref instance_id) = location.instance_id {
+            let old = Entity::find()
+                .filter(Column::InstanceId.eq(instance_id))
+                .filter(Column::Username.eq(&username_key))
+                .filter(Column::Realm.eq(&realm_key))
+                .filter(Column::Aor.ne(&aor))
+                .one(conn)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("Database error on register instance_id lookup: {}", e)
+                })?;
+
+            if let Some(old_model) = old {
+                let now_epoch = now_epoch_secs();
+                if !is_location_expired(old_model.expires, old_model.last_modified, now_epoch) {
+                    let mut active_model: ActiveModel = old_model.into();
+                    active_model.destination = Set(host.clone());
+                    active_model.transport = Set(transport.to_string());
+                    active_model.updated_at = Set(chrono::Utc::now());
+                    match active_model.update(conn).await {
+                        Ok(_) => {}
+                        // The sibling row vanished between its lookup and
+                        // this UPDATE (concurrent unregister/expiry): nothing
+                        // left to migrate, the registration proceeds.
+                        Err(sea_orm::DbErr::RecordNotUpdated) => {
+                            debug!(aor = %aor, "instance_id sibling vanished before its destination update");
+                        }
+                        Err(e) => {
+                            return Err(anyhow::anyhow!(
+                                "Database error on register instance_id update: {}",
+                                e
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check if record exists by (username, realm, aor)
+        let existing = Entity::find()
+            .filter(Column::Username.eq(&username_key))
+            .filter(Column::Realm.eq(&realm_key))
+            .filter(Column::Aor.eq(&aor))
+            .one(conn)
+            .await
+            .map_err(|e| anyhow::anyhow!("Database error on register lookup: {}", e))?;
+
+        let now_dt = chrono::Utc::now();
+        // Create a new active model with all fields except id
+        let fresh_model = || {
+            let mut active_model = ActiveModel::new();
+            active_model.aor = Set(aor.clone());
+            active_model.expires = Set(expires);
+            active_model.username = Set(username_key.clone());
+            active_model.realm = Set(realm_key.clone());
+            active_model.destination = Set(host.clone());
+            active_model.transport = Set(transport.to_string());
+            active_model.last_modified = Set(now);
+            active_model.created_at = Set(now_dt);
+            active_model.updated_at = Set(now_dt);
+            active_model.supports_webrtc = Set(location.supports_webrtc);
+            active_model.user_agent = Set(user_agent.clone());
+            active_model.instance_id = Set(location.instance_id.clone());
+            active_model
+        };
+
+        let row_id = match existing {
+            Some(model) => {
+                // Update existing record
+                let mut active_model: ActiveModel = model.into();
+                active_model.expires = Set(expires);
+                active_model.username = Set(username_key.clone());
+                active_model.realm = Set(realm_key.clone());
+                active_model.destination = Set(host.clone());
+                active_model.aor = Set(aor.clone());
+                active_model.transport = Set(transport.to_string());
+                active_model.last_modified = Set(now);
+                active_model.updated_at = Set(chrono::Utc::now());
+                active_model.supports_webrtc = Set(location.supports_webrtc);
+                active_model.user_agent = Set(user_agent.clone());
+                active_model.instance_id = Set(location.instance_id.clone());
+
+                match active_model.update(conn).await {
+                    Ok(updated) => updated.id,
+                    // The row vanished between the lookup and this UPDATE (a
+                    // concurrent goodbye/unregister — the same check-then-act
+                    // race as the goodbye's lookup→delete, seen from this
+                    // side). This REGISTER is a fresh registration, not a
+                    // refresh: insert instead of failing the REGISTER with a
+                    // 503 and waiting for the client's retry.
+                    Err(sea_orm::DbErr::RecordNotUpdated) => {
+                        debug!(
+                            aor = %aor,
+                            "registration row vanished before its refresh — inserting a fresh one"
+                        );
+                        Entity::insert(fresh_model())
+                            .exec(conn)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("Database error on register insert: {}", e))?
+                            .last_insert_id
+                    }
+                    Err(e) => {
+                        return Err(anyhow::anyhow!("Database error on register update: {}", e));
+                    }
+                }
+            }
+            None => {
+                // Create new record - let the database assign the ID
+                Entity::insert(fresh_model())
+                    .exec(conn)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Database error on register insert: {}", e))?
+                    .last_insert_id
+            }
+        };
+        Ok(Some(PersistedRegistration {
+            row_id,
+            username: username_key,
+            realm: realm_key,
+            destination: host,
+            refreshed_epoch: now,
+            is_refresh: was_registered,
+        }))
+    }
+
+    async fn write_registration(
+        &self,
+        username: &str,
+        realm: Option<&str>,
+        location: Location,
+        event_lock: Option<&LocatorEventLock>,
+    ) -> Result<(Option<tokio::sync::OwnedMutexGuard<()>>, bool)> {
+        let user_agent = encode_location_metadata(
+            location.user_agent.as_deref(),
+            location.home_proxy.as_ref(),
+            location.registered_aor.as_ref(),
+        );
+        let transaction = if let Some(db) = &self.mysql_registrations
+            && location.expires > 0
+        {
+            let mut users = vec![username.trim().to_ascii_lowercase()];
+            // Match the URI forms as stored and decoded by the all-realm reader.
+            for uri in [
+                location.aor.to_string().parse::<rsipstack::sip::Uri>().ok(),
+                decode_location_metadata(user_agent.as_deref()).2,
+            ].into_iter().flatten() {
+                if let Some(user) = stored_aor_user(&uri) {
+                    users.push(user.to_ascii_lowercase());
+                }
+            }
+            users.sort_unstable();
+            users.dedup();
+            Some(mysql_locks::lock_registration_write(db, &users).await?)
+        } else {
+            None
+        };
+        // Waiting for a same-identity writer must not hold the node-wide event lock.
+        let guard = if let Some(event_lock) = event_lock {
+            Some(event_lock.clone().lock_owned().await)
+        } else {
+            None
+        };
+        let persisted = if let Some(transaction) = transaction {
+            let persisted = self
+                .persist_registration(
+                    &transaction,
+                    username,
+                    realm,
+                    &location,
+                    user_agent,
+                    guard.is_some(),
+                )
+                .await?;
+            transaction.commit().await?;
+            persisted
+        } else {
+            self.persist_registration(
+                &self.db,
+                username,
+                realm,
+                &location,
+                user_agent,
+                guard.is_some(),
+            )
+            .await?
+        };
+        let refresh = persisted.is_some_and(|registration| {
+            debug!(row_id = registration.row_id, username = %registration.username,
+                realm = %registration.realm, contact = %location.aor.host_with_port,
+                destination = %registration.destination, expires_secs = location.expires,
+                refreshed_epoch = registration.refreshed_epoch, "locator registration persisted");
+            registration.is_refresh
+        });
+        Ok((guard, refresh))
     }
 
     async fn normalize_identity(
@@ -532,22 +802,45 @@ fn user_binding_filter(user: &str) -> Condition {
         .add(Func::lower(Expr::col(Column::UserAgent)).like(metadata_pattern))
 }
 
-/// Exact identity on a stored row: persistence serializes URI users while
-/// the SIP parser retains percent escapes, so decode stored AoRs once.
+fn active_user_bindings(identities: Condition, cutoff: i64) -> sea_orm::Select<Entity> {
+    use sea_orm::sea_query::ExprTrait;
+
+    Entity::find()
+        .filter(Column::Expires.gt(0))
+        .filter(identities)
+        .filter(
+            Expr::col((Entity, Column::LastModified))
+                .add(Expr::col((Entity, Column::Expires)))
+                .gt(cutoff),
+        )
+}
+
+/// Exact identity on a stored row: decode URI users and compare the raw auth username.
 fn stored_row_matches_user(row: &Model, user: &str) -> bool {
+    stored_identity_matches_user(&row.username, &row.aor, row.user_agent.as_deref(), user)
+}
+
+fn stored_identity_matches_user(
+    username: &str,
+    aor: &str,
+    metadata: Option<&str>,
+    user: &str,
+) -> bool {
     let matches_stored_aor = |aor: rsipstack::sip::Uri| {
-        aor.user()
-            .and_then(|value| urlencoding::decode(value).ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case(user))
+        stored_aor_user(&aor).is_some_and(|value| value.eq_ignore_ascii_case(user))
     };
-    row.username.eq_ignore_ascii_case(user)
-        || row.aor
+    username.eq_ignore_ascii_case(user)
+        || aor
             .parse::<rsipstack::sip::Uri>()
             .ok()
             .is_some_and(matches_stored_aor)
-        || decode_location_metadata(row.user_agent.as_deref())
+        || decode_location_metadata(metadata)
             .2
             .is_some_and(matches_stored_aor)
+}
+
+fn stored_aor_user(aor: &rsipstack::sip::Uri) -> Option<std::borrow::Cow<'_, str>> {
+    aor.user().and_then(|value| urlencoding::decode(value).ok())
 }
 
 impl DbLocator {
@@ -699,173 +992,20 @@ impl Locator for DbLocator {
         Ok(removed)
     }
 
-    async fn register(
+    async fn register(&self, username: &str, realm: Option<&str>, location: Location) -> Result<()> {
+        self.write_registration(username, realm, location, None).await?;
+        Ok(())
+    }
+
+    async fn register_serialized(
         &self,
         username: &str,
         realm: Option<&str>,
         location: Location,
-    ) -> Result<()> {
-        // Default implementation for standard cases:
-        let aor = location.aor.to_string();
-        let expires = location.expires as i64;
-        let Some((username_key, realm_key)) = self.normalize_identity(username, realm).await else {
-            return Err(anyhow::anyhow!("Cannot register location without username"));
-        };
-        let destination = match &location.destination {
-            Some(dest) => dest,
-            None => {
-                return Err(anyhow::anyhow!(
-                    "Cannot register location without destination"
-                ));
-            }
-        };
-        // Persist the actual network transport used by the destination address.
-        // For WebSocket clients this preserves WSS even if Contact uses transport=ws.
-        let SipAddr { r#type, addr } = destination;
-        let transport = r#type
-            .or(location.transport)
-            .unwrap_or(rsipstack::sip::transport::Transport::Udp);
-        let host = addr.to_string();
-
-        let now = now_epoch_secs();
-
-        if expires <= 0 {
-            Entity::delete_many()
-                .filter(Column::Username.eq(&username_key))
-                .filter(Column::Realm.eq(&realm_key))
-                .filter(Column::Aor.eq(&aor))
-                .exec(&self.db)
-                .await
-                .map_err(|e| anyhow::anyhow!("Database error on register delete: {}", e))?;
-            return Ok(());
-        }
-
-        // If the location has an instance_id, find an existing registration
-        // with the same instance_id AND the same username/realm but a different
-        // AoR and update only its destination. The lookup is scoped to the same
-        // username/realm so that multi-line ATAs (e.g. Grandstream HT8xx) that
-        // reuse one +sip.instance UUID across all lines don't overwrite each
-        // other's destination (see issue #248).
-        if let Some(ref instance_id) = location.instance_id {
-            let old = Entity::find()
-                .filter(Column::InstanceId.eq(instance_id))
-                .filter(Column::Username.eq(&username_key))
-                .filter(Column::Realm.eq(&realm_key))
-                .filter(Column::Aor.ne(&aor))
-                .one(&self.db)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!("Database error on register instance_id lookup: {}", e)
-                })?;
-
-            if let Some(old_model) = old {
-                let now_epoch = now_epoch_secs();
-                if !is_location_expired(old_model.expires, old_model.last_modified, now_epoch) {
-                    let mut active_model: ActiveModel = old_model.into();
-                    active_model.destination = Set(host.clone());
-                    active_model.transport = Set(transport.to_string());
-                    active_model.updated_at = Set(chrono::Utc::now());
-                    match active_model.update(&self.db).await {
-                        Ok(_) => {}
-                        // The sibling row vanished between its lookup and
-                        // this UPDATE (concurrent unregister/expiry): nothing
-                        // left to migrate, the registration proceeds.
-                        Err(sea_orm::DbErr::RecordNotUpdated) => {
-                            debug!(aor = %aor, "instance_id sibling vanished before its destination update");
-                        }
-                        Err(e) => {
-                            return Err(anyhow::anyhow!(
-                                "Database error on register instance_id update: {}",
-                                e
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Check if record exists by (username, realm, aor)
-        let existing = Entity::find()
-            .filter(Column::Username.eq(&username_key))
-            .filter(Column::Realm.eq(&realm_key))
-            .filter(Column::Aor.eq(&aor))
-            .one(&self.db)
-            .await
-            .map_err(|e| anyhow::anyhow!("Database error on register lookup: {}", e))?;
-
-        let now_dt = chrono::Utc::now();
-        let user_agent = encode_location_metadata(
-            location.user_agent.as_deref(),
-            location.home_proxy.as_ref(),
-            location.registered_aor.as_ref(),
-        );
-        // Create a new active model with all fields except id
-        let fresh_model = || {
-            let mut active_model = ActiveModel::new();
-            active_model.aor = Set(aor.clone());
-            active_model.expires = Set(expires);
-            active_model.username = Set(username_key.clone());
-            active_model.realm = Set(realm_key.clone());
-            active_model.destination = Set(host.clone());
-            active_model.transport = Set(transport.to_string());
-            active_model.last_modified = Set(now);
-            active_model.created_at = Set(now_dt);
-            active_model.updated_at = Set(now_dt);
-            active_model.supports_webrtc = Set(location.supports_webrtc);
-            active_model.user_agent = Set(user_agent.clone());
-            active_model.instance_id = Set(location.instance_id.clone());
-            active_model
-        };
-
-        match existing {
-            Some(model) => {
-                // Update existing record
-                let mut active_model: ActiveModel = model.into();
-                active_model.expires = Set(expires);
-                active_model.username = Set(username_key.clone());
-                active_model.realm = Set(realm_key.clone());
-                active_model.destination = Set(host.clone());
-                active_model.aor = Set(aor.clone());
-                active_model.transport = Set(transport.to_string());
-                active_model.last_modified = Set(now);
-                active_model.updated_at = Set(chrono::Utc::now());
-                active_model.supports_webrtc = Set(location.supports_webrtc);
-                active_model.user_agent = Set(user_agent.clone());
-                active_model.instance_id = Set(location.instance_id.clone());
-
-                match active_model.update(&self.db).await {
-                    Ok(_) => {}
-                    // The row vanished between the lookup and this UPDATE (a
-                    // concurrent goodbye/unregister — the same check-then-act
-                    // race as the goodbye's lookup→delete, seen from this
-                    // side). This REGISTER is a fresh registration, not a
-                    // refresh: insert instead of failing the REGISTER with a
-                    // 503 and waiting for the client's retry.
-                    Err(sea_orm::DbErr::RecordNotUpdated) => {
-                        debug!(
-                            aor = %aor,
-                            "registration row vanished before its refresh — inserting a fresh one"
-                        );
-                        Entity::insert(fresh_model())
-                            .exec(&self.db)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("Database error on register insert: {}", e))?;
-                    }
-                    Err(e) => {
-                        return Err(anyhow::anyhow!("Database error on register update: {}", e));
-                    }
-                }
-            }
-            None => {
-                // Create new record - let the database assign the ID
-                Entity::insert(fresh_model())
-                    .exec(&self.db)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Database error on register insert: {}", e))?;
-            }
-        }
-
-        Ok(())
+        event_lock: &LocatorEventLock,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, bool)> {
+        let (guard, refresh) = self.write_registration(username, realm, location, Some(event_lock)).await?;
+        Ok((guard.expect("event lock supplied"), refresh))
     }
 
     async fn unregister_with_address(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>> {
@@ -1081,14 +1221,7 @@ impl Locator for DbLocator {
         }
         let now_epoch = now_epoch_secs();
         let cutoff = now_epoch - LOCATOR_EXPIRE_GRACE_SECS;
-        let rows = Entity::find()
-            .filter(Column::Expires.gt(0))
-            .filter(user_binding_filter(&user))
-            .filter(
-                sea_orm::sea_query::Expr::col((Entity, Column::LastModified))
-                    .add(sea_orm::sea_query::Expr::col((Entity, Column::Expires)))
-                    .gt(cutoff),
-            )
+        let rows = active_user_bindings(user_binding_filter(&user), cutoff)
             .all(&self.db)
             .await
             .map_err(|e| anyhow::anyhow!("Database error on active_bindings_for_user: {}", e))?;
@@ -1159,70 +1292,22 @@ impl Locator for DbLocator {
     /// across every realm, so a registration under `user@<any-domain>` or
     /// an AOR like `sip:<ext>@<domain>` both count as alive.
     ///
-    /// The expiry arithmetic mirrors `is_location_expired` exactly
-    /// (expired: `now - last_modified >= expires + grace`), expressed as
-    /// `last_modified + expires > now - grace` so the cutoff is computed
-    /// on the application clock (never the DB server's `NOW()`).
+    /// The expiry cutoff uses the application clock, like the final locking read.
     async fn has_active_binding_for_user(&self, username: &str) -> Result<bool> {
-        use sea_orm::sea_query::{ExprTrait, Func, LikeExpr};
-
         let user = username.trim().to_ascii_lowercase();
         if user.is_empty() {
             return Ok(false);
         }
-        let now_epoch = now_epoch_secs();
-        let cutoff = now_epoch - LOCATOR_EXPIRE_GRACE_SECS;
-        // Escape LIKE metacharacters so extensions containing `_` or `%`
-        // stay literal inside the AoR prefix pattern.
-        let encoded_user = rsipstack::sip::Auth {
-            user: user.clone(),
-            password: None,
-        }
-        .to_string()
-        .to_ascii_lowercase();
-        let escaped = encoded_user
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        // Canonical AoRs live in metadata, not the ephemeral WebRTC Contact column.
-        // SQL narrows candidates; decoded URI users below enforce exact identity matching.
-        let aor_pattern = LikeExpr::new(format!("%:{escaped}@%")).escape('\\');
-        let metadata_pattern =
-            LikeExpr::new(format!("%{REGISTERED_AOR_MARKER}%:{escaped}@%")).escape('\\');
-        let active = Entity::find()
+        let cutoff = now_epoch_secs() - LOCATOR_EXPIRE_GRACE_SECS;
+        let active = active_user_bindings(user_binding_filter(&user), cutoff)
             .select_only()
             .columns([Column::Username, Column::Aor, Column::UserAgent])
-            .filter(Column::Expires.gt(0))
-            .filter(
-                sea_orm::Condition::any()
-                    .add(Column::Username.eq(user.as_str()))
-                    .add(Func::lower(Expr::col(Column::Aor)).like(aor_pattern))
-                    .add(Func::lower(Expr::col(Column::UserAgent)).like(metadata_pattern)),
-            )
-            .filter(
-                sea_orm::sea_query::Expr::col((Entity, Column::LastModified))
-                    .add(sea_orm::sea_query::Expr::col((Entity, Column::Expires)))
-                    .gt(cutoff),
-            )
             .into_tuple::<(String, String, Option<String>)>()
             .all(&self.db)
             .await
             .map_err(|e| anyhow::anyhow!("Database error on has_active_binding_for_user: {}", e))?;
-        // Persistence serializes URI users, while the SIP parser retains percent escapes.
-        // Decode only stored AoRs once; authenticated usernames are already raw identities.
-        let matches_stored_aor = |aor: rsipstack::sip::Uri| {
-            aor.user()
-                .and_then(|value| urlencoding::decode(value).ok())
-                .is_some_and(|value| value.eq_ignore_ascii_case(&user))
-        };
         Ok(active.into_iter().any(|(username, aor, metadata)| {
-            username.eq_ignore_ascii_case(&user)
-                || aor.parse::<rsipstack::sip::Uri>()
-                    .ok()
-                    .is_some_and(matches_stored_aor)
-                || decode_location_metadata(metadata.as_deref())
-                    .2
-                    .is_some_and(matches_stored_aor)
+            stored_identity_matches_user(&username, &aor, metadata.as_deref(), &user)
         }))
     }
 
@@ -1351,6 +1436,72 @@ impl Locator for DbLocator {
             snapshot
                 .bindings
                 .push(model_to_location(&binding, now, Instant::now())?);
+        }
+        Ok(snapshot)
+    }
+
+    async fn lock_active_registrations_for_users(
+        &self,
+        users: &[String],
+        local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        use sea_orm::DbBackend;
+
+        let mut users: Vec<_> = users
+            .iter()
+            .map(|user| user.trim().to_ascii_lowercase())
+            .filter(|user| !user.is_empty())
+            .collect();
+        anyhow::ensure!(!users.is_empty(), "no registration identities to lock");
+        users.sort_unstable();
+        users.dedup();
+        let identities = users.iter().fold(Condition::any(), |condition, user| {
+            condition.add(user_binding_filter(user))
+        });
+        let cutoff = now_epoch_secs() - LOCATOR_EXPIRE_GRACE_SECS;
+        let query = active_user_bindings(identities, cutoff);
+        let mut snapshot = ActiveRegistrationSnapshot::default();
+        let rows = match self.db.get_database_backend() {
+            DbBackend::Sqlite => {
+                snapshot._local_lock = Some(local_lock.clone().try_lock_owned()?);
+                query.all(&self.db).await?
+            }
+            DbBackend::MySql => {
+                // A nonlocking writer read covers absent alias keys. Hold the
+                // same identity locks taken by actual registrations through
+                // the caller's decision, without locking the locator table.
+                let db = self.mysql_registrations.as_ref().ok_or_else(|| anyhow::anyhow!("MySQL registration locks unavailable"))?;
+                let transaction = mysql_locks::try_lock_identities(db, &users)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("registration identity lock busy"))?;
+                let rows = query.all(&transaction).await?;
+                snapshot._database_lock = Some(transaction);
+                rows
+            }
+            DbBackend::Postgres => {
+                // PostgreSQL row locks cannot pin absence. Bound contention
+                // by skipping the decision if a registration write is active.
+                let transaction = self.db.begin().await?;
+                transaction
+                    .execute_unprepared("LOCK TABLE rustpbx_locations IN SHARE MODE NOWAIT")
+                    .await?;
+                let rows = query.all(&transaction).await?;
+                snapshot._database_lock = Some(transaction);
+                rows
+            }
+            _ => anyhow::bail!("database does not support locking registration absence"),
+        };
+        let now = now_epoch_secs();
+        for row in rows {
+            if !is_location_expired(row.expires, row.last_modified, now)
+                && users.iter().any(|user| stored_row_matches_user(&row, user))
+            {
+                debug!(row_id = row.id, username = %row.username, realm = %row.realm,
+                    destination = %row.destination, expires_secs = row.expires,
+                    refreshed_epoch = row.last_modified, "locator confirmed live registration");
+                snapshot.bindings.push(model_to_location(&row, now, Instant::now())?);
+                break;
+            }
         }
         Ok(snapshot)
     }
@@ -1540,6 +1691,7 @@ mod tests {
             }])
             .into_connection();
         let locator = DbLocator {
+            mysql_registrations: None,
             db,
             realm_checker: Mutex::new(None),
             event_sender: Mutex::new(None),
