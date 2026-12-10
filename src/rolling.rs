@@ -227,6 +227,13 @@ pub struct RollingRuntime {
     /// agents to the draining generation for its whole lifetime (field
     /// 2026-12-10 lc2enl4en: new call rejected 503 mid-handover).
     callid_owners: dashmap::DashMap<String, (String, SocketAddr)>,
+    /// Per-connection last-signaling-activity (unix ms). The drain eviction
+    /// skips connections with recent activity so it never rips a REGISTER
+    /// digest exchange (or any in-flight transaction) out from under a
+    /// live client — field 2026-12-10 19:12: REGISTER mid-handshake was
+    /// evicted, the transaction was cancelled and the client got a bogus
+    /// 501 Not Implemented for a REGISTER.
+    conn_last_seen: dashmap::DashMap<(String, SocketAddr), i64>,
     /// Extra "do not evict connections yet" gates (e.g. the CC queue has
     /// waiters → agents must stay reachable by the draining queue).
     busy_predicates: std::sync::Mutex<Vec<Arc<dyn Fn() -> bool + Send + Sync>>>,
@@ -278,6 +285,7 @@ impl RollingRuntime {
             udp_relays: std::sync::Mutex::new(Vec::new()),
             real_closes: dashmap::DashMap::new(),
             callid_owners: dashmap::DashMap::new(),
+            conn_last_seen: dashmap::DashMap::new(),
             busy_predicates: std::sync::Mutex::new(Vec::new()),
             token: CancellationToken::new(),
             udp_close: std::sync::RwLock::new(CancellationToken::new()),
@@ -767,6 +775,31 @@ impl RollingRuntime {
     pub fn register_call_owner(&self, callid: &str, kind: &str, peer: SocketAddr) {
         self.callid_owners
             .insert(callid.to_string(), (kind.to_string(), peer));
+        self.touch_conn_activity(kind, peer);
+    }
+
+    /// Mark a connection as recently active (any parsed inbound SIP frame).
+    const CONN_ACTIVITY_GRACE_MS: i64 = 30_000;
+
+    pub fn touch_conn_activity(&self, kind: &str, peer: SocketAddr) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.conn_last_seen.insert((kind.to_string(), peer), now);
+    }
+
+    fn conn_recently_active(&self, key: &(String, SocketAddr)) -> bool {
+        self.conn_last_seen
+            .get(key)
+            .map(|seen| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                now - *seen < Self::CONN_ACTIVITY_GRACE_MS
+            })
+            .unwrap_or(false)
     }
 
     /// Whether the connection `(kind, peer)` carries any live dialog. A
@@ -1269,12 +1302,19 @@ impl RollingRuntime {
                         // per round, each with a small random gap — a mass
                         // disconnect would thundering-herd the successor with
                         // simultaneous TLS handshakes + REGISTERs.
+                        // Recent-signaling grace: a connection whose last
+                        // SIP frame is <30s old may be mid-transaction (REGISTER
+                        // digest is two exchanges 25s apart) — evicting it
+                        // cancels the in-flight transaction and hands the
+                        // client a bogus 501. Idle for 30s+ = no calls AND no
+                        // registration keepalive → safe to re-home.
                         let evictable: Vec<(String, SocketAddr)> = runtime
                             .real_closes
                             .iter()
                             .map(|e| e.key().clone())
                             .filter(|key| {
                                 !busy.contains(&(key.0.clone(), key.1))
+                                    && !runtime.conn_recently_active(key)
                             })
                             .collect();
                         let batch = select_evict_batch(&evictable, EVICT_BATCH_CAP);
@@ -1285,6 +1325,7 @@ impl RollingRuntime {
                                 runtime
                                     .callid_owners
                                     .retain(|_, owner| !(owner.0 == key.0 && owner.1 == key.1));
+                                runtime.conn_last_seen.remove(&key);
                                 close_fn();
                                 evicted += 1;
                                 // Spread the disconnects inside the round.

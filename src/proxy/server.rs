@@ -1801,6 +1801,13 @@ impl SipServer {
                 .child_token();
 
             let runnings_tx = self.inner.runnings_tx.clone();
+            // Set when the per-connection token was cancelled mid-processing
+            // (client connection torn down, e.g. drain-time eviction). The
+            // 501 "not implemented" fallback below is meaningless on a dead
+            // connection and — when the socket is only half-closed — actively
+            // misleading: a UA that receives 501 for a REGISTER concludes the
+            // registrar does not support REGISTER and may stop re-registering.
+            let mut cancelled = false;
 
             let remote_addr = tx
                 .connection
@@ -1988,6 +1995,7 @@ impl SipServer {
                         }
                     }
                     _ = token.cancelled() => {
+                        cancelled = true;
                         info!(call_id = call_id.as_deref(), key = %tx.key, "transaction cancelled");
                     }
                 };
@@ -2001,7 +2009,13 @@ impl SipServer {
                     .and_then(|h| h.tag().ok().flatten())
                     .is_some();
 
-                if !matches!(
+                if cancelled {
+                    // The connection died mid-transaction: any reply is
+                    // undeliverable or misleading (501 on a REGISTER makes
+                    // UAs believe the method is unsupported). The client's
+                    // own retransmit/reconnect logic recovers.
+                    debug!(call_id = call_id.as_deref(), key = %tx.key, "transaction cancelled — skipping 501 fallback reply");
+                } else if !matches!(
                     tx.original.method,
                     rsipstack::sip::Method::Bye
                         | rsipstack::sip::Method::Cancel
