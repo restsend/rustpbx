@@ -140,7 +140,7 @@ impl PcmAnalysisTap {
             active: observer_active.clone(),
         }));
 
-        tokio::spawn(analysis_task(
+        crate::spawn_inherited(analysis_task(
             pkt_rx,
             Arc::clone(&registry),
             codec,

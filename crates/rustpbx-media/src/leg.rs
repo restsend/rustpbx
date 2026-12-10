@@ -1362,7 +1362,7 @@ impl LegInner {
                 if has_webrtc_peer {
                     let pc = self.pc.clone();
                     let leg_id = self.id.clone();
-                    let handle = tokio::spawn(async move {
+                    let handle = crate::spawn_inherited(async move {
                         if let Err(error) = wait_and_arm_rewrite_relay(
                             &leg_id,
                             ready_timeout,

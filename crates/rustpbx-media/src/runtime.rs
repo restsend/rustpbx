@@ -24,6 +24,20 @@ pub fn media_runtime_handle() -> Option<Handle> {
     configured().cloned().or_else(|| Handle::try_current().ok())
 }
 
+/// Spawn a task on the dedicated media runtime when configured, falling back
+/// to the caller's current Tokio runtime in standalone/test usage.
+pub fn media_spawn<T>(future: T) -> tokio::task::JoinHandle<T::Output>
+where
+    T: std::future::Future + Send + 'static,
+    T::Output: Send + 'static,
+{
+    if let Some(handle) = configured() {
+        handle.spawn(future)
+    } else {
+        tokio::spawn(future)
+    }
+}
+
 /// Set the handle used by rustrtc's later socket/sender/receiver spawns.
 /// Enter its context only during synchronous construction of companion tasks.
 pub(crate) fn bind_peer(config: &mut rustrtc::RtcConfiguration) -> Option<Handle> {

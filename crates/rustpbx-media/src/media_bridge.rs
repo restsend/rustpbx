@@ -709,7 +709,7 @@ impl MediaBridge {
             }
             let la_x = la.clone();
             let lb_x = lb.clone();
-            tokio::spawn(async move {
+            spawn_inherited(async move {
                 let mut rx_a = la_x.subscribe_dtmf();
                 let mut rx_b = lb_x.subscribe_dtmf();
                 loop {
@@ -1158,7 +1158,7 @@ impl MediaBridge {
         let periodic_emitted: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
         const MAX_PERIODIC_TRACE_EVENTS: usize = 20;
         let reported: Arc<parking_lot::Mutex<std::collections::HashSet<String>>> = Arc::default();
-        tokio::spawn(async move {
+        spawn_inherited(async move {
             loop {
                 match rx.changed().await {
                     Ok(()) => {}
@@ -1203,7 +1203,7 @@ impl MediaBridge {
         on_failure: impl FnOnce() + Send + 'static,
     ) -> tokio::task::JoinHandle<()> {
         let mut rx = self.relay_arm_failed_rx();
-        tokio::spawn(async move {
+        spawn_inherited(async move {
             loop {
                 if *rx.borrow_and_update() {
                     break;
@@ -2634,7 +2634,7 @@ fn wire_rtcp_sender_forward(
     let mut rx = sender.subscribe_rtcp();
     let dst_tap = dst_leg.ingress_tap().clone();
     forwarder_count.fetch_add(1, Ordering::SeqCst);
-    tokio::spawn(async move {
+    spawn_inherited(async move {
         // Decrement on EVERY exit path so the leak regression counter stays
         // accurate even when the task aborts early (cancelled / no transport).
         struct Guard(Arc<AtomicUsize>);
