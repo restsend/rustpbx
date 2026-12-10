@@ -129,7 +129,7 @@ audio-codec = "0.4.14"
 # commit 7115e1d, published 2026-12-04). rustpbx-stable used a frozen local
 # copy (../rsipstack-0.8.11-fix) until the version hit crates.io; the path pin
 # and the copy are retired now.
-rsipstack = "0.8.12"
+rsipstack = "0.8.13"
 # Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
 # >=0.6.12 registers direct RTP sockets on the configured media runtime handle.
 rustrtc = "0.6.15"
