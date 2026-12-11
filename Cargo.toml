@@ -304,10 +304,11 @@ opt-level = 2
 [profile.dev.package.audio-codec]
 opt-level = 2
 
-# `cargo test` inherits from dev; line-tables-only debuginfo cuts test-link
-# time/disk while keeping useful backtraces.
+# `cargo test` inherits from dev; keep debuginfo off by default to cut test
+# link time and CI cache size (override with CARGO_PROFILE_TEST_DEBUG=1 when
+# full backtrace line numbers are needed).
 [profile.test]
-debug = 1
+debug = 0
 
 [profile.test.package.opus-rs]
 opt-level = 2
