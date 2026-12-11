@@ -87,6 +87,10 @@ pub struct ConsoleState {
     acl_config: Arc<RwLock<ConsoleAclConfig>>,
     session_key: Vec<u8>,
     http_client: reqwest::Client,
+    /// No-redirect client for SSRF-sensitive fetches (e.g. park ringback
+    /// upload): a redirect to an internal address must not be followed, so the
+    /// pre-fetch SSRF check can't be bypassed via a 302 hop.
+    http_client_no_redirect: reqwest::Client,
     sip_server: Arc<RwLock<Option<SipServerRef>>>,
     app_state: Arc<RwLock<Option<Weak<AppStateInner>>>>,
     i18n: Arc<I18n>,
@@ -146,6 +150,9 @@ impl ConsoleState {
             config,
             session_key,
             http_client: crate::http_util::build_keepalive_client(None, None)?,
+            http_client_no_redirect: crate::http_util::build_keepalive_client_without_redirect(
+                None, None,
+            )?,
             sip_server: Arc::new(RwLock::new(None)),
             app_state: Arc::new(RwLock::new(None)),
             i18n,
@@ -860,6 +867,12 @@ impl ConsoleState {
 
     pub fn http_client(&self) -> &reqwest::Client {
         &self.http_client
+    }
+
+    /// No-redirect HTTP client for SSRF-sensitive fetches (see
+    /// [`Self::http_client_no_redirect`]).
+    pub fn http_client_no_redirect(&self) -> &reqwest::Client {
+        &self.http_client_no_redirect
     }
 
     pub fn get_injected_scripts(&self, path: &str) -> Option<Vec<String>> {

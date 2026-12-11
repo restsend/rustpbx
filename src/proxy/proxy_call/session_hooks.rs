@@ -84,6 +84,48 @@ impl SessionExtensions {
             .entry(Self::SERVED_AGENT_KEY.to_string())
             .or_insert_with(|| agent_id.to_string());
     }
+
+    /// Park identity (context + correlation key) published by the park app at
+    /// entry. The session reads it when emitting `park_exited` so the daemon
+    /// can reconcile by the real context/key instead of a hardcoded default.
+    pub fn park_identity(&self) -> Option<(String, String)> {
+        self.read()
+            .get::<std::collections::HashMap<String, String>>()
+            .and_then(|m| {
+                m.get(Self::PARK_CONTEXT_KEY)
+                    .cloned()
+                    .zip(m.get(Self::PARK_KEY_KEY).cloned())
+            })
+    }
+
+    /// Consume the park identity (read + clear). Used by the session when
+    /// emitting `park_exited` so the event fires exactly once: the identity
+    /// is set in `ParkApp::on_enter` and survives app exit, so a plain
+    /// [`Self::park_identity`] read would re-emit `park_exited` if the call is
+    /// later transferred to another app (whose `AppExited` would also see it).
+    /// Taking it makes the second `AppExited` a no-op.
+    pub fn take_park_identity(&self) -> Option<(String, String)> {
+        let mut ext = self.write();
+        let map = ext.get_mut::<std::collections::HashMap<String, String>>();
+        let taken = map.and_then(|m| {
+            m.remove(Self::PARK_CONTEXT_KEY)
+                .zip(m.remove(Self::PARK_KEY_KEY))
+        });
+        taken
+    }
+
+    /// Publish the park context + correlation key (set by the park app).
+    pub fn set_park_identity(&self, context: &str, key: &str) {
+        let mut ext = self.write();
+        if ext.get_mut::<std::collections::HashMap<String, String>>().is_none() {
+            ext.insert(std::collections::HashMap::<String, String>::new());
+        }
+        let map = ext
+            .get_mut::<std::collections::HashMap<String, String>>()
+            .expect("map inserted above");
+        map.insert(Self::PARK_CONTEXT_KEY.to_string(), context.to_string());
+        map.insert(Self::PARK_KEY_KEY.to_string(), key.to_string());
+    }
 }
 
 /// Storage key backing [`SessionExtensions::agent_attribution`].
@@ -92,6 +134,10 @@ impl SessionExtensions {
 
     /// Storage key backing [`SessionExtensions::served_agent_attribution`].
     pub const SERVED_AGENT_KEY: &'static str = "served_agent_id";
+
+    /// Storage keys backing [`SessionExtensions::park_identity`].
+    pub const PARK_CONTEXT_KEY: &'static str = "park_context";
+    pub const PARK_KEY_KEY: &'static str = "park_key";
 }
 
 /// A typed, addon-contributed RWI event enrichment section (payload part —
