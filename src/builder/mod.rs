@@ -208,6 +208,11 @@ impl AppBuilder {
             .clone()
             .filter(|r| r.enabled)
             .map(|cfg| crate::rolling::RollingRuntime::new(cfg, &config.http_addr));
+        // Process-global drain policy: the SIP request loop and the sessions
+        // consult it on every request that arrives while draining.
+        if let Some(cfg) = config.rolling.as_ref() {
+            crate::shutdown::set_drain_reply_5xx(cfg.drain_reply_5xx);
+        }
         // Recorder tasks wake per captured RTP packet; keep them off the small
         // SIP runtime so high-concurrency recording cannot starve SIP timers.
         crate::media::media_recorder::set_recorder_runtime(media_runtime.handle().clone());

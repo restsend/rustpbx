@@ -325,6 +325,13 @@ impl AppStateBuilder {
 
     pub async fn build(self) -> Result<AppState> {
         let config: Arc<Config> = Arc::new(self.config.unwrap_or_default());
+        // Process-global drain policy: the SIP request loop and the sessions
+        // consult it on every request that arrives while draining. Wired here
+        // (the AppStateBuilder path embedders use) as well as in the
+        // rustpbx-main path.
+        crate::shutdown::set_drain_reply_5xx(
+            config.rolling.as_ref().map(|r| r.drain_reply_5xx).unwrap_or(true),
+        );
         // Cipher resolution: embedder injection wins; otherwise the built-in
         // HTTP backend from `[cipher.http]`; absent section → identity.
         let cipher = match self.cipher {
@@ -1111,15 +1118,29 @@ pub fn with_ws_routes(state: &AppState, mut router: Router) -> Router {
             ws_handler
         );
         let endpoint_ref = state.sip_server().inner.endpoint.inner.clone();
-        let token = state.token().clone();
         let rolling = state.rolling.clone();
         router = router.route(
             ws_handler,
             axum::routing::get(
                 async move |client_ip: ClientAddr, ws: WebSocketUpgrade| -> Response {
                     ws.protocols(["sip"]).on_upgrade(async move |socket| {
+                        // Per-CONNECTION token, NOT a child of state.token().
+                        // The rolling handover cancels state.token() at engage
+                        // (drain machinery) while established calls are
+                        // supposed to keep running on the predecessor — a
+                        // child token would hard-kill every in-flight browser
+                        // call at engage (dev_1 2026-12-11 14:48: phone.html
+                        // call dropped the moment rolling engaged, rtpTimeout
+                        // tore the carrier leg down ~70s later). A fresh
+                        // token lives for exactly this connection: the
+                        // drain-time idle eviction closes it via
+                        // register_real_close (ws.rs) when the connection is
+                        // idle, and established calls keep serving on the
+                        // predecessor until they end — same treatment as UDP
+                        // trunk calls. Process exit reaps the tasks anyway.
+                        let conn_token = CancellationToken::new();
                         sip_ws_handler(
-                            token,
+                            conn_token,
                             client_ip,
                             socket,
                             endpoint_ref.clone(),

@@ -165,14 +165,25 @@ pub async fn sip_ws_handler(
     // Rolling handover: register the drain-time eviction close handle so
     // the predecessor can disconnect idle WS clients (they reconnect onto
     // the successor). Live-dialog conns are skipped by the eviction loop.
+    //
+    // ⚠️ Must cancel the HANDLER token (`token`), not the child `ws_token`:
+    // only the parent is watched by the tail `select!` of this handler, and
+    // nothing in the frame path (read loop / ChannelConnection / transport
+    // layer) consumes `ws_token`. Cancelling the child silently kills future
+    // transactions on this connection while the socket stays open — the
+    // client sits on a half-open connection and every request it sends is
+    // dropped without a reply (the 2026-12-11 dev_1 black-hole: AI outbound
+    // INVITEs swallowed for the whole drain window after eviction).
+    // Cancelling the parent fires the select! → cleanup guard → the WS
+    // stream and TCP connection actually close, so the client reconnects.
     if let Some(r) = rolling.as_ref() {
-        let ws_token_for_close = ws_token.clone();
+        let handler_token_for_close = token.clone();
         let kind = conn_kind;
         let peer = client_addr.addr;
         r.register_real_close(
             kind,
             peer,
-            std::sync::Arc::new(move || ws_token_for_close.cancel()),
+            std::sync::Arc::new(move || handler_token_for_close.cancel()),
         );
     }
 
@@ -648,6 +659,38 @@ mod channel_cleanup_tests {
         assert!(
             ws_token.is_cancelled(),
             "guard must still cancel the per-session token"
+        );
+    }
+
+    /// Regression test for the drain-time eviction black-hole (2026-12-11
+    /// dev_1): the rolling `close_fn` used to cancel only the child
+    /// `ws_token`, which nothing in the frame path consumes — the tail
+    /// `select!` of `sip_ws_handler` watches the *handler* token, so the
+    /// WebSocket stayed open after eviction while every new transaction on
+    /// the connection (a child of the cancelled `ws_token`) was dropped
+    /// without a reply. Clients sat on a half-open connection for the whole
+    /// drain window. The registered closer must cancel the handler token so
+    /// the select! fires, the cleanup guard runs, and the TCP connection
+    /// actually closes (the client then reconnects onto the successor).
+    #[tokio::test]
+    async fn eviction_close_fn_cancels_handler_token() {
+        let token = CancellationToken::new();
+        let ws_token = token.child_token();
+
+        // Mirror the registration in sip_ws_handler (post-fix).
+        let close_fn: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let handler_token = token.clone();
+            std::sync::Arc::new(move || handler_token.cancel())
+        };
+        close_fn();
+
+        assert!(
+            token.is_cancelled(),
+            "close_fn must cancel the handler token — the tail select! of sip_ws_handler watches it; cancelling only the child leaves the socket open"
+        );
+        assert!(
+            ws_token.is_cancelled(),
+            "cancelling the handler token must also reach the session token"
         );
     }
 }

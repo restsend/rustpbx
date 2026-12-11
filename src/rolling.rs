@@ -227,13 +227,6 @@ pub struct RollingRuntime {
     /// agents to the draining generation for its whole lifetime (field
     /// 2026-12-10 lc2enl4en: new call rejected 503 mid-handover).
     callid_owners: dashmap::DashMap<String, (String, SocketAddr)>,
-    /// Per-connection last-signaling-activity (unix ms). The drain eviction
-    /// skips connections with recent activity so it never rips a REGISTER
-    /// digest exchange (or any in-flight transaction) out from under a
-    /// live client — field 2026-12-10 19:12: REGISTER mid-handshake was
-    /// evicted, the transaction was cancelled and the client got a bogus
-    /// 501 Not Implemented for a REGISTER.
-    conn_last_seen: dashmap::DashMap<(String, SocketAddr), i64>,
     /// Extra "do not evict connections yet" gates (e.g. the CC queue has
     /// waiters → agents must stay reachable by the draining queue).
     busy_predicates: std::sync::Mutex<Vec<Arc<dyn Fn() -> bool + Send + Sync>>>,
@@ -285,7 +278,6 @@ impl RollingRuntime {
             udp_relays: std::sync::Mutex::new(Vec::new()),
             real_closes: dashmap::DashMap::new(),
             callid_owners: dashmap::DashMap::new(),
-            conn_last_seen: dashmap::DashMap::new(),
             busy_predicates: std::sync::Mutex::new(Vec::new()),
             token: CancellationToken::new(),
             udp_close: std::sync::RwLock::new(CancellationToken::new()),
@@ -768,31 +760,6 @@ impl RollingRuntime {
     pub fn register_call_owner(&self, callid: &str, kind: &str, peer: SocketAddr) {
         self.callid_owners
             .insert(callid.to_string(), (kind.to_string(), peer));
-        self.touch_conn_activity(kind, peer);
-    }
-
-    /// Mark a connection as recently active (any parsed inbound SIP frame).
-    const CONN_ACTIVITY_GRACE_MS: i64 = 30_000;
-
-    pub fn touch_conn_activity(&self, kind: &str, peer: SocketAddr) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        self.conn_last_seen.insert((kind.to_string(), peer), now);
-    }
-
-    fn conn_recently_active(&self, key: &(String, SocketAddr)) -> bool {
-        self.conn_last_seen
-            .get(key)
-            .map(|seen| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                now - *seen < Self::CONN_ACTIVITY_GRACE_MS
-            })
-            .unwrap_or(false)
     }
 
     /// Whether the connection `(kind, peer)` carries any live dialog. A
@@ -1296,20 +1263,24 @@ impl RollingRuntime {
                         // per round, each with a small random gap — a mass
                         // disconnect would thundering-herd the successor with
                         // simultaneous TLS handshakes + REGISTERs.
-                        // Recent-signaling grace: a connection whose last
-                        // SIP frame is <30s old may be mid-transaction (REGISTER
-                        // digest is two exchanges 25s apart) — evicting it
-                        // cancels the in-flight transaction and hands the
-                        // client a bogus 501. Idle for 30s+ = no calls AND no
-                        // registration keepalive → safe to re-home.
+                        // NO activity grace (owner decision 2026-12-10): "no
+                        // call → disconnect now". The successor cannot
+                        // deliver a new INVITE to a WebSocket UA whose
+                        // connection still lives here (its WS is ours, its
+                        // registration is not routable from the successor),
+                        // so every extra second an idle agent lingers on
+                        // this process is a second the agent is unreachable
+                        // for inbound calls. A transaction that is in flight
+                        // when its connection closes is not a reason to
+                        // wait: the server no longer answers a cancelled
+                        // transaction with a bogus 501 (server.rs
+                        // cancelled-skip) and the client re-sends or
+                        // reconnects on its own.
                         let evictable: Vec<(String, SocketAddr)> = runtime
                             .real_closes
                             .iter()
                             .map(|e| e.key().clone())
-                            .filter(|key| {
-                                !busy.contains(&(key.0.clone(), key.1))
-                                    && !runtime.conn_recently_active(key)
-                            })
+                            .filter(|key| !busy.contains(&(key.0.clone(), key.1)))
                             .collect();
                         let batch = select_evict_batch(&evictable, EVICT_BATCH_CAP);
                         let mut evicted = 0usize;
@@ -1319,7 +1290,6 @@ impl RollingRuntime {
                                 runtime
                                     .callid_owners
                                     .retain(|_, owner| !(owner.0 == key.0 && owner.1 == key.1));
-                                runtime.conn_last_seen.remove(&key);
                                 close_fn();
                                 evicted += 1;
                                 // Spread the disconnects inside the round.
@@ -2238,6 +2208,27 @@ mod tests {
         let live = vec!["live-call".to_string()];
         assert!(rt.connection_has_live_dialog("Ws", &a1, &live));
         assert!(!rt.connection_has_live_dialog("Ws", &a2, &live));
+        assert!(!rt.connection_has_live_dialog("Ws", &a1, &[]));
+    }
+
+    /// Owner decision 2026-12-10: NO signaling-activity grace. A connection
+    /// whose recent Call-IDs are not live dialogs is evictable at once — the
+    /// successor cannot deliver a new INVITE to a WebSocket UA whose
+    /// connection still lives on the draining process, so every second an
+    /// idle agent lingers here is a second it is unreachable for inbound
+    /// calls. (The in-flight-transaction concern that motivated the removed
+    /// 30s grace is handled by the server's cancelled-transaction skip.)
+    #[test]
+    fn idle_connection_is_evictable_immediately_after_signaling() {
+        let rt = test_runtime();
+        let a1: SocketAddr = "10.7.0.3:5060".parse().unwrap();
+        // The connection JUST carried SIP frames (a REGISTER refresh, a
+        // call that already ended) ...
+        rt.register_call_owner("refresh-reg", "Ws", a1);
+        rt.register_call_owner("ended-call", "Ws", a1);
+        // ... but carries no LIVE dialog → evictable now.
+        let live: Vec<String> = vec!["some-other-call".to_string()];
+        assert!(!rt.connection_has_live_dialog("Ws", &a1, &live));
         assert!(!rt.connection_has_live_dialog("Ws", &a1, &[]));
     }
 

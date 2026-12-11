@@ -7057,7 +7057,8 @@ impl SipSession {
                 // During drain every OPTIONS reports 500 to signal the
                 // draining state (a 500 to an in-dialog OPTIONS does not
                 // terminate the dialog, so active calls are unaffected).
-                let code = if crate::shutdown::is_draining() {
+                // Only with `[rolling] drain_reply_5xx` (default on).
+                let code = if crate::shutdown::is_draining() && crate::shutdown::drain_reply_5xx() {
                     rsipstack::sip::StatusCode::ServerInternalError
                 } else {
                     rsipstack::sip::StatusCode::OK
@@ -9069,7 +9070,7 @@ if self.meta.transferred
                 }
             }
             DialogState::Options(_, _, tx_handle) => {
-                let code = if crate::shutdown::is_draining() {
+                let code = if crate::shutdown::is_draining() && crate::shutdown::drain_reply_5xx() {
                     rsipstack::sip::StatusCode::ServerInternalError
                 } else {
                     rsipstack::sip::StatusCode::OK

@@ -2173,6 +2173,16 @@ pub struct ProxyConfig {
     pub generated_db: bool,
     #[serde(default = "default_nat_fix")]
     pub nat_fix: bool,
+    /// Trust out-of-dialog INVITEs whose From user has an ACTIVE REGISTRATION
+    /// from the same source IP as the request. Browser SIP stacks (JsSIP and
+    /// friends) answer REGISTER challenges with digest but fail the initial
+    /// INVITE outright on 401/407 (AUTHENTICATION_ERROR, no retry), so a
+    /// deployment serving browser phones must either exempt registered
+    /// sources or the first call from every page load dies. Security note:
+    /// the source-IP match means a caller must both claim the identity AND
+    /// sit at the IP the registration came from. Default false.
+    #[serde(default)]
+    pub trust_registered_invite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addons: Option<Vec<String>>,
     #[serde(default = "default_passthrough_failure")]
@@ -2681,6 +2691,19 @@ pub struct RollingConfig {
     /// is never orphaned. Default 3600s (== the per-call max duration).
     #[serde(default = "default_rolling_drain_cap_secs")]
     pub drain_cap_secs: u64,
+    /// Answer 5xx while draining — 503 to out-of-dialog requests other than
+    /// REGISTER / INVITE / CANCEL, 500 to every OPTIONS — so a load balancer
+    /// that probes this node takes it out of rotation. Default true.
+    ///
+    /// Turn it off when nothing probes this node that way. In a rolling
+    /// handover the successor already owns the public listeners, so these
+    /// replies reach only clients that still hold a connection on the
+    /// draining process: they do no routing work and merely turn requests
+    /// that succeed in steady state into errors for the rest of the window
+    /// (rolling_guard, dev-1 2026-12-10: OPTIONS 200 → 500, MESSAGE 200 →
+    /// 503, SUBSCRIBE 501 → 503).
+    #[serde(default = "default_rolling_drain_reply_5xx")]
+    pub drain_reply_5xx: bool,
 }
 
 /// Rolling handover is disabled by default. Opt in with `[rolling] enabled = true`.
@@ -2701,6 +2724,10 @@ fn default_rolling_bind_wait_secs() -> u64 {
     60
 }
 
+fn default_rolling_drain_reply_5xx() -> bool {
+    true
+}
+
 fn default_rolling_drain_cap_secs() -> u64 {
     3600
 }
@@ -2718,6 +2745,7 @@ impl Default for RollingConfig {
             handoff_registrations: false,
             hello_interval_secs: default_rolling_hello_interval_secs(),
             drain_cap_secs: default_rolling_drain_cap_secs(),
+            drain_reply_5xx: default_rolling_drain_reply_5xx(),
         }
     }
 }
@@ -3096,6 +3124,7 @@ impl Default for ProxyConfig {
             generated_dir: default_generated_config_dir(),
             generated_db: false,
             nat_fix: true,
+            trust_registered_invite: false,
             addons: None,
             passthrough_failure: true,
             video_codecs: default_video_codecs(),
@@ -3462,6 +3491,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_drain_reply_5xx_defaults_on_and_can_be_turned_off() {
+        // Default: on (load balancers that probe with OPTIONS rely on it).
+        assert!(RollingConfig::default().drain_reply_5xx);
+        // (`[rolling]` is deserialized as this struct.)
+        let cfg = toml::from_str::<RollingConfig>("enabled = true\n").expect("parse");
+        assert!(cfg.drain_reply_5xx);
+        // Explicit opt-out for nodes that nothing probes this way.
+        let cfg = toml::from_str::<RollingConfig>("enabled = true\ndrain_reply_5xx = false\n")
+            .expect("parse");
+        assert!(!cfg.drain_reply_5xx);
+    }
 
     #[test]
     fn console_acl_bootstrap_defaults_to_loopback_only() {
