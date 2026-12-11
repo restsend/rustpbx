@@ -786,10 +786,13 @@ pub struct Config {
     /// When true, SIP Contact always uses `proxy.addr` (never RTP/public IP).
     #[serde(default)]
     pub sip_contact_always_bind: bool,
-    /// Named network profiles (public WAN, overlay, etc.). When empty, a
-    /// synthetic `default` profile is derived from the top-level fields above.
+    /// Named network profiles for trunk / route overrides (e.g. `wan`, `lan`,
+    /// `overlay`). When `default_network_profile` is unset, the default profile
+    /// is derived from the top-level global fields above.
     #[serde(default, rename = "network_profile", alias = "network_profiles")]
     pub network_profiles: Vec<NetworkProfile>,
+    /// Optional default network profile id. When unset (or empty), the built-in
+    /// `"default"` profile generated from top-level global config is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_network_profile: Option<String>,
     #[serde(default = "default_config_rtp_start_port")]
@@ -885,6 +888,28 @@ pub struct CipherConfig {
     /// cipher via reload is refused (see `rustpbx_crypto::reload`).
     #[serde(default)]
     pub http: Option<rustpbx_crypto::http::CipherHttpConfig>,
+    /// Display masking of sensitive CDR values on console read paths
+    /// (`[cipher.masking]`). Independent of the storage cipher: it also
+    /// masks plaintext deployments. See `MaskingConfig`.
+    #[serde(default)]
+    pub masking: Option<MaskingConfig>,
+}
+
+/// `[cipher.masking]` section: bulk/default console reads surface masked
+/// numbers; the reveal-phone endpoint is the only plaintext exit.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MaskingConfig {
+    /// Mask sensitive CDR values on console read paths (list / CSV /
+    /// detail / cdr-json download). Default false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Per-operator reveal-phone rate limit (requests per minute).
+    #[serde(default = "default_reveal_rate_limit_per_min")]
+    pub reveal_rate_limit_per_min: u32,
+}
+
+fn default_reveal_rate_limit_per_min() -> u32 {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1315,7 +1340,7 @@ pub enum LocatorConfig {
 pub use crate::storage::S3Vendor;
 
 pub const DEFAULT_CALL_RECORD_CHANNEL_CAPACITY: usize = 2048;
-pub const DEFAULT_CALL_RECORD_BATCH_SIZE: usize = 16;
+pub const DEFAULT_CALL_RECORD_BATCH_SIZE: usize = 32;
 
 fn default_call_record_channel_capacity() -> usize {
     DEFAULT_CALL_RECORD_CHANNEL_CAPACITY
@@ -1561,10 +1586,19 @@ pub fn parse_local_networks(raw: &[String]) -> Vec<IpNet> {
     raw.iter().filter_map(|s| s.trim().parse().ok()).collect()
 }
 
+/// Reserved ID of the built-in default network profile generated from top-level
+/// global config. Extensions and unpinned trunks always use this profile.
+pub const DEFAULT_NETWORK_PROFILE_ID: &str = "default";
+
 #[derive(Clone, Debug)]
 pub struct SipContactConfig {
     pub sip_external_ip: Option<String>,
     pub auto_sip_external_ip: Option<String>,
+    /// RTP / interface bind IP from the network profile (NOT a separate SIP
+    /// listener bind address — RustPBX binds a single SIP listener on
+    /// `[proxy].addr`). Used only as the Contact host fallback when
+    /// `[proxy].addr` is `0.0.0.0` or `sip_contact_always_bind` is true.
+    pub rtp_bind_ip: Option<String>,
     pub local_networks: Vec<IpNet>,
     pub contact_lan_use_bind: bool,
     pub sip_contact_always_bind: bool,
@@ -1575,6 +1609,7 @@ impl Default for SipContactConfig {
         Self {
             sip_external_ip: None,
             auto_sip_external_ip: None,
+            rtp_bind_ip: None,
             local_networks: default_local_networks(),
             contact_lan_use_bind: true,
             sip_contact_always_bind: false,
@@ -1597,10 +1632,11 @@ pub struct NetworkProfile {
     pub auto_sip_external_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_networks: Vec<String>,
-    #[serde(default = "default_contact_lan_use_bind")]
+    #[serde(default)]
     pub contact_lan_use_bind: bool,
     #[serde(default)]
     pub sip_contact_always_bind: bool,
+    /// RTP socket bind IP for legs using this profile.
     pub bind_ip: Option<String>,
     pub rtp_start_port: Option<u16>,
     pub rtp_end_port: Option<u16>,
@@ -1611,6 +1647,7 @@ impl NetworkProfile {
         SipContactConfig {
             sip_external_ip: self.sip_external_ip.clone(),
             auto_sip_external_ip: self.auto_sip_external_ip.clone(),
+            rtp_bind_ip: self.bind_ip.clone(),
             local_networks: parse_local_networks(&self.local_networks),
             contact_lan_use_bind: self.contact_lan_use_bind,
             sip_contact_always_bind: self.sip_contact_always_bind,
@@ -2083,6 +2120,10 @@ pub struct ProxyConfig {
     pub session_timer_always: bool,
     #[serde(default)]
     pub session_expires: Option<u64>,
+    /// Advertise `Supported: 100rel` (RFC 3262 / PRACK) on outbound INVITEs by
+    /// default. Disabled by default; per-trunk `support_prack` overrides this.
+    #[serde(default)]
+    pub support_prack: bool,
     #[serde(default = "default_rtp_timeout")]
     pub rtp_timeout: Option<u64>,
     #[serde(default = "default_session_cmd_channel_capacity")]
@@ -2477,6 +2518,9 @@ pub struct DialplanHints {
     /// stamped during routing. `None` when no trunk/route policy applies —
     /// the session then falls back to the global proxy config.
     pub diversion_policy: Option<crate::proxy::routing::DiversionPolicy>,
+    /// Per-trunk override to advertise `Supported: 100rel` (RFC 3262 / PRACK)
+    /// on outbound INVITEs. `None` inherits global `proxy.support_prack`.
+    pub support_prack: Option<bool>,
     /// Concurrency slots acquired during routing policy enforcement. The
     /// session releases them on hangup to avoid leaking the concurrency budget.
     pub concurrency_holds: Vec<crate::call::policy::ConcurrencyHold>,
@@ -2507,6 +2551,7 @@ impl std::fmt::Debug for DialplanHints {
             )
             .field("busy_wait", &self.busy_wait)
             .field("diversion_policy", &self.diversion_policy)
+            .field("support_prack", &self.support_prack)
             .finish()
     }
 }
@@ -3033,6 +3078,7 @@ impl Default for ProxyConfig {
             session_timer: true,
             session_timer_always: false,
             session_expires: Some(600),
+            support_prack: false,
             rtp_timeout: default_rtp_timeout(),
             session_cmd_channel_capacity: default_session_cmd_channel_capacity(),
             session_state_channel_capacity: default_session_state_channel_capacity(),
@@ -3309,15 +3355,19 @@ impl Config {
         SipContactConfig {
             sip_external_ip: self.sip_external_ip.clone(),
             auto_sip_external_ip: self.auto_sip_external_ip.clone(),
+            rtp_bind_ip: None,
             local_networks: parse_local_networks(&self.local_networks),
             contact_lan_use_bind: self.contact_lan_use_bind,
             sip_contact_always_bind: self.sip_contact_always_bind,
         }
     }
 
-    pub fn synthetic_default_network_profile(&self) -> NetworkProfile {
+    /// Build the default network profile from top-level global RTP / SIP
+    /// Contact settings. Used when `default_network_profile` is unset (or does
+    /// not match any named `[[network_profile]]`).
+    pub fn default_network_profile(&self) -> NetworkProfile {
         NetworkProfile {
-            id: "default".to_string(),
+            id: DEFAULT_NETWORK_PROFILE_ID.to_string(),
             label: Some("Default".to_string()),
             description: Some("Derived from top-level RTP/SIP Contact settings".to_string()),
             external_ip: self.external_ip.clone(),
@@ -3333,42 +3383,35 @@ impl Config {
         }
     }
 
-    pub fn effective_network_profiles(&self) -> Vec<NetworkProfile> {
-        if self.network_profiles.is_empty() {
-            return vec![self.synthetic_default_network_profile()];
-        }
-        self.network_profiles.clone()
+    /// Resolve the active default network profile: if `default_network_profile`
+    /// names a configured `[[network_profile]]`, return it; otherwise build
+    /// the default profile from top-level global config.
+    pub fn resolved_default_network_profile(&self) -> NetworkProfile {
+        self.default_network_profile
+            .as_deref()
+            .and_then(|id| self.network_profile(id))
+            .unwrap_or_else(|| self.default_network_profile())
     }
 
     pub fn default_network_profile_id(&self) -> String {
         self.default_network_profile
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| {
-                self.network_profiles
-                    .first()
-                    .map(|p| p.id.clone())
-                    .unwrap_or_else(|| "default".to_string())
-            })
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(DEFAULT_NETWORK_PROFILE_ID)
+            .to_string()
     }
 
+    /// Look up a user-configured named `[[network_profile]]` by id.
     pub fn network_profile(&self, id: &str) -> Option<NetworkProfile> {
         let trimmed = id.trim();
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(found) = self
-            .network_profiles
+        self.network_profiles
             .iter()
             .find(|p| p.id == trimmed)
             .cloned()
-        {
-            return Some(found);
-        }
-        if trimmed == "default" && self.network_profiles.is_empty() {
-            return Some(self.synthetic_default_network_profile());
-        }
-        None
     }
 
     pub fn recorder_path(&self) -> String {
@@ -4318,6 +4361,18 @@ bucket = "default-recordings"
     }
 
     #[test]
+    fn test_support_prack_defaults_off_and_deserializes() {
+        assert!(!ProxyConfig::default().support_prack);
+
+        let omitted: ProxyConfig = toml::from_str("addr = \"127.0.0.1\"").unwrap();
+        assert!(!omitted.support_prack);
+
+        let enabled: ProxyConfig =
+            toml::from_str("addr = \"127.0.0.1\"\nsupport_prack = true").unwrap();
+        assert!(enabled.support_prack);
+    }
+
+    #[test]
     fn test_rtp_config_uses_proxy_addr_for_bind_ip() {
         let mut config = Config::default();
         config.proxy.addr = "198.51.100.10".to_string();
@@ -4427,6 +4482,7 @@ bucket = "default-recordings"
         let config: Config = toml::from_str(raw).unwrap();
         assert_eq!(config.network_profiles.len(), 2);
         assert_eq!(config.default_network_profile_id(), "wan");
+        assert_eq!(config.resolved_default_network_profile().id, "wan");
         let wan = config.network_profile("wan").unwrap();
         assert_eq!(wan.external_ip.as_deref(), Some("203.0.113.10"));
         assert_eq!(
@@ -4461,11 +4517,10 @@ bucket = "default-recordings"
     }
 
     #[test]
-    fn test_effective_network_profiles_synthetic_when_empty() {
+    fn test_resolved_default_network_profile_when_empty() {
         let config = Config::default();
-        let profiles = config.effective_network_profiles();
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].id, "default");
+        let profile = config.resolved_default_network_profile();
+        assert_eq!(profile.id, "default");
     }
 
     #[test]

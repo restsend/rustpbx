@@ -5,12 +5,12 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::{Attribute, Attributes, PutOptions};
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::recording_artifacts::upload_success_marker_path;
 
@@ -214,20 +214,25 @@ fn has_recorded_media(record: &CallRecord) -> bool {
         .any(|media| media.track_id != "signaling")
 }
 
+struct CachedRecordingTargets {
+    signature: String,
+    targets: Arc<RecordingTargets>,
+}
+
 /// Late-bound `[recording]` policy + derived upload storage, shared between
 /// the upload hook, the background S3 uploader, the retry worker and the
 /// console (on-demand presigned URLs). The storage is rebuilt lazily whenever
 /// the slot content changes.
 pub struct RecordingUploadRuntime {
     slot: RecordingPolicySlot,
-    cached: parking_lot::Mutex<(String, Option<Arc<RecordingTargets>>)>,
+    cached: ArcSwapOption<CachedRecordingTargets>,
 }
 
 impl RecordingUploadRuntime {
     pub fn new(slot: RecordingPolicySlot) -> Self {
         Self {
             slot,
-            cached: parking_lot::Mutex::new((String::new(), None)),
+            cached: ArcSwapOption::const_empty(),
         }
     }
 
@@ -251,24 +256,30 @@ impl RecordingUploadRuntime {
             return Ok(None);
         };
         let signature = format!("{policy:?}");
-        let mut cached = self.cached.lock();
-        if cached.0 != signature {
-            let targets = match build_recording_targets(&policy) {
-                Ok(targets) => Arc::new(targets),
-                Err(err) => {
-                    tracing::error!(%err, "failed to rebuild recording upload storage");
-                    return Err(err);
-                }
-            };
-            if cached.0.is_empty() {
-                info!("recording upload storage initialised");
-            } else {
-                info!("recording upload storage rebuilt after policy reload");
-            }
-            cached.1 = Some(targets);
-            cached.0 = signature;
+        let prev = self.cached.load_full();
+        if let Some(cached) = prev.as_ref()
+            && cached.signature == signature
+        {
+            return Ok(Some((policy, Arc::clone(&cached.targets))));
         }
-        Ok(cached.1.clone().map(|targets| (policy, targets)))
+
+        let targets = match build_recording_targets(&policy) {
+            Ok(targets) => Arc::new(targets),
+            Err(err) => {
+                tracing::error!(%err, "failed to rebuild recording upload storage");
+                return Err(err);
+            }
+        };
+        if prev.is_none() {
+            info!("recording upload storage initialised");
+        } else {
+            info!("recording upload storage rebuilt after policy reload");
+        }
+        self.cached.store(Some(Arc::new(CachedRecordingTargets {
+            signature,
+            targets: Arc::clone(&targets),
+        })));
+        Ok(Some((policy, targets)))
     }
 
     /// Current policy + primary upload storage (default S3 target / HTTP
@@ -305,9 +316,10 @@ impl RecordingUploadRuntime {
     /// Test-only: pre-seed the full targets cache (default + per-source).
     #[cfg(test)]
     pub(crate) fn seed_targets(&self, policy: &RecordingPolicy, targets: RecordingTargets) {
-        let mut cached = self.cached.lock();
-        cached.0 = format!("{policy:?}");
-        cached.1 = Some(Arc::new(targets));
+        self.cached.store(Some(Arc::new(CachedRecordingTargets {
+            signature: format!("{policy:?}"),
+            targets: Arc::new(targets),
+        })));
     }
 }
 
@@ -1811,47 +1823,54 @@ impl CallRecordHook for RecordingUploadHook {
             let mut segment_summaries = Vec::new();
 
             for index in 0..record.recorder.len() {
-                let (track_id, path, source_tag) = {
+                let (track_id, path, source_tag, known_size) = {
                     let media = &record.recorder[index];
                     (
                         media.track_id.clone(),
                         media.path.clone(),
                         media_source_tag(media),
+                        media.size,
                     )
                 };
-                let data_len = match std::fs::metadata(&path) {
-                    Ok(meta) => meta.len(),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        warn!(
-                            call_id = %record.call_id,
-                            track_id,
-                            path,
-                            "recording upload skipped missing local media"
-                        );
-                        pending_traces.push(
-                            record,
-                            recording_trace_event(
-                                ErrSeverity::Error,
-                                recording_trace_codes::MEDIA_MISSING,
-                                "recording upload skipped missing local media",
-                                Some(record.start_time),
-                                serde_json::json!({
-                                    "stage": "completed",
-                                    "path": path,
-                                    "track_id": track_id,
-                                }),
-                            ),
-                        );
-                        continue;
-                    }
-                    Err(err) => {
-                        warn!(
-                            call_id = %record.call_id,
-                            track_id,
-                            path,
-                            "recording upload failed to stat local media: {err}"
-                        );
-                        continue;
+                // Local recordings already carry their in-memory byte count from
+                // the WAV writer; skip blocking stat() syscalls on the CDR task.
+                let data_len = if recording_type == RecordingType::Local && known_size > 0 {
+                    known_size
+                } else {
+                    match std::fs::metadata(&path) {
+                        Ok(meta) => meta.len(),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            warn!(
+                                call_id = %record.call_id,
+                                track_id,
+                                path,
+                                "recording upload skipped missing local media"
+                            );
+                            pending_traces.push(
+                                record,
+                                recording_trace_event(
+                                    ErrSeverity::Error,
+                                    recording_trace_codes::MEDIA_MISSING,
+                                    "recording upload skipped missing local media",
+                                    Some(record.start_time),
+                                    serde_json::json!({
+                                        "stage": "completed",
+                                        "path": path,
+                                        "track_id": track_id,
+                                    }),
+                                ),
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(
+                                call_id = %record.call_id,
+                                track_id,
+                                path,
+                                "recording upload failed to stat local media: {err}"
+                            );
+                            continue;
+                        }
                     }
                 };
 
@@ -1998,7 +2017,7 @@ impl CallRecordHook for RecordingUploadHook {
                 match recording_type {
                     RecordingType::Local => {
                         let archived = path.clone();
-                        info!(
+                        debug!(
                             call_id = %record.call_id,
                             track_id,
                             path = %archived,

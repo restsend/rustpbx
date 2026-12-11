@@ -47,7 +47,7 @@ fn default_sipflow_compress() -> bool {
 }
 
 fn default_sipflow_compress_level() -> u32 {
-    6
+    2
 }
 
 fn default_sipflow_shards() -> usize {
@@ -407,6 +407,7 @@ mod tests {
             root,
             flush_count,
             flush_interval_secs,
+            compress_level,
             ..
         } = config
         else {
@@ -415,6 +416,7 @@ mod tests {
         assert_eq!(root, "./sipflow");
         assert_eq!(flush_count, 1000);
         assert_eq!(flush_interval_secs, 5);
+        assert_eq!(compress_level, 2);
     }
 
     #[test]

@@ -203,9 +203,16 @@ async fn diagnostics_bootstrap(state: &Arc<ConsoleState>) -> JsonValue {
                 continue;
             }
 
-            if let Some(config) = trunk_config_from_model(model) {
+            let mut model = model.clone();
+            if let Some(cipher) = state
+                .app_state()
+                .map(|app| app.core.cipher.credential.clone())
+            {
+                decrypt_trunk_credentials_for_diagnostics(&mut model, cipher.as_ref()).await;
+            }
+            if let Some(config) = trunk_config_from_model(&model) {
                 let (label, status, last_test_at, direction, notes, limit, ingress_ips) =
-                    build_trunk_overview(name, &config, Some(model));
+                    build_trunk_overview(name, &config, Some(&model));
 
                 let recording_value = config
                     .recording
@@ -636,6 +643,24 @@ fn json_value_to_string_list(value: &JsonValue) -> Vec<String> {
     }
 }
 
+
+/// Decrypt `auth_username` / `auth_password` on a trunk entity read from the
+/// DB for diagnostics test-registration (needs plaintext to REGISTER).
+/// Envelope-gated; legacy plaintext passes through; fail-closed on errors.
+async fn decrypt_trunk_credentials_for_diagnostics(
+    model: &mut sip_trunk::Model,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
+) {
+    for slot in [&mut model.auth_username, &mut model.auth_password] {
+        if let Some(value) = slot.as_deref() {
+            if rustpbx_crypto::is_envelope_for(value, rustpbx_crypto::CipherScope::Credential) {
+                let decoded = cipher.decode(value).await.unwrap_or_else(|_| value.to_string());
+                *slot = Some(decoded);
+            }
+        }
+    }
+}
+
 fn trunk_config_from_model(model: &sip_trunk::Model) -> Option<routing::TrunkConfig> {
     let dest = model
         .sip_server
@@ -715,6 +740,10 @@ fn trunk_config_from_model(model: &sip_trunk::Model) -> Option<routing::TrunkCon
         send_p_asserted_identity: model.metadata.as_ref()
             .and_then(|meta| meta.get("sbc"))
             .and_then(|sbc| sbc.get("send_p_asserted_identity"))
+            .and_then(|value| value.as_bool()),
+        support_prack: model.metadata.as_ref()
+            .and_then(|meta| meta.get("sbc"))
+            .and_then(|sbc| sbc.get("support_prack"))
             .and_then(|value| value.as_bool()),
         call_id_mode: None,
         session_id_header: model
@@ -1262,7 +1291,13 @@ async fn route_evaluate(
 
             let mut trunk_lookup: HashMap<i64, String> = HashMap::new();
             let mut trunks: HashMap<String, routing::TrunkConfig> = HashMap::new();
-            for model in trunk_models {
+            for mut model in trunk_models {
+                if let Some(cipher) = state
+                    .app_state()
+                    .map(|app| app.core.cipher.credential.clone())
+                {
+                    decrypt_trunk_credentials_for_diagnostics(&mut model, cipher.as_ref()).await;
+                }
                 if let Some(config) = trunk_config_from_model(&model) {
                     if let Some(id) = config.id {
                         trunk_lookup.insert(id, model.name.clone());

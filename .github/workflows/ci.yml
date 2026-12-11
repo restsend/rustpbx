@@ -41,7 +41,6 @@ jobs:
   e2e-core:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    needs: lib-tests
     env:
       # REFER-to-IVR exercises the same deep debug session futures as lib tests.
       RUST_MIN_STACK: 33554432
@@ -60,13 +59,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      matrix:
-        include:
-          - features: --no-default-features
-          - features: ""
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check ${{ matrix.features }}
+      - run: cargo check --no-default-features
+      - run: cargo check

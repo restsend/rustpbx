@@ -987,7 +987,7 @@ impl RwiCommandProcessor {
             headers.push(rsipstack::sip::Header::Other(k.clone(), v.clone()));
         }
 
-        let media = server.default_media_config();
+        let mut media = server.default_media_config();
 
         // If routing out a named carrier trunk, respect its audio codec policy.
         // Invalid or empty policies fall back to the default audio codec set.
@@ -1149,6 +1149,35 @@ impl RwiCommandProcessor {
                 }
             };
 
+        // Resolve NetworkProfile: trunk profile -> else default profile.
+        let profile = originate_trunk_name
+            .as_deref()
+            .map(|name| server.network_profile_for_trunk(name))
+            .unwrap_or_else(|| server.default_network_profile());
+        server.apply_network_profile_to_media(&profile, &mut media);
+        let transport = invite_option
+            .destination
+            .as_ref()
+            .and_then(|d| d.r#type)
+            .unwrap_or(rsipstack::sip::Transport::Udp);
+        let sip_dest_ip = invite_option
+            .destination
+            .as_ref()
+            .and_then(|d| crate::proxy::sip_contact::ip_from_sip_host(&d.addr.host.to_string()))
+            .or_else(|| {
+                crate::proxy::sip_contact::ip_from_sip_host(
+                    &invite_option.callee.host_with_port.host.to_string(),
+                )
+            });
+        if let Some(contact_uri) = server.contact_uri_for_transport_with_network(
+            transport,
+            sip_dest_ip,
+            media.sip_contact.as_ref(),
+            media.external_ip.as_deref(),
+        ) {
+            invite_option.contact = contact_uri;
+        }
+
         // Outbound correlation header for the selected trunk (explicit or
         // route-table-selected). Without a trunk name the destination is
         // matched against configured trunk next-hops (route-disabled direct
@@ -1184,6 +1213,24 @@ impl RwiCommandProcessor {
             crate::call::session_id::set_correlation_header(headers, &name, &root);
         }
 
+        let support_prack = routed_hints
+            .as_ref()
+            .and_then(|h| h.support_prack)
+            .or_else(|| {
+                server
+                    .data_context
+                    .support_prack_for(originate_trunk_name.as_deref())
+            })
+            .unwrap_or_else(|| server.proxy_config.load().support_prack);
+        if support_prack {
+            invite_option
+                .headers
+                .get_or_insert_with(Vec::new)
+                .push(rsipstack::sip::Header::Supported(
+                    crate::proxy::proxy_call::session_timer::PRACK_TAG.into(),
+                ));
+        }
+
         let call_id = req.call_id.clone();
         let gateway = self.gateway.clone();
         let registry = self.call_registry.clone();
@@ -1215,7 +1262,7 @@ impl RwiCommandProcessor {
             crate::rwi::RwiCallRecordGuard::new(&self.gateway, call_id.clone());
 
         // CDR data for call completion reporting
-        let cdr_sender = server.callrecord_sender.clone();
+        let cdr_sender = server.callrecord_sender();
         let cdr_overflow = server.callrecord_overflow.clone();
         let cdr_start_time = chrono::Utc::now();
 
@@ -3278,8 +3325,9 @@ impl RwiCommandProcessor {
         gw.broadcast(&crate::rwi::ConferenceCreated {
             conf_id: conf_id.clone(),
             call_id: None,
-            agent_id: None,
-            direction: None,
+            consult_session_id: None,
+            consult_parent_session_id: None,
+            conference_mode: None,
         });
 
         info!(conf_id = %conf_id, "Conference created");
@@ -3334,10 +3382,13 @@ impl RwiCommandProcessor {
             crate::rwi::ConferenceMemberJoined {
                 conf_id: conf_id.to_string(),
                 call_id: call_id.to_string(),
+                consult_session_id: None,
+                consult_parent_session_id: None,
                 leg_id: None,
                 leg_role: None,
-                agent_id: None,
-                direction: None,
+                member_role: None,
+                member_agent_id: None,
+                conference_mode: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberAdded { conf_id, call_id },
             "added",
@@ -3358,10 +3409,17 @@ impl RwiCommandProcessor {
             crate::rwi::ConferenceMemberLeft {
                 conf_id: conf_id.to_string(),
                 call_id: call_id.to_string(),
+                consult_session_id: None,
+                consult_parent_session_id: None,
+                direction: None,
+                session_id: None,
                 leg_id: None,
                 leg_role: None,
+                member_role: None,
+                left_reason: None,
                 agent_id: None,
-                direction: None,
+                agent_name: None,
+                conference_mode: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberRemoved { conf_id, call_id },
             "removed",
@@ -3591,10 +3649,13 @@ impl RwiCommandProcessor {
                     gw.broadcast(&crate::rwi::ConferenceMemberJoined {
                         conf_id: conf_id.to_string(),
                         call_id: new_call_id.to_string(),
+                        consult_session_id: None,
+                        consult_parent_session_id: None,
                         leg_id: None,
                         leg_role: None,
-                        agent_id: None,
-                        direction: None,
+                        member_role: None,
+                        member_agent_id: None,
+                        conference_mode: None,
                     });
                 }
 
@@ -3609,10 +3670,17 @@ impl RwiCommandProcessor {
                         gw.broadcast(&crate::rwi::ConferenceMemberLeft {
                             conf_id: conf_id.to_string(),
                             call_id: old_call_id.to_string(),
+                            consult_session_id: None,
+                            consult_parent_session_id: None,
+                            direction: None,
+                            session_id: None,
                             leg_id: None,
                             leg_role: None,
+                            member_role: None,
+                            left_reason: None,
                             agent_id: None,
-                            direction: None,
+                            agent_name: None,
+                            conference_mode: None,
                         });
                     }
                 }

@@ -538,6 +538,29 @@ impl ConsoleState {
     /// Refuses to run when MFA is already enabled: re-enrollment would let an
     /// attacker who only knows the password (e.g. from the login challenge)
     /// overwrite the victim's TOTP secret and bypass the second factor.
+    /// Encrypt a Base32 TOTP secret for storage (credential scope,
+    /// fail-closed). Zero-DDL: the service-side envelope for the raw 20-byte
+    /// key must fit the char(64) column; legacy plaintext Base32 values are
+    /// still read (dual-read at verification).
+    pub async fn encipher_mfa_secret_for_storage(&self, secret: &str) -> Result<String> {
+        let Some(app) = self.app_state() else {
+            return Ok(secret.to_string());
+        };
+        let cipher = app.core.cipher.credential.as_ref();
+        let enciphered = cipher.encode(secret).await?;
+        if rustpbx_crypto::is_envelope_for(
+            &enciphered,
+            rustpbx_crypto::CipherScope::Credential,
+        ) {
+            Ok(enciphered)
+        } else {
+            Err(anyhow::anyhow!(
+                "cipher service returned a value without the credential envelope"
+            ))
+        }
+    }
+
+    /// Enable MFA for a user with the provided secret and verify the first code
     pub async fn enable_mfa(&self, user: &UserModel, secret: &str, code: &str) -> Result<bool> {
         use totp_rs::{Algorithm, Secret, TOTP};
 
@@ -567,10 +590,11 @@ impl ConsoleState {
             return Ok(false);
         }
 
-        // Save the secret and enable MFA
+        // Save the secret and enable MFA (credential scope, fail-closed)
+        let stored = self.encipher_mfa_secret_for_storage(secret).await?;
         let mut model: UserActiveModel = user.clone().into();
         model.mfa_enabled = Set(true);
-        model.mfa_secret = Set(Some(secret.to_string()));
+        model.mfa_secret = Set(Some(stored));
         model.updated_at = Set(Utc::now());
         model.update(&self.db).await?;
 

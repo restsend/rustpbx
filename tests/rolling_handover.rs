@@ -511,7 +511,7 @@ async fn eviction_loop_gates_on_queue_waiters() -> Result<()> {
 // every later in-dialog request (UPDATE) was abandoned in its spawned
 // task, and the call died via rtpTimeout ~57s later. ─────────────────────
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn eviction_loop_skips_domain_contact_dialogs() -> Result<()> {
+async fn eviction_uses_callid_owner_attribution_keep_and_evict() -> Result<()> {
     let _serial = E2E_SERIALIZER.lock().await;
 
     let http_port = free_port();
@@ -543,7 +543,7 @@ async fn eviction_loop_skips_domain_contact_dialogs() -> Result<()> {
     let via = rsipstack::sip::headers::Via::new(
         "SIP/2.0/WS seucvg5hr4h2.invalid:80;branch=z9hG4bK-domain-test",
     );
-    let call_id = rsipstack::sip::headers::CallId::new("domain-contact-test");
+    let call_id = rsipstack::sip::headers::CallId::new("domaincontacttest");
     let from = rsipstack::sip::typed::From {
         display_name: None,
         uri: "sip:wssbot2@127.0.0.1;transport=WS".parse().unwrap(),
@@ -617,26 +617,45 @@ async fn eviction_loop_skips_domain_contact_dialogs() -> Result<()> {
         rsipstack::rsip::Host::Domain(_)
     ));
 
-    // The WS connection that carries the dialog (real_close registered by
-    // ws.rs for bridged/native WebSocket sessions — peer 10.7.0.3:5060).
+    // Two WS connections (real_close registered by ws.rs):
+    //   a1 carries the live dialog (ws.rs sniffs its Call-ID into
+    //      callid_owners — the attribution table);
+    //   a2 is idle (registered, no dialog).
     let (tx1, rx1) = std::sync::mpsc::channel::<()>();
     let a1: std::net::SocketAddr = "10.7.0.3:5060".parse()?;
     let t1 = tx1.clone();
     rolling.register_real_close("Ws", a1, Arc::new(move || { let _ = t1.send(()); }));
+    rolling.register_call_owner("domaincontacttest", "Ws", a1);
+
+    let (tx2, rx2) = std::sync::mpsc::channel::<()>();
+    let a2: std::net::SocketAddr = "10.7.0.4:5060".parse()?;
+    let t2 = tx2.clone();
+    rolling.register_real_close("Ws", a2, Arc::new(move || { let _ = t2.send(()); }));
 
     rolling.start_eviction_loop(&state);
 
-    // Several eviction rounds: the domain-contact dialog is unattributable
-    // (its Contact host is not the connection's peer), so the whole round
-    // must be SKIPPED — the live connection must NOT be evicted.
+    // Several eviction rounds: the dialog-carrying connection must be KEPT
+    // (attribution says it owns the live dialog even though its Contact is
+    // a domain), and the idle connection must be EVICTED so its agent
+    // reconnects onto the successor. The old behavior skipped the whole
+    // round whenever a domain-Contact dialog existed, pinning idle agents
+    // to the draining generation (field 2026-12-10 lc2enl4en: a new call on
+    // such a connection was rejected 503 mid-handover).
     sleep(Duration::from_millis(6500)).await;
     assert!(
         rx1.try_recv().is_err(),
-        "a live-dialog connection must NOT be evicted when its dialog Contact is a domain (unattributable)"
+        "a connection carrying a live dialog must NOT be evicted"
+    );
+    assert!(
+        rx2.try_recv().is_ok(),
+        "an idle connection (no live dialog) must be evicted so the agent reconnects onto the successor"
     );
     Ok(())
 }
 
+// ── AMI forward: a hangup for a dialog living on the PREDECESSOR arrives
+// at the SUCCESSOR's AMI and is proxied to the predecessor's loopback
+// listener, tearing the old call down. ───────────────────────────────────
 // ── AMI forward: a hangup for a dialog living on the PREDECESSOR arrives
 // at the SUCCESSOR's AMI and is proxied to the predecessor's loopback
 // listener, tearing the old call down. ───────────────────────────────────

@@ -61,7 +61,7 @@ pub struct TrunkRegistrar {
     parent_cancel: CancellationToken,
     /// SIP endpoint reference for creating transactions (set after server build).
     endpoint: RwLock<Option<EndpointInnerRef>>,
-    network: RwLock<Option<(Vec<NetworkProfile>, String, ProxyConfig)>>,
+    network: RwLock<Option<(Vec<NetworkProfile>, NetworkProfile, ProxyConfig)>>,
 }
 
 impl Drop for TrunkRegistrar {
@@ -95,16 +95,21 @@ impl TrunkRegistrar {
     }
 
     /// Supply the same network profiles used by calls, before reconciling trunks.
-    pub fn set_network_profiles(&self, profiles: Vec<NetworkProfile>, default_id: String, proxy: ProxyConfig) {
-        *self.network.write().unwrap() = Some((profiles, default_id, proxy));
+    pub fn set_network_profiles(
+        &self,
+        profiles: Vec<NetworkProfile>,
+        default_profile: NetworkProfile,
+        proxy: ProxyConfig,
+    ) {
+        *self.network.write().unwrap() = Some((profiles, default_profile, proxy));
     }
 
-    /// The network profiles, default id and proxy config as supplied to
-    /// [`Self::set_network_profiles`] — the same live view calls use, kept
-    /// fresh on every reload. Callers without a server handle (e.g. the HTTP
-    /// call router) resolve profiles through this instead of their own stale
-    /// copies.
-    pub fn network_state(&self) -> Option<(Vec<NetworkProfile>, String, ProxyConfig)> {
+    /// The named network profiles, resolved default profile, and proxy config
+    /// as supplied to [`Self::set_network_profiles`] — the same live view
+    /// calls use, kept fresh on every reload. Callers without a server handle
+    /// (e.g. the HTTP call router) resolve profiles through this instead of
+    /// their own stale copies.
+    pub fn network_state(&self) -> Option<(Vec<NetworkProfile>, NetworkProfile, ProxyConfig)> {
         self.network.read().unwrap().clone()
     }
 
@@ -162,14 +167,29 @@ impl TrunkRegistrar {
 
         // Start / restart registrations for desired trunks.
         for (name, config) in &desired {
-            let selected_network = if let Some((profiles, default_id, proxy)) = &network {
-                let id = config.profile.as_deref().map(str::trim)
-                    .filter(|id| !id.is_empty()).unwrap_or(default_id);
-                let Some(profile) = profiles.iter().find(|profile| profile.id == id) else {
-                    self.stop_registration(name).await;
-                    update_status(&self.statuses, name, false, None,
-                        Some(format!("unknown registration network profile '{id}'")), None);
-                    continue;
+            let selected_network = if let Some((profiles, default_profile, proxy)) = &network {
+                let profile = match config
+                    .profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    Some(id) => match profiles.iter().find(|profile| profile.id == id) {
+                        Some(profile) => profile,
+                        None => {
+                            self.stop_registration(name).await;
+                            update_status(
+                                &self.statuses,
+                                name,
+                                false,
+                                None,
+                                Some(format!("unknown registration network profile '{id}'")),
+                                None,
+                            );
+                            continue;
+                        }
+                    },
+                    None => default_profile,
                 };
                 Some((profile.clone(), proxy.clone()))
             } else {
@@ -632,12 +652,12 @@ mod tests {
 
         // The first REGISTER must use the selected IMS profile, even though
         // the shared socket and default profile belong to another network.
-        let wan: NetworkProfile = toml::from_str("id = 'wan'\nbind_ip = '192.168.130.252'").unwrap();
-        let mut ims: NetworkProfile = toml::from_str("id = 'ims'\nbind_ip = '10.213.109.10'").unwrap();
+        let wan: NetworkProfile = toml::from_str("id = 'wan'\nbind_ip = '192.168.10.252'").unwrap();
+        let mut ims: NetworkProfile = toml::from_str("id = 'ims'\nbind_ip = '10.20.30.10'").unwrap();
         let proxy = ProxyConfig {
-            addr: "192.168.130.252".into(), udp_port: Some(local_port), ..Default::default()
+            addr: "192.168.10.252".into(), udp_port: Some(local_port), ..Default::default()
         };
-        registrar.set_network_profiles(vec![wan.clone(), ims.clone()], "wan".into(), proxy.clone());
+        registrar.set_network_profiles(vec![wan.clone(), ims.clone()], wan.clone(), proxy.clone());
         trunks.get_mut("trunk").unwrap().profile = Some("ims".into());
         trunks.get_mut("trunk").unwrap().auth_username = Some("bob@ims.test".into());
         trunks.get_mut("trunk").unwrap().password = Some("ims-test-password".into());
@@ -651,7 +671,7 @@ mod tests {
         assert!(request.contains("Expires: 0\r\n"));
         for authenticated in [false, true] {
             let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
-            assert!(request.contains(&format!("Contact: <sip:bob@10.213.109.10:{local_port};transport=UDP>")), "{request}");
+            assert!(request.contains(&format!("Contact: <sip:bob@10.20.30.10:{local_port};transport=UDP>")), "{request}");
             assert_eq!(request.contains("Authorization:"), authenticated, "{request}");
             assert!(request.starts_with("REGISTER sip:ims.invalid SIP/2.0"), "{request}");
             assert!(request.contains("From: <sip:bob@ims.invalid>"), "{request}");
@@ -674,7 +694,7 @@ mod tests {
                 let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
                 assert!(request.contains("From: <sip:bob@ims.invalid>"), "{request}");
                 assert!(request.contains("To: <sip:bob@ims.invalid>"), "{request}");
-                assert!(request.contains(&format!("Contact: <sip:bob@10.213.109.10:{local_port};transport=UDP>")), "{request}");
+                assert!(request.contains(&format!("Contact: <sip:bob@10.20.30.10:{local_port};transport=UDP>")), "{request}");
                 if authenticated {
                     assert!(request.contains(&format!("username=\"{}\"", auth_username.unwrap_or("bob"))), "{request}");
                 }
@@ -682,15 +702,15 @@ mod tests {
         }
 
         // Editing the same profile id must update the first Contact too.
-        ims.sip_external_ip = Some("10.213.109.11".into());
+        ims.sip_external_ip = Some("10.20.30.11".into());
         ims.contact_lan_use_bind = false;
-        registrar.set_network_profiles(vec![wan, ims], "wan".into(), proxy);
+        registrar.set_network_profiles(vec![wan.clone(), ims], wan, proxy);
         registrar.reconcile(&trunks).await;
         let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
         assert!(request.contains("Expires: 0\r\n"));
         for _ in 0..2 {
             let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
-            assert!(request.contains(&format!("Contact: <sip:bob@10.213.109.11:{local_port};transport=UDP>")), "{request}");
+            assert!(request.contains(&format!("Contact: <sip:bob@10.20.30.11:{local_port};transport=UDP>")), "{request}");
         }
 
         // Falling back to the default profile must not retain the IMS address.
@@ -700,7 +720,7 @@ mod tests {
         assert!(request.contains("Expires: 0\r\n"));
         for _ in 0..2 {
             let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
-            assert!(request.contains(&format!("Contact: <sip:bob@192.168.130.252:{local_port};transport=UDP>")), "{request}");
+            assert!(request.contains(&format!("Contact: <sip:bob@192.168.10.252:{local_port};transport=UDP>")), "{request}");
         }
 
         trunks.get_mut("trunk").unwrap().disabled = Some(true);

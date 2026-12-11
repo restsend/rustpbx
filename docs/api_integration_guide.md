@@ -527,6 +527,19 @@ auto_start = true
 event for it over one SSE connection. Full request/response contract and
 the `[outbound]` config: see [Outbound Dial SSE API](outbound_dial_api.md).
 
+`on_answer` selects what happens once the dialed party answers:
+`execute_flow` (default), `bridge_to_leg`, `enqueue`, `app`, `webhook`, or
+`dial` for click-to-dial — dial the user's own phone as `destination`, and once
+it answers the PBX dials `on_answer.destination` and connects both:
+
+```json
+{
+  "destination": "sip:1001@pbx.local",
+  "caller_id": "sip:4000@pbx.local",
+  "on_answer": { "type": "dial", "destination": "sip:+4930123456@pbx.local" }
+}
+```
+
 ## External realtime quality inspection
 
 For deployment, the v1 WebSocket wire protocol, an example service, wholesale policy precedence, and database queries, see [the realtime quality deployment guide](api_integration_guide_zh.md#实时语音质检部署服务协议与结果查询).

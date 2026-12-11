@@ -6,6 +6,7 @@ rustpbx can encrypt persisted sensitive data at the field level:
 
 | Data | Covered fields | Deliberately not covered |
 |---|---|---|
+| CC call rows (`cc_calls`) | `customer_phone` — encrypted at persist through the CDR scope; the CSAT list and call-detail endpoints decrypt + display-mask | — (voicemail_box.pin already stores an argon2/bcrypt hash, never plaintext — envelope-encrypting a one-way hash adds no protection) |
 | CDR database rows (`rustpbx_call_records`) | `from_number` / `to_number` / `caller_uri` / `callee_uri` / `rewrite_original_from` / `rewrite_original_to` | `metadata` / `tags` / `leg_timeline` (SQL-level JSON merges depend on the plaintext structure) |
 | CDR JSON files (local / S3 / HTTP storage) | `caller` / `callee` / `fromNumber` / `toNumber` / `rewrite.*` / `metadata` (one envelope blob) | `callerPeer` / `calleePeer` (IP metadata) |
 | Config documents (`config_entries` table or FS-generated docs) | string values whose key names hit the sensitive-key list (below) | structural fields: hosts, names, routing |
@@ -44,11 +45,15 @@ Authorization: Bearer {token}
 → 200 {"items":["1001","+8613800138000","sip:a@b"]}
 ```
 
+Scope values: `cdr` (call records), `cfg` (config documents), `cred`
+(static credentials: SIP passwords, trunk auth, MFA secrets).
+
 Service-side requirements:
 
-1. `op` is `enc` / `dec`; `scope` is `cdr` / `cfg` — use **independent key
-   domains** per scope (isolated blast radius; cross-scope ciphertext must not
-   decrypt).
+1. `op` is `enc` / `dec`; `scope` selects an **independent key domain**
+   (isolated blast radius; cross-scope ciphertext must not decrypt). The
+   `cred` domain MUST provision keys before trunk/extension/MFA
+   credential encryption is enabled.
 2. Response `items[i]` must correspond to request `items[i]`, order
    preserved; empty strings must be returned as-is (rustpbx uses "" for an
    absent column).
@@ -197,6 +202,40 @@ let app = AppStateBuilder::new()
 
 Injected handles are never replaced by reload. Trait details live in the
 `rustpbx_crypto` crate documentation (including a `no_run` example).
+
+## Display masking and the reveal-phone exit (P0-5)
+
+Bulk and default console reads (list, CSV export, detail, cdr-json
+download, file parse) decipher values and then apply display masking, so
+full numbers never leave the server in bulk. Masking is independent of
+the storage cipher — plaintext deployments get the same protection.
+
+```toml
+[cipher.masking]
+enabled = false                    # console settings toggle writes this key
+reveal_rate_limit_per_min = 30     # per-operator reveal budget
+```
+
+- Rules (DefaultMasker): SIP/tel URIs — mask only the digit runs inside
+  the userinfo; 11-digit CN mobile — keep first 3 / last 4
+  (`138****8000`); other numbers of 7+ digits — keep first 3 / last 2;
+  internal extensions (≤6 digits) stay readable.
+- When `enabled = false` (default) values pass through unmasked; the
+  console settings toggle persists this key into the on-disk raw document
+  and triggers a reload (cipher envelopes preserved byte-for-byte).
+- The single plaintext exit is
+  `POST /call-records/{id}/reveal-phone` with body
+  `{"field": "from_number" | "to_number" | "caller_uri" | "callee_uri"}`
+  — strictly one field, batch bodies rejected by the deserializer.
+  Gates: dedicated RBAC permission (`call_records/reveal_phone`,
+  decoupled from plain call-record view), per-operator sliding-window
+  rate limit (429 on exceed), audit log line
+  (target = `audit::reveal_phone`: operator id/username, record id,
+  call id, field, client ip — **never the revealed value**), and
+  `Cache-Control: no-store, private` on the response.
+- Third parties can replace the rules by injecting a masker
+  (`CoreContext.masking`); the default rules live in
+  `rustpbx_crypto::masking::DefaultMasker`.
 
 ## Known limitations (deliberate trade-offs)
 

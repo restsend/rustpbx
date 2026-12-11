@@ -81,6 +81,11 @@ pub enum OnAnswer {
     },
     /// POST to a sync webhook and act on the returned instruction.
     Webhook(WebhookAction),
+    /// Click-to-dial (third-party call control): once the answered party —
+    /// typically the user's own phone — picks up, dial `destination` from the
+    /// PBX and connect it to that party. Runs as an in-session blind transfer
+    /// of the answered leg, so the B-leg is routed like any other dial.
+    Dial { destination: String },
 }
 
 impl Default for OnAnswer {

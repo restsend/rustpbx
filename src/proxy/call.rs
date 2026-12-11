@@ -1408,24 +1408,12 @@ impl CallModule {
             .and_then(|ctx| self.inner.server.data_context.get_trunk(&ctx.name))
             && (trunk.profile.is_some() || trunk.external_ip.is_some() || trunk.bind_ip.is_some())
         {
-            let mut caller_media = dialplan.media.clone();
-            if let Some(id) = trunk.profile.as_deref() {
-                let profile = self
-                    .inner
-                    .server
-                    .network_profile(id)
-                    .unwrap_or_else(|| self.inner.server.default_network_profile());
-                self.inner
-                    .server
-                    .apply_network_profile_to_media(&profile, &mut caller_media);
-            }
-            if let Some(ip) = trunk.external_ip {
-                caller_media.external_ip = Some(ip);
-            }
-            if let Some(ip) = trunk.bind_ip {
-                caller_media.bind_ip = Some(ip);
-            }
-            dialplan.caller_media_network = crate::call::MediaNetworkConfig::from(&caller_media);
+            let profile = self.inner.server.resolve_network_profile(
+                trunk.profile.as_deref(),
+                trunk.external_ip.as_deref(),
+                trunk.bind_ip.as_deref(),
+            );
+            dialplan.caller_media_network = self.inner.server.media_network_for_profile(&profile);
         }
 
         // Resolve the original-header passthrough rule for the (direct) callee
@@ -1530,24 +1518,18 @@ impl CallModule {
             if let Some(video_policy) = hints.video_policy {
                 dialplan.media.video_policy = Some(video_policy);
             }
-            if let Some(profile_id) = hints.network_profile_id.as_deref() {
-                if let Some(profile) = self
-                    .inner
+            if hints.network_profile_id.is_some()
+                || hints.external_ip.is_some()
+                || hints.bind_ip.is_some()
+            {
+                let profile = self.inner.server.resolve_network_profile(
+                    hints.network_profile_id.as_deref(),
+                    hints.external_ip.take().as_deref(),
+                    hints.bind_ip.take().as_deref(),
+                );
+                self.inner
                     .server
-                    .network_profile(profile_id)
-                    .or_else(|| Some(self.inner.server.default_network_profile()))
-                {
-                    self.inner
-                        .server
-                        .apply_network_profile_to_media(&profile, &mut dialplan.media);
-                }
-            }
-            // Per-trunk external_ip / bind_ip overrides the profile/global value.
-            if let Some(external_ip) = hints.external_ip.take() {
-                dialplan.media.external_ip = Some(external_ip);
-            }
-            if let Some(bind_ip) = hints.bind_ip.take() {
-                dialplan.media.bind_ip = Some(bind_ip);
+                    .apply_network_profile_to_media(&profile, &mut dialplan.media);
             }
             // Per-trunk ice_lite: Some(true)/Some(false) override both the
             // global default and the per-extension `;+sip.ice` detection
@@ -1585,6 +1567,7 @@ impl CallModule {
                 dialplan.busy_wait = Some(busy_wait.to_plan());
             }
             dialplan.diversion_policy = hints.diversion_policy;
+            dialplan.support_prack = hints.support_prack;
             dialplan
                 .extensions
                 .extend(std::mem::take(&mut hints.extensions));
@@ -1976,7 +1959,7 @@ impl CallModule {
             return Ok(());
         }
         let builder = CallSessionBuilder::new(cookie, dialplan, max_forwards - 1)
-            .with_call_record_sender(self.inner.server.callrecord_sender.clone())
+            .with_call_record_sender(self.inner.server.callrecord_sender())
             .with_cancel_token(self.build_session_token(tx));
         builder.build_and_serve(self.inner.server.clone(), tx).await
     }
@@ -2167,7 +2150,7 @@ impl CallModule {
             dialplan = dialplan.with_extension(exts);
         }
         let proxy_call = CallSessionBuilder::new(cookie.clone(), dialplan, 70)
-            .with_call_record_sender(self.inner.server.callrecord_sender.clone());
+            .with_call_record_sender(self.inner.server.callrecord_sender());
         let _ = proxy_call.report_failure(self.inner.server.clone(), code, reason);
     }
 
@@ -2625,7 +2608,7 @@ impl CallModule {
                     }
                     let builder =
                         CallSessionBuilder::new(cookie.clone(), dialplan, max_forwards - 1)
-                            .with_call_record_sender(self.inner.server.callrecord_sender.clone())
+                            .with_call_record_sender(self.inner.server.callrecord_sender())
                             .with_cancel_token(self.build_session_token(tx));
                     // Capture the replacement session's Call-ID BEFORE the
                     // transaction is consumed by build_and_serve (the header
@@ -2713,7 +2696,7 @@ impl CallModule {
                     }
                     let builder =
                         CallSessionBuilder::new(cookie.clone(), dialplan, max_forwards - 1)
-                            .with_call_record_sender(self.inner.server.callrecord_sender.clone())
+                            .with_call_record_sender(self.inner.server.callrecord_sender())
                             .with_cancel_token(self.build_session_token(tx));
                     let result = builder.build_and_serve(server.clone(), tx).await;
 
@@ -2785,6 +2768,10 @@ impl CallModule {
                                             .meta_store
                                             .get_sync(&old_session_id)
                                             .and_then(|m| m.transfer_source),
+                                        direction: g
+                                            .meta_store
+                                            .get_sync(&old_session_id)
+                                            .and_then(|m| m.direction),
                                     });
                                 }
                             }

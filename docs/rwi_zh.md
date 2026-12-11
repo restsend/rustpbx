@@ -205,8 +205,8 @@ RWI 命令使用 JSON 带标签联合格式。`action` 标识命令类型，`par
 | `call.transfer.attended` | 咨询转接（先咨询） |
 | `call.transfer.complete` | 完成咨询转接 |
 | `call.transfer.cancel` | 取消咨询转接 |
-| `call.hold` | 保持通话（可带音乐） |
-| `call.unhold` | 取消保持 |
+| `call.hold` | 保持某一路：发送 `a=sendonly` 的 re-INVITE，然后播放保持音乐（可选 `music`，否则使用保持音乐链） |
+| `call.unhold` | 恢复保持的一路：发送 `a=sendrecv` 的 re-INVITE 并恢复桥接媒体 |
 | `call.set_ringback_source` | 设置回铃音来源 |
 | `call.set_var` / `call.get_var` | 设置/读取通话变量 |
 | `call.set_userdata` / `call.get_userdata` | 全量替换/读取会话用户数据对象（见下） |
@@ -240,6 +240,22 @@ RWI 命令使用 JSON 带标签联合格式。`action` 标识命令类型，`par
 —— 非空、≤120 字符、仅限 `A-Za-z0-9._@-`,按原样采纳,非法值命令直接失败而
 非静默生成;不传则按 `call_id` 派生。非 hex 形态走事件/CDR 关联,不带
 `Session-ID` 头/UUI 下发(关联模型见 `session_id_correlation.md`)。
+
+**点击拨号（第三方呼叫控制）：**
+
+先呼叫用户自己的话机，接听后再拨打目标号码。使用 RWI 时，先 `call.originate` 到话机，等待 `call_answered`，再将该通话盲转到目标：
+
+```json
+{ "action": "call.originate", "action_id": "c2d-1",
+  "params": { "call_id": "c2d_1001", "destination": "sip:1001@pbx.local", "caller_id": "4000" } }
+```
+
+```json
+{ "action": "call.transfer", "action_id": "c2d-2",
+  "params": { "call_id": "c2d_1001", "target": "sip:+4930123456@pbx.local" } }
+```
+
+转接在会话内（B2BUA）拨打目标并与话机接通，会话保留原 call id、CDR 和录音。若设置 `blind_transfer_use_refer = true`，话机会收到 REFER；话机拒绝（405/420/501）时回退为会话内拨号。HTTP 外呼 API 可用 `"on_answer": {"type": "dial", "destination": "..."}` 一次完成两步。
 
 **在桌面话机上接听（远程接听）：**
 
@@ -569,6 +585,8 @@ RWI 命令使用 JSON 带标签联合格式。`action` 标识命令类型，`par
 | `call.transfer.accepted` | REFER 目标接受 |
 | `call.transfer.failed` | REFER 目标失败 |
 | `call.hangup` | 通话结束 |
+| `call_held` | 某一路被保持——由 `call.hold` 或终端自身的 re-INVITE（`sendonly` / `inactive`）触发。包含 `call_id`、`leg_id`、`leg_role` |
+| `call_unheld` | 被保持的一路已恢复——由 `call.unhold` 或终端回到 `sendrecv` 的 re-INVITE 触发。字段同 `call_held` |
 | `call.no_answer` | 出站腿超时 |
 | `call.busy` | 出站腿返回 486 Busy |
 | `call_userdata_updated` | 会话用户数据被全量替换（携带全量新 `user_data` 对象） |
@@ -793,7 +811,6 @@ no_answer_transfer_target = "sip:voicemail@local"
 1. **轨道静音**：通过 Console REST API 提供（`/api/calls/{id}/command` 的 `mute` / `unmute` 动作），不通过 RWI WebSocket 提供。
 2. **会议静音**：`conference.mute` / `conference.unmute` 发出事件，但没有真正静音混音器音频。
 3. **PCM 流**：`media.stream_start` / `media.inject_start` 已移除。通过 `call.transfer` 到 `voip_bridge:` / `bridge:` WebSocket 端点提供实时双向 PCM，支持呼入和外呼。
-4. **SDP 重新协商**：保持/re-INVITE 的 SDP 重新协商仍为 TODO。
 
 ---
 
@@ -924,4 +941,3 @@ rules = ["maintain_call", "log_cdr"]
 3. **外部 MCU**：外部会议后端需要集成 SIP MCU 服务器。
 4. **在线状态**：RWI 不管理坐席在线状态，使用单独的 Presence 服务。
 5. **督导音频**：MediaMixer 框架已就位，但实际音频流混音尚未接通。
-6. **3PCC 外呼**：TransferController 的 3PCC 回退与外呼集成仍为 TODO（代码中有标记）。

@@ -130,7 +130,7 @@ audio-codec = "0.4.14"
 # commit 7115e1d, published 2026-12-04). rustpbx-stable used a frozen local
 # copy (../rsipstack-0.8.11-fix) until the version hit crates.io; the path pin
 # and the copy are retired now.
-rsipstack = "0.8.12"
+rsipstack = "0.8.13"
 # Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
 # >=0.6.12 registers direct RTP sockets on the configured media runtime handle.
 rustrtc = "0.6.16"
@@ -304,10 +304,11 @@ opt-level = 2
 [profile.dev.package.audio-codec]
 opt-level = 2
 
-# `cargo test` inherits from dev; line-tables-only debuginfo cuts test-link
-# time/disk while keeping useful backtraces.
+# `cargo test` inherits from dev; keep debuginfo off by default to cut test
+# link time and CI cache size (override with CARGO_PROFILE_TEST_DEBUG=1 when
+# full backtrace line numbers are needed).
 [profile.test]
-debug = 1
+debug = 0
 
 [profile.test.package.opus-rs]
 opt-level = 2

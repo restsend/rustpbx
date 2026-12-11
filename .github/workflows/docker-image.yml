@@ -7,13 +7,19 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: restsend/rustpbx
+  CARGO_TERM_COLOR: always
 
 jobs:
   build-amd64:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
 
@@ -22,6 +28,10 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-amd64
 
       - name: Install Cross
         uses: taiki-e/install-action@v2
@@ -41,10 +51,12 @@ jobs:
         with:
           name: bin-amd64
           path: bin/amd64
+          retention-days: 1
           if-no-files-found: error
 
   build-arm64:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
 
@@ -54,10 +66,15 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-arm64
+
       - name: Install Cross
         uses: taiki-e/install-action@v2
         with:
           tool: cross
+
       - name: Build ARM64 Binaries
         run: |
           cross build --release --target aarch64-unknown-linux-gnu --bin rustpbx --bin sipflow
@@ -71,10 +88,12 @@ jobs:
         with:
           name: bin-arm64
           path: bin/arm64
+          retention-days: 1
           if-no-files-found: error
 
   docker-image:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs:
       - build-amd64
       - build-arm64

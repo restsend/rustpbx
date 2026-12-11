@@ -884,6 +884,8 @@ search_sip_trunks = "Search SIP trunks"
 [sip_trunk_detail]
 field_send_p_asserted_identity = "Send P-Asserted-Identity"
 field_send_p_asserted_identity_hint = "Disabled by default. When enabled, appends PAI using the original caller URI before domain rewriting, regardless of trunk credentials. Existing headers are preserved."
+field_support_prack = "100rel (PRACK)"
+field_support_prack_hint = "Default inherits global proxy.support_prack (disabled by default). When enabled, advertises 100rel in the outbound INVITE Supported header (RFC 3262)."
 new_trunk = "New Trunk"
 edit_trunk = "Edit Trunk"
 back_to_list = "Back to SIP trunks"

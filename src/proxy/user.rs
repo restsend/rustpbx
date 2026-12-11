@@ -142,7 +142,10 @@ impl UserBackend for MemoryUserBackend {
     }
 }
 
-pub async fn create_user_backend(config: &UserBackendConfig) -> Result<Box<dyn UserBackend>> {
+pub async fn create_user_backend(
+    config: &UserBackendConfig,
+    credential_cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+) -> Result<Box<dyn UserBackend>> {
     match config {
         UserBackendConfig::Http {
             url,
@@ -221,7 +224,12 @@ pub async fn create_user_backend(config: &UserBackendConfig) -> Result<Box<dyn U
                 .clone()
                 .unwrap_or_else(|| Config::default().database_url);
             let ttl_secs = ttl.unwrap_or(30); // Default to 30s as requested
-            let backend = ExtensionUserBackend::connect(&url, ttl_secs).await?;
+            let backend = ExtensionUserBackend::connect(
+                &url,
+                ttl_secs,
+                credential_cipher.clone(),
+            )
+            .await?;
             Ok(Box::new(backend) as Box<dyn UserBackend>)
         }
     }
@@ -285,14 +293,17 @@ impl UserBackend for ChainedUserBackend {
     }
 }
 
-pub async fn build_user_backend(config: &ProxyConfig) -> Result<Box<dyn UserBackend>> {
+pub async fn build_user_backend(
+    config: &ProxyConfig,
+    credential_cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+) -> Result<Box<dyn UserBackend>> {
     if config.user_backends.is_empty() {
         return Err(anyhow!("proxy.user_backends must not be empty"));
     }
 
     let mut instances = Vec::with_capacity(config.user_backends.len());
     for backend_config in &config.user_backends {
-        let backend = create_user_backend(backend_config).await?;
+        let backend = create_user_backend(backend_config, credential_cipher.clone()).await?;
         instances.push(backend);
     }
     Ok(Box::new(ChainedUserBackend::new(instances)))

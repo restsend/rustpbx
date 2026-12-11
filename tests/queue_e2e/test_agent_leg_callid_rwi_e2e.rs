@@ -58,6 +58,7 @@ const WEBHOOK_EVENTS: &[&str] = &[
     "queue_agent_connected",
     "queue_left",
     "call_consultation_origin",
+    "call_consultation_released",
     "call_consultation_outcome",
     "conference_created",
     "conference_member_joined",
@@ -1352,16 +1353,484 @@ async fn test_queue_miss_then_redial_keeps_callid_contract() -> Result<()> {
 
 /// ── Scenario ⑤: client-side local 3-way merge (`consult-state=merged`) ─────
 ///
-/// The caller announces the local-merge edge over the queue-dispatched agent
-/// call. The PBX never creates a room — the terminal-hop queue session
-/// synthesizes the conference event trio onto the REAL webhook JSON stream:
-/// `conference_created` (call_id-routed, so `send_to_owner` accepts it), one
-/// `conference_member_joined` per live leg with leg identity + role, and
-/// per-leg `conference_member_left` as the call tears down. Agent
-/// attribution (agent_id) rides the enrichment like on every call-scoped
-/// event.
+/// Contract (2026-12-08 vendor timing spec) over a REAL agent consult on the
+/// real SIP + webhook path: the merge releases each consulted seat
+/// (`call_consultation_released`, chairman + consulted agent) BEFORE the room
+/// events; the room hangs on the MAIN call (`conference_created` + exactly
+/// one `conference_member_joined`, `conference_mode=client_local`) attributed
+/// to the chairman with the main call's direction; the existing consultation
+/// enums stay untouched; and the room ends with ONE
+/// `conference_member_left` whose `left_reason` names the business action.
+
+/// Dialogs a UA answered, in arrival order — filled by the answer pump.
+type DialogLog = Arc<Mutex<Vec<rsipstack::dialog::DialogId>>>;
+/// `(SIP Call-ID, instant)` of every BYE a UA received — who ended the leg
+/// and when (the safety net's evidence).
+type EndedLog = Arc<Mutex<Vec<(String, std::time::Instant)>>>;
+
+/// [`spawn_answer_pump`] that also records the answered dialogs and every
+/// incoming BYE. It never hangs a call up on its own.
+#[allow(clippy::type_complexity)]
+fn spawn_answer_pump_logging(
+    ua: TestUa,
+    seen: SeenCallIds,
+    dialogs: DialogLog,
+    ended: EndedLog,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match ua.process_dialog_events().await {
+                Ok(events) => {
+                    for ev in events {
+                        match ev {
+                            TestUaEvent::IncomingCall(dialog_id, offer) => {
+                                seen.lock().unwrap().push(dialog_id.call_id.clone());
+                                dialogs.lock().unwrap().push(dialog_id.clone());
+                                let _ = ua.ring_call(&dialog_id).await;
+                                sleep(Duration::from_millis(200)).await;
+                                let sdp = offer
+                                    .as_deref()
+                                    .map(|o| create_test_sdp_answer(o, "127.0.0.1", 0))
+                                    .unwrap_or_else(|| create_test_sdp("127.0.0.1", 0, false));
+                                let _ = ua.answer_call(&dialog_id, Some(sdp)).await;
+                            }
+                            TestUaEvent::CallTerminated(dialog_id) => {
+                                ended.lock().unwrap().push((
+                                    dialog_id.call_id.clone(),
+                                    std::time::Instant::now(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+}
+
+async fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn webhook_events_of(capture: &WebhookCapture, event_type: &str) -> Vec<serde_json::Value> {
+    capture
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| v["event_type"].as_str() == Some(event_type))
+        .cloned()
+        .collect()
+}
+
+/// The display name the trusted `queue_agent_connected` event carries for an
+/// agent — the reference for "agent_name must be this person or absent".
+fn agent_display_name(capture: &WebhookCapture, agent_id: &str) -> Option<String> {
+    capture
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|v| {
+            v["event_type"].as_str() == Some("queue_agent_connected")
+                && v["event"]["agent_id"].as_str() == Some(agent_id)
+        })
+        .and_then(|v| v["event"]["agent_name"].as_str().map(str::to_string))
+}
+
+struct Local3WayRig {
+    main_call_id: String,
+    main_direction: String,
+    consult_call_id: String,
+    alice_main_dialog: rsipstack::dialog::DialogId,
+    bob_main_dialog: rsipstack::dialog::DialogId,
+    consult_dialog: rsipstack::dialog::DialogId,
+    dave_ended: EndedLog,
+    _bob_pump: tokio::task::JoinHandle<()>,
+    _dave_pump: tokio::task::JoinHandle<()>,
+}
+
+/// Steps ①–② of the vendor flow on a real agent consult, with the merge-edge
+/// contract asserted: customer alice → queue → bob (main call); busy bob
+/// self-dials the consult (UUI `leg=consult`) → queue → dave; the merge
+/// marker rides the consult dialog.
+async fn merge_real_agent_consult(
+    capture: &WebhookCapture,
+) -> Result<(ContractHarness, TestUa, TestUa, TestUa, Local3WayRig)> {
+    let harness = start_harness(capture).await?;
+    let proxy_addr = harness.server.proxy_addr;
+
+    let mut bob = make_ua(proxy_addr, "bob");
+    bob.start().await?;
+    bob.register().await?;
+    let bob_seen: SeenCallIds = Arc::new(Mutex::new(Vec::new()));
+    let bob_dialogs: DialogLog = Arc::new(Mutex::new(Vec::new()));
+    let bob_pump = spawn_answer_pump_logging(
+        bob.clone(),
+        bob_seen.clone(),
+        bob_dialogs.clone(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+
+    let mut alice = make_ua(proxy_addr, "alice");
+    alice.start().await?;
+    alice.register().await?;
+    sleep(Duration::from_millis(300)).await;
+
+    // 1) Main call: customer alice → queue → bob answers → bob busy.
+    let offer =
+        create_test_sdp("127.0.0.1", portpicker::pick_unused_port().unwrap_or(30270), false);
+    let alice_main_dialog = alice.make_call(QUEUE_NUMBER, Some(offer)).await?;
+    assert!(
+        wait_until(Duration::from_secs(15), || !bob_seen.lock().unwrap().is_empty()).await,
+        "queue never dispatched bob"
+    );
+    let connected = wait_webhook_matching(
+        capture,
+        "queue_agent_connected",
+        |v| v["event"]["agent_id"].as_str() == Some("bob"),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("bob must be connected on the main call");
+    let main_call_id = connected["call_id"].as_str().unwrap().to_string();
+    harness
+        .cc_registry
+        .update_status(
+            "bob",
+            rustpbx::addons::cc::agent::AgentStatus::Busy {
+                call_id: main_call_id.clone(),
+                since: std::time::Instant::now(),
+            },
+        )
+        .await?;
+
+    // 2) The consulted agent joins the skill group only now, so the first
+    // dispatch deterministically hits bob.
+    harness
+        .cc_registry
+        .register("dave".to_string(), vec!["support".to_string()], 1)
+        .await?;
+    harness
+        .cc_registry
+        .update_status("dave", rustpbx::addons::cc::agent::AgentStatus::Idle)
+        .await?;
+    let mut dave = make_ua(proxy_addr, "dave");
+    dave.start().await?;
+    dave.register().await?;
+    let dave_seen: SeenCallIds = Arc::new(Mutex::new(Vec::new()));
+    let dave_dialogs: DialogLog = Arc::new(Mutex::new(Vec::new()));
+    let dave_ended: EndedLog = Arc::new(Mutex::new(Vec::new()));
+    let dave_pump =
+        spawn_answer_pump_logging(dave.clone(), dave_seen.clone(), dave_dialogs.clone(), dave_ended.clone());
+
+    // 3) Busy bob self-dials the consult (device UUI `leg=consult`) → queue
+    // dispatches dave → the originator's stage reaches `connected`.
+    let consult_offer =
+        create_test_sdp("127.0.0.1", portpicker::pick_unused_port().unwrap_or(30271), false);
+    let consult_dialog = bob
+        .make_call_with_headers(
+            QUEUE_NUMBER,
+            Some(consult_offer),
+            vec![(
+                "User-to-User".to_string(),
+                "self-dial;encoding=ascii;purpose=call-center;leg=consult".to_string(),
+            )],
+        )
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(15), || !dave_seen.lock().unwrap().is_empty()).await,
+        "queue never dispatched dave on the consult"
+    );
+    let origin_connected = wait_webhook_matching(
+        capture,
+        "call_consultation_origin",
+        |v| v["event"]["consultation_stage"].as_str() == Some("connected"),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("consult connected stage must be reported");
+    let consult_call_id = origin_connected["event"]["call_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(main_call_id, consult_call_id, "consult connection is its own call");
+    wait_webhook_matching(
+        capture,
+        "queue_agent_connected",
+        |v| v["event"]["agent_id"].as_str() == Some("dave"),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("dave must be connected on the consult");
+    let main_direction = {
+        let events = capture.received.lock().unwrap();
+        events
+            .iter()
+            .find(|v| {
+                v["event_type"].as_str() == Some("call_created")
+                    && v["call_id"].as_str() == Some(main_call_id.as_str())
+            })
+            .and_then(|v| v["event"]["direction"].as_str().map(str::to_string))
+            .expect("the main call's call_created carries its direction")
+    };
+    let bob_name = agent_display_name(capture, "bob");
+    let dave_name = agent_display_name(capture, "dave");
+    assert_ne!(bob_name.as_deref(), dave_name.as_deref(), "distinct display names");
+    sleep(Duration::from_millis(400)).await;
+
+    // 4) The merge announcement rides the consult dialog.
+    bob.send_update_with_headers(
+        &consult_dialog,
+        vec![rsipstack::sip::Header::UserToUser(
+            "consult-state=merged;conference-scope=local".into(),
+        )],
+    )
+    .await?;
+
+    // 2.1 — one seat release per consulted seat, on the consult face.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            webhook_events_of(capture, "call_consultation_released").len() >= 2
+        })
+        .await,
+        "the merge must release both seats"
+    );
+    let releases = webhook_events_of(capture, "call_consultation_released");
+    assert_eq!(releases.len(), 2, "exactly one release per seat: {releases:?}");
+    let mut seats = Vec::new();
+    for event in &releases {
+        let e = &event["event"];
+        for key in ["call_id", "session_id", "consult_session_id"] {
+            assert_eq!(e[key].as_str(), Some(consult_call_id.as_str()), "{key}: {event}");
+        }
+        assert_eq!(e["consult_parent_session_id"].as_str(), Some(main_call_id.as_str()));
+        assert_eq!(e["leg_role"].as_str(), Some("agent"), "vendor 2.1 leg_role: {event}");
+        assert_eq!(e["direction"].as_str(), Some("outbound"), "vendor 2.1 direction: {event}");
+        assert_eq!(e["release_reason"].as_str(), Some("conference_merge"));
+        let agent = e["agent_id"].as_str().unwrap().to_string();
+        let expected_name = if agent == "bob" { &bob_name } else { &dave_name };
+        if let Some(name) = e["agent_name"].as_str() {
+            assert_eq!(
+                expected_name.as_deref(),
+                Some(name),
+                "agent_name must be the same person as agent_id: {event}"
+            );
+        }
+        seats.push(agent);
+    }
+    seats.sort();
+    assert_eq!(seats, vec!["bob".to_string(), "dave".to_string()]);
+
+    // 2.2 — the room hangs on the MAIN call, attributed to the chairman.
+    let created = wait_webhook_event(capture, "conference_created", Duration::from_secs(10))
+        .await
+        .expect("room creation must be reported");
+    let room = &created["event"];
+    assert_eq!(room["call_id"].as_str(), Some(main_call_id.as_str()), "{created}");
+    assert_eq!(room["session_id"].as_str(), Some(main_call_id.as_str()));
+    assert_eq!(room["consult_session_id"].as_str(), Some(consult_call_id.as_str()));
+    assert_eq!(room["consult_parent_session_id"].as_str(), Some(main_call_id.as_str()));
+    assert_eq!(room["conference_mode"].as_str(), Some("client_local"));
+    assert_eq!(room["agent_id"].as_str(), Some("bob"), "chairman attribution: {created}");
+    if let (Some(expected), Some(name)) = (&bob_name, room["agent_name"].as_str()) {
+        assert_eq!(expected, name, "agent_name pairs with agent_id: {created}");
+    }
+    assert_eq!(
+        room["direction"].as_str(),
+        Some(main_direction.as_str()),
+        "the room carries the MAIN call direction: {created}"
+    );
+    assert_eq!(
+        room["conf_id"].as_str(),
+        Some(format!("consult-{consult_call_id}").as_str())
+    );
+    assert_eq!(
+        created["call_id"].as_str(),
+        Some(main_call_id.as_str()),
+        "top-level call_id is the main call (owner routing): {created}"
+    );
+    sleep(Duration::from_millis(500)).await;
+    let joined = webhook_events_of(capture, "conference_member_joined");
+    assert_eq!(joined.len(), 1, "exactly one member add per merge: {joined:?}");
+    let member = &joined[0]["event"];
+    assert_eq!(member["call_id"].as_str(), Some(main_call_id.as_str()));
+    assert_eq!(member["session_id"].as_str(), Some(main_call_id.as_str()));
+    assert_eq!(member["agent_id"].as_str(), Some("bob"));
+    assert_eq!(member["direction"].as_str(), Some(main_direction.as_str()));
+    assert_eq!(member["member_role"].as_str(), Some("third_party"));
+    assert_eq!(member["member_agent_id"].as_str(), Some("dave"));
+    assert_eq!(member["leg_role"].as_str(), Some("agent"));
+    assert!(member["leg_id"].is_string(), "the member leg is identified: {joined:?}");
+    assert_eq!(member["conference_mode"].as_str(), Some("client_local"));
+
+    // Enum guard (P0-1) + ordering (releases strictly before the room).
+    {
+        let events = capture.received.lock().unwrap();
+        for v in events.iter() {
+            assert_ne!(v["event"]["consultation_stage"].as_str(), Some("merged"), "{v}");
+            assert_ne!(v["event"]["consultation_outcome"].as_str(), Some("merged"), "{v}");
+        }
+        let created_at = events
+            .iter()
+            .position(|v| v["event_type"].as_str() == Some("conference_created"))
+            .expect("created");
+        for (at, v) in events.iter().enumerate() {
+            if v["event_type"].as_str() == Some("call_consultation_released") {
+                assert!(at < created_at, "releases precede the room events: at={at} created={created_at}");
+            }
+        }
+    }
+
+    let bob_main_dialog = bob_dialogs.lock().unwrap()[0].clone();
+    Ok((
+        harness,
+        bob,
+        alice,
+        dave,
+        Local3WayRig {
+            main_call_id,
+            main_direction,
+            consult_call_id,
+            alice_main_dialog,
+            bob_main_dialog,
+            consult_dialog,
+            dave_ended,
+            _bob_pump: bob_pump,
+            _dave_pump: dave_pump,
+        },
+    ))
+}
+
+/// The single room deletion of a scenario: exactly one `conference_member_left`,
+/// on the main call, with the action's reason and attribution, self-contained
+/// ids and direction.
+#[allow(clippy::too_many_arguments)]
+fn assert_room_deletion(
+    capture: &WebhookCapture,
+    rig: &Local3WayRig,
+    left_reason: &str,
+    agent_id: &str,
+    agent_name: Option<&str>,
+    member_leg: bool,
+) -> serde_json::Value {
+    let lefts = webhook_events_of(capture, "conference_member_left");
+    assert_eq!(lefts.len(), 1, "exactly one member_left: {lefts:?}");
+    let e = &lefts[0]["event"];
+    assert_eq!(e["left_reason"].as_str(), Some(left_reason), "{lefts:?}");
+    assert_eq!(e["agent_id"].as_str(), Some(agent_id));
+    if let Some(name) = agent_name {
+        assert_eq!(e["agent_name"].as_str(), Some(name), "paired name: {lefts:?}");
+    }
+    for key in ["call_id", "session_id"] {
+        assert_eq!(e[key].as_str(), Some(rig.main_call_id.as_str()), "{key}: {lefts:?}");
+    }
+    assert_eq!(e["consult_session_id"].as_str(), Some(rig.consult_call_id.as_str()));
+    assert_eq!(e["consult_parent_session_id"].as_str(), Some(rig.main_call_id.as_str()));
+    assert_eq!(e["direction"].as_str(), Some(rig.main_direction.as_str()));
+    assert_eq!(e["conference_mode"].as_str(), Some("client_local"));
+    if member_leg {
+        assert!(e["leg_id"].is_string(), "member leg identified: {lefts:?}");
+    } else {
+        assert!(e.get("leg_id").is_none(), "room-level deletion carries no leg: {lefts:?}");
+    }
+    lefts[0].clone()
+}
+
+/// The consulted agent's real leg release: present and NOT marked as a
+/// duplicate (vendor P1-1: B's release must survive the suppression).
+async fn wait_third_party_leg_release(
+    capture: &WebhookCapture,
+    rig: &Local3WayRig,
+) -> serde_json::Value {
+    let release = wait_webhook_matching(
+        capture,
+        "call_hangup",
+        |v| {
+            v["event"]["agent_id"].as_str() == Some("dave")
+                && v["event"]["scope"].as_str() == Some("leg")
+                && v["event"]["leg_role"].as_str() == Some("agent")
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap_or_else(|| panic!("dave's real leg release must be reported"));
+    assert_ne!(
+        release["event"]["consult_released_at_merge"],
+        serde_json::Value::Bool(true),
+        "the third party's real release is never suppressed: {release}"
+    );
+    assert_eq!(
+        release["event"]["call_id"].as_str(),
+        Some(rig.consult_call_id.as_str())
+    );
+    release
+}
+
+/// The chairman's physical consult-leg facts after the merge are duplicates
+/// of the merge-edge release: marked for consumer-side suppression, and the
+/// event's agent_name (when present) is the chairman's own.
+async fn wait_marked_chairman_origin_release(
+    capture: &WebhookCapture,
+    bob_name: Option<&str>,
+) -> serde_json::Value {
+    let released = wait_webhook_matching(
+        capture,
+        "call_consultation_origin",
+        |v| v["event"]["consultation_stage"].as_str() == Some("released"),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the chairman's physical consult-leg release must be reported");
+    assert_eq!(released["event"]["agent_id"].as_str(), Some("bob"));
+    assert_eq!(
+        released["event"]["consult_released_at_merge"],
+        serde_json::Value::Bool(true),
+        "marked as a duplicate of the merge-edge release: {released}"
+    );
+    if let (Some(expected), Some(name)) = (bob_name, released["event"]["agent_name"].as_str()) {
+        assert_eq!(expected, name, "same person or blank: {released}");
+    }
+    released
+}
+
+/// 2.1/2.2 over the real path: both seats released before the room, the room
+/// on the main call, the enums untouched.
 #[tokio::test]
-async fn test_local_three_way_marker_synthesizes_conference_events() -> Result<()> {
+async fn test_local_three_way_agent_consult_releases_seats_and_hangs_the_room_on_the_main_call() -> Result<()> {
+    let _ = tracing_subscriber::fmt().try_init();
+    let capture = WebhookCapture::start().await;
+    let (harness, bob, alice, dave, rig) = merge_real_agent_consult(&capture).await?;
+    assert!(
+        rig.dave_ended.lock().unwrap().is_empty(),
+        "the merge keeps both physical calls up"
+    );
+    let _ = alice.hangup(&rig.alice_main_dialog).await;
+    let _ = bob.hangup(&rig.consult_dialog).await;
+    let _ = bob.stop();
+    let _ = alice.stop();
+    let _ = dave.stop();
+    harness.server.stop();
+    Ok(())
+}
+
+/// Fail closed: a merge marker on a call that is NOT a consult (no parent
+/// linkage, no third party) synthesizes nothing — with or without the
+/// client-local scope marker.
+#[tokio::test]
+async fn test_local_three_way_marker_without_a_consult_synthesizes_nothing() -> Result<()> {
     let _ = tracing_subscriber::fmt().try_init();
     let capture = WebhookCapture::start().await;
     let harness = start_harness(&capture).await?;
@@ -1378,157 +1847,47 @@ async fn test_local_three_way_marker_synthesizes_conference_events() -> Result<(
     alice.register().await?;
     sleep(Duration::from_millis(300)).await;
 
-    // alice → queue → bob answers.
     let offer = create_test_sdp(
         "127.0.0.1",
         portpicker::pick_unused_port().unwrap_or(30250),
         false,
     );
     let dialog = alice.make_call(QUEUE_NUMBER, Some(offer)).await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while bob_call_ids.lock().unwrap().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "queue never dispatched bob"
-        );
-        sleep(Duration::from_millis(50)).await;
-    }
-    sleep(Duration::from_millis(500)).await;
-    let session_id = harness
-        .server
-        .wait_for_active_call(Duration::from_secs(5))
-        .await
-        .expect("queue call must be active");
-    let conf_id = format!("consult-{}", session_id);
-
-    // The legacy presentation marker is also sent by the server-room path.
-    alice.send_update_with_headers(&dialog, vec![
-        rsipstack::sip::Header::UserToUser("consult-state=merged".into()),
-    ]).await?;
-    assert!(wait_webhook_event(&capture, "conference_created", Duration::from_millis(400))
-        .await.is_none(), "the presentation marker alone cannot establish a local room");
-
-    // The caller announces the local 3-way merge edge (bodyless in-dialog
-    // UPDATE carrying the restsend marker).
-    alice
-        .send_update_with_headers(
-            &dialog,
-            vec![rsipstack::sip::Header::UserToUser(
-                "consult-state=merged;conference-scope=local".into(),
-            )],
-        )
-        .await?;
-
-    // `conference_created` — routed by call_id (this is the field that keeps
-    // `send_to_owner` from dropping the event) with the mixer-shaped conf id.
-    let created = wait_webhook_event(&capture, "conference_created", Duration::from_secs(10))
-        .await
-        .expect("webhook must receive conference_created for the local 3-way merge");
-    assert_eq!(
-        created["event"]["conf_id"].as_str(),
-        Some(conf_id.as_str()),
-        "conf_id must be consult-{session_id}: {created}"
-    );
-    assert_eq!(
-        created["event"]["call_id"].as_str(),
-        Some(session_id.as_str()),
-        "conference_created must carry the call id: {created}"
-    );
-    assert_eq!(
-        created["call_id"].as_str(),
-        Some(session_id.as_str()),
-        "top-level call_id must be set (owner routing): {created}"
-    );
-
-    // One `conference_member_joined` per live leg: the caller leg and the
-    // dispatched agent leg — with leg identity, role, and CC attribution.
-    let caller_joined = wait_webhook_matching(
-        &capture,
-        "conference_member_joined",
-        |v| v["event"]["leg_role"].as_str() == Some("caller"),
-        Duration::from_secs(10),
-    )
-    .await
-    .expect("webhook must receive the caller-leg member_joined");
-    assert_eq!(caller_joined["event"]["conf_id"].as_str(), Some(conf_id.as_str()));
-    assert_eq!(
-        caller_joined["event"]["call_id"].as_str(),
-        Some(session_id.as_str())
-    );
     assert!(
-        caller_joined["event"]["leg_id"].is_string(),
-        "synthesized member carries leg_id: {caller_joined}"
+        wait_until(Duration::from_secs(15), || !bob_call_ids.lock().unwrap().is_empty()).await,
+        "queue never dispatched bob"
     );
-    let agent_joined = wait_webhook_matching(
-        &capture,
-        "conference_member_joined",
-        |v| v["event"]["leg_role"].as_str() == Some("agent"),
-        Duration::from_secs(10),
-    )
-    .await
-    .expect("webhook must receive the agent-leg member_joined");
-    assert_eq!(agent_joined["event"]["conf_id"].as_str(), Some(conf_id.as_str()));
-    assert_eq!(
-        agent_joined["event"]["agent_id"].as_str(),
-        Some("bob"),
-        "agent attribution enriches the synthesized event: {agent_joined}"
+    sleep(Duration::from_millis(500)).await;
+    for marker in [
+        "consult-state=merged",
+        "consult-state=merged;conference-scope=local",
+    ] {
+        alice
+            .send_update_with_headers(
+                &dialog,
+                vec![rsipstack::sip::Header::UserToUser(marker.into())],
+            )
+            .await?;
+    }
+    sleep(Duration::from_millis(1200)).await;
+    let synthesized: Vec<String> = capture
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| {
+            v["event_type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("conference_") || t == "call_consultation_released")
+        })
+        .map(|v| v["event_type"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        synthesized.is_empty(),
+        "no consult connection, no room: {synthesized:?}"
     );
-    {
-        let events = capture.received.lock().unwrap();
-        let joined = events
-            .iter()
-            .filter(|v| v["event_type"].as_str() == Some("conference_member_joined"))
-            .count();
-        assert_eq!(joined, 2, "exactly one member_joined per leg: {joined}");
-    }
 
-    // The softphone returns to two separate dialogs without hanging up.
-    alice.send_update_with_headers(&dialog, vec![
-        rsipstack::sip::Header::UserToUser("consult-state=talk".into()),
-    ]).await?;
-    for role in ["caller", "agent"] {
-        wait_webhook_matching(
-            &capture,
-            "conference_member_left",
-            |v| v["event"]["leg_role"].as_str() == Some(role),
-            Duration::from_secs(3),
-        ).await.unwrap_or_else(|| panic!("retrieve must end membership for {role}"));
-    }
-    capture.received.lock().unwrap().retain(|v| {
-        !v["event_type"].as_str().is_some_and(|event| event.starts_with("conference_"))
-    });
-    alice.send_update_with_headers(&dialog, vec![
-        rsipstack::sip::Header::UserToUser("consult-state=merged;conference-scope=local".into()),
-    ]).await?;
-    wait_webhook_event(&capture, "conference_created", Duration::from_secs(3))
-        .await.expect("re-merge on the same dialog must create a room again");
-
-    // Teardown: per-leg `conference_member_left` (LegEnded handler and/or the
-    // session-teardown sweep — exactly once per member either way).
-    alice.hangup(&dialog).await?;
-    for role in ["caller", "agent"] {
-        let left = wait_webhook_matching(
-            &capture,
-            "conference_member_left",
-            |v| v["event"]["leg_role"].as_str() == Some(role),
-            Duration::from_secs(10),
-        )
-        .await
-        .unwrap_or_else(|| {
-            panic!("webhook must receive the {role}-leg conference_member_left")
-        });
-        assert_eq!(left["event"]["conf_id"].as_str(), Some(conf_id.as_str()));
-        assert_eq!(left["event"]["call_id"].as_str(), Some(session_id.as_str()));
-    }
-    {
-        let events = capture.received.lock().unwrap();
-        let lefts = events
-            .iter()
-            .filter(|v| v["event_type"].as_str() == Some("conference_member_left"))
-            .count();
-        assert_eq!(lefts, 2, "exactly one member_left per member: {lefts}");
-    }
-
+    let _ = alice.hangup(&dialog).await;
     bob_pump.abort();
     let _ = bob.stop();
     let _ = alice.stop();
@@ -1536,259 +1895,151 @@ async fn test_local_three_way_marker_synthesizes_conference_events() -> Result<(
     Ok(())
 }
 
-/// 2026-12-02 vendor report acceptance #1-#3 over a REAL agent consult:
-/// a busy queue agent self-dials the consult (UUI `leg=consult`), the queue
-/// dispatches the consulted agent, and the originator's phone announces the
-/// local 3-way merge on the consult dialog. The delivered webhook face must
-/// then show `call_consultation_origin` stage=merged (chairman) and
-/// `call_consultation_outcome` merged (consulted agent) BEFORE the room
-/// events, and the synthesized family attributed to the chairman with the
-/// MAIN call's (inbound) direction — winning over the meta enrichment that
-/// would fill the consulted agent with the consult's outbound direction.
+/// Branch ③-1: the chairman pulls the third party out (hangs the consult
+/// dialog only). ONE deletion attributed to the removed agent, B's real leg
+/// release kept, the chairman's physical consult facts marked as duplicates,
+/// the main call untouched — then U hangs up and the chairman is released on
+/// the main call (vendor scenario A, end to end).
 #[tokio::test]
-async fn test_local_three_way_agent_consult_reports_merged_facts_and_chairman() -> Result<()> {
+async fn test_local_three_way_chairman_removes_the_third_party() -> Result<()> {
     let _ = tracing_subscriber::fmt().try_init();
     let capture = WebhookCapture::start().await;
-    let harness = start_harness(&capture).await?;
-    let proxy_addr = harness.server.proxy_addr;
+    let (harness, bob, alice, dave, rig) = merge_real_agent_consult(&capture).await?;
+    let dave_name = agent_display_name(&capture, "dave");
+    let bob_name = agent_display_name(&capture, "bob");
 
-    let mut bob = make_ua(proxy_addr, "bob");
-    bob.start().await?;
-    bob.register().await?;
-    let bob_seen: SeenCallIds = Arc::new(Mutex::new(Vec::new()));
-    let bob_pump = spawn_answer_pump(bob.clone(), bob_seen.clone());
-
-    let mut alice = make_ua(proxy_addr, "alice");
-    alice.start().await?;
-    alice.register().await?;
-    sleep(Duration::from_millis(300)).await;
-
-    // 1) Main call: customer alice → queue → bob answers → bob busy.
-    let offer =
-        create_test_sdp("127.0.0.1", portpicker::pick_unused_port().unwrap_or(30270), false);
-    alice.make_call(QUEUE_NUMBER, Some(offer)).await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while bob_seen.lock().unwrap().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "queue never dispatched bob"
-        );
-        sleep(Duration::from_millis(50)).await;
-    }
-    wait_webhook_matching(
-        &capture,
-        "queue_agent_connected",
-        |v| v["event"]["agent_id"].as_str() == Some("bob"),
-        Duration::from_secs(10),
-    )
-    .await
-    .expect("bob must be connected on the main call");
-    let main_call_id = {
+    bob.hangup(&rig.consult_dialog).await?;
+    wait_webhook_event(&capture, "conference_member_left", Duration::from_secs(10))
+        .await
+        .expect("the removal must be reported");
+    sleep(Duration::from_millis(800)).await;
+    assert_room_deletion(&capture, &rig, "third_party_removed", "dave", dave_name.as_deref(), true);
+    wait_third_party_leg_release(&capture, &rig).await;
+    wait_marked_chairman_origin_release(&capture, bob_name.as_deref()).await;
+    assert!(
+        wait_until(Duration::from_secs(5), || !rig.dave_ended.lock().unwrap().is_empty()).await,
+        "the removed third party must receive the BYE"
+    );
+    {
         let events = capture.received.lock().unwrap();
-        events
-            .iter()
-            .find(|v| v["event_type"].as_str() == Some("queue_agent_connected"))
-            .and_then(|v| v["call_id"].as_str().map(str::to_string))
-            .expect("connected webhook carries the main call id")
-    };
-    // Presence lifecycle (Ringing → Busy) is owned by the CC session hooks
-    // and covered by the cc addon's own tests; this e2e seeds the settled
-    // Busy state so the consult flow starts from the production shape.
-    harness
-        .cc_registry
-        .update_status(
-            "bob",
-            rustpbx::addons::cc::agent::AgentStatus::Busy {
-                call_id: main_call_id.clone(),
-                since: std::time::Instant::now(),
-            },
-        )
-        .await?;
-
-    // 2) The consulted agent joins the skill group only now, so the first
-    // dispatch deterministically hit bob.
-    harness
-        .cc_registry
-        .register("dave".to_string(), vec!["support".to_string()], 1)
-        .await?;
-    harness
-        .cc_registry
-        .update_status("dave", rustpbx::addons::cc::agent::AgentStatus::Idle)
-        .await?;
-    let mut dave = make_ua(proxy_addr, "dave");
-    dave.start().await?;
-    dave.register().await?;
-    let dave_seen: SeenCallIds = Arc::new(Mutex::new(Vec::new()));
-    let dave_pump = spawn_answer_pump(dave.clone(), dave_seen.clone());
-
-    // 3) Busy bob self-dials the consult (device UUI `leg=consult`) → queue
-    // dispatches dave → the originator's stage reaches `connected`.
-    let consult_offer =
-        create_test_sdp("127.0.0.1", portpicker::pick_unused_port().unwrap_or(30271), false);
-    let consult_dialog = bob
-        .make_call_with_headers(
-            QUEUE_NUMBER,
-            Some(consult_offer),
-            vec![(
-                "User-to-User".to_string(),
-                "self-dial;encoding=ascii;purpose=call-center;leg=consult".to_string(),
-            )],
-        )
-        .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while dave_seen.lock().unwrap().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "queue never dispatched dave on the consult"
+        let chairman_released_on_main = events.iter().any(|v| {
+            v["event_type"].as_str() == Some("call_hangup")
+                && v["event"]["call_id"].as_str() == Some(rig.main_call_id.as_str())
+                && v["event"]["agent_id"].as_str() == Some("bob")
+        });
+        assert!(!chairman_released_on_main, "A stays on the main call after removing B");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|v| v["event_type"].as_str() == Some("conference_member_joined"))
+                .count(),
+            1
         );
-        sleep(Duration::from_millis(50)).await;
     }
-    wait_webhook_matching(
+
+    // U hangs up → the chairman's release on the main call.
+    alice.hangup(&rig.alice_main_dialog).await?;
+    let chairman_release = wait_webhook_matching(
         &capture,
-        "call_consultation_origin",
-        |v| v["event"]["consultation_stage"].as_str() == Some("connected"),
+        "call_hangup",
+        |v| {
+            v["event"]["call_id"].as_str() == Some(rig.main_call_id.as_str())
+                && v["event"]["agent_id"].as_str() == Some("bob")
+                && v["event"]["scope"].as_str() == Some("leg")
+                && v["event"]["leg_role"].as_str() == Some("agent")
+        },
         Duration::from_secs(10),
     )
     .await
-    .expect("consult connected stage must be reported");
-    sleep(Duration::from_millis(400)).await;
+    .expect("U's hangup releases the chairman on the main call");
+    assert_eq!(chairman_release["event"]["hangup_by"].as_str(), Some("caller"));
 
-    // 4) The merge announcement rides the consult dialog.
+    let _ = bob.stop();
+    let _ = alice.stop();
+    let _ = dave.stop();
+    harness.server.stop();
+    Ok(())
+}
+
+/// Branch ③-3: the chairman hangs the whole call up (both merged dialogs).
+/// ONE room-level deletion attributed to the chairman with `chairman_exit`,
+/// B's real leg release kept.
+#[tokio::test]
+async fn test_local_three_way_chairman_hangup_reports_chairman_exit() -> Result<()> {
+    let _ = tracing_subscriber::fmt().try_init();
+    let capture = WebhookCapture::start().await;
+    let (harness, bob, alice, dave, rig) = merge_real_agent_consult(&capture).await?;
+    let bob_name = agent_display_name(&capture, "bob");
+
+    bob.hangup(&rig.bob_main_dialog).await?;
+    bob.hangup(&rig.consult_dialog).await?;
+    wait_webhook_event(&capture, "conference_member_left", Duration::from_secs(10))
+        .await
+        .expect("the chairman's exit must be reported");
+    sleep(Duration::from_millis(800)).await;
+    assert_room_deletion(&capture, &rig, "chairman_exit", "bob", bob_name.as_deref(), false);
+    wait_third_party_leg_release(&capture, &rig).await;
+    assert!(
+        wait_until(Duration::from_secs(5), || !rig.dave_ended.lock().unwrap().is_empty()).await,
+        "B is released with the chairman's exit"
+    );
+
+    let _ = alice.hangup(&rig.alice_main_dialog).await;
+    let _ = bob.stop();
+    let _ = alice.stop();
+    let _ = dave.stop();
+    harness.server.stop();
+    Ok(())
+}
+
+/// Branch ③-4 / P0-4: the user hangs up FIRST while all three are on. Nobody
+/// else hangs anything up — the server-side safety net must end the
+/// consultation itself, after its grace window (the BYE reaches B late
+/// enough to be the net's, and it does reach B: no member left hanging).
+#[tokio::test]
+async fn test_local_three_way_user_hangup_first_is_torn_down_by_the_safety_net() -> Result<()> {
+    let _ = tracing_subscriber::fmt().try_init();
+    let capture = WebhookCapture::start().await;
+    let (harness, bob, alice, dave, rig) = merge_real_agent_consult(&capture).await?;
+    let bob_name = agent_display_name(&capture, "bob");
+
+    let user_hungup_at = std::time::Instant::now();
+    alice.hangup(&rig.alice_main_dialog).await?;
+    // The production device reacts to the main call dying by dropping back
+    // to the consult-only state at once: a `talk` edge on the consult dialog
+    // within ~100ms of the user's BYE — before the safety net has polled.
+    // (prd-cc 2026-12-09: that edge used to retire the net and the consulted
+    // party stayed on the line.)
+    sleep(Duration::from_millis(100)).await;
     bob.send_update_with_headers(
-        &consult_dialog,
-        vec![rsipstack::sip::Header::UserToUser(
-            "consult-state=merged;conference-scope=local".into(),
-        )],
+        &rig.consult_dialog,
+        vec![rsipstack::sip::Header::UserToUser("consult-state=talk".into())],
     )
     .await?;
 
-    // 5) merged facts before the room events, attribution to the chairman.
-    let origin_merged = wait_webhook_matching(
-        &capture,
-        "call_consultation_origin",
-        |v| v["event"]["consultation_stage"].as_str() == Some("merged"),
-        Duration::from_secs(10),
-    )
-    .await
-    .expect("the merge must advance the originator's dialog to stage=merged");
-    assert_eq!(
-        origin_merged["event"]["agent_id"].as_str(),
-        Some("bob"),
-        "chairman attribution on the merged stage: {origin_merged}"
-    );
-    let outcome_merged = wait_webhook_matching(
-        &capture,
-        "call_consultation_outcome",
-        |v| v["event"]["consultation_outcome"].as_str() == Some("merged"),
-        Duration::from_secs(10),
-    )
-    .await
-    .expect("the consulted agent's merged disposition");
-    assert_eq!(
-        outcome_merged["event"]["agent_id"].as_str(),
-        Some("dave"),
-        "the consulted agent owns the merged disposition: {outcome_merged}"
-    );
-
-    // The main call's own direction is the expected conference direction —
-    // whatever the topology (trunk-inbound customer or registered user
-    // dialing the queue) reads back faithfully.
-    let main_call_id = origin_merged["event"]["consult_parent_session_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let expected_direction = {
-        let events = capture.received.lock().unwrap();
-        events
-            .iter()
-            .find(|v| {
-                v["event_type"].as_str() == Some("call_created")
-                    && v["call_id"].as_str() == Some(main_call_id.as_str())
-            })
-            .and_then(|v| v["event"]["direction"].as_str().map(str::to_string))
-            .expect("the main call's call_created carries its direction")
-    };
-
-    let created = wait_webhook_event(&capture, "conference_created", Duration::from_secs(10))
+    wait_webhook_event(&capture, "conference_member_left", Duration::from_secs(10))
         .await
-        .expect("room creation must be reported");
-    assert_eq!(
-        created["event"]["agent_id"].as_str(),
-        Some("bob"),
-        "chairman wins over the consulted-agent enrichment: {created}"
+        .expect("the room must end with the user's hangup");
+    assert!(
+        wait_until(Duration::from_secs(10), || !rig.dave_ended.lock().unwrap().is_empty()).await,
+        "the safety net must hang the consulted party up"
     );
-    assert_eq!(
-        created["event"]["direction"].as_str(),
-        Some(expected_direction.as_str()),
-        "the conference direction must be the MAIN call direction: {created}"
+    sleep(Duration::from_millis(800)).await;
+    let bye_at = rig.dave_ended.lock().unwrap()[0].1;
+    let elapsed = bye_at.duration_since(user_hungup_at);
+    assert!(
+        elapsed >= Duration::from_millis(1300),
+        "the net honors its grace window before tearing the leg down: {elapsed:?}"
     );
-    let consult_call_id = created["event"]["call_id"].as_str().unwrap().to_string();
-    assert_ne!(
-        main_call_id, consult_call_id,
-        "the conference family must link the MAIN call, not itself"
+    assert!(
+        elapsed <= Duration::from_secs(8),
+        "the net fires within poll + grace, not on some later timer: {elapsed:?}"
     );
+    assert_room_deletion(&capture, &rig, "parent_call_ended", "bob", bob_name.as_deref(), false);
+    wait_third_party_leg_release(&capture, &rig).await;
+    wait_marked_chairman_origin_release(&capture, bob_name.as_deref()).await;
 
-    // Capture-order: merged facts strictly before the room creation.
-    {
-        let events = capture.received.lock().unwrap();
-        let position_of = |t: &str, stage: &str| {
-            events
-                .iter()
-                .position(|v| {
-                    v["event_type"].as_str() == Some(t)
-                        && v["event"]["consultation_stage"].as_str() == Some(stage)
-                        || (t == "call_consultation_outcome"
-                            && v["event_type"].as_str() == Some(t)
-                            && v["event"]["consultation_outcome"].as_str() == Some(stage))
-                })
-                .unwrap_or_else(|| panic!("{t}:{stage} missing from the capture"));
-            events
-                .iter()
-                .position(|v| {
-                    (v["event_type"].as_str() == Some("call_consultation_origin")
-                        && v["event"]["consultation_stage"].as_str() == Some(stage))
-                        || (v["event_type"].as_str() == Some("call_consultation_outcome")
-                            && v["event"]["consultation_outcome"].as_str() == Some(stage))
-                })
-                .expect("{t}:{stage} missing")
-        };
-        let created_at = events
-            .iter()
-            .position(|v| v["event_type"].as_str() == Some("conference_created"))
-            .expect("conference_created missing");
-        let origin_at = position_of("call_consultation_origin", "merged");
-        let outcome_at = position_of("call_consultation_outcome", "merged");
-        assert!(
-            origin_at < created_at && outcome_at < created_at,
-            "merged facts must precede the room events: origin={origin_at} outcome={outcome_at} created={created_at}"
-        );
-    }
-
-    // Member joins: one per live leg, chairman attribution on each.
-    let joined: Vec<serde_json::Value> = {
-        let events = capture.received.lock().unwrap();
-        events
-            .iter()
-            .filter(|v| v["event_type"].as_str() == Some("conference_member_joined"))
-            .cloned()
-            .collect()
-    };
-    assert_eq!(joined.len(), 2, "one member_joined per live leg: {joined:?}");
-    for event in &joined {
-        assert_eq!(
-            event["event"]["agent_id"].as_str(),
-            Some("bob"),
-            "joins are the chairman's business action: {event}"
-        );
-        assert_eq!(
-            event["event"]["direction"].as_str(),
-            Some(expected_direction.as_str()),
-            "joins carry the main-call direction: {event}"
-        );
-    }
-
-    bob_pump.abort();
-    dave_pump.abort();
+    let _ = bob.hangup(&rig.consult_dialog).await;
     let _ = bob.stop();
     let _ = alice.stop();
     let _ = dave.stop();

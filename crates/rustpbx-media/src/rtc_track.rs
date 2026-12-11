@@ -27,12 +27,12 @@ impl RtcTrack {
 
     pub fn new_with_video(
         track_id: String,
-        config: RtcConfiguration,
+        mut config: RtcConfiguration,
         rtp_map: Vec<negotiate::CodecInfo>,
         video_capabilities: Vec<rustrtc::config::VideoCapability>,
     ) -> Self {
-        let _handle = tokio::runtime::Handle::try_current();
-        let _guard = _handle.as_ref().ok().map(|h| h.enter());
+        let enter_handle = crate::runtime::bind_peer(&mut config);
+        let _guard = enter_handle.as_ref().map(|h| h.enter());
         let pc = PeerConnection::new(config);
 
         let (tx, audio_track, _) =
@@ -160,10 +160,9 @@ impl RtcTrack {
 impl Drop for RtcTrack {
     fn drop(&mut self) {
         debug!(track_id = %self.track_id, "RtcTrack dropping, closing PeerConnection");
-        // pc.close() calls tokio::spawn internally in rustrtc.
-        // During runtime shutdown this would panic → double-panic → SIGABRT.
-        if tokio::runtime::Handle::try_current().is_ok() {
-            self.pc.close();
-        }
+        // pc.close() uses config.runtime_handle when set and falls back to
+        // Handle::try_current() when unconfigured, so it is safe during
+        // runtime teardown.
+        self.pc.close();
     }
 }

@@ -661,7 +661,10 @@ async fn test_custom_saver_writes_full_schema() {
         "custom saver should succeed: {:?}",
         result.err()
     );
-    assert_eq!(count_rows(&db, table).await, 16);
+    assert_eq!(
+        count_rows(&db, table).await,
+        DEFAULT_CALL_RECORD_BATCH_SIZE as i64
+    );
 }
 
 // ── RotatingSqliteSaver ─────────────────────────────────────────────────────
@@ -3490,4 +3493,180 @@ async fn enabled_cipher_end_to_end_normal_flow() {
     let deciphered = enciphered.replace("e1.cfg.pw", "pw");
     assert_ne!(enciphered, doc);
     assert_eq!(deciphered, doc);
+}
+
+#[tokio::test]
+async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailingSaver;
+    #[async_trait::async_trait]
+    impl CallRecordSaver for FailingSaver {
+        async fn save(&self, _records: &[CallRecord]) -> anyhow::Result<Vec<String>> {
+            Err(anyhow::anyhow!("simulated database write failure"))
+        }
+    }
+
+    struct TrackingHook {
+        enriched: Arc<AtomicUsize>,
+        completed: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl CallRecordHook for TrackingHook {
+        async fn on_record_enrich(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
+            self.enriched.fetch_add(records.len(), Ordering::SeqCst);
+            Ok(())
+        }
+        async fn on_record_completed(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
+            self.completed.fetch_add(records.len(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct CapturingOverflow(Mutex<Vec<CallRecord>>);
+    impl CallRecordOverflowHandler for CapturingOverflow {
+        fn on_overflow(&self, record: CallRecord) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+
+    let enriched = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let overflow = Arc::new(CapturingOverflow(Mutex::new(Vec::new())));
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+
+    let mut manager = CallRecordManager {
+        batch_size: 4,
+        sender: sender.clone(),
+        overflow: Some(overflow.clone()),
+        stats: Arc::new(CallRecordStats::new()),
+        channel_capacity: 8,
+        track_queue_latency: false,
+        cancel_token: CancellationToken::new(),
+        receiver,
+        saver: Box::new(FailingSaver),
+        hooks: vec![Box::new(TrackingHook {
+            enriched: enriched.clone(),
+            completed: completed.clone(),
+        })],
+    };
+
+    let mut r1 = make_record();
+    r1.call_id = "save-fail-1".to_string();
+    r1.details.metadata = None;
+    let mut r2 = make_record();
+    r2.call_id = "save-fail-2".to_string();
+    r2.details.metadata = None;
+
+    sender.send(r1).await.unwrap();
+    sender.send(r2).await.unwrap();
+    drop(sender);
+    drop(manager.sender.clone());
+
+    // Close the manager's own sender clone by replacing or cancelling after drain.
+    let cancel = manager.cancel_token.clone();
+    let serve_handle = tokio::spawn(async move {
+        manager.serve().await;
+    });
+
+    // Wait briefly for the batch to be processed, then trigger shutdown.
+    for _ in 0..50 {
+        if overflow.0.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancel.cancel();
+    // Wait for serve to exit (or abort after timeout — note manager holds its own sender, so
+    // shutdown_timeout is 5s; drop not possible from outside, so check assertions directly).
+    serve_handle.abort();
+
+    assert_eq!(enriched.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        completed.load(Ordering::SeqCst),
+        0,
+        "on_record_completed must not run for records that failed to save"
+    );
+
+    let captured = overflow.0.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    let ids: Vec<&str> = captured.iter().map(|r| r.call_id.as_str()).collect();
+    assert_eq!(ids, vec!["save-fail-1", "save-fail-2"]);
+    for rec in captured.iter() {
+        let meta = rec
+            .details
+            .metadata
+            .as_ref()
+            .expect("overflowed record should have metadata");
+        assert!(
+            meta.get("self_ip")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty()),
+            "self_ip must be stamped on save-failed overflow record"
+        );
+        assert!(
+            meta.get("hostname")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty()),
+            "hostname must be stamped on save-failed overflow record"
+        );
+    }
+}
+
+#[test]
+fn test_call_record_row_from_record_extracts_media_quality() {
+    let mut rec = make_record();
+    let mut meta = HashMap::new();
+    meta.insert(
+        "media_quality".to_string(),
+        serde_json::json!([
+            {"side": "A", "loss_pct": 1.25, "jitter_us": 4500.0, "rtt_us": 22000.0},
+            {"side": "B", "loss_pct": 0.5, "jitter_us": 2000.0, "rtt_us": 15000.0}
+        ]),
+    );
+    rec.details.metadata = Some(meta);
+
+    rec.details.direction = "inbound".to_string();
+    let inbound_row = CallRecordRow::from_record(&rec);
+    assert_eq!(inbound_row.media_loss_pct, Some(1.25));
+    assert_eq!(inbound_row.media_jitter_ms, Some(4.5));
+    assert_eq!(inbound_row.media_rtt_ms, Some(22.0));
+
+    rec.details.direction = "outbound".to_string();
+    let outbound_row = CallRecordRow::from_record(&rec);
+    assert_eq!(outbound_row.media_loss_pct, Some(0.5));
+    assert_eq!(outbound_row.media_jitter_ms, Some(2.0));
+    assert_eq!(outbound_row.media_rtt_ms, Some(15.0));
+}
+
+#[tokio::test]
+async fn test_manager_shutdown_exits_immediately_when_external_senders_dropped() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let manager = CallRecordManagerBuilder::new()
+        .with_main_db(db)
+        .build()
+        .await
+        .unwrap();
+    let sender = manager.sender.clone();
+    let cancel = manager.cancel_token.clone();
+    let serve_handle = tokio::spawn(async move {
+        manager.serve().await;
+    });
+
+    tokio::task::yield_now().await;
+    let started = std::time::Instant::now();
+    cancel.cancel();
+    drop(sender);
+    tokio::time::timeout(Duration::from_millis(250), serve_handle)
+        .await
+        .expect("CallRecordManager::serve must exit immediately once external senders drop")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "shutdown drain should exit immediately instead of waiting 5s"
+    );
 }

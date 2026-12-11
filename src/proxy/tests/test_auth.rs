@@ -478,7 +478,7 @@ async fn test_guest_call_allowed_extension() {
     let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
 
     let data_context = Arc::new(
-        ProxyDataContext::new(config.clone(), None)
+        ProxyDataContext::new(config.clone(), None, None)
             .await
             .expect("failed to init proxy data context for auth test"),
     );
@@ -495,7 +495,12 @@ async fn test_guest_call_allowed_extension() {
         rtp_config: ArcSwap::new(Arc::new(RtpConfig::default())),
         sip_contact_config: ArcSwap::new(Arc::new(SipContactConfig::default())),
         network_profiles: ArcSwap::new(Arc::new(Vec::new())),
-        default_network_profile_id: ArcSwap::new(Arc::new("default".to_string())),
+        default_network_profile: ArcSwap::new(Arc::new(
+            crate::proxy::server::build_global_default_network_profile(
+                &crate::config::RtpConfig::default(),
+                &crate::config::SipContactConfig::default(),
+            ),
+        )),
         media_proxy: ArcSwap::new(Arc::new(MediaProxyMode::default())),
         recording_policy: Arc::new(ArcSwap::new(Arc::new(None))),
         proxy_config: ArcSwap::from_pointee(config.as_ref().clone()),
@@ -512,7 +517,7 @@ async fn test_guest_call_allowed_extension() {
         registration_response_hook: None,
         call_router: None,
         locator,
-        callrecord_sender: None,
+        callrecord_sender: Arc::new(arc_swap::ArcSwapOption::empty()),
         callrecord_overflow: None,
         endpoint,
         // Direct construction (no builder snapshot): empty listen list keeps

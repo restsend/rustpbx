@@ -196,6 +196,35 @@ mod tests {
         }
     }
 
+
+    /// Credential-scope cipher producing valid `e1.cred.<value>` envelopes:
+    /// the round-2 MFA storage path fail-closes on non-envelope values, so
+    /// the fixture must mint real envelopes (unlike the identity cipher).
+    struct CredentialEnvelopeCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for CredentialEnvelopeCipher {
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    if v.is_empty() || v.starts_with("e1.cred.") {
+                        v.to_string()
+                    } else {
+                        format!("e1.cred.{v}")
+                    }
+                })
+                .collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| v.strip_prefix("e1.cred.").unwrap_or(v).to_string())
+                .collect())
+        }
+    }
+
     async fn commercial_state(
         require_mfa: bool,
     ) -> (
@@ -221,6 +250,11 @@ mod tests {
             .with_config(config)
             .with_skip_sip_bind()
             .with_extra_addons(StdArc::new(vec![addon]))
+            .with_cipher(rustpbx_crypto::CipherHandles {
+                cdr: StdArc::new(rustpbx_crypto::IdentityCipher),
+                config: StdArc::new(rustpbx_crypto::IdentityCipher),
+                credential: StdArc::new(CredentialEnvelopeCipher),
+            })
             .build()
             .await
             .expect("build app state");
@@ -338,7 +372,14 @@ mod tests {
             .expect("query user")
             .expect("user exists");
         assert!(reloaded.mfa_enabled);
-        assert_eq!(reloaded.mfa_secret.as_deref(), Some(secret.as_str()));
+        // Round-2 contract: the secret is stored under the credential
+        // envelope (e1.cred.<base32>); the verification path decodes it.
+        let stored = reloaded.mfa_secret.as_deref().expect("mfa secret stored");
+        assert!(
+            stored.starts_with("e1.cred."),
+            "mfa secret must be credential-enveloped: {stored}"
+        );
+        assert!(stored.ends_with(secret.as_str()), "envelope must wrap the base32 secret");
         app.token().cancel();
         std::fs::remove_dir_all(dir).ok();
     }

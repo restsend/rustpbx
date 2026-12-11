@@ -14,9 +14,10 @@ pub mod ingress_stall;
 pub mod ingress_tap;
 pub mod leg;
 
-/// Spawn a task that inherits the caller's tracing span (native log
-/// correlation contract): events inside the task stay attributable to the
-/// call. Equivalent to `tokio::spawn` when no span is current.
+/// Spawn a task on the dedicated media runtime (when configured) while
+/// inheriting the caller's tracing span (native log correlation contract):
+/// events inside the task stay attributable to the call. Falls back to
+/// `tokio::spawn` when no media runtime is configured.
 pub fn spawn_inherited<T>(future: T) -> tokio::task::JoinHandle<T::Output>
 where
     T: std::future::Future + Send + 'static,
@@ -24,7 +25,7 @@ where
 {
     use tracing::Instrument;
     let span = tracing::Span::current();
-    tokio::spawn(future.instrument(span))
+    crate::runtime::media_spawn(future.instrument(span))
 }
 pub mod leg_id;
 pub mod leg_stats;

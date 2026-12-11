@@ -281,6 +281,7 @@ impl Default for RetryConfig {
                 },
                 ignore_prompt_dtmf: false,
                 wait_for_result: false,
+                transfer_timeouts: None,
                 next: None,
                 step_id: None,
                 step_name: None,

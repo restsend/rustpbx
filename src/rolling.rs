@@ -217,6 +217,23 @@ pub struct RollingRuntime {
     /// predecessor side: how to close live client connections (drain-time
     /// idle eviction). Populated by `ws.rs` for bridged WebSocket sessions.
     real_closes: dashmap::DashMap<(String, SocketAddr), Arc<dyn Fn() + Send + Sync>>,
+    /// Wire Call-ID → owning connection (kind, peer). Populated by ws.rs on
+    /// every inbound SIP frame (cheap substring sniff) so the drain-time
+    /// eviction can tell WHICH connection actually carries a live dialog.
+    /// RFC 7118 §5.2 makes WSS UAs put a random DOMAIN in Contact, so the
+    /// address-based attribution used for plain-UDP peers is impossible for
+    /// them — without this table the eviction loop had to skip the entire
+    /// round whenever any domain-Contact dialog existed, which pinned WSS
+    /// agents to the draining generation for its whole lifetime (field
+    /// 2026-12-10 lc2enl4en: new call rejected 503 mid-handover).
+    callid_owners: dashmap::DashMap<String, (String, SocketAddr)>,
+    /// Per-connection last-signaling-activity (unix ms). The drain eviction
+    /// skips connections with recent activity so it never rips a REGISTER
+    /// digest exchange (or any in-flight transaction) out from under a
+    /// live client — field 2026-12-10 19:12: REGISTER mid-handshake was
+    /// evicted, the transaction was cancelled and the client got a bogus
+    /// 501 Not Implemented for a REGISTER.
+    conn_last_seen: dashmap::DashMap<(String, SocketAddr), i64>,
     /// Extra "do not evict connections yet" gates (e.g. the CC queue has
     /// waiters → agents must stay reachable by the draining queue).
     busy_predicates: std::sync::Mutex<Vec<Arc<dyn Fn() -> bool + Send + Sync>>>,
@@ -267,6 +284,8 @@ impl RollingRuntime {
             sip: std::sync::Mutex::new(None),
             udp_relays: std::sync::Mutex::new(Vec::new()),
             real_closes: dashmap::DashMap::new(),
+            callid_owners: dashmap::DashMap::new(),
+            conn_last_seen: dashmap::DashMap::new(),
             busy_predicates: std::sync::Mutex::new(Vec::new()),
             token: CancellationToken::new(),
             udp_close: std::sync::RwLock::new(CancellationToken::new()),
@@ -742,6 +761,64 @@ impl RollingRuntime {
 
     pub fn unregister_real_close(&self, kind: &str, peer: SocketAddr) {
         self.real_closes.remove(&(kind.to_string(), peer));
+        // Drop the Call-ID attributions that pointed at this connection —
+        // otherwise the table grows once per Call-ID for the life of the
+        // process, and a recycled peer address inherits stale ownership.
+        self.callid_owners.retain(|_, owner| {
+            !(owner.0 == kind && owner.1 == peer)
+        });
+    }
+
+    /// Record that `callid` (wire format, as seen in the SIP frame) travels
+    /// on the connection `(kind, peer)`. Called by ws.rs for every parsed
+    /// inbound SIP frame; idempotent per Call-ID.
+    pub fn register_call_owner(&self, callid: &str, kind: &str, peer: SocketAddr) {
+        self.callid_owners
+            .insert(callid.to_string(), (kind.to_string(), peer));
+        self.touch_conn_activity(kind, peer);
+    }
+
+    /// Mark a connection as recently active (any parsed inbound SIP frame).
+    const CONN_ACTIVITY_GRACE_MS: i64 = 30_000;
+
+    pub fn touch_conn_activity(&self, kind: &str, peer: SocketAddr) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.conn_last_seen.insert((kind.to_string(), peer), now);
+    }
+
+    fn conn_recently_active(&self, key: &(String, SocketAddr)) -> bool {
+        self.conn_last_seen
+            .get(key)
+            .map(|seen| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                now - *seen < Self::CONN_ACTIVITY_GRACE_MS
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether the connection `(kind, peer)` carries any live dialog. A
+    /// connection owns a live dialog when the dialog's Call-ID (full or
+    /// wire form) was last seen on it.
+    fn connection_has_live_dialog(
+        &self,
+        kind: &str,
+        peer: &SocketAddr,
+        live_call_ids: &[String],
+    ) -> bool {
+        live_call_ids
+            .iter()
+            .any(|callid| {
+                self.callid_owners
+                    .get(callid)
+                    .map(|owner| owner.0 == kind && owner.1 == *peer)
+                    .unwrap_or(false)
+            })
     }
 
     /// Register an extra busy gate for the eviction loop (e.g. the CC queue
@@ -1200,62 +1277,55 @@ impl RollingRuntime {
                             debug!("rolling: eviction paused — queue has waiters (busy gate active)");
                             continue;
                         }
-                        // RFC 7118 §5.2: WebSocket UAs put a random (often
-                        // DOMAIN) host in Contact — such a dialog cannot be
-                        // attributed to a connection by address. If any live
-                        // dialog is unattributable, skip the whole round:
-                        // evicting blind here is what killed the xwork call
-                        // on dev-1 (2026-12-09 10:49:54: both UA connections
-                        // evicted at engage+0.4s while a call was live; the
-                        // next UPDATE was never dispatched and the call died
-                        // via rtpTimeout at +57s).
-                        let mut domain_contact_dialogs = 0usize;
-                        let busy: HashSet<(String, u16)> = sip
-                            .dialog_layer
-                            .all_dialog_ids()
+                        // Connection-level liveness: a connection stays if it
+                        // actually carries a live dialog (Call-ID last seen on
+                        // it). WSS UAs put a random DOMAIN in Contact
+                        // (RFC 7118 §5.2), so address-based attribution is
+                        // impossible — the callid_owners table (populated by
+                        // ws.rs frame sniffing) resolves the owner instead.
+                        // The historical "skip the whole round when a
+                        // domain-Contact dialog exists" is gone: it pinned
+                        // every WSS agent to the draining generation for its
+                        // whole lifetime, so new calls on those connections
+                        // were rejected 503 mid-handover (field 2026-12-10
+                        // lc2enl4en). Blind eviction (which killed the xwork
+                        // call on dev-1, 2026-12-09 10:49) stays impossible:
+                        // only connections without live dialogs are evicted.
+                        let live = live_call_ids(&sip);
+                        let busy: HashSet<(String, SocketAddr)> = live
                             .iter()
-                            .filter_map(|id| {
-                                let dialog = sip.dialog_layer.get_dialog_with(id)?;
-                                let contact = dialog.remote_contact()?;
-                                if !matches!(
-                                    contact.host(),
-                                    rsipstack::rsip::Host::Domain(_)
-                                ) {
-                                    return Some((
-                                        contact.host().to_string(),
-                                        contact
-                                            .host_with_port
-                                            .port
-                                            .map(|p| p.0)
-                                            .unwrap_or(0),
-                                    ));
-                                }
-                                domain_contact_dialogs += 1;
-                                None
+                            .filter_map(|callid| {
+                                runtime.callid_owners.get(callid).map(|e| e.clone())
                             })
                             .collect();
-                        if domain_contact_dialogs > 0 {
-                            info!(
-                                domain_contact_dialogs,
-                                "rolling: eviction skipped — live dialog Contact host is a domain (unattributable to a connection; evicting blind would kill its call)"
-                            );
-                            continue;
-                        }
                         // Paced eviction: at most EVICT_BATCH_CAP connections
                         // per round, each with a small random gap — a mass
                         // disconnect would thundering-herd the successor with
                         // simultaneous TLS handshakes + REGISTERs.
+                        // Recent-signaling grace: a connection whose last
+                        // SIP frame is <30s old may be mid-transaction (REGISTER
+                        // digest is two exchanges 25s apart) — evicting it
+                        // cancels the in-flight transaction and hands the
+                        // client a bogus 501. Idle for 30s+ = no calls AND no
+                        // registration keepalive → safe to re-home.
                         let evictable: Vec<(String, SocketAddr)> = runtime
                             .real_closes
                             .iter()
                             .map(|e| e.key().clone())
-                            .filter(|key| !busy.contains(&(key.1.ip().to_string(), key.1.port())))
+                            .filter(|key| {
+                                !busy.contains(&(key.0.clone(), key.1))
+                                    && !runtime.conn_recently_active(key)
+                            })
                             .collect();
                         let batch = select_evict_batch(&evictable, EVICT_BATCH_CAP);
                         let mut evicted = 0usize;
                         for key in batch {
                             if let Some((_, close_fn)) = runtime.real_closes.remove(&key) {
                                 debug!(peer = %key.1, kind = %key.0, "rolling: evicting idle connection");
+                                runtime
+                                    .callid_owners
+                                    .retain(|_, owner| !(owner.0 == key.0 && owner.1 == key.1));
+                                runtime.conn_last_seen.remove(&key);
                                 close_fn();
                                 evicted += 1;
                                 // Spread the disconnects inside the round.
@@ -2129,6 +2199,54 @@ pub async fn ami_forward_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callid_owner_registration_and_cleanup() {
+        let rt = test_runtime();
+        let a1: SocketAddr = "10.7.0.3:5060".parse().unwrap();
+        let a2: SocketAddr = "10.7.0.4:5060".parse().unwrap();
+
+        rt.register_call_owner("call-one", "Ws", a1);
+        rt.register_call_owner("call-two", "Ws", a1);
+        rt.register_call_owner("call-three", "Ws", a2);
+        assert_eq!(rt.callid_owners.len(), 3);
+
+        // Re-register same Call-ID (idempotent, ownership moves).
+        rt.register_call_owner("call-one", "Ws", a2);
+        assert_eq!(rt.callid_owners.len(), 3);
+        assert_eq!(
+            rt.callid_owners.get("call-one").map(|e| e.1),
+            Some(a2)
+        );
+
+        // Unregistering a connection drops only the attributions that point
+        // at it — call-one was MOVED to a2, so it survives; call-two still
+        // points at a1 and is dropped.
+        rt.unregister_real_close("Ws", a1);
+        assert!(
+            rt.callid_owners.contains_key("call-one"),
+            "call-one moved to a2 — must survive a1's unregister"
+        );
+        assert!(
+            !rt.callid_owners.contains_key("call-two"),
+            "call-two owned by a1 — must be dropped with a1"
+        );
+        assert!(rt.callid_owners.contains_key("call-three"));
+    }
+
+    #[test]
+    fn connection_has_live_dialog_matches_owner() {
+        let rt = test_runtime();
+        let a1: SocketAddr = "10.7.0.3:5060".parse().unwrap();
+        let a2: SocketAddr = "10.7.0.4:5060".parse().unwrap();
+        rt.register_call_owner("live-call", "Ws", a1);
+
+        let live = vec!["live-call".to_string()];
+        assert!(rt.connection_has_live_dialog("Ws", &a1, &live));
+        assert!(!rt.connection_has_live_dialog("Ws", &a2, &live));
+        assert!(!rt.connection_has_live_dialog("Ws", &a1, &[]));
+    }
+
 
     fn test_runtime() -> Arc<RollingRuntime> {
         RollingRuntime::new(RollingConfig::default(), "0.0.0.0:18081")

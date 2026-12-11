@@ -249,6 +249,24 @@ pub async fn sip_ws_handler(
                                         raw_message = text,
                                         "WebSocket received"
                                     );
+                                    // Record which connection carries this
+                                    // Call-ID — the drain-time eviction needs
+                                    // the attribution (RFC 7118 puts a random
+                                    // domain in Contact, so the address of the
+                                    // peer cannot be derived from the dialog).
+                                    if let Some(rolling) = rolling.as_ref() {
+                                        if let Some(call_id) = sip_msg
+                                            .call_id_header()
+                                            .ok()
+                                            .map(|c| c.value().to_string())
+                                        {
+                                            rolling.register_call_owner(
+                                                &call_id,
+                                                conn_kind,
+                                                client_addr.addr,
+                                            );
+                                        }
+                                    }
                                     let mut msg = sip_msg;
                                     if let Err(e) =
                                         force_channel_via_stamp(&mut msg, client_addr.addr, transport_type)

@@ -69,8 +69,11 @@ pub struct SipServerInner {
     pub http_client: reqwest::Client,
     pub rtp_config: ArcSwap<RtpConfig>,
     pub sip_contact_config: ArcSwap<SipContactConfig>,
+    /// Named `[[network_profile]]` overrides (for trunks and HTTP routes).
     pub network_profiles: ArcSwap<Vec<NetworkProfile>>,
-    pub default_network_profile_id: ArcSwap<String>,
+    /// Pre-resolved default network profile: either the named profile selected
+    /// by `default_network_profile`, or generated from top-level global config.
+    pub default_network_profile: ArcSwap<NetworkProfile>,
     pub media_proxy: ArcSwap<MediaProxyMode>,
     pub proxy_config: ArcSwap<ProxyConfig>,
     pub data_context: Arc<ProxyDataContext>,
@@ -90,7 +93,7 @@ pub struct SipServerInner {
         >,
     >,
     pub locator: Arc<Box<dyn Locator>>,
-    pub callrecord_sender: Option<CallRecordSender>,
+    pub callrecord_sender: Arc<arc_swap::ArcSwapOption<CallRecordSender>>,
     pub callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     pub endpoint: Endpoint,
     /// Startup-only snapshot of this node's listener addresses (host
@@ -202,6 +205,40 @@ pub struct SipServer {
     modules: Arc<Vec<Box<dyn ProxyModule>>>,
 }
 
+pub(crate) fn build_global_default_network_profile(
+    rtp: &RtpConfig,
+    sip: &SipContactConfig,
+) -> NetworkProfile {
+    NetworkProfile {
+        id: crate::config::DEFAULT_NETWORK_PROFILE_ID.to_string(),
+        label: Some("Default".to_string()),
+        description: Some("Derived from top-level RTP/SIP Contact settings".to_string()),
+        external_ip: rtp.external_ip.clone(),
+        auto_external_ip: rtp.auto_external_ip.clone(),
+        sip_external_ip: sip.sip_external_ip.clone(),
+        auto_sip_external_ip: sip.auto_sip_external_ip.clone(),
+        local_networks: sip.local_networks.iter().map(ToString::to_string).collect(),
+        contact_lan_use_bind: sip.contact_lan_use_bind,
+        sip_contact_always_bind: sip.sip_contact_always_bind,
+        bind_ip: rtp.bind_ip.clone(),
+        rtp_start_port: rtp.start_port,
+        rtp_end_port: rtp.end_port,
+    }
+}
+
+fn resolve_default_network_profile(
+    profiles: &[NetworkProfile],
+    default_id: Option<&str>,
+    rtp: &RtpConfig,
+    sip: &SipContactConfig,
+) -> NetworkProfile {
+    default_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| profiles.iter().find(|p| p.id == id).cloned())
+        .unwrap_or_else(|| build_global_default_network_profile(rtp, sip))
+}
+
 pub struct SipServerBuilder {
     rtp_config: Option<RtpConfig>,
     sip_contact_config: Option<SipContactConfig>,
@@ -216,7 +253,7 @@ pub struct SipServerBuilder {
     call_router: Option<Box<dyn CallRouter>>,
     module_fns: HashMap<String, FnCreateProxyModule>,
     locator: Option<Box<dyn Locator>>,
-    callrecord_sender: Option<CallRecordSender>,
+    callrecord_sender: Option<Arc<arc_swap::ArcSwapOption<CallRecordSender>>>,
     callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     message_inspectors: Vec<Box<dyn MessageInspector>>,
     dialplan_inspectors: Vec<Arc<crate::proxy::routing::inspector_stack::OrderedDialplanInspector>>,
@@ -234,6 +271,9 @@ pub struct SipServerBuilder {
     /// lets the app share one live config handle between the server, the
     /// upload hooks and the console.
     sipflow_config_slot: Option<crate::callrecord::sipflow_upload::SipFlowConfigSlot>,
+    /// Credential-scope cipher for trunk auth values (DB columns + generated
+    /// trunks doc). Threaded from the app state; `None` = passthrough.
+    credential_cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
     /// Shared recording policy slot; the upload hook observes reloads through
     /// the same handle the server stores to.
     recording_policy_slot: Option<crate::callrecord::recording_upload::RecordingPolicySlot>,
@@ -299,6 +339,7 @@ impl SipServerBuilder {
             realtime_presets: None,
             sipflow_config: None,
             sipflow_config_slot: None,
+            credential_cipher: None,
             recording_policy_slot: None,
             sipflow_backend: None,
             no_bind: false,
@@ -349,6 +390,15 @@ impl SipServerBuilder {
     /// Share a live sipflow config slot (takes precedence over
     /// `with_sipflow_config`). Hot-reloads that store into this slot are
     /// observed by the upload hooks and the console.
+    /// Attach the credential-scope cipher (from `CipherHandles.credential`).
+    pub fn with_credential_cipher(
+        mut self,
+        cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
+    ) -> Self {
+        self.credential_cipher = Some(cipher);
+        self
+    }
+
     pub fn with_sipflow_config_slot(
         mut self,
         slot: crate::callrecord::sipflow_upload::SipFlowConfigSlot,
@@ -451,7 +501,17 @@ impl SipServerBuilder {
     }
 
     pub fn with_callrecord_sender(mut self, callrecord_sender: Option<CallRecordSender>) -> Self {
-        self.callrecord_sender = callrecord_sender;
+        self.callrecord_sender = Some(Arc::new(arc_swap::ArcSwapOption::new(
+            callrecord_sender.map(Arc::new),
+        )));
+        self
+    }
+
+    pub fn with_callrecord_sender_slot(
+        mut self,
+        callrecord_sender: Arc<arc_swap::ArcSwapOption<CallRecordSender>>,
+    ) -> Self {
+        self.callrecord_sender = Some(callrecord_sender);
         self
     }
 
@@ -481,10 +541,10 @@ impl SipServerBuilder {
     pub fn with_network_profiles(
         mut self,
         profiles: Vec<NetworkProfile>,
-        default_id: String,
+        default_id: Option<String>,
     ) -> Self {
         self.network_profiles = Some(profiles);
-        self.default_network_profile_id = Some(default_id);
+        self.default_network_profile_id = default_id;
         self
     }
 
@@ -571,7 +631,7 @@ impl SipServerBuilder {
         let user_backend = if let Some(backend) = self.user_backend {
             backend
         } else {
-            match build_user_backend(self.config.as_ref()).await {
+            match build_user_backend(self.config.as_ref(), self.credential_cipher.clone()).await {
                 Ok(backend) => backend,
                 Err(e) => {
                     warn!(
@@ -589,7 +649,7 @@ impl SipServerBuilder {
             if jwt_cfg.enabled {
                 let validator = JwtValidator::new(jwt_cfg);
                 let local_ub = if jwt_cfg.check_local_user {
-                    match build_user_backend(self.config.as_ref()).await {
+                    match build_user_backend(self.config.as_ref(), self.credential_cipher.clone()).await {
                         Ok(ub) => Some(ub),
                         Err(e) => {
                             warn!("failed to create user backend for JWT auth: {}", e);
@@ -672,29 +732,8 @@ impl SipServerBuilder {
         let locator = Arc::new(locator);
         let mut rtp_config = self.rtp_config.unwrap_or_default();
         let mut sip_contact_config = self.sip_contact_config.unwrap_or_default();
-        let network_profiles = self.network_profiles.unwrap_or_else(|| {
-            vec![NetworkProfile {
-                id: "default".to_string(),
-                label: Some("Default".to_string()),
-                description: None,
-                external_ip: rtp_config.external_ip.clone(),
-                auto_external_ip: rtp_config.auto_external_ip.clone(),
-                sip_external_ip: sip_contact_config.sip_external_ip.clone(),
-                auto_sip_external_ip: sip_contact_config.auto_sip_external_ip.clone(),
-                local_networks: Vec::new(),
-                contact_lan_use_bind: sip_contact_config.contact_lan_use_bind,
-                sip_contact_always_bind: sip_contact_config.sip_contact_always_bind,
-                bind_ip: rtp_config.bind_ip.clone(),
-                rtp_start_port: rtp_config.start_port,
-                rtp_end_port: rtp_config.end_port,
-            }]
-        });
-        let default_network_profile_id = self.default_network_profile_id.unwrap_or_else(|| {
-            network_profiles
-                .first()
-                .map(|p| p.id.clone())
-                .unwrap_or_else(|| "default".to_string())
-        });
+        let network_profiles = self.network_profiles.unwrap_or_default();
+        let default_network_profile_id = self.default_network_profile_id;
         let cancel_token = self.cancel_token.unwrap_or_default();
         let config = self.config.clone();
         #[cfg(unix)]
@@ -1070,6 +1109,15 @@ impl SipServerBuilder {
         }
 
         let endpoint_local_addrs = transport_layer.get_addrs();
+        // Snapshot the configured bind form for the listener-address
+        // snapshot below (`config` itself is moved into a spawn task).
+        let config_bind_addr = config.addr.clone();
+        let config_listen_ports = [
+            config.udp_port,
+            config.tcp_port,
+            config.tls_port,
+            config.ws_port,
+        ];
         let mut endpoint_builder = endpoint_builder
             .with_cancel_token(cancel_token.clone())
             .with_option(endpoint_option)
@@ -1081,7 +1129,11 @@ impl SipServerBuilder {
             context.clone()
         } else {
             let dc = Arc::new(
-                ProxyDataContext::new(self.config.clone(), database.clone())
+                ProxyDataContext::new(
+                    self.config.clone(),
+                    database.clone(),
+                    self.credential_cipher.clone(),
+                )
                     .await
                     .map_err(|err| anyhow!("failed to initialize proxy data context: {err}"))?,
             );
@@ -1228,10 +1280,19 @@ impl SipServerBuilder {
         }
         let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
 
+        // Resolve the active default profile AFTER probing auto_external_ip
+        // and auto_sip_external_ip so the global-derived default carries
+        // the detected public addresses automatically.
+        let default_network_profile = resolve_default_network_profile(
+            &network_profiles,
+            default_network_profile_id.as_deref(),
+            &rtp_config,
+            &sip_contact_config,
+        );
         // Wire up the SIP endpoint for trunk registration BEFORE reconciling,
         // so trunks with register_enabled=true are registered on startup.
         data_context.trunk_registrar().set_network_profiles(
-            network_profiles.clone(), default_network_profile_id.clone(), config.as_ref().clone(),
+            network_profiles.clone(), default_network_profile.clone(), config.as_ref().clone(),
         );
         data_context
             .trunk_registrar()
@@ -1413,7 +1474,7 @@ impl SipServerBuilder {
             rtp_config: ArcSwap::new(Arc::new(rtp_config)),
             sip_contact_config: ArcSwap::new(Arc::new(sip_contact_config)),
             network_profiles: ArcSwap::new(Arc::new(network_profiles)),
-            default_network_profile_id: ArcSwap::new(Arc::new(default_network_profile_id)),
+            default_network_profile: ArcSwap::new(Arc::new(default_network_profile)),
             media_proxy: ArcSwap::new(Arc::new(self.config.media_proxy)),
             proxy_config: ArcSwap::from_pointee(self.config.as_ref().clone()),
             cancel_token,
@@ -1427,13 +1488,34 @@ impl SipServerBuilder {
             registration_response_hook: self.registration_response_hook,
             call_router,
             locator: locator.clone(),
-            callrecord_sender: self.callrecord_sender,
+            callrecord_sender: self
+                .callrecord_sender
+                .unwrap_or_else(|| Arc::new(arc_swap::ArcSwapOption::empty())),
             callrecord_overflow: self.callrecord_overflow,
             endpoint,
-            local_listen_addrs: endpoint_local_addrs
-                .iter()
-                .map(|a| (a.addr.host.to_string(), a.addr.port.map(|p| p.value())))
-                .collect(),
+            local_listen_addrs: {
+                let mut addrs: Vec<(String, Option<u16>)> = endpoint_local_addrs
+                    .iter()
+                    .map(|a| (a.addr.host.to_string(), a.addr.port.map(|p| p.value())))
+                    .collect();
+                // rsipstack resolves an unspecified bind to the first
+                // enumerated non-127.x interface address, which on
+                // multi-address hosts can be an unrelated address (e.g. a
+                // dummy address parked on `lo` for VM slirp access). The
+                // listener snapshot must preserve the configured bind form
+                // so realm matching keeps its `0.0.0.0` wildcard contract.
+                if config_bind_addr == "0.0.0.0" || config_bind_addr == "::" {
+                    for port in config_listen_ports.into_iter().flatten() {
+                        if !addrs
+                            .iter()
+                            .any(|(h, p)| *p == Some(port) && h == config_bind_addr.as_str())
+                        {
+                            addrs.push((config_bind_addr.clone(), Some(port)));
+                        }
+                    }
+                }
+                addrs
+            },
             dialog_layer,
             dialplan_inspectors: Arc::new(parking_lot::RwLock::new(self.dialplan_inspectors)),
             create_route_invites: self.create_route_invites,
@@ -1719,6 +1801,13 @@ impl SipServer {
                 .child_token();
 
             let runnings_tx = self.inner.runnings_tx.clone();
+            // Set when the per-connection token was cancelled mid-processing
+            // (client connection torn down, e.g. drain-time eviction). The
+            // 501 "not implemented" fallback below is meaningless on a dead
+            // connection and — when the socket is only half-closed — actively
+            // misleading: a UA that receives 501 for a REGISTER concludes the
+            // registrar does not support REGISTER and may stop re-registering.
+            let mut cancelled = false;
 
             let remote_addr = tx
                 .connection
@@ -1749,20 +1838,35 @@ impl SipServer {
                     .ok();
                 continue;
             }
-            // Graceful shutdown (drain): while draining, reject ALL
-            // out-of-dialog requests (new INVITE / SUBSCRIBE / ...)
-            // so no new calls are accepted. In-dialog requests (To-tag
-            // present, e.g. BYE / re-INVITE / ACK) keep flowing so active
-            // calls can finish cleanly. Health probes answer 500 to signal
-            // the draining state to the load balancer.
+            // Graceful shutdown (drain): while draining, reject out-of-dialog
+            // requests so the node does not take on unbounded new work.
+            // In-dialog requests (To-tag present, e.g. BYE / re-INVITE /
+            // ACK) keep flowing so active calls can finish cleanly. Health
+            // probes answer 500 to signal the draining state to the load
+            // balancer.
             //
-            // REGISTER is exempt in ALL modes: a registration refresh is
-            // not a new call, and refusing it during a rolling handover
-            // strands every WebSocket agent — their periodic re-registers
-            // land on the draining generation (flow affinity), get 503'd,
-            // and the agent is offline until the successor takes over and
-            // they reconnect (dev-1 2026-12-09 10:49:58: REGISTER 503'd
-            // mid-window on the xwork UA).
+            // Exempted in ALL modes:
+            // - REGISTER: a registration refresh is not a new call, and
+            //   refusing it during a rolling handover strands every
+            //   WebSocket agent — their periodic re-registers land on the
+            //   draining generation (flow affinity), get 503'd, and the
+            //   agent is offline until the successor takes over and they
+            //   reconnect (dev-1 2026-12-09 10:49:58: REGISTER 503'd
+            //   mid-window on the xwork UA).
+            // - INVITE and its CANCEL (2026-12-10 lc2enl4en): a NEW call
+            //   placed by an agent whose WebSocket still belongs to the
+            //   draining generation used to be rejected 503 — the
+            //   idle-connection eviction reconnects idle agents onto the
+            //   successor, but a connection WITH a live call is kept, and a
+            //   second call placed on that kept connection was unreachable
+            //   from the successor. Accepting the INVITE lets the draining
+            //   generation serve it normally; the drain cap
+            //   (rolling.rs drain_cap_secs) still bounds its lifetime, so
+            //   the handover completes even with continuing call volume.
+            //   CANCEL rides along: a CANCEL's To header carries no tag
+            //   (the cancelled INVITE has no final response yet), so
+            //   rejecting CANCEL here would make the hangup button dead
+            //   during the drain window while the INVITE kept ringing.
             if crate::shutdown::is_draining() {
                 let to_tag = tx
                     .original
@@ -1770,7 +1874,10 @@ impl SipServer {
                     .and_then(|to| to.tag())
                     .ok()
                     .flatten();
-                if to_tag.is_none() && tx.original.method != rsipstack::sip::Method::Register {
+                let exempt = tx.original.method == rsipstack::sip::Method::Register
+                    || tx.original.method == rsipstack::sip::Method::Invite
+                    || tx.original.method == rsipstack::sip::Method::Cancel;
+                if to_tag.is_none() && !exempt {
                     let code = if tx.original.method == rsipstack::sip::Method::Options {
                         rsipstack::sip::StatusCode::ServerInternalError
                     } else {
@@ -1888,6 +1995,7 @@ impl SipServer {
                         }
                     }
                     _ = token.cancelled() => {
+                        cancelled = true;
                         info!(call_id = call_id.as_deref(), key = %tx.key, "transaction cancelled");
                     }
                 };
@@ -1901,7 +2009,13 @@ impl SipServer {
                     .and_then(|h| h.tag().ok().flatten())
                     .is_some();
 
-                if !matches!(
+                if cancelled {
+                    // The connection died mid-transaction: any reply is
+                    // undeliverable or misleading (501 on a REGISTER makes
+                    // UAs believe the method is unsupported). The client's
+                    // own retransmit/reconnect logic recovers.
+                    debug!(call_id = call_id.as_deref(), key = %tx.key, "transaction cancelled — skipping 501 fallback reply");
+                } else if !matches!(
                     tx.original.method,
                     rsipstack::sip::Method::Bye
                         | rsipstack::sip::Method::Cancel
@@ -2012,15 +2126,36 @@ impl SipServerInner {
         destination: Option<IpAddr>,
         sip_contact: Option<&SipContactConfig>,
     ) -> Option<rsipstack::sip::Uri> {
+        self.contact_uri_for_transport_with_network(transport, destination, sip_contact, None)
+    }
+
+    pub fn contact_uri_for_transport_with_network(
+        &self,
+        transport: Transport,
+        destination: Option<IpAddr>,
+        sip_contact: Option<&SipContactConfig>,
+        rtp_external_ip: Option<&str>,
+    ) -> Option<rsipstack::sip::Uri> {
         let proxy = self.proxy_config.load();
-        let contact = sip_contact
+        let global_contact = self.sip_contact_config.load();
+        let mut contact = sip_contact
             .cloned()
-            .unwrap_or_else(|| self.sip_contact_config.load().as_ref().clone());
+            .unwrap_or_else(|| global_contact.as_ref().clone());
+        // An RTP-only profile (no sip_external_ip) must not clobber an
+        // explicitly configured global sip_external_ip with its RTP address.
+        if contact
+            .sip_external_ip
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            contact.sip_external_ip = global_contact.sip_external_ip.clone();
+        }
         let rtp = self.rtp_config.load();
+        let effective_rtp_ext = rtp_external_ip.or(rtp.external_ip.as_deref());
         let sip_addr = super::sip_contact::build_contact_sip_addr(
             &proxy,
             &contact,
-            rtp.external_ip.as_deref(),
+            effective_rtp_ext,
             transport,
             destination,
         )?;
@@ -2035,6 +2170,18 @@ impl SipServerInner {
     ///
     /// The incoming peer address selects LAN/WAN Contact advertisement.
     pub fn contact_uri_for_transaction(&self, tx: &Transaction) -> Option<rsipstack::sip::Uri> {
+        self.contact_uri_for_transaction_with_network(tx, None, None)
+    }
+
+    /// Build a Contact URI for a response to an inbound SIP transaction using
+    /// the caller leg's resolved SIP Contact policy and RTP external IP (falling
+    /// back to server defaults when unset).
+    pub fn contact_uri_for_transaction_with_network(
+        &self,
+        tx: &Transaction,
+        sip_contact: Option<&SipContactConfig>,
+        rtp_external_ip: Option<&str>,
+    ) -> Option<rsipstack::sip::Uri> {
         let connection = tx.connection.as_ref()?;
 
         // The HTTP WebSocket adapter stores the remote client's address.
@@ -2046,23 +2193,12 @@ impl SipServerInner {
         let transport = connection.transport();
         let peer_ip = connection.get_remote_addr()
             .and_then(|addr| super::sip_contact::ip_from_sip_host(&addr.addr.host.to_string()));
-        let proxy = self.proxy_config.load();
-
-        // A wildcard is only a listener instruction; generate the Contact from this flow's local IP.
-        let contact = self.sip_contact_config.load();
-        let rtp = self.rtp_config.load();
-        let sip_addr = super::sip_contact::build_contact_sip_addr(
-            &proxy,
-            &contact,
-            rtp.external_ip.as_deref(),
+        self.contact_uri_for_transport_with_network(
             transport,
             peer_ip,
-        )?;
-        Some(build_contact_uri(
-            &self.contact_username,
-            &sip_addr,
-            Some(transport),
-        ))
+            sip_contact,
+            rtp_external_ip,
+        )
     }
 
     /// Contact URI for an outbound leg toward `target`.
@@ -2070,7 +2206,7 @@ impl SipServerInner {
         &self,
         target: &crate::call::Location,
     ) -> Option<rsipstack::sip::Uri> {
-        self.contact_uri_for_location_with_sip_contact(target, None)
+        self.contact_uri_for_location_with_network(target, None, None)
     }
 
     pub fn contact_uri_for_location_with_sip_contact(
@@ -2078,11 +2214,40 @@ impl SipServerInner {
         target: &crate::call::Location,
         sip_contact: Option<&SipContactConfig>,
     ) -> Option<rsipstack::sip::Uri> {
-        let transport = target
-            .destination
-            .as_ref()
-            .and_then(|d| d.r#type)
-            .unwrap_or(Transport::Udp);
+        self.contact_uri_for_location_with_network(target, sip_contact, None)
+    }
+
+    pub fn contact_uri_for_location_with_network(
+        &self,
+        target: &crate::call::Location,
+        sip_contact: Option<&SipContactConfig>,
+        rtp_external_ip: Option<&str>,
+    ) -> Option<rsipstack::sip::Uri> {
+        self.contact_uri_for_location_with_network_for_hop(
+            target,
+            false,
+            sip_contact,
+            rtp_external_ip,
+        )
+    }
+
+    pub fn contact_uri_for_location_with_network_for_hop(
+        &self,
+        target: &crate::call::Location,
+        route_via_home_proxy: bool,
+        sip_contact: Option<&SipContactConfig>,
+        rtp_external_ip: Option<&str>,
+    ) -> Option<rsipstack::sip::Uri> {
+        let transport = if route_via_home_proxy {
+            target
+                .home_proxy
+                .as_ref()
+                .and_then(|hp| hp.r#type)
+                .or_else(|| target.destination.as_ref().and_then(|d| d.r#type))
+        } else {
+            target.destination.as_ref().and_then(|d| d.r#type)
+        }
+        .unwrap_or(Transport::Udp);
         // The HTTP WebSocket adapter uses the default UDP listener Contact.
         // This does not change the destination or the WebSocket connection.
         let transport = if matches!(transport, Transport::Ws | Transport::Wss)
@@ -2092,11 +2257,18 @@ impl SipServerInner {
         } else {
             transport
         };
-        let destination = target
-            .destination
-            .as_ref()
-            .and_then(|d| super::sip_contact::ip_from_sip_host(&d.addr.host.to_string()));
-        self.contact_uri_for_transport_with_sip_contact(transport, destination, sip_contact)
+        let destination =
+            super::sip_contact::destination_ip_from_location(target, route_via_home_proxy);
+        self.contact_uri_for_transport_with_network(
+            transport,
+            destination,
+            sip_contact,
+            rtp_external_ip,
+        )
+    }
+
+    pub fn callrecord_sender(&self) -> Option<CallRecordSender> {
+        self.callrecord_sender.load().as_deref().cloned()
     }
 
     pub fn network_profile(&self, id: &str) -> Option<NetworkProfile> {
@@ -2112,24 +2284,70 @@ impl SipServerInner {
     }
 
     pub fn default_network_profile(&self) -> NetworkProfile {
-        let default_id = self.default_network_profile_id.load();
-        self.network_profile(default_id.as_str())
-            .or_else(|| self.network_profiles.load().first().cloned())
-            .unwrap_or_else(|| NetworkProfile {
-                id: "default".to_string(),
-                label: Some("Default".to_string()),
-                description: None,
-                external_ip: self.rtp_config.load().external_ip.clone(),
-                auto_external_ip: self.rtp_config.load().auto_external_ip.clone(),
-                sip_external_ip: self.sip_contact_config.load().sip_external_ip.clone(),
-                auto_sip_external_ip: self.sip_contact_config.load().auto_sip_external_ip.clone(),
-                local_networks: Vec::new(),
-                contact_lan_use_bind: self.sip_contact_config.load().contact_lan_use_bind,
-                sip_contact_always_bind: self.sip_contact_config.load().sip_contact_always_bind,
-                bind_ip: self.rtp_config.load().bind_ip.clone(),
-                rtp_start_port: self.rtp_config.load().start_port,
-                rtp_end_port: self.rtp_config.load().end_port,
-            })
+        self.default_network_profile.load().as_ref().clone()
+    }
+
+    /// Resolve a `NetworkProfile` by optional `profile_id` (falling back to
+    /// `default_network_profile()`), then apply any explicit `external_ip` /
+    /// `bind_ip` overrides directly onto the profile.
+    pub fn resolve_network_profile(
+        &self,
+        profile_id: Option<&str>,
+        external_ip: Option<&str>,
+        bind_ip: Option<&str>,
+    ) -> NetworkProfile {
+        let mut profile = profile_id
+            .and_then(|id| self.network_profile(id))
+            .unwrap_or_else(|| self.default_network_profile());
+        if let Some(ip) = external_ip {
+            profile.external_ip = Some(ip.to_string());
+        }
+        if let Some(ip) = bind_ip {
+            profile.bind_ip = Some(ip.to_string());
+        }
+        profile
+    }
+
+    /// Resolve the `NetworkProfile` for a named trunk (trunk's `profile` or
+    /// `default_network_profile()`, plus any trunk `external_ip`/`bind_ip`
+    /// overrides).
+    pub fn network_profile_for_trunk(&self, trunk_name: &str) -> NetworkProfile {
+        match self.data_context.get_trunk(trunk_name) {
+            Some(trunk) => self.resolve_network_profile(
+                trunk.profile.as_deref(),
+                trunk.external_ip.as_deref(),
+                trunk.bind_ip.as_deref(),
+            ),
+            None => self.default_network_profile(),
+        }
+    }
+
+    /// Resolve RTP/SDP network settings (`MediaNetworkConfig`) directly from a
+    /// `NetworkProfile` without constructing a full `MediaConfig`.
+    pub fn media_network_for_profile(
+        &self,
+        profile: &NetworkProfile,
+    ) -> crate::call::MediaNetworkConfig {
+        let proxy_bind = self.proxy_config.load().addr.clone();
+        let rtp_cfg = self.rtp_config.load();
+        let external_ip = profile.external_ip.clone().or_else(|| {
+            profile
+                .auto_external_ip
+                .is_some()
+                .then(|| rtp_cfg.external_ip.clone())
+                .flatten()
+        });
+        let bind_ip = Some(
+            profile
+                .effective_bind_ip(&proxy_bind, rtp_cfg.bind_ip.as_deref())
+                .to_string(),
+        );
+        crate::call::MediaNetworkConfig {
+            external_ip,
+            bind_ip,
+            rtp_start_port: profile.rtp_start_port.or(rtp_cfg.start_port),
+            rtp_end_port: profile.rtp_end_port.or(rtp_cfg.end_port),
+        }
     }
 
     pub fn apply_network_profile_to_media(
@@ -2137,16 +2355,9 @@ impl SipServerInner {
         profile: &NetworkProfile,
         media: &mut crate::call::MediaConfig,
     ) {
-        let proxy_bind = self.proxy_config.load().addr.clone();
-        let rtp_bind = self.rtp_config.load().bind_ip.clone();
-        if let Some(ext) = profile.external_ip.clone() {
-            media.external_ip = Some(ext);
-        }
-        media.bind_ip = Some(
-            profile
-                .effective_bind_ip(&proxy_bind, rtp_bind.as_deref())
-                .to_string(),
-        );
+        let net = self.media_network_for_profile(profile);
+        media.external_ip = net.external_ip;
+        media.bind_ip = net.bind_ip;
         if let Some(start) = profile.rtp_start_port {
             media.rtp_start_port = Some(start);
         }
@@ -2179,10 +2390,8 @@ impl SipServerInner {
             .with_quality_stats(rtp.quality_stats.clone())
             .with_volume_stats(rtp.volume_stats.clone())
             .with_inband_dtmf(rtp.inband_dtmf);
-        if !self.network_profiles.load().is_empty() {
-            let profile = self.default_network_profile();
-            self.apply_network_profile_to_media(&profile, &mut media);
-        }
+        let profile = self.default_network_profile();
+        self.apply_network_profile_to_media(&profile, &mut media);
         media
     }
 
@@ -2225,8 +2434,6 @@ impl SipServerInner {
                 }
             }
         }
-        self.rtp_config.store(Arc::new(new_rtp));
-
         let mut new_sip_contact = config.sip_contact_config();
         if new_sip_contact.sip_external_ip.is_none() {
             if let Some(ref url) = new_sip_contact.auto_sip_external_ip {
@@ -2236,13 +2443,20 @@ impl SipServerInner {
                 }
             }
         }
+        let new_profiles = config.network_profiles.clone();
+        let new_default_profile = resolve_default_network_profile(
+            &new_profiles,
+            config.default_network_profile.as_deref(),
+            &new_rtp,
+            &new_sip_contact,
+        );
+        self.rtp_config.store(Arc::new(new_rtp));
         self.sip_contact_config.store(Arc::new(new_sip_contact));
-        self.network_profiles
-            .store(Arc::new(config.effective_network_profiles()));
-        self.default_network_profile_id
-            .store(Arc::new(config.default_network_profile_id()));
+        self.network_profiles.store(Arc::new(new_profiles.clone()));
+        self.default_network_profile
+            .store(Arc::new(new_default_profile.clone()));
         self.data_context.trunk_registrar().set_network_profiles(
-            config.effective_network_profiles(), config.default_network_profile_id(), config.proxy.clone(),
+            new_profiles, new_default_profile, config.proxy.clone(),
         );
         self.data_context.trunk_registrar().reconcile(&self.data_context.trunks_snapshot()).await;
         self.media_proxy.store(Arc::new(config.proxy.media_proxy));

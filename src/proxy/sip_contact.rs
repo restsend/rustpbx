@@ -131,7 +131,13 @@ pub fn build_contact_sip_addr(
     destination: Option<IpAddr>,
 ) -> Option<SipAddr> {
     let listener = listener_sip_addr(proxy, transport)?;
-    let mut host = resolve_contact_host(contact, &proxy.addr, rtp_external_ip, destination);
+    let bind_host = contact
+        .rtp_bind_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()))
+        .unwrap_or(&proxy.addr);
+    let mut host = resolve_contact_host(contact, bind_host, rtp_external_ip, destination);
     if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
         if let Some(replacement) = destination
             .and_then(detect_source_ip)
@@ -155,6 +161,29 @@ pub fn ip_from_sip_host(host: &str) -> Option<IpAddr> {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
     bare.parse().ok()
+}
+
+/// Extract a literal destination IP from a `Location` (preferring its resolved
+/// SIP next hop — `home_proxy` when `route_via_home_proxy` is true, else
+/// `location.destination`, then `location.aor` host; hostnames return `None`).
+pub fn destination_ip_from_location(
+    location: &crate::call::Location,
+    route_via_home_proxy: bool,
+) -> Option<IpAddr> {
+    if route_via_home_proxy {
+        if let Some(ip) = location
+            .home_proxy
+            .as_ref()
+            .and_then(|hp| ip_from_sip_host(&hp.addr.host.to_string()))
+        {
+            return Some(ip);
+        }
+    }
+    location
+        .destination
+        .as_ref()
+        .and_then(|d| ip_from_sip_host(&d.addr.host.to_string()))
+        .or_else(|| ip_from_sip_host(&location.aor.host_with_port.host.to_string()))
 }
 
 #[cfg(test)]
@@ -392,5 +421,45 @@ mod tests {
         if let Some(ip) = pick_local_interface_ip() {
             assert!(!ip.is_unspecified());
         }
+    }
+
+    #[test]
+    fn destination_ip_from_location_respects_home_proxy_and_ignores_hostnames() {
+        let mut loc = crate::call::Location {
+            aor: "sip:1001@192.168.110.65:5060".try_into().unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(
+            destination_ip_from_location(&loc, false),
+            Some("192.168.110.65".parse().unwrap())
+        );
+
+        loc.destination = Some(SipAddr {
+            r#type: Some(Transport::Udp),
+            addr: "192.168.110.99:5060".try_into().unwrap(),
+        });
+        assert_eq!(
+            destination_ip_from_location(&loc, false),
+            Some("192.168.110.99".parse().unwrap())
+        );
+
+        loc.home_proxy = Some(SipAddr {
+            r#type: Some(Transport::Udp),
+            addr: "10.0.5.12:5060".try_into().unwrap(),
+        });
+        assert_eq!(
+            destination_ip_from_location(&loc, true),
+            Some("10.0.5.12".parse().unwrap())
+        );
+        assert_eq!(
+            destination_ip_from_location(&loc, false),
+            Some("192.168.110.99".parse().unwrap())
+        );
+
+        let hostname_loc = crate::call::Location {
+            aor: "sip:1001@pbx.example.com:5060".try_into().unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(destination_ip_from_location(&hostname_loc, false), None);
     }
 }

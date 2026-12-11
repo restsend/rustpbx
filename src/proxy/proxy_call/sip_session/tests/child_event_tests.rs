@@ -559,14 +559,297 @@ async fn consult_leg_add_keeps_existing_transfer_source() {
     assert_eq!(stashed.agent_id.as_deref(), Some("agent-7"));
 }
 
-/// Client-side local 3-way merge (`consult-state=merged` at the terminal
-/// hop): the synthesized conference trio (created + per-member joined), the
-/// latch (re-sent markers are no-ops), member teardown (member_left with the
-/// latch-time role snapshot) and the session-teardown sweep for the
-/// remaining member.
+
+/// A synchronous dial deadline cancels only the unanswered target, even after ringing.
 #[tokio::test]
-async fn local_three_way_merge_synthesizes_conference_event_trio() {
+async fn awaited_transfer_connect_timeout_preserves_caller() {
+    use rsipstack::sip::{Header, Method, SipMessage, StatusCode};
+    use rsipstack::transport::udp::UdpConnection;
+
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
     let gateway = crate::rwi::gateway::RwiGateway::new();
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        Default::default(),
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let endpoint = server.endpoint.inner.clone();
+    for local in endpoint.transport_layer.get_addrs() {
+        endpoint.transport_layer.del_transport(&local);
+    }
+    let transport = UdpConnection::create_connection("127.0.0.1:0".parse().unwrap(), None, None)
+        .await
+        .unwrap();
+    endpoint.transport_layer.add_transport(transport.into());
+    let serving_endpoint = endpoint.clone();
+    let serving = tokio::spawn(async move { serving_endpoint.serve().await.unwrap() });
+    let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let dialplan = Dialplan::new("timed-transfer".into(), request, DialDirection::Inbound)
+        .with_caller("sip:customer@example.test".parse().unwrap())
+        .with_media(crate::call::MediaConfig::new().with_proxy_mode(crate::config::MediaProxyMode::All));
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+    setup_recording_test_media(&mut session).await;
+    session.update_leg_state(&LegId::from("caller"), LegState::Connected);
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+    session.callee_event_tx = Some(state_tx);
+    let command: CallCommand = serde_json::from_value(serde_json::json!({
+        "type": "transfer_await_result",
+        "leg_id": "caller",
+        "target": format!("sip:target@{address}"),
+        "headers": {},
+        "timeouts": {"connect_timeout_ms": 3000}
+    }))
+    .unwrap();
+    let responder = async {
+        let mut buffer = [0u8; 65536];
+        let (size, source) = tokio::time::timeout(Duration::from_secs(3), target.recv_from(&mut buffer))
+            .await
+            .expect("transfer must issue INVITE")
+            .unwrap();
+        let SipMessage::Request(invite) =
+            SipMessage::try_from(std::str::from_utf8(&buffer[..size]).unwrap()).unwrap()
+        else {
+            panic!("expected INVITE");
+        };
+        assert_eq!(invite.method, Method::Invite);
+        let mut ringing = endpoint.make_response(&invite, StatusCode::Ringing, None);
+        ringing.headers.retain(|header| !matches!(header, Header::To(_)));
+        ringing.headers.push(Header::To(
+            format!("<sip:target@{address}>;tag=timed-target").into(),
+        ));
+        target.send_to(ringing.to_string().as_bytes(), source).await.unwrap();
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.event.event_type == "call_ringing" {
+                break;
+            }
+        }
+        // Freeze only after the real provisional response has reached the dial loop.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+    };
+    let dial = async {
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            session.execute_command(command, Some(&mut state_rx)),
+        )
+        .await
+        .expect("configured connect timeout must finish the dial before the SIP transaction timeout")
+    };
+    let (result, ()) = tokio::join!(dial, responder);
+    tokio::time::resume();
+    assert!(!result.success, "unanswered target must fail the transfer");
+    assert!(!session.cancel_token.is_cancelled(), "caller must survive the dial timeout");
+    assert!(!session.caller_dialog.as_ref().unwrap().state().is_terminated());
+    let cancel = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut buffer = [0u8; 65536];
+        loop {
+            let (size, _) = target.recv_from(&mut buffer).await.unwrap();
+            if let SipMessage::Request(request) =
+                SipMessage::try_from(std::str::from_utf8(&buffer[..size]).unwrap()).unwrap()
+                && request.method == Method::Cancel
+            {
+                break request;
+            }
+        }
+    })
+    .await
+    .expect("provisional target must receive CANCEL");
+    assert!(cancel.uri.to_string().starts_with("sip:target@"));
+    session.cleanup().await;
+    serving.abort();
+}
+
+
+/// Segment duration starts at answer and ends only the connected target.
+#[tokio::test]
+async fn awaited_transfer_max_duration_returns_failure_without_ending_caller() {
+    for bye_transport_fails in [false, true] {
+        check_transfer_max_duration(bye_transport_fails).await;
+    }
+}
+
+async fn check_transfer_max_duration(bye_transport_fails: bool) {
+    use rsipstack::sip::{Header, Method, SipMessage, StatusCode};
+    use rsipstack::transport::udp::UdpConnection;
+
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        Default::default(),
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let endpoint = server.endpoint.inner.clone();
+    for local in endpoint.transport_layer.get_addrs() {
+        endpoint.transport_layer.del_transport(&local);
+    }
+    let transport = UdpConnection::create_connection("127.0.0.1:0".parse().unwrap(), None, None)
+        .await
+        .unwrap();
+    endpoint.transport_layer.add_transport(transport.into());
+    let serving_endpoint = endpoint.clone();
+    let serving = tokio::spawn(async move { serving_endpoint.serve().await.unwrap() });
+    let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let dialplan = Dialplan::new("timed-transfer".into(), request, DialDirection::Inbound)
+        .with_caller("sip:customer@example.test".parse().unwrap())
+        .with_media(crate::call::MediaConfig::new().with_proxy_mode(crate::config::MediaProxyMode::All));
+    let (mut session, _handle, commands) = build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+    // Keep the UAS transaction alive so answering the caller uses a live response channel.
+    let caller_request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let (caller_transaction, _caller_endpoint) =
+        crate::proxy::tests::common::create_transaction(caller_request).await;
+    let (caller_state_tx, _caller_states) = mpsc::unbounded_channel();
+    let caller_dialog = server.dialog_layer
+        .get_or_create_server_invite(&caller_transaction, caller_state_tx, None, None)
+        .unwrap();
+    session.legs.set_dialog(
+        LegId::from("caller"),
+        rsipstack::dialog::dialog::Dialog::Invite(caller_dialog.clone()),
+    );
+    session.caller_dialog = Some(caller_dialog);
+    setup_recording_test_media(&mut session).await;
+    session.update_leg_state(&LegId::from("caller"), LegState::Connected);
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+    session.callee_event_tx = Some(state_tx);
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    session.app_event_bridge.set_app_event_sender(Some(app_tx));
+    let command: CallCommand = serde_json::from_value(serde_json::json!({
+        "type": "transfer_await_result",
+        "leg_id": "caller",
+        "target": format!("sip:target@{address}"),
+        "headers": {},
+        "timeouts": {"max_duration_ms": 3000}
+    }))
+    .unwrap();
+    let responder = async {
+        let mut buffer = [0u8; 65536];
+        let (size, source) = tokio::time::timeout(Duration::from_secs(3), target.recv_from(&mut buffer))
+            .await
+            .expect("transfer must issue INVITE")
+            .unwrap();
+        let SipMessage::Request(invite) =
+            SipMessage::try_from(std::str::from_utf8(&buffer[..size]).unwrap()).unwrap()
+        else {
+            panic!("expected INVITE");
+        };
+        let mut answer = endpoint.make_response(&invite, StatusCode::OK, Some(invite.body.clone()));
+        answer.headers.retain(|header| !matches!(header, Header::To(_)));
+        answer.headers.push(Header::To(
+            format!("<sip:target@{address}>;tag=timed-target").into(),
+        ));
+        answer.headers.push(Header::Contact(format!("<sip:target@{address}>").into()));
+        answer.headers.push(Header::ContentType("application/sdp".into()));
+        target.send_to(answer.to_string().as_bytes(), source).await.unwrap();
+    };
+    let dial = async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            session.execute_command(command, Some(&mut state_rx)),
+        )
+        .await
+        .expect("target must answer")
+    };
+    let (result, ()) = tokio::join!(dial, responder);
+    assert!(result.success, "{result:?}");
+    let target_dialog = session.meta.connected_callee_dialog_id.clone().unwrap();
+    let late_states = session.callee_event_tx.clone().unwrap();
+    if bye_transport_fails {
+        // Remove the real UDP send path after answer; BYE must fail transport lookup.
+        for local in endpoint.transport_layer.get_addrs() {
+            endpoint.transport_layer.del_transport(&local);
+        }
+        let destination = rsipstack::transport::SipAddr {
+            r#type: Some(rsipstack::sip::Transport::Udp),
+            addr: address.to_string().as_str().try_into().unwrap(),
+        };
+        assert!(endpoint.transport_layer.lookup(&destination, None).await.is_err());
+    }
+    let cancel = session.cancel_token.clone();
+    let observe = async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        if !bye_transport_fails {
+            let (bye, source) = tokio::time::timeout(Duration::from_secs(1), async {
+                let mut buffer = [0u8; 65536];
+                loop {
+                    let (size, source) = target.recv_from(&mut buffer).await.unwrap();
+                    if let SipMessage::Request(request) =
+                        SipMessage::try_from(std::str::from_utf8(&buffer[..size]).unwrap()).unwrap()
+                        && request.method == Method::Bye
+                    {
+                        break (request, source);
+                    }
+                }
+            })
+            .await
+            .expect("segment deadline must send BYE to the target");
+            tokio::time::resume();
+            let response = endpoint.make_response(&bye, StatusCode::OK, None);
+            target.send_to(response.to_string().as_bytes(), source).await.unwrap();
+        } else {
+            tokio::time::resume();
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let crate::call::app::ControllerEvent::TransferResult(outcome) = app_rx.recv().await.unwrap() {
+                    break outcome;
+                }
+            }
+        })
+        .await
+        .expect("target teardown must return the transfer result");
+        assert_eq!(serde_json::to_value(outcome).unwrap(), "max_duration");
+        assert!(!cancel.is_cancelled(), "segment expiry must preserve the caller");
+        late_states.send(DialogState::Terminated(
+            target_dialog.clone(), TerminatedReason::Timeout,
+        )).unwrap();
+        cancel.cancel();
+    };
+    let (run, ()) = tokio::join!(session.run_main_loop(None, state_rx, commands), observe);
+    run.unwrap();
+    assert!(!session.caller_dialog.as_ref().unwrap().state().is_terminated());
+    assert!(session.meta.pending_transfer_outcome.is_none());
+    assert!(session.meta.connected_callee_dialog_id.is_none());
+    assert!(session.server.dialog_layer.get_dialog(&target_dialog).is_none());
+    while let Ok(event) = app_rx.try_recv() {
+        assert!(!matches!(event, crate::call::app::ControllerEvent::TransferResult(_)),
+            "late target teardown must not deliver a duplicate result");
+    }
+    session.cleanup().await;
+    serving.abort();
+}
+
+/// Client-side local 3-way (restsend `consult-state=merged` marker): the
+/// merge releases each consulted seat's independent consultation
+/// (`call_consultation_released`, chairman + consulted agent) BEFORE the
+/// room events, and the room face hangs on the MAIN call — `call_id` /
+/// `session_id` = the main call, `conference_mode=client_local`,
+/// `agent_id`/`agent_name` = the chairman via meta enrichment,
+/// `direction` = the main call's direction. Fail closed: without a
+/// resolvable chairman the room is not reported at all. Asserted against
+/// the real RWI gateway event JSON.
+/// The third party hangs its own leg up mid-merge (dialog BYE arriving
+/// before any command removal): the deletion is reported ONCE, attributed
+/// to the third party's agent, with the `third_party_left` reason — the
+/// emit-once guard must also hold on this path (the subsequent command
+/// removal or teardown must not repeat it).
+#[tokio::test]
+async fn local_three_way_third_party_leg_bye_reports_third_party_left_once() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
     let mut events = gateway.subscribe_events();
     let (server, _) = create_test_server_with_rwi_gateway(
         crate::config::ProxyConfig {
@@ -583,121 +866,73 @@ async fn local_three_way_merge_synthesizes_conference_event_trio() {
         "example.test",
         None,
     );
-    let dialplan = Dialplan::new("local-3way".into(), request, DialDirection::Inbound);
+    let dialplan = Dialplan::new("local-3way-bye".into(), request, DialDirection::Inbound);
     let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
 
-    // Two live members at the merge edge: the caller leg and a consult-style
-    // dynamic leg (inserted directly — no dial outcome dependency).
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
+        connected: true,
+    });
     session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
     let consult = LegId::from("consult-x");
     let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
-    consult_leg.purpose = Some(crate::call::domain::LegPurpose::Consult);
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("1002".into());
     session.legs.insert(consult.clone(), consult_leg);
     session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
     while events.try_recv().is_ok() {}
 
-    // Merge edge: created + one joined per live member.
     session.note_local_three_way_merged();
-    let call_id = session.context.session_id.to_string();
-    let conf_id = format!("consult-{}", call_id);
-    let mut batch = Vec::new();
-    while let Ok(entry) = events.try_recv() {
-        batch.push(entry.event);
-    }
-    let created = batch
-        .iter()
-        .find(|e| e.event_type == "conference_created")
-        .unwrap_or_else(|| panic!("missing conference_created: {batch:?}"));
-    assert_eq!(created.payload["conf_id"], conf_id);
-    assert_eq!(
-        created.payload["call_id"], call_id,
-        "conference_created must carry the call id (send_to_owner routing): {created:?}"
-    );
-    let joined: Vec<_> = batch
-        .iter()
-        .filter(|e| e.event_type == "conference_member_joined")
-        .collect();
-    assert_eq!(joined.len(), 2, "one member_joined per live leg: {batch:?}");
-    for event in &joined {
-        assert_eq!(event.payload["conf_id"], conf_id);
-        assert_eq!(event.payload["call_id"], call_id);
-        assert!(
-            event.payload["leg_id"].is_string()
-                && event.payload["leg_role"].is_string()
-                && event.payload["leg_id"] != serde_json::Value::Null
-                && event.payload["leg_role"] != serde_json::Value::Null,
-            "synthesized members carry leg identity + role: {event:?}"
-        );
-    }
-    let caller_joined = joined
-        .iter()
-        .find(|e| e.payload["leg_id"] == "caller")
-        .expect("caller leg must be a member");
-    assert_eq!(caller_joined.payload["leg_role"], "caller");
-    let consult_joined = joined
-        .iter()
-        .find(|e| e.payload["leg_id"] == "consult-x")
-        .expect("consult leg must be a member");
-    assert_eq!(consult_joined.payload["leg_role"], "consult");
 
-    // Latch: re-sent merged markers are no-ops.
-    session.note_local_three_way_merged();
-    session.note_local_three_way_merged();
-    assert!(
-        events.try_recv().is_err(),
-        "latch must suppress duplicate conference events"
-    );
-
-    // Member teardown → member_left with the latch-time role snapshot.
+    // B hangs its own leg up (dialog BYE, "UasBye" on the consult leg): the
+    // dialog-BYE path reports the membership end as `third_party_left`.
     session.emit_rwi_leg_hangup(&consult, Some("UasBye".into()));
-    let mut left = Vec::new();
+    let mut lefts = Vec::new();
     while let Ok(entry) = events.try_recv() {
         if entry.event.event_type == "conference_member_left" {
-            left.push(entry.event);
+            lefts.push(entry.event);
         }
     }
-    assert_eq!(left.len(), 1, "exactly one member_left: {left:?}");
-    assert_eq!(left[0].payload["leg_id"], "consult-x");
-    assert_eq!(left[0].payload["leg_role"], "consult");
-    assert_eq!(left[0].payload["conf_id"], conf_id);
-    assert_eq!(left[0].payload["call_id"], call_id);
+    assert_eq!(lefts.len(), 1, "exactly one member_left: {lefts:?}");
+    assert_eq!(lefts[0].payload["left_reason"].as_str(), Some("third_party_left"));
+    assert_eq!(lefts[0].payload["agent_id"].as_str(), Some("1002"));
+    assert_eq!(lefts[0].payload["member_role"].as_str(), Some("third_party"));
 
-    // Session teardown sweeps the remaining member (the caller leg).
-    session.cleanup().await;
-    let mut swept = Vec::new();
+    // The subsequent command-driven removal of the same leg must not repeat
+    // the deletion (emit-once holds on this path too).
+    session.remove_local_three_way_member(&consult, "third_party_removed");
     while let Ok(entry) = events.try_recv() {
         if entry.event.event_type == "conference_member_left" {
-            swept.push(entry.event);
+            panic!("a second member_left after the first: {entry:?}");
         }
     }
-    assert_eq!(
-        swept.len(),
-        1,
-        "teardown sweep reports the remaining member exactly once: {swept:?}"
-    );
-    assert_eq!(swept[0].payload["leg_id"], "caller");
-    assert_eq!(swept[0].payload["leg_role"], "caller");
 }
 
-/// 2026-12-02 vendor report, agent-consult shape: at the merge edge the
-/// originator's dialog stage advances to `merged` BEFORE the room events and
-/// the consulted agent's disposition becomes `merged`; the synthesized family
-/// attributes its facts to the CHAIRMAN with the MAIN-call direction — the
-/// explicit values must win over the meta enrichment that would otherwise
-/// fill the consulted agent and the consult direction. The mirror leg keeps
-/// its unsuppressed role on the member face, and the later real BYE keeps its
-/// own `released` stage with its reason (the merge must not consume the
-/// origin record).
 #[tokio::test]
-async fn local_three_way_merge_reports_merged_facts_and_chairman_attribution() {
+async fn local_three_way_agent_merge_emits_releases_and_main_call_face() {
     let mut gateway = crate::rwi::gateway::RwiGateway::new();
-    // The synthesized session's meta: consulted-agent attribution with the
-    // consult direction — exactly what the enrichment would fill today.
+    // Main call meta (the parent): chairman 1001, inbound — the
+    // enrichment source for the room face.
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
+    // Consult connection meta: consulted-agent attribution with the
+    // consult direction — what the OLD face used to carry.
     gateway.meta_store.insert(
         "test-session".to_string(),
         crate::rwi::proto::CallMeta {
             session_id: Some("root-call".into()),
             agent_id: Some("1002".into()),
+            agent_name: Some("Agent 1002".into()),
             direction: Some("outbound".into()),
             consult_parent_session_id: Some("root-call".into()),
             ..Default::default()
@@ -728,12 +963,13 @@ async fn local_three_way_merge_reports_merged_facts_and_chairman_attribution() {
         root_session_id: "root-call".into(),
         connected: true,
     });
-    session.meta.consult_parent_direction = Some("inbound".into());
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.meta.consult_parent_session_id = Some("root-call".into());
     session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
     let consult = LegId::from("consult-x");
     let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
-    // Mirror-leg shape (home-proxy routed): `leg_role_of` suppresses the
-    // role, but the leg carries the consulted agent's identity.
+    // Mirror-leg shape (home-proxy routed): the leg carries the consulted
+    // agent's identity.
     consult_leg.remote_registered = true;
     consult_leg.agent_id = Some("1002".into());
     session.legs.insert(consult.clone(), consult_leg);
@@ -746,68 +982,90 @@ async fn local_three_way_merge_reports_merged_facts_and_chairman_attribution() {
         batch.push(entry.event);
     }
 
-    let origin_merged = batch
+    // 1) seat releases BEFORE the room events: chairman + consulted agent.
+    let releases: Vec<_> = batch
         .iter()
-        .find(|e| e.event_type == "call_consultation_origin")
-        .unwrap_or_else(|| panic!("missing consultation origin merged stage: {batch:?}"));
-    assert_eq!(origin_merged.payload["consultation_stage"], "merged");
+        .filter(|e| e.event_type == "call_consultation_released")
+        .collect();
+    assert_eq!(releases.len(), 2, "one release per seat: {batch:?}");
     assert_eq!(
-        origin_merged.payload["agent_id"], "1001",
-        "the originator wins over the consulted-agent enrichment: {origin_merged:?}"
+        releases[0].payload["agent_id"], "1001",
+        "the chairman's seat first: {releases:?}"
     );
-    assert_eq!(origin_merged.payload["consult_parent_session_id"], "root-call");
-    assert_eq!(origin_merged.payload["call_id"], "test-session");
-    let outcome_merged = batch
-        .iter()
-        .find(|e| e.event_type == "call_consultation_outcome")
-        .unwrap_or_else(|| panic!("missing consultation outcome merged: {batch:?}"));
-    assert_eq!(outcome_merged.payload["consultation_outcome"], "merged");
-    assert_eq!(outcome_merged.payload["agent_id"], "1002");
+    // Vendor timing spec 2.1: the release face mirrors the consultation
+    // origin face — leg_id=caller, leg_role=agent, consult direction.
+    assert_eq!(releases[0].payload["leg_id"], "caller");
+    assert_eq!(releases[0].payload["leg_role"], "agent");
+    assert_eq!(releases[0].payload["direction"], "outbound");
+    assert_eq!(releases[0].payload["consult_parent_session_id"], "root-call");
+    assert_eq!(releases[0].payload["release_reason"], "conference_merge");
+    assert_eq!(
+        releases[1].payload["agent_id"], "1002",
+        "the consulted agent's seat second: {releases:?}"
+    );
+    assert_eq!(releases[1].payload["leg_role"], "agent");
+    assert_eq!(releases[1].payload["direction"], "outbound");
+    assert_eq!(releases[1].payload["consult_session_id"], "test-session");
     let order: Vec<&str> = batch.iter().map(|e| e.event_type).collect();
-    let origin_at = order.iter().position(|t| *t == "call_consultation_origin").unwrap();
-    let outcome_at = order.iter().position(|t| *t == "call_consultation_outcome").unwrap();
+    let release_at = order.iter().position(|t| *t == "call_consultation_released").unwrap();
     let created_at = order.iter().position(|t| *t == "conference_created").unwrap();
     assert!(
-        origin_at < created_at && outcome_at < created_at,
-        "merged facts must precede the room events: {order:?}"
+        release_at < created_at,
+        "releases must precede the room events: {order:?}"
     );
 
+    // 2) enum guard: no `merged` value anywhere — the existing
+    // consultation enums stay untouched (2026-12-08 vendor feedback P0-1).
+    for event in &batch {
+        assert_ne!(
+            event.payload.get("consultation_stage").and_then(|v| v.as_str()),
+            Some("merged"),
+            "consultation_stage must not carry merged: {event:?}"
+        );
+        assert_ne!(
+            event.payload.get("consultation_outcome").and_then(|v| v.as_str()),
+            Some("merged"),
+            "consultation_outcome must not carry merged: {event:?}"
+        );
+    }
+
+    // 3) the room face hangs on the MAIN call: call_id/session_id = main,
+    // agent_id/agent_name = the chairman, direction = main — all from the
+    // main call's meta enrichment.
     let created = batch
         .iter()
         .find(|e| e.event_type == "conference_created")
         .expect("room creation must be reported");
+    assert_eq!(created.payload["call_id"], "root-call", "MAIN call id: {created:?}");
+    assert_eq!(created.payload["session_id"], "root-call");
+    assert_eq!(created.payload["consult_session_id"], "test-session");
+    assert_eq!(created.payload["consult_parent_session_id"], "root-call");
     assert_eq!(
         created.payload["agent_id"], "1001",
-        "the chairman wins over the consulted-agent enrichment: {created:?}"
+        "the chairman via main-call meta enrichment: {created:?}"
     );
     assert_eq!(
-        created.payload["direction"], "inbound",
-        "the main-call direction wins over the consult direction: {created:?}"
+        created.payload["agent_name"], "Agent 1001",
+        "paired with agent_id: {created:?}"
     );
+    assert_eq!(created.payload["direction"], "inbound", "MAIN call direction: {created:?}");
+    assert_eq!(created.payload["conference_mode"], "client_local");
+
+    // 4) exactly ONE member add: the third party, attributed to the
+    // chairman, with its own identity in member_agent_id.
     let joined: Vec<_> = batch
         .iter()
         .filter(|e| e.event_type == "conference_member_joined")
         .collect();
-    assert_eq!(joined.len(), 2);
-    for event in &joined {
-        assert_eq!(event.payload["agent_id"], "1001");
-        assert_eq!(event.payload["direction"], "inbound");
-    }
-    let consult_joined = joined
-        .iter()
-        .find(|e| e.payload["leg_id"] == "consult-x")
-        .expect("consult leg must be a member");
-    assert_eq!(
-        consult_joined.payload["leg_role"], "agent",
-        "the mirror leg's unsuppressed role: {consult_joined:?}"
-    );
-    let caller_joined = joined
-        .iter()
-        .find(|e| e.payload["leg_id"] == "caller")
-        .expect("caller leg must be a member");
-    assert_eq!(caller_joined.payload["leg_role"], "caller");
+    assert_eq!(joined.len(), 1, "one member add per merge: {batch:?}");
+    assert_eq!(joined[0].payload["member_role"], "third_party");
+    assert_eq!(joined[0].payload["member_agent_id"], "1002");
+    assert_eq!(joined[0].payload["leg_role"], "agent");
+    assert_eq!(joined[0].payload["agent_id"], "1001");
+    assert_eq!(joined[0].payload["direction"], "inbound");
 
-    // Removal: the deleted member's own agent identity + main direction.
+    // 5) removal: one left, attributed to the removed agent, main
+    // direction.
     session.handle_remove_leg(consult, None).await.unwrap();
     let mut left = Vec::new();
     while let Ok(entry) = events.try_recv() {
@@ -816,15 +1074,31 @@ async fn local_three_way_merge_reports_merged_facts_and_chairman_attribution() {
         }
     }
     assert_eq!(left.len(), 1, "exactly one member_left: {left:?}");
-    assert_eq!(left[0].payload["leg_id"], "consult-x");
-    assert_eq!(
-        left[0].payload["agent_id"], "1002",
-        "the removed agent is the deletion attribution"
-    );
-    assert_eq!(left[0].payload["direction"], "inbound");
+    assert_eq!(left[0].payload["member_role"], "third_party");
+    assert_eq!(left[0].payload["agent_id"], "1002");
+    assert_eq!(left[0].payload["left_reason"], "third_party_removed");
+    assert_eq!(left[0].payload["consult_session_id"], "test-session");
+    assert_eq!(left[0].payload["consult_parent_session_id"], "root-call");
+    assert_eq!(left[0].payload["call_id"], "root-call");
 
-    // The real BYE keeps its own release — the merged emission must not
-    // have consumed the origin record.
+    // The dialog-BYE teardown path arrives after the command removal for
+    // the same leg: the membership was already reported — no second left
+    // (vendor timing spec rule 6: one deletion per action).
+    session.remove_local_three_way_member(&LegId::from("consult-x"), "third_party_left");
+    let mut duplicates = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "conference_member_left" {
+            duplicates.push(entry.event);
+        }
+    }
+    assert_eq!(
+        duplicates.len(),
+        0,
+        "the second teardown path must not repeat the deletion: {duplicates:?}"
+    );
+
+    // 6) the real BYE keeps its own release — and carries the merge
+    // marker so the consumer suppresses the duplicate release.
     session.release_consultation_origin(Some("caller"), Some("caller"));
     let mut released = Vec::new();
     while let Ok(entry) = events.try_recv() {
@@ -840,16 +1114,30 @@ async fn local_three_way_merge_reports_merged_facts_and_chairman_attribution() {
     assert_eq!(released[0].payload["consultation_stage"], "released");
     assert_eq!(released[0].payload["reason"], "caller");
     assert_eq!(released[0].payload["hangup_by"], "caller");
+    assert_eq!(
+        released[0].payload["consult_released_at_merge"],
+        serde_json::Value::Bool(true),
+        "the post-merge release is marked as a duplicate-release suppressor"
+    );
 }
 
-/// External-consult shape: no routed origin record — the chairman comes from
-/// the caller leg's agent identity and the parent from the verified
-/// consultation parent. Only the originator's `merged` stage is emitted (the
-/// external third party has no agent identity, hence no outcome), and the
-/// member deletions attribute to the chairman.
+/// External-consult shape (device-dialed consult to a non-agent target):
+/// only the chairman's seat release is emitted — an external third party
+/// has no agent identity, hence no second release — and the room face
+/// attributes everything to the chairman on the main call.
 #[tokio::test]
-async fn local_three_way_merge_external_consult_attributes_to_the_caller_agent() {
-    let gateway = crate::rwi::gateway::RwiGateway::new();
+async fn local_three_way_external_merge_releases_only_the_chairman() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
     let mut events = gateway.subscribe_events();
     let (server, _) = create_test_server_with_rwi_gateway(
         crate::config::ProxyConfig {
@@ -871,17 +1159,17 @@ async fn local_three_way_merge_external_consult_attributes_to_the_caller_agent()
 
     // Device-dialed external consult: the caller leg carries the seat.
     if let Some(leg) = session.legs.get_mut(&LegId::from("caller")) {
-        leg.agent_id = Some("2001".into());
+        leg.agent_id = Some("1001".into());
         leg.purpose = Some(crate::call::domain::LegPurpose::Agent);
     }
+    session.meta.consult_parent_session_id = Some("root-call".into());
     session
         .extensions
         .write()
         .insert(crate::proxy::proxy_call::session_hooks::VerifiedConsultationParent {
             binding_session_id: "peer-x".into(),
-            root_session_id: "root-2".into(),
+            root_session_id: "root-call".into(),
         });
-    session.meta.consult_parent_direction = Some("inbound".into());
     session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
     let callee = LegId::from("callee");
     session.legs.insert(callee.clone(), crate::call::domain::Leg::new(callee.clone()));
@@ -894,130 +1182,196 @@ async fn local_three_way_merge_external_consult_attributes_to_the_caller_agent()
         batch.push(entry.event);
     }
 
-    let origin_merged = batch
+    // One seat release: the chairman only (the external third party has no
+    // agent identity, hence no second release).
+    let releases: Vec<_> = batch
         .iter()
-        .find(|e| e.event_type == "call_consultation_origin")
-        .expect("external merge must advance the originator's stage");
-    assert_eq!(origin_merged.payload["consultation_stage"], "merged");
-    assert_eq!(origin_merged.payload["agent_id"], "2001");
-    assert_eq!(origin_merged.payload["consult_parent_session_id"], "root-2");
-    assert!(
-        !batch.iter().any(|e| e.event_type == "call_consultation_outcome"),
-        "the external third party has no agent identity — no outcome fact: {batch:?}"
-    );
-    for event in batch
+        .filter(|e| e.event_type == "call_consultation_released")
+        .collect();
+    assert_eq!(releases.len(), 1, "external merge releases the chairman only: {batch:?}");
+    assert_eq!(releases[0].payload["agent_id"], "1001");
+    assert_eq!(releases[0].payload["leg_role"], "agent");
+    assert_eq!(releases[0].payload["direction"], "outbound");
+    assert_eq!(releases[0].payload["release_reason"], "conference_merge");
+    assert_eq!(releases[0].payload["consult_parent_session_id"], "root-call");
+
+    // The room face: attributed to the chairman, main direction, one
+    // third-party member (the external callee leg, no agent identity).
+    let created = batch
         .iter()
-        .filter(|e| e.event_type.starts_with("conference_"))
-    {
-        assert_eq!(event.payload["agent_id"], "2001");
-        assert_eq!(event.payload["direction"], "inbound");
-    }
-    let mut roles: Vec<&str> = batch
+        .find(|e| e.event_type == "conference_created")
+        .expect("room creation must be reported");
+    assert_eq!(created.payload["call_id"], "root-call");
+    assert_eq!(created.payload["agent_id"], "1001");
+    assert_eq!(created.payload["direction"], "inbound");
+    assert_eq!(created.payload["conference_mode"], "client_local");
+    let joined: Vec<_> = batch
         .iter()
         .filter(|e| e.event_type == "conference_member_joined")
-        .filter_map(|e| e.payload["leg_role"].as_str())
         .collect();
-    roles.sort_unstable();
-    assert_eq!(roles, vec!["agent", "callee"]);
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].payload["leg_id"], "callee");
+    assert_eq!(joined[0].payload["leg_role"], "callee");
+    assert_eq!(joined[0].payload["agent_id"], "1001");
+    assert_eq!(joined[0].payload["direction"], "inbound");
+}
 
-    // Removing the external third party attributes the deletion to the
-    // chairman; the swept chairman leg keeps the same face.
-    session.handle_remove_leg(callee, None).await.unwrap();
+/// Fail closed: without a resolvable chairman (no routed origin record, no
+/// agent identity on the caller leg) the merge is not reported at all — a
+/// room face without attribution would be misclassified by the consumer.
+/// The parent main call itself IS resolvable here, so this pins the
+/// chairman gate specifically.
+#[tokio::test]
+async fn local_three_way_merge_without_chairman_is_not_reported() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-degraded".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
+    session.note_local_three_way_merged();
+    let leaked = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|entry| {
+            entry
+                .event
+                .event_type
+                .starts_with("conference_")
+                || entry.event.event_type.starts_with("call_consultation")
+        })
+        .count();
+    assert_eq!(
+        leaked, 0,
+        "a merge without a resolvable chairman must not be reported: {leaked} events"
+    );
+}
+
+/// Teardown classification ③-4 (vendor timing spec): the user hung up and
+/// the parent-end safety net tore the consult down — the watch marks the
+/// room before firing, so the deletion is `parent_call_ended` attributed
+/// to the chairman, no member leg fields (the consulted agent's own
+/// release rides its leg hangup).
+#[tokio::test]
+async fn local_three_way_teardown_when_parent_already_ended_reports_parent_call_ended() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-teardown".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
+        connected: true,
+    });
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("1002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
+    session.note_local_three_way_merged();
+    // The safety net fired: it marks the room before hanging the consult up.
+    session.local_three_way_parent_ended_by_watch =
+        Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    session.end_local_three_way(false);
     let mut left = Vec::new();
     while let Ok(entry) = events.try_recv() {
         if entry.event.event_type == "conference_member_left" {
             left.push(entry.event);
         }
     }
-    assert_eq!(left.len(), 1);
-    assert_eq!(left[0].payload["agent_id"], "2001");
-    assert_eq!(left[0].payload["leg_role"], "callee");
-
-    session.cleanup().await;
-    let mut swept = Vec::new();
-    while let Ok(entry) = events.try_recv() {
-        if entry.event.event_type == "conference_member_left" {
-            swept.push(entry.event);
-        }
-    }
-    assert_eq!(swept.len(), 1);
-    assert_eq!(swept[0].payload["agent_id"], "2001");
-    assert_eq!(swept[0].payload["direction"], "inbound");
-}
-
-/// Same-node agent consults carry no stamped data join: the merged outcome
-/// must still fire (throwaway carrier, never stored), and neither the merge
-/// nor the teardown may produce a `closed` outcome — that disposition stays
-/// owned by the attended-transfer paths.
-#[tokio::test]
-async fn local_three_way_merge_same_node_agent_consult_emits_merged_outcome_without_closed() {
-    let gateway = crate::rwi::gateway::RwiGateway::new();
-    let mut events = gateway.subscribe_events();
-    let (server, _) = create_test_server_with_rwi_gateway(
-        crate::config::ProxyConfig {
-            route_originated_calls: false,
-            ..Default::default()
-        },
-        Arc::new(parking_lot::RwLock::new(gateway)),
-    )
-    .await;
-    let request = create_test_request(
-        rsipstack::sip::Method::Invite,
-        "customer",
-        None,
-        "example.test",
-        None,
-    );
-    let dialplan = Dialplan::new("local-3way-same-node".into(), request, DialDirection::Inbound);
-    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
-
-    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
-        agent_id: "3001".into(),
-        root_session_id: "root-3".into(),
-        connected: true,
-    });
-    session.meta.consult_parent_direction = Some("inbound".into());
-    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
-    let consult = LegId::from("consult-x");
-    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
-    consult_leg.remote_registered = true;
-    consult_leg.agent_id = Some("3002".into());
-    session.legs.insert(consult.clone(), consult_leg);
-    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
-    while events.try_recv().is_ok() {}
-
-    session.note_local_three_way_merged();
-    let mut outcomes = Vec::new();
-    while let Ok(entry) = events.try_recv() {
-        if entry.event.event_type == "call_consultation_outcome" {
-            outcomes.push(entry.event);
-        }
-    }
-    assert_eq!(outcomes.len(), 1, "exactly one merged outcome: {outcomes:?}");
-    assert_eq!(outcomes[0].payload["consultation_outcome"], "merged");
-    assert_eq!(outcomes[0].payload["agent_id"], "3002");
-
-    // Teardown must not produce a `closed` outcome: the throwaway carrier
-    // never entered the session's data-join slot.
-    session.cleanup().await;
-    let mut closed = Vec::new();
-    while let Ok(entry) = events.try_recv() {
-        if entry.event.event_type == "call_consultation_outcome" {
-            closed.push(entry.event);
-        }
-    }
+    assert_eq!(left.len(), 1, "exactly one member_left: {left:?}");
+    assert_eq!(left[0].payload["member_role"], "chairman");
+    assert_eq!(left[0].payload["left_reason"], "parent_call_ended");
+    assert_eq!(left[0].payload["agent_id"], "1001", "chairman attribution: {left:?}");
+    assert_eq!(left[0].payload["agent_name"], "Agent 1001", "paired name");
+    assert_eq!(left[0].payload["call_id"], "root-call");
+    assert_eq!(left[0].payload["consult_session_id"], "test-session");
+    assert_eq!(left[0].payload["consult_parent_session_id"], "root-call");
+    assert_eq!(left[0].payload["direction"], "inbound", "main direction via enrichment");
     assert!(
-        closed.is_empty(),
-        "the merge carrier must not feed the teardown closed path: {closed:?}"
+        left[0].payload.get("leg_id").is_none(),
+        "room-level deletion carries no member leg: {left:?}"
     );
 }
 
-/// The `merged` / `talk` edges are repeatable on the same dialog: every
-/// merge edge emits exactly one set of merged facts and room events, and the
-/// talk edge closes the membership — no accumulation across edges.
+/// Teardown classification ③-3 (vendor timing spec): the chairman hangs
+/// the whole call up — his device BYEs both merged dialogs, so at the
+/// consult teardown the parent main call is already gone WITHOUT the
+/// safety net having fired. The deletion is the chairman's
+/// (`chairman_exit`), distinguishable from a user hangup by the reason.
 #[tokio::test]
-async fn local_three_way_remerge_edge_emits_merged_facts_once_per_edge() {
-    let gateway = crate::rwi::gateway::RwiGateway::new();
+async fn local_three_way_teardown_when_chairman_hangs_up_reports_chairman_exit() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
     let mut events = gateway.subscribe_events();
     let (server, _) = create_test_server_with_rwi_gateway(
         crate::config::ProxyConfig {
@@ -1034,70 +1388,529 @@ async fn local_three_way_remerge_edge_emits_merged_facts_once_per_edge() {
         "example.test",
         None,
     );
-    let dialplan = Dialplan::new("local-3way-remerge".into(), request, DialDirection::Inbound);
+    let dialplan = Dialplan::new("local-3way-chair-immediate".into(), request, DialDirection::Inbound);
     let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
 
+    session.meta.consult_parent_session_id = Some("root-call".into());
     session.routed_consultation_origin = Some(RoutedConsultationOrigin {
-        agent_id: "4001".into(),
-        root_session_id: "root-4".into(),
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
         connected: true,
     });
-    session.meta.consult_parent_direction = Some("inbound".into());
     session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
     let consult = LegId::from("consult-x");
     let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
     consult_leg.remote_registered = true;
-    consult_leg.agent_id = Some("4002".into());
+    consult_leg.agent_id = Some("1002".into());
     session.legs.insert(consult.clone(), consult_leg);
     session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
-
-    let merged_facts = |events: &mut tokio::sync::broadcast::Receiver<
-        crate::rwi::gateway::EventCacheEntry,
-    >|
-     -> (usize, usize, usize) {
-        let mut origin = 0;
-        let mut outcome = 0;
-        let mut created = 0;
-        while let Ok(entry) = events.try_recv() {
-            match entry.event.event_type {
-                "call_consultation_origin" => origin += 1,
-                "call_consultation_outcome" => outcome += 1,
-                "conference_created" => created += 1,
-                _ => {}
-            }
-        }
-        (origin, outcome, created)
-    };
-
     while events.try_recv().is_ok() {}
-    session.note_local_three_way_merged();
-    let (origin, outcome, created) = merged_facts(&mut events);
-    assert_eq!(
-        (origin, outcome, created),
-        (1, 1, 1),
-        "first merge edge emits exactly one set"
-    );
 
-    // talk: membership ends, room unlatched.
-    session.end_local_three_way();
-    let mut lefts = 0;
+    session.note_local_three_way_merged();
+    // The chairman's hangup took the parent down first; the watch never
+    // fired (no mark).
+    session.end_local_three_way(false);
+    let mut left = Vec::new();
     while let Ok(entry) = events.try_recv() {
         if entry.event.event_type == "conference_member_left" {
-            lefts += 1;
+            left.push(entry.event);
         }
     }
-    assert_eq!(lefts, 2, "the talk edge closes both memberships");
+    assert_eq!(left.len(), 1, "exactly one member_left: {left:?}");
+    assert_eq!(left[0].payload["member_role"], "chairman");
+    assert_eq!(left[0].payload["left_reason"], "chairman_exit");
+    assert_eq!(left[0].payload["agent_id"], "1001");
+    assert_eq!(left[0].payload["direction"], "inbound");
+    assert!(left[0].payload.get("leg_id").is_none());
+}
 
-    // Second merge edge: one fresh set again.
+/// Teardown classification ③-1-after-grace: the consult dialog drops while
+/// the parent main call is still up, and stays up through the grace window
+/// — the deletion is the removed third party's agent (`third_party_removed`)
+/// with its leg identity.
+#[tokio::test]
+async fn local_three_way_teardown_with_live_parent_reports_third_party_removed() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-deferred".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+
+    // The parent main call is locally visible (a live registry handle).
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<crate::call::domain::CallCommand>(8);
+    server
+        .active_call_registry
+        .register_call_id("root-call".into(), SipSessionHandle::new_for_test("root-call", cmd_tx));
+
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
+        connected: true,
+    });
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("1002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
     session.note_local_three_way_merged();
-    let (origin, outcome, created) = merged_facts(&mut events);
-    assert_eq!(
-        (origin, outcome, created),
-        (1, 1, 1),
-        "the re-merge edge emits exactly one fresh set"
+    session.end_local_three_way(false);
+    // The classification defers one second to let a near-simultaneous
+    // chairman hangup settle; the parent stays alive through it.
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let mut left = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "conference_member_left" {
+            left.push(entry.event);
+        }
+    }
+    assert_eq!(left.len(), 1, "exactly one member_left: {left:?}");
+    assert_eq!(left[0].payload["member_role"], "third_party");
+    assert_eq!(left[0].payload["left_reason"], "third_party_removed");
+    assert_eq!(left[0].payload["agent_id"], "1002", "the removed agent: {left:?}");
+    assert_eq!(left[0].payload["leg_id"], "consult-x");
+    assert_eq!(left[0].payload["leg_role"], "agent");
+    assert_eq!(left[0].payload["call_id"], "root-call");
+}
+
+/// Teardown classification ③-3: the consult dialog drops, the parent main
+/// call dies within the grace window (the chairman hung the whole call up)
+/// — the deletion is the chairman's (`chairman_exit`), distinguishable
+/// from a third-party removal by the reason.
+#[tokio::test]
+async fn local_three_way_teardown_after_parent_dies_in_grace_reports_chairman_exit() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-chair-exit".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<crate::call::domain::CallCommand>(8);
+    server
+        .active_call_registry
+        .register_call_id("root-call".into(), SipSessionHandle::new_for_test("root-call", cmd_tx));
+
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
+        connected: true,
+    });
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("1002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
+    session.note_local_three_way_merged();
+    session.end_local_three_way(false);
+    // The chairman's hangup takes the parent down inside the grace window.
+    server.active_call_registry.unregister_call_id("root-call");
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let mut left = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "conference_member_left" {
+            left.push(entry.event);
+        }
+    }
+    assert_eq!(left.len(), 1, "exactly one member_left: {left:?}");
+    assert_eq!(left[0].payload["member_role"], "chairman");
+    assert_eq!(left[0].payload["left_reason"], "chairman_exit");
+    assert_eq!(left[0].payload["agent_id"], "1001", "chairman attribution: {left:?}");
+    assert_eq!(left[0].payload["agent_name"], "Agent 1001");
+    assert_eq!(left[0].payload["direction"], "inbound");
+    assert!(
+        left[0].payload.get("leg_id").is_none(),
+        "chairman exit carries no third-party leg fields: {left:?}"
     );
 }
 
+/// Safety net (vendor timing spec ③-4 / feedback P0-4): while the room is
+/// latched the session watches the parent main call; when it ends and the
+/// consult dialog survives the grace window, the server hangs the consult
+/// legs up itself (`parent_call_ended`) so the consulted party cannot stay
+/// on the line after the main call is gone.
+#[tokio::test]
+async fn local_three_way_parent_watch_hangs_the_consult_up_when_the_main_call_ends() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-watch".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, mut commands) =
+        build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
+        connected: true,
+    });
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("1002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
+    session.note_local_three_way_merged();
+
+    // Re-arm the watch against a registry-visible parent (the fixture
+    // session is not registered; production arms at merge time with the
+    // parent visible). The teardown command must arrive on THIS session's
+    // own command queue.
+    let (gate_tx, _gate_rx) = tokio::sync::mpsc::channel::<crate::call::domain::CallCommand>(8);
+    session.local_three_way_parent_watch = None;
+    session.server.active_call_registry.register_handle(
+        "root-call".into(),
+        SipSessionHandle::new_for_test("root-call", gate_tx),
+    );
+    session.arm_local_three_way_parent_watch("root-call");
+    server.active_call_registry.remove("root-call");
+
+    let command = tokio::time::timeout(Duration::from_millis(3000), commands.recv())
+        .await
+        .expect("the parent-end safety net must hang the consult up")
+        .expect("command channel open");
+    match command {
+        crate::call::domain::CallCommand::Hangup(hangup) => match hangup.initiator {
+            crate::call::domain::HangupInitiator::Local { ref source } => {
+                assert_eq!(
+                    source, "parent_call_ended",
+                    "the server-side teardown names the parent-end reason: {hangup:?}"
+                );
+            }
+            other => panic!("expected a local server-side hangup, got {other:?}"),
+        },
+        other => panic!("expected a Hangup command, got {other:?}"),
+    }
+    let _ = session.cleanup().await;
+}
+
+/// The production sequence of branch ③-4 (2026-12-09 prd-cc run): the user
+/// hangs up, the device immediately drops back to the consult-only state
+/// and sends the `talk` edge — BEFORE the safety net has had a chance to
+/// observe the parent's death. That edge used to retire the net (the
+/// cancel channel was dropped at the top of the room-end path for every
+/// path), so the net exited without ever hanging the consulted party up.
+/// A `talk` edge riding a dead parent must keep the net armed.
+#[tokio::test]
+async fn local_three_way_talk_edge_after_parent_death_keeps_the_safety_net_armed() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-talk-keeps-net".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, mut commands) =
+        build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+
+    // The parent is registry-visible at merge time: the net is armed.
+    let (gate_tx, _gate_rx) = tokio::sync::mpsc::channel::<crate::call::domain::CallCommand>(8);
+    server
+        .active_call_registry
+        .register_handle("root-call".into(), SipSessionHandle::new_for_test("root-call", gate_tx));
+
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
+        connected: true,
+    });
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("1002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+    session.note_local_three_way_merged();
+    assert!(
+        session.local_three_way_parent_watch.is_some(),
+        "the net must be armed while the parent is visible"
+    );
+
+    // The user hangs up (parent gone), and the device's talk edge follows
+    // at once — long before the net's first poll could see the death.
+    server.active_call_registry.remove("root-call");
+    session.end_local_three_way(true);
+    while events.try_recv().is_ok() {}
+
+    let command = tokio::time::timeout(Duration::from_millis(3500), commands.recv())
+        .await
+        .expect("the talk edge must not disarm the safety net: the consult is still up")
+        .expect("command channel open");
+    match command {
+        crate::call::domain::CallCommand::Hangup(hangup) => match hangup.initiator {
+            crate::call::domain::HangupInitiator::Local { ref source } => {
+                assert_eq!(source, "parent_call_ended", "{hangup:?}");
+            }
+            other => panic!("expected a local server-side hangup, got {other:?}"),
+        },
+        other => panic!("expected a Hangup command, got {other:?}"),
+    }
+}
+
+/// The `talk` edge with the main call still alive: a genuine fallback to a
+/// two-party consult (device 取回/切换) — the membership ends once, as
+/// `conference_split` attributed to the departing third party, after the
+/// grace window confirms the parent survived.
+#[tokio::test]
+async fn local_three_way_talk_edge_with_live_parent_ends_membership_with_split_reason() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-split".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+
+    // The parent main call is registry-visible (live through the grace).
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<crate::call::domain::CallCommand>(8);
+    server
+        .active_call_registry
+        .register_call_id("root-call".into(), SipSessionHandle::new_for_test("root-call", cmd_tx));
+
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
+        connected: true,
+    });
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("1002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
+    session.note_local_three_way_merged();
+    session.end_local_three_way(true);
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let mut lefts = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "conference_member_left" {
+            lefts.push(entry.event);
+        }
+    }
+    assert_eq!(lefts.len(), 1, "the talk edge ends the membership once: {lefts:?}");
+    assert_eq!(lefts[0].payload["left_reason"], "conference_split");
+    assert_eq!(lefts[0].payload["member_role"], "third_party");
+    assert_eq!(lefts[0].payload["agent_id"], "1002", "the departing member's agent");
+    assert_eq!(lefts[0].payload["consult_parent_session_id"], "root-call");
+
+    // The merge face is disarmed: the chairman's later real release facts
+    // are no longer marked as merge duplicates.
+    session.release_consultation_origin(Some("caller"), Some("caller"));
+    let mut released = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "call_consultation_origin" {
+            released.push(entry.event);
+        }
+    }
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].payload["consultation_stage"], "released");
+    assert_ne!(
+        released[0].payload.get("consult_released_at_merge"),
+        Some(&serde_json::Value::Bool(true)),
+        "after the split the release is no longer a merge duplicate: {released:?}"
+    );
+}
+
+/// A `talk` edge arriving after the main call died is NOT a real split —
+/// it is the device reacting to the user hangup (branch ③-4): the
+/// deletion is `parent_call_ended`, attributed to the chairman.
+#[tokio::test]
+async fn local_three_way_talk_edge_after_parent_death_reports_parent_call_ended() {
+    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    gateway.meta_store.insert(
+        "root-call".to_string(),
+        crate::rwi::proto::CallMeta {
+            session_id: Some("root-call".into()),
+            agent_id: Some("1001".into()),
+            agent_name: Some("Agent 1001".into()),
+            direction: Some("inbound".into()),
+            ..Default::default()
+        },
+    );
+    let mut events = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "customer",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = Dialplan::new("local-3way-talk-dead".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+
+    session.meta.consult_parent_session_id = Some("root-call".into());
+    session.routed_consultation_origin = Some(RoutedConsultationOrigin {
+        agent_id: "1001".into(),
+        root_session_id: "root-call".into(),
+        connected: true,
+    });
+    session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
+    let consult = LegId::from("consult-x");
+    let mut consult_leg = crate::call::domain::Leg::new(consult.clone());
+    consult_leg.remote_registered = true;
+    consult_leg.agent_id = Some("1002".into());
+    session.legs.insert(consult.clone(), consult_leg);
+    session.update_leg_state(&consult, crate::call::domain::LegState::Connected);
+    while events.try_recv().is_ok() {}
+
+    session.note_local_three_way_merged();
+    // The parent is NOT registry-visible here: the talk edge resolves
+    // immediately to the parent-end classification.
+    session.end_local_three_way(true);
+    let mut lefts = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        if entry.event.event_type == "conference_member_left" {
+            lefts.push(entry.event);
+        }
+    }
+    assert_eq!(lefts.len(), 1, "exactly one member_left: {lefts:?}");
+    assert_eq!(lefts[0].payload["left_reason"], "parent_call_ended");
+    assert_eq!(lefts[0].payload["member_role"], "chairman");
+    assert_eq!(lefts[0].payload["agent_id"], "1001");
+    assert_eq!(lefts[0].payload["agent_name"], "Agent 1001");
+    assert!(lefts[0].payload.get("leg_id").is_none());
+}
 /// The merge edge rides a body-less in-dialog UPDATE; the synthesis belongs
 /// to the DEVICE-FACING session only. On the cluster relay hop (the session
 /// receiving the marker FROM a peer, i.e. `from_cluster_peer`) the same
@@ -1164,5 +1977,81 @@ async fn local_three_way_merge_update_is_ignored_on_the_cluster_relay_hop() {
     assert_eq!(
         leaked, 0,
         "the relay hop must not synthesize conference events from a scoped merge marker"
+    );
+}
+
+/// A consult-state marker whose relay is impossible (no opposite-side
+/// dialog, no dynamic targets) must still confirm the device's UPDATE
+/// locally: the marker's room effects are applied by the PBX either way,
+/// and the chairman's device must never hang on a marker transaction
+/// (vendor A5 — external trunk legs never answer the relay at all, so the
+/// bounded relay confirms locally instead of surfacing an error).
+#[tokio::test]
+async fn consult_state_marker_confirms_locally_when_no_relay_target_answers() {
+    use crate::call::domain::LegState;
+    use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+    use rsipstack::dialog::dialog::{TransactionCommand, TransactionHandle};
+    use rsipstack::sip::{Header, Method, StatusCode};
+
+    let gateway = crate::rwi::gateway::RwiGateway::new();
+    let mut events = gateway.subscribe_events();
+    let (mut server, _) = create_test_server_with_rwi_gateway(
+        crate::config::ProxyConfig {
+            route_originated_calls: false,
+            ..Default::default()
+        },
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+
+    let request = create_test_request(Method::Invite, "customer", None, "example.test", None);
+    let dialplan = Dialplan::new("silent-consult".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) =
+        build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+    session
+        .update_leg_state(&LegId::from("caller"), LegState::Connected);
+    // The external-trunk consult leg: connected, NOT registered, and with
+    // no dialog — nothing can answer a relayed marker UPDATE.
+    let trunk = LegId::from("callee");
+    let mut leg = crate::call::domain::Leg::new(trunk.clone());
+    leg.remote_registered = false;
+    session.legs.insert(trunk.clone(), leg);
+    session.update_leg_state(&trunk, LegState::Connected);
+
+    let dialog = session.caller_dialog.as_ref().unwrap().id();
+    let mut update = create_test_request(Method::Update, "customer", None, "example.test", None);
+    update
+        .headers
+        .push(Header::UserToUser("consult-state=talk".into()));
+    let (transaction, mut responses) = TransactionHandle::new();
+    let result = session
+        .handle_dialog_state(DialogState::Updated(dialog, update, transaction))
+        .await;
+    assert!(result.is_ok(), "the marker UPDATE must succeed: {result:?}");
+    // The device's UPDATE is confirmed locally with 200 — before the A5
+    // bound an impossible relay surfaced as an error on this transaction.
+    let confirmed = tokio::time::timeout(Duration::from_millis(800), responses.recv())
+        .await
+        .expect("the device must get a response without waiting for the relay bound")
+        .map(|cmd| {
+            matches!(
+                cmd,
+                TransactionCommand::Respond {
+                    status: StatusCode::OK,
+                    ..
+                }
+            )
+        });
+    assert!(
+        confirmed == Some(true),
+        "the marker UPDATE must be confirmed locally with 200, got {confirmed:?}"
+    );
+    let rooms = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|entry| entry.event.event_type.starts_with("conference_"))
+        .count();
+    assert_eq!(
+        rooms, 0,
+        "a talk edge with no armed room must not emit conference events"
     );
 }

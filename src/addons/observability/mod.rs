@@ -423,7 +423,23 @@ impl crate::callrecord::CallRecordHook for MetricsCallRecordHook {
         &self,
         records: &mut [crate::callrecord::CallRecord],
     ) -> anyhow::Result<()> {
-        for record in records {
+        if records.is_empty() {
+            return Ok(());
+        }
+
+        struct DirectionAgg {
+            duration: metrics::Histogram,
+            talk_time: Option<metrics::Histogram>,
+            ok: u64,
+            redirect: u64,
+            rejected: u64,
+            failed: u64,
+        }
+
+        let mut by_direction: std::collections::HashMap<&str, DirectionAgg> =
+            std::collections::HashMap::with_capacity(4);
+
+        for record in records.iter() {
             let direction = record.details.direction.as_str();
 
             // Total elapsed time from INVITE to BYE.
@@ -437,36 +453,56 @@ impl crate::callrecord::CallRecordHook for MetricsCallRecordHook {
                 .answer_time
                 .map(|a| (record.end_time - a).num_milliseconds().max(0) as f64 / 1_000.0);
 
-            // Classify the result.
-            let result = if record.status_code < 300 {
-                "ok"
+            let entry = by_direction.entry(direction).or_insert_with(|| DirectionAgg {
+                duration: metrics::histogram!(
+                    "rustpbx_call_duration_seconds",
+                    "direction" => direction.to_string()
+                ),
+                talk_time: None,
+                ok: 0,
+                redirect: 0,
+                rejected: 0,
+                failed: 0,
+            });
+
+            if record.status_code < 300 {
+                entry.ok += 1;
             } else if record.status_code < 400 {
-                "redirect"
+                entry.redirect += 1;
             } else if record.status_code < 500 {
-                "rejected"
+                entry.rejected += 1;
             } else {
-                "failed"
-            };
+                entry.failed += 1;
+            }
 
-            metrics::counter!(
-                "rustpbx_calls_total",
-                "direction" => direction.to_string(),
-                "result"    => result
-            )
-            .increment(1);
-
-            metrics::histogram!(
-                "rustpbx_call_duration_seconds",
-                "direction" => direction.to_string()
-            )
-            .record(elapsed);
+            entry.duration.record(elapsed);
 
             if let Some(talk) = talk_secs {
-                metrics::histogram!(
-                    "rustpbx_call_talk_time_seconds",
-                    "direction" => direction.to_string()
-                )
-                .record(talk);
+                let talk_hist = entry.talk_time.get_or_insert_with(|| {
+                    metrics::histogram!(
+                        "rustpbx_call_talk_time_seconds",
+                        "direction" => direction.to_string()
+                    )
+                });
+                talk_hist.record(talk);
+            }
+        }
+
+        for (direction, agg) in by_direction {
+            for (result, count) in [
+                ("ok", agg.ok),
+                ("redirect", agg.redirect),
+                ("rejected", agg.rejected),
+                ("failed", agg.failed),
+            ] {
+                if count > 0 {
+                    metrics::counter!(
+                        "rustpbx_calls_total",
+                        "direction" => direction.to_string(),
+                        "result"    => result
+                    )
+                    .increment(count);
+                }
             }
         }
 

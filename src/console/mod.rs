@@ -15,6 +15,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 use tracing::warn;
@@ -106,6 +107,10 @@ pub struct ConsoleState {
     api_token_permissions: Arc<Mutex<HashMap<i64, HashSet<String>>>>,
     #[cfg(test)]
     test_branding_provider: Arc<RwLock<Option<Arc<dyn crate::branding::BrandingProvider>>>>,
+    /// Per-operator sliding window for the call-record reveal-phone
+    /// endpoint. Bounded LRU on purpose (no unbounded global map); per-app
+    /// instance, never a process global.
+    reveal_rate_limiter: Arc<Mutex<lru::LruCache<String, VecDeque<std::time::Instant>>>>,
 }
 
 /// Trait for addon state types that can be stored in ConsoleState.
@@ -156,6 +161,9 @@ impl ConsoleState {
             api_token_permissions: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             test_branding_provider: Arc::new(RwLock::new(None)),
+            reveal_rate_limiter: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(4096).expect("non-zero cap"),
+            ))),
         }))
     }
 

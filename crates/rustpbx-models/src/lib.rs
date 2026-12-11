@@ -190,15 +190,50 @@ fn apply_sqlite_tuning(opt: &mut ConnectOptions) {
     });
 }
 
+/// Mask the password segment of a database URL for safe logging and error
+/// reporting: `mysql://user:secret@host/db` becomes
+/// `mysql://user:***@host/db`. URLs without an `user:password@` authority
+/// (sqlite file paths, unix sockets) pass through unchanged. The first `:`
+/// after the user name starts the masked segment, so passwords containing
+/// `:` are fully covered.
+pub fn sanitize_database_url(database_url: &str) -> String {
+    let Some(scheme_end) = database_url.find("://") else {
+        return database_url.to_string();
+    };
+    // The authority segment ends at the first `/` (path start) — passwords
+    // may contain both `:` and `@`, so both delimiters are resolved inside
+    // the authority only.
+    let rest = &database_url[scheme_end + 3..];
+    let authority_len = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_len];
+    if !authority.contains('@') {
+        // No credentials (host:port, sqlite file path): nothing to mask.
+        return database_url.to_string();
+    }
+    let Some(user_end) = authority.find(':') else {
+        // `user@host` without a password: nothing to mask.
+        return database_url.to_string();
+    };
+    let tail = &authority[authority.rfind('@').expect("checked above")..];
+    format!(
+        "{}://{}:***{}{}",
+        &database_url[..scheme_end],
+        &authority[..user_end],
+        tail,
+        &rest[authority_len..]
+    )
+}
+
 pub async fn connect_db(
     database_url: &str,
     pool_config: Option<&DatabasePoolConfig>,
 ) -> Result<DatabaseConnection> {
     let database_url = &*normalize_sqlite_url(database_url);
     if database_url.starts_with("sqlite://") {
+        let sanitized = sanitize_database_url(database_url);
         prepare_sqlite_database(database_url).await.map_err(|e| {
-            tracing::error!("failed to prepare SQLite database {database_url} {:?}", e);
-            let msg = format!("failed to prepare SQLite database {database_url}: {e}");
+            tracing::error!("failed to prepare SQLite database {sanitized} {:?}", e);
+            let msg = format!("failed to prepare SQLite database {sanitized}: {e}");
             anyhow::anyhow!(msg)
         })?;
     }
@@ -210,7 +245,8 @@ pub async fn connect_db(
     }
     Database::connect(opt).await.map_err(|e: sea_orm::DbErr| {
         tracing::error!("failed to connect to database {:?}", e);
-        let msg = format!("failed to connect to database {database_url}: {e}");
+        let sanitized = sanitize_database_url(database_url);
+        let msg = format!("failed to connect to database {sanitized}: {e}");
         anyhow::anyhow!(msg)
     })
 }
@@ -472,5 +508,42 @@ mod tests {
             .await
             .expect("read applied");
         assert_eq!(applied_before.len(), applied_after.len());
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize_database_url;
+
+    #[test]
+    fn masks_password_segment_and_keeps_the_rest() {
+        assert_eq!(
+            sanitize_database_url("mysql://user:secret@host:3306/rustpbx"),
+            "mysql://user:***@host:3306/rustpbx"
+        );
+    }
+
+    #[test]
+    fn masks_entire_password_including_colons_and_at_signs() {
+        // A raw `@` inside the password is invalid URL form but must not
+        // leak: everything between the user name and the LAST authority `@`
+        // is masked.
+        assert_eq!(
+            sanitize_database_url("postgres://u:p@ss@db.host/db"),
+            "postgres://u:***@db.host/db"
+        );
+    }
+
+    #[test]
+    fn passes_through_urls_without_password_or_authority() {
+        assert_eq!(
+            sanitize_database_url("sqlite:///data/rustpbx.db?mode=rwc"),
+            "sqlite:///data/rustpbx.db?mode=rwc"
+        );
+        assert_eq!(
+            sanitize_database_url("mysql://host:3306/db"),
+            "mysql://host:3306/db"
+        );
+        assert_eq!(sanitize_database_url("not-a-url"), "not-a-url");
     }
 }

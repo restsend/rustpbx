@@ -58,7 +58,7 @@ pub struct CoreContext {
     pub db: DatabaseConnection,
     pub http_client: reqwest::Client,
     pub token: CancellationToken,
-    pub callrecord_sender: Option<CallRecordSender>,
+    pub callrecord_sender: Arc<arc_swap::ArcSwapOption<CallRecordSender>>,
     pub callrecord_stats: Option<Arc<crate::callrecord::CallRecordStats>>,
     pub storage: crate::storage::Storage,
     /// Late-bound `[recording]` policy + upload storage, shared with the
@@ -69,10 +69,11 @@ pub struct CoreContext {
     /// console for on-demand presigned download URLs. Resolves to no storage
     /// outside S3 mode (or when unconfigured).
     pub sipflow_upload: Option<Arc<SipFlowUploadRuntime>>,
-    /// Field cipher runtime (`[cipher.http]`, or builder-injected).
-    /// Reloadable: config reloads swap targets; long-lived consumers keep
-    /// their `Arc`s.
-    pub cipher: rustpbx_crypto::CipherRuntime,
+    /// Field cipher handles (`[cipher.http]`, or builder-injected).
+    pub cipher: rustpbx_crypto::CipherHandles,
+    /// Display masking of sensitive CDR values on console read paths.
+    /// `None` = masking disabled (values pass through as-is).
+    pub masking: Option<Arc<rustpbx_crypto::masking::DefaultMasker>>,
     pub rwi_auth: Option<crate::rwi::RwiAuthRef>,
     pub rwi_gateway: Option<crate::rwi::RwiGatewayRef>,
     pub rwi_call_registry: Option<Arc<ActiveProxyCallRegistry>>,
@@ -113,6 +114,10 @@ pub struct AppStateInner {
     /// `Some` in both the successor (waiting) and predecessor (draining)
     /// generations; see `crate::rolling`.
     pub rolling: Option<Arc<crate::rolling::RollingRuntime>>,
+    /// Background `CallRecordManager::serve` task handle, awaited during
+    /// shutdown before `addon_registry.shutdown_all()` so queued CDRs finish
+    /// draining and overflow handlers flush before addons tear down.
+    pub(crate) callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 pub type AppState = Arc<AppStateInner>;
@@ -139,13 +144,6 @@ pub struct AppStateBuilder {
 }
 
 impl AppStateInner {
-    /// Swap the cipher targets after a config reload. Long-lived consumers
-    /// (call record manager, savers) hold the same reloadable `Arc`s and see
-    /// the new targets without any rebuild.
-    pub fn update_cipher(&self, handles: rustpbx_crypto::CipherHandles) {
-        self.core.cipher.swap(handles);
-    }
-
     /// Update the cluster config in-memory (used after save to enable backfill on refresh).
     pub fn update_cluster_config(&self, config: Option<ClusterConfig>) {
         *self.cluster_config.write().unwrap() = config;
@@ -329,12 +327,18 @@ impl AppStateBuilder {
         let config: Arc<Config> = Arc::new(self.config.unwrap_or_default());
         // Cipher resolution: embedder injection wins; otherwise the built-in
         // HTTP backend from `[cipher.http]`; absent section → identity.
-        let cipher = rustpbx_crypto::CipherRuntime::new(match self.cipher {
+        let cipher = match self.cipher {
             Some(handles) => handles,
             None => rustpbx_crypto::build_from_config(
                 config.cipher.as_ref().and_then(|c| c.http.as_ref()),
             )?,
-        });
+        };
+        let masking = config
+            .cipher
+            .as_ref()
+            .and_then(|c| c.masking.as_ref())
+            .filter(|m| m.enabled)
+            .map(|_| Arc::new(rustpbx_crypto::masking::DefaultMasker));
         let http_client = crate::http_util::build_keepalive_client(None, None)?;
         let storage_config = config.storage.clone().unwrap_or_default();
         let storage = crate::storage::Storage::new(&storage_config)?;
@@ -544,7 +548,9 @@ impl AppStateBuilder {
             db: db_conn.clone(),
             http_client: http_client.clone(),
             token: token.clone(),
-            callrecord_sender: callrecord_sender.clone(),
+            callrecord_sender: Arc::new(arc_swap::ArcSwapOption::new(
+                callrecord_sender.map(Arc::new),
+            )),
             callrecord_stats: callrecord_stats.clone(),
             storage: storage.clone(),
             recording_upload: Some(recording_upload_runtime.clone()),
@@ -553,6 +559,7 @@ impl AppStateBuilder {
             rwi_gateway: rwi_gateway.clone(),
             rwi_call_registry: None,
             cipher: cipher.clone(),
+            masking: masking.clone(),
         });
 
         let sip_server = match self.proxy_builder {
@@ -560,6 +567,7 @@ impl AppStateBuilder {
                 .with_http_client(http_client.clone())
                 .with_sipflow_config_slot(sipflow_config_slot.clone())
                 .with_recording_policy_slot(recording_policy_slot.clone())
+                .with_credential_cipher(cipher.credential.clone())
                 .build()
                 .await,
             None => {
@@ -621,13 +629,13 @@ impl AppStateBuilder {
                     .with_cluster_peers(cluster_peers)
                     .with_rolling(self.rolling.clone())
                     .with_cancel_token(core.token.child_token())
-                    .with_callrecord_sender(core.callrecord_sender.clone())
+                    .with_callrecord_sender_slot(core.callrecord_sender.clone())
                     .with_callrecord_overflow(callrecord_overflow.clone())
                     .with_rtp_config(config.rtp_config())
                     .with_sip_contact_config(config.sip_contact_config())
                     .with_network_profiles(
-                        config.effective_network_profiles(),
-                        config.default_network_profile_id(),
+                        config.network_profiles.clone(),
+                        config.default_network_profile.clone(),
                     )
                     .with_database_connection(core.db.clone())
                     .with_http_client(core.http_client.clone())
@@ -687,6 +695,8 @@ impl AppStateBuilder {
                 );
 
                 builder = builder.finalize_dialplan_inspectors(&config);
+                builder = builder
+                    .with_credential_cipher(cipher.credential.clone());
 
                 builder.build().await
             }
@@ -733,6 +743,7 @@ impl AppStateBuilder {
                 rwi_gateway: core.rwi_gateway.clone(),
                 rwi_call_registry: Some(registry),
                 cipher: core.cipher.clone(),
+                masking: core.masking.clone(),
             });
         }
 
@@ -765,6 +776,7 @@ impl AppStateBuilder {
                 .as_ref()
                 .filter(|c| c.enabled)
                 .map(|c| Arc::new(tokio::sync::Semaphore::new(c.max_concurrent.max(1)))),
+            callrecord_handle: tokio::sync::Mutex::new(None),
         });
 
         // Register SIP TLS reloader if TLS is enabled
@@ -789,10 +801,11 @@ impl AppStateBuilder {
             });
         }
 
-        if let Some(mut manager) = callrecord_manager {
-            crate::utils::spawn(async move {
+        if let Some(manager) = callrecord_manager {
+            let handle = crate::utils::spawn(async move {
                 manager.serve().await;
             });
+            *app_state.callrecord_handle.lock().await = Some(handle);
         }
 
         // Start RWI webhook handler if configured.
@@ -1437,6 +1450,25 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
         #[allow(deprecated)] // address-scoped removal is exactly what we want on shutdown
         for addr in transport_layer.get_addrs() {
             transport_layer.del_connection(&addr);
+        }
+    }
+
+    // Ensure cancellation is signalled and drop the shared long-lived
+    // CallRecordSender slot so CallRecordManager::serve exits as soon as all
+    // in-flight call sessions finish sending their final CDRs and drop their
+    // sender clones (0 ms when idle, still bounded by the 5 s hard cap).
+    token.cancel();
+    state.core.callrecord_sender.store(None);
+
+    // Wait for CallRecordManager to finish draining queued CDRs and flushing
+    // overflow before shutting down addons (which may own the overflow handler).
+    if let Some(handle) = state.callrecord_handle.lock().await.take()
+        && let Err(err) = handle.await
+    {
+        if err.is_cancelled() {
+            warn!("CallRecordManager task was cancelled during shutdown");
+        } else {
+            tracing::error!(error = %err, "CallRecordManager task failed during shutdown");
         }
     }
 

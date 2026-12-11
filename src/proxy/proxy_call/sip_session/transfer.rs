@@ -964,6 +964,27 @@ pub(super) struct BlindTransferDialError {
     pub message: String,
 }
 
+/// Pure decision behind `SipSession::transfer_event_direction`: a
+/// queue-routed main call (`DialplanFlow::Queue` — the call ENTERED the
+/// business through a queue route) whose realm-based classification says
+/// `outbound` is an inbound business call (registered caller dialing a
+/// merchant DID with a foreign Request-URI host). The dialplan direction
+/// is the same value the RWI meta was built from, so the explicit field
+/// never disagrees with the stored meta unless the queue-route rule
+/// applies. Outbound campaign legs never traverse the queue route entry
+/// (their dialplan targets the customer directly), so they keep
+/// `outbound`.
+fn queue_routed_transfer_direction(
+    direction: Option<&str>,
+    entered_via_queue_route: bool,
+) -> Option<String> {
+    let direction = direction?;
+    if direction == "outbound" && entered_via_queue_route {
+        return Some("inbound".to_string());
+    }
+    Some(direction.to_string())
+}
+
 impl SipSession {
     pub(in crate::proxy) async fn handle_transfer(
         &mut self,
@@ -973,10 +994,19 @@ impl SipSession {
         disposition: TransferDisposition,
         callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
         headers: HashMap<String, String>,
+        timeouts: crate::call::domain::TransferTimeouts,
     ) -> Result<()> {
         if disposition == TransferDisposition::AwaitResult {
+            self.meta.pending_transfer = Some(
+                crate::proxy::proxy_call::call_meta::PendingTransfer::new(timeouts),
+            );
             self.meta.pending_transfer_outcome =
                 Some(crate::call::domain::TransferOutcome::NotConnected);
+        }
+
+        let has_timeouts = timeouts.connect_timeout_ms.is_some() || timeouts.max_duration_ms.is_some();
+        if has_timeouts && !matches!(parse_transfer_target(&target), TransferTarget::Sip { .. }) {
+            return Err(anyhow!("Transfer deadlines require a SIP target"));
         }
 
         let result = self
@@ -1006,6 +1036,12 @@ impl SipSession {
                 }
                 self.deliver_pending_transfer_result();
             } else {
+                if let Some(pending) = self.meta.pending_transfer.as_mut() {
+                    pending.outcome = crate::call::domain::TransferOutcome::TargetEnded;
+                    pending.deadline = pending.timeouts.max_duration_ms.map(|ms| {
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(ms.get())
+                    });
+                }
                 self.meta.pending_transfer_outcome =
                     Some(crate::call::domain::TransferOutcome::TargetEnded);
             }
@@ -1615,13 +1651,7 @@ impl SipSession {
                         .as_ref()
                         .is_some_and(|pending| pending.routed_jump.is_some())
                     {
-                        // Virtual transferor (single-leg originate): presence
-                        // only — the "agent leg" is the customer dialog.
-                        if self.virtual_transferor_session(&agent_leg) {
-                            self.release_virtual_transfer_agent(&agent_leg).await;
-                        } else {
-                            self.release_api_transfer_agent_leg(&agent_leg).await;
-                        }
+                        self.release_api_transfer_agent_leg(&agent_leg).await;
                     }
                     crate::call::runtime::CommandResult::success()
                 }
@@ -1655,6 +1685,22 @@ impl SipSession {
             Ok(()) => crate::call::runtime::CommandResult::success(),
             Err(error) => crate::call::runtime::CommandResult::failure(error.to_string()),
         }
+    }
+
+    /// Main call direction for the transfer event family. The CCF maps the
+    /// transfer release (65) callType from this field, so it must carry the
+    /// main call's business flow rather than the realm-based dispatch
+    /// classification: a call that entered through a queue route
+    /// (`DialplanFlow::Queue`) is an inbound business call even when the
+    /// dialplan recorded `outbound` (registered caller dialing a DID whose
+    /// Request-URI host is outside the realm — app customers dialing a
+    /// merchant number). Agent-initiated consult dials into a queue are
+    /// separate sessions and never emit transfer events through here.
+    pub(super) fn transfer_event_direction(&self) -> Option<String> {
+        queue_routed_transfer_direction(
+            Some(self.context.dialplan.direction.to_string()).as_deref(),
+            matches!(self.context.dialplan.flow, crate::call::DialplanFlow::Queue { .. }),
+        )
     }
 
     async fn handle_transfer_inner(
@@ -1824,6 +1870,7 @@ impl SipSession {
                 transfer_target: Some(target_for_event),
                 transfer_target_type: target_type,
                 transfer_source,
+                direction: self.transfer_event_direction(),
             });
         }
         if result.is_ok() {
@@ -2479,7 +2526,7 @@ impl SipSession {
         self.hand_off_caller_to_sip_target(target_uri).await
     }
 
-    async fn dial_blind_transfer_b2bua(
+    pub(super) async fn dial_blind_transfer_b2bua(
         &mut self,
         leg_id: LegId,
         uri: &str,
@@ -2499,13 +2546,6 @@ impl SipSession {
             .get_dialog(&replaced_leg)
             .map(|dialog| dialog.id())
             .or_else(|| self.meta.connected_callee_dialog_id.clone());
-        // The transfer target is a NEW peer — invalidate the cached
-        // callee offer so `prepare_callee_media_offer` creates a
-        // fresh B leg (with its own local offer) instead of reusing
-        // the previous callee's offer/leg, which would break
-        // apply_remote_sdp(answer, Answer) for the transferred-to endpoint.
-        self.media.callee_offer = None;
-        self.media.callee_offer_cached_webrtc = None;
         let caller = from_user
             .map(|user| format!("sip:{}@{}", user, refer_to_uri.host_with_port).parse())
             .transpose()
@@ -2611,6 +2651,29 @@ impl SipSession {
                 }
             }
         }
+        // Park the current B-leg's dialplan, cached offer, media peer, and
+        // transport before dialing the replacement target so a rejected
+        // transfer (e.g. 486 Busy Here) restores the original B-leg intact
+        // instead of stopping its RTP socket or leaving failed network config.
+        let parked_dialplan = self.context.dialplan.clone();
+        let parked_callee_offer = self.media.callee_offer.take();
+        let parked_callee_offer_webrtc = self.media.callee_offer_cached_webrtc.take();
+        let parked_callee_media = self.legs.take_media_leg(&LegId::from("callee"));
+        let parked_callee_transport = self.legs.get_transport(&LegId::from("callee"));
+
+        // Resolve B-leg NetworkProfile for this transfer target while leaving
+        // A-leg (`caller_media_network`) untouched: trunk profile -> else
+        // default profile.
+        let profile = location
+            .outbound_trunk
+            .as_ref()
+            .map(|ctx| self.server.network_profile_for_trunk(&ctx.name))
+            .unwrap_or_else(|| self.server.default_network_profile());
+        let mut updated_plan = self.context.dialplan.fork_for_target();
+        self.server
+            .apply_network_profile_to_media(&profile, &mut updated_plan.media);
+        self.context.dialplan = std::sync::Arc::new(updated_plan);
+
         // Park the replaced slot's agent identity while the replacement dials:
         // the NEW party's ring / answer events must not carry the previous
         // occupant's attribution (a blind/REFER to an IVR or extension used to
@@ -2662,6 +2725,9 @@ impl SipSession {
             )
             .await;
         if result.is_ok() {
+            if let Some(old_peer) = parked_callee_media {
+                old_peer.stop();
+            }
             if disposition != TransferDisposition::Refer {
                 self.retire_replaced_blind_transfer_leg(replaced_leg, replaced_dialog_id);
             }
@@ -2682,8 +2748,23 @@ impl SipSession {
                 transfer_target: Some(uri.to_string()),
                 transfer_target_type: Some("sip".to_string()),
                 transfer_source: self.stashed_transfer_source(),
+                direction: self.transfer_event_direction(),
             });
             return Ok(());
+        }
+        // Transfer failed (e.g. 486 Busy Here): roll back the dialplan, cached
+        // offer, media peer (stopping only the failed temporary peer), and
+        // transport so the original B-leg continues undisturbed.
+        self.context.dialplan = parked_dialplan;
+        self.media.callee_offer = parked_callee_offer;
+        self.media.callee_offer_cached_webrtc = parked_callee_offer_webrtc;
+        if let Some(old_peer) = parked_callee_media {
+            self.legs.set_media_leg(&LegId::from("callee"), old_peer);
+        } else if let Some(failed_peer) = self.legs.take_media_leg(&LegId::from("callee")) {
+            failed_peer.stop();
+        }
+        if let Some(transport) = parked_callee_transport {
+            self.legs.set_transport(LegId::from("callee"), transport);
         }
         if let Some((agent_id, purpose, remote_registered)) = parked_callee_identity {
             if let Some(leg) = self.legs.get_mut(&LegId::from("callee")) {
@@ -2956,24 +3037,44 @@ impl SipSession {
         // The ATTRIBUTION hand-over stays on the target's answer edge (the
         // CC hook reads the session pin when the leg connects — the target
         // leg has no agent stamp at dial time).
-        //
-        // Virtual transferor (single-leg originate): the agent has NO dialog
-        // — `agent_leg == customer_leg` is the same caller leg, and removing
-        // it would hang up the party that must keep talking. Release the
-        // transferor's presence only.
-        if agent_leg == customer_leg {
+        let transfer = crate::rwi::CallTransferred {
+            call_id: self.context.session_id.to_string(),
+            transfer_target: Some(target_display),
+            transfer_target_type: Some("sip".to_string()),
+            transfer_source: source,
+            direction: self.transfer_event_direction(),
+        };
+        let virtual_shape = self.virtual_transferor_session(&agent_leg);
+        let blind_release = if !virtual_shape
+            && self.legs.get(agent_leg).is_some_and(|leg| leg.remote_registered)
+            && let Some(dialog) = self.legs.get_dialog(agent_leg)
+            && let Some(gateway) = &self.server.rwi_gateway
+            && let Some(release) = gateway.read().blind_transfer_release(&transfer)
+            && let Ok(body) = serde_json::to_vec(&release)
+        {
+            self.blind_release_byes.insert(dialog.id(), release.clone());
+            Some(release)
+        } else {
+            None
+        };
+        if virtual_shape {
+            // Virtual transferor (single-leg originate): presence-only — the
+            // "agent leg" IS the customer dialog that must keep talking.
             self.release_virtual_transfer_agent(agent_leg).await;
         } else {
             self.release_api_transfer_agent_leg(agent_leg).await;
         }
-        self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
-            call_id: self.context.session_id.to_string(),
-            transfer_target: Some(target_display.clone()),
-            transfer_target_type: Some("sip".to_string()),
-            transfer_source: source.clone(),
-        });
+        if let Some(blind_transfer_release) = blind_release {
+            self.emit_typed_rwi_event(&crate::rwi::event::BlindTransferDispatched {
+                transfer,
+                blind_transfer_release,
+            });
+        } else {
+            self.emit_typed_rwi_event(&transfer);
+        }
         Ok(())
     }
+
 
     /// Presence-only transferor release for the virtual-transferor originate
     /// shape: the CC state must observe the agent's departure (transferred,
@@ -3092,6 +3193,7 @@ impl SipSession {
             transfer_target: Some(pending.target_display),
             transfer_target_type: Some("sip".to_string()),
             transfer_source: pending.transfer_source,
+            direction: self.transfer_event_direction(),
         };
         // Virtual transferor (single-leg originate): the "agent leg" IS the
         // customer dialog that must KEEP talking — no release BYE (and no
@@ -3225,6 +3327,7 @@ impl SipSession {
             transfer_target: Some(pending.target_display.clone()),
             transfer_target_type: Some("sip".to_string()),
             transfer_source: pending.transfer_source,
+            direction: self.transfer_event_direction(),
         };
         if let Some(id) = transition_id {
             self.emit_typed_rwi_event(&crate::rwi::event::IvrJumpTransferred {
@@ -3388,9 +3491,10 @@ impl SipSession {
         };
         let contact = self
             .server
-            .contact_uri_for_location_with_sip_contact(
+            .contact_uri_for_location_with_network(
                 location,
                 self.context.dialplan.media.sip_contact.as_ref(),
+                self.context.dialplan.media.external_ip.as_deref(),
             )
             .unwrap_or_else(|| caller.clone());
         // Carry original caller headers (X-CRM-*, X-CC-*, etc.) so header-based
@@ -3560,6 +3664,7 @@ impl SipSession {
             transfer_target: Some(target_uri.to_string()),
             transfer_target_type: Some(target_type.to_string()),
             transfer_source: self.stashed_transfer_source(),
+            direction: self.transfer_event_direction(),
         });
     }
 
@@ -6129,5 +6234,34 @@ mod tests {
         let (samples, enter_silence) = unwrap_speech(bridge.decode(106, &resumed));
         assert_eq!(samples, expected.as_slice());
         assert!(!enter_silence);
+    }
+
+    #[test]
+    fn queue_routed_entry_flips_misclassified_outbound_to_inbound() {
+        // Registered caller dialing a merchant DID with a foreign
+        // Request-URI host: realm matrix says outbound, business flow is
+        // inbound (vendor A2 — the CCF maps the 65 callType from this).
+        assert_eq!(
+            queue_routed_transfer_direction(Some("outbound"), true),
+            Some("inbound".to_string())
+        );
+    }
+
+    #[test]
+    fn queue_routed_entry_keeps_inbound_and_absent_directions() {
+        assert_eq!(
+            queue_routed_transfer_direction(Some("inbound"), true),
+            Some("inbound".to_string())
+        );
+        assert_eq!(queue_routed_transfer_direction(None, true), None);
+    }
+
+    #[test]
+    fn non_queue_routed_calls_keep_their_classification() {
+        // Outbound campaigns / relay targets: no queue route entry, no flip.
+        assert_eq!(
+            queue_routed_transfer_direction(Some("outbound"), false),
+            Some("outbound".to_string())
+        );
     }
 }

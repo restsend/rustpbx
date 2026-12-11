@@ -201,8 +201,8 @@ Some commands support aliases for convenience:
 | `call.transfer.attended` | Attended transfer (consult first) |
 | `call.transfer.complete` | Complete attended transfer |
 | `call.transfer.cancel` | Cancel attended transfer |
-| `call.hold` | Hold call (with optional music) |
-| `call.unhold` | Unhold call |
+| `call.hold` | Hold a leg: re-INVITE with `a=sendonly`, then hold music (optional `music`, else the hold-music chain) |
+| `call.unhold` | Resume a held leg: re-INVITE with `a=sendrecv` and restore the bridged media |
 | `call.set_ringback_source` | Set ringback source |
 | `call.set_var` / `call.get_var` | Set / read a call variable |
 | `call.set_userdata` / `call.get_userdata` | Replace / read the session user data object (see below) |
@@ -239,6 +239,29 @@ invalid value fails the command instead of silently generating a fresh id.
 When omitted, the id is derived from `call_id`. Non-hex values correlate
 through events / CDR only — they are not stamped on the wire via the
 `Session-ID` header / UUI (see `session_id_correlation.md`).
+
+**Click-to-dial (third-party call control):**
+
+Ring the user's own phone first and dial the destination once it answers. With
+RWI, originate to the phone, wait for `call_answered`, then blind-transfer the
+call to the destination:
+
+```json
+{ "action": "call.originate", "action_id": "c2d-1",
+  "params": { "call_id": "c2d_1001", "destination": "sip:1001@pbx.local", "caller_id": "4000" } }
+```
+
+```json
+{ "action": "call.transfer", "action_id": "c2d-2",
+  "params": { "call_id": "c2d_1001", "target": "sip:+4930123456@pbx.local" } }
+```
+
+The transfer dials the destination in-session (B2BUA) and connects it to the
+phone; the session keeps its call id, CDR and recording. With
+`blind_transfer_use_refer = true` the phone receives a REFER instead, and a
+phone that rejects it (405/420/501) falls back to the in-session dial. The HTTP
+outbound API does both steps in one request with `"on_answer": {"type": "dial",
+"destination": "..."}`.
 
 **Answer on the desk phone (remote answer):**
 
@@ -679,6 +702,8 @@ Valid `mode` values:
 | `call.transfer.accepted` | REFER target accepted |
 | `call.transfer.failed` | REFER target failed |
 | `call.hangup` | Call ended |
+| `call_held` | A leg was put on hold — by `call.hold` or by the endpoint's own re-INVITE (`sendonly` / `inactive`). Carries `call_id`, `leg_id`, `leg_role` |
+| `call_unheld` | A held leg was resumed — by `call.unhold` or by the endpoint's re-INVITE back to `sendrecv`. Same fields as `call_held` |
 | `call.no_answer` | Outbound leg timed out |
 | `call.busy` | Outbound leg returned 486 Busy |
 | `call_userdata_updated` | Session user data was replaced (carries the full new `user_data` object) |
@@ -910,8 +935,6 @@ context = "ivr_bot"
 
 3. **PCM Stream**: `media.stream_start` / `media.inject_start` were removed. Real-time bidirectional PCM is provided by `call.transfer` to a `voip_bridge:` / `bridge:` WebSocket endpoint (works for inbound and outbound calls).
 
-4. **SDP Renegotiation**: Hold/reinvite SDP renegotiation is TODO.
-
 ---
 
 ## 12. Smart Routing and Rule Engine (DESIGN PROPOSAL — NOT IMPLEMENTED)
@@ -1045,5 +1068,3 @@ rules = ["maintain_call", "log_cdr"]
 4. **Presence**: Agent presence state is not managed in RWI. Use a separate Presence service.
 
 5. **Supervisor audio**: MediaMixer framework is in place but actual audio stream mixing is not yet connected.
-
-6. **3PCC Originate**: TransferController 3PCC fallback integration with originate is TODO (marked in code).

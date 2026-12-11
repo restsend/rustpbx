@@ -1362,7 +1362,7 @@ impl LegInner {
                 if has_webrtc_peer {
                     let pc = self.pc.clone();
                     let leg_id = self.id.clone();
-                    let handle = tokio::spawn(async move {
+                    let handle = crate::spawn_inherited(async move {
                         if let Err(error) = wait_and_arm_rewrite_relay(
                             &leg_id,
                             ready_timeout,
@@ -2643,6 +2643,59 @@ mod tests {
         );
         assert_eq!(rtc.rtp_start_port, Some(20000));
         assert_eq!(rtc.rtp_end_port, Some(20100));
+        assert_eq!(
+            rtc.external_ip_candidate_type,
+            rustrtc::config::ExternalIpCandidateType::Host
+        );
+    }
+
+    #[tokio::test]
+    async fn webrtc_leg_uses_server_reflexive_candidate_for_external_ip() {
+        let mut cfg = LegConfig::rtp_pcmu();
+        cfg.transport = TransportMode::WebRtc;
+        cfg.codecs = vec![CodecInfo {
+            payload_type: 111,
+            codec: CodecType::Opus,
+            clock_rate: 48000,
+            channels: 2,
+            fmtp: None,
+        }];
+        cfg.external_ips = vec!["203.0.113.10".parse().unwrap()];
+
+        let rtc = build_rtc_config(&cfg);
+        assert_eq!(
+            rtc.external_ip_candidate_type,
+            rustrtc::config::ExternalIpCandidateType::ServerReflexive
+        );
+
+        let mut srtp_cfg = cfg.clone();
+        srtp_cfg.transport = TransportMode::Srtp;
+        assert_eq!(
+            build_rtc_config(&srtp_cfg).external_ip_candidate_type,
+            rustrtc::config::ExternalIpCandidateType::Host
+        );
+
+        let leg = LegInner::new("webrtc-srflx", &cfg, None).expect("webrtc leg");
+        let offer = leg.create_offer().await.expect("create_offer");
+        let candidates: Vec<&str> = offer
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            candidates
+                .iter()
+                .any(|line| line.contains(" typ host") && !line.contains("203.0.113.10")),
+            "WebRTC offer should retain local LAN typ host candidate alongside external_ip:\n{}",
+            offer
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|line| line.contains("203.0.113.10") && line.contains(" typ srflx")),
+            "WebRTC offer should advertise external_ip as typ srflx:\n{}",
+            offer
+        );
+        leg.stop();
     }
 
     #[tokio::test]

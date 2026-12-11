@@ -33,7 +33,7 @@ mod tests {
     ) -> Arc<rustpbx::proxy::data::ProxyDataContext> {
         let config = rustpbx::config::ProxyConfig { trunks, ..Default::default() };
         Arc::new(
-            rustpbx::proxy::data::ProxyDataContext::new(Arc::new(config), None)
+            rustpbx::proxy::data::ProxyDataContext::new(Arc::new(config), None, None)
                 .await
                 .unwrap(),
         )
@@ -99,9 +99,14 @@ mod tests {
         };
         let data_context = data_context(trunks).await;
         if !network_profiles.is_empty() {
+            let default_profile = network_profiles
+                .iter()
+                .find(|p| p.id == default_profile_id)
+                .cloned()
+                .unwrap_or_else(|| rustpbx::config::Config::default().default_network_profile());
             data_context.trunk_registrar().set_network_profiles(
                 network_profiles,
-                default_profile_id.to_string(),
+                default_profile,
                 rustpbx::config::ProxyConfig::default(),
             );
         }
@@ -1491,15 +1496,24 @@ mod tests {
         let DialplanFlow::Targets(DialStrategy::Sequential(attempts)) = plan.flow else {
             panic!("expected sequential targets");
         };
-        let hints = |i: usize| attempts[i].hints.as_ref().expect("attempt hints");
-        // A URI target dials with the arrival trunk's network path only.
-        assert_eq!(hints(0).network_profile_id.as_deref(), Some("arrival"));
-        assert_eq!(hints(0).external_ip.as_deref(), Some("198.51.100.1"));
-        assert!(hints(0).allow_codecs.is_none());
-        // A target trunk's own profile wins; without one the arrival's applies.
-        assert_eq!(hints(1).network_profile_id.as_deref(), Some("dest"));
-        assert_eq!(hints(2).network_profile_id.as_deref(), Some("arrival"));
+        // Inbound trunk network settings belong strictly to A-leg
+        // (`caller_media_network`), never leaking onto B-leg targets (mirroring
+        // the static matcher).
+        assert!(attempts[0].hints.is_none());
+        let target_hints = attempts[1].hints.as_ref().expect("own-profile hints");
+        assert_eq!(target_hints.network_profile_id.as_deref(), Some("dest"));
+        assert!(target_hints.external_ip.is_none());
         assert_eq!(outbound_trunk(&attempts[2]), "no-profile");
+        assert!(attempts[2]
+            .hints
+            .as_ref()
+            .and_then(|h| h.network_profile_id.as_deref())
+            .is_none());
+        assert!(attempts[2]
+            .hints
+            .as_ref()
+            .and_then(|h| h.external_ip.as_deref())
+            .is_none());
 
         // Without an arrival trunk, URI targets carry no hints.
         let internal = resolve_with_response(json!({
@@ -1539,8 +1553,9 @@ mod tests {
             assert_eq!(hints.bind_ip.as_deref(), Some("127.0.0.1"));
             assert_eq!(hints.external_ip.as_deref(), Some("203.0.113.7"));
         }
-        // Profiles still apply underneath (ports, SIP Contact).
-        assert_eq!(attempts[0].hints.as_ref().unwrap().network_profile_id.as_deref(), Some("arrival"));
+        // Target trunk profile still applies underneath (ports, SIP Contact),
+        // while the URI target does not inherit the arrival trunk's profile.
+        assert!(attempts[0].hints.as_ref().unwrap().network_profile_id.is_none());
         assert_eq!(attempts[1].hints.as_ref().unwrap().network_profile_id.as_deref(), Some("dest"));
     }
 
@@ -1565,19 +1580,24 @@ mod tests {
     #[tokio::test]
     async fn test_http_router_caller_media_network_from_arrival_trunk() {
         // Mirror of the static matcher: the arrival trunk's profile serves
-        // the caller leg, not just the callee attempts.
+        // the caller leg while `default_network_profile` serves unpinned B-legs.
         let mut arrival = trunk("sip:192.0.2.9", None);
-        arrival.profile = Some("wan".to_string());
+        arrival.profile = Some("ims".to_string());
         let trunks = [("carrier-in".to_string(), arrival)].into();
         let plan = resolve_with_network(
-            json!({"action": "forward", "targets": ["sip:legacy@example.com"]}),
+            json!({"action": "forward", "targets": ["sip:1001@192.168.110.65"]}),
             trunks,
-            vec![network_profile("wan", "203.0.113.1", "10.0.0.50")],
-            "wan",
+            vec![
+                network_profile("lan", "192.168.10.252", "192.168.10.252"),
+                network_profile("ims", "10.20.30.10", "10.20.30.10"),
+            ],
+            "lan",
             Some("carrier-in"),
         ).await.unwrap();
-        assert_eq!(plan.caller_media_network.external_ip.as_deref(), Some("203.0.113.1"));
-        assert_eq!(plan.caller_media_network.bind_ip.as_deref(), Some("10.0.0.50"));
+        assert_eq!(plan.caller_media_network.external_ip.as_deref(), Some("10.20.30.10"));
+        assert_eq!(plan.caller_media_network.bind_ip.as_deref(), Some("10.20.30.10"));
+        assert_eq!(plan.media.external_ip.as_deref(), Some("192.168.10.252"));
+        assert_eq!(plan.media.bind_ip.as_deref(), Some("192.168.10.252"));
 
         // Explicit trunk IPs apply over the profile, as in the static matcher.
         let mut arrival = trunk("sip:192.0.2.9", None);
@@ -1623,11 +1643,11 @@ mod tests {
         let DialplanFlow::Targets(DialStrategy::Sequential(attempts)) = plan.flow else {
             panic!("expected sequential targets");
         };
-        // The URI target dials the response's profile, over the arrival
-        // trunk's; the arrival trunk's explicit IPs stay untouched.
+        // The URI target dials the response's profile without inheriting the
+        // arrival trunk's explicit IPs.
         let hints = attempts[0].hints.as_ref().expect("attempt hints");
         assert_eq!(hints.network_profile_id.as_deref(), Some("wan"));
-        assert_eq!(hints.external_ip.as_deref(), Some("198.51.100.1"));
+        assert!(hints.external_ip.is_none());
         // A trunk target keeps its own profile.
         assert_eq!(attempts[1].hints.as_ref().unwrap().network_profile_id.as_deref(), Some("dest"));
     }
