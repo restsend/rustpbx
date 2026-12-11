@@ -186,13 +186,15 @@ impl CallMetaStore {
         self.store.contains_key(call_id)
     }
 
-    /// Whether a local call still consumes this session's business context.
+    /// Whether a local call still consumes this session's business context:
+    /// the session itself, a leg that inherits it as its root, or a leg it
+    /// dispatched (the leg's routing session).
     pub(crate) fn uses_user_data(&self, session_id: &str) -> bool {
         self.contains_key(session_id)
-            || self
-                .store
-                .iter()
-                .any(|entry| entry.session_id.as_deref() == Some(session_id))
+            || self.store.iter().any(|entry| {
+                entry.session_id.as_deref() == Some(session_id)
+                    || entry.routing_session_id.as_deref() == Some(session_id)
+            })
     }
 
     pub fn remove(&self, call_id: &str) {

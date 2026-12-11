@@ -44,6 +44,62 @@ use rsipstack::sip::{Header, HeadersExt, Param, Request, ToTypedHeader};
 pub(crate) const PEER_REENTRY_ROOT_HEADER: &str = "X-RustPBX-Reentry-Root";
 pub(crate) const PEER_REENTRY_FROM_PARAM: &str = "rustpbx-reentry-v1";
 
+/// Cross-node queue dispatch carries the dispatching (routing) session's
+/// resolved user_data so the agent-home node installs it at leg creation —
+/// cluster user_data replication is fire-and-forget and can land AFTER the
+/// first ringing/answered callbacks (production 2026-12-11: agent callbacks
+/// with an EMPTY kz_GVPID on immediate cross-node dispatch).
+pub(crate) const DISPATCH_USER_DATA_HEADER: &str = "X-RustPBX-Dispatch-UserData";
+/// Keep the dispatch INVITE datagram well below fragmentation scale; over-cap
+/// snapshots fall back to the fire-and-forget cluster replication.
+pub(crate) const DISPATCH_USER_DATA_MAX_BYTES: usize = 3500;
+
+/// Freeze a dispatching session's resolved user_data into a dispatch INVITE
+/// header. `None` when the object is empty or over the size cap (the receiver
+/// then keeps its own resolution order — own → routing → root).
+pub(crate) fn dispatch_user_data_header(
+    data: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Header> {
+    if data.is_empty() {
+        return None;
+    }
+    let body = serde_json::Value::Object(data.clone()).to_string();
+    if body.len() > DISPATCH_USER_DATA_MAX_BYTES {
+        // 可观测性（复核非阻塞细节 2）：超限回落集群异步复制时留下计数，
+        // 便于线上确认回落频率与是否需要上调携带上限。
+        metrics::counter!(
+            "rwi_dispatch_user_data_carry_fallback_total",
+            "reason" => "over_cap"
+        )
+        .increment(1);
+        tracing::warn!(
+            size = body.len(),
+            cap = DISPATCH_USER_DATA_MAX_BYTES,
+            "dispatch user_data over carry cap — falling back to cluster replication"
+        );
+        return None;
+    }
+    Some(Header::Other(
+        DISPATCH_USER_DATA_HEADER.to_string(),
+        body,
+    ))
+}
+
+/// Parse the carried user_data back out of a dispatch INVITE header value.
+/// `None` = malformed / empty / over cap — the receiver keeps its existing
+/// resolution order (own → routing → root).
+pub(crate) fn carried_dispatch_user_data(
+    value: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let parsed: serde_json::Value = serde_json::from_str(value.trim()).ok()?;
+    let obj = parsed.as_object()?.clone();
+    if obj.is_empty() || serde_json::to_vec(&obj).ok()?.len() > DISPATCH_USER_DATA_MAX_BYTES {
+        return None;
+    }
+    Some(obj)
+}
+
+
 /// Only a dispatcher that generated the From marker can supply the root.
 /// Location headers can carry arbitrary contact metadata on older nodes.
 pub(crate) fn extract_peer_reentry_root(request: &Request) -> Option<String> {
@@ -1119,5 +1175,28 @@ mod tests {
             .count();
         assert_eq!(before, after);
         assert_eq!(after, 1);
+    }
+
+    #[test]
+    fn dispatch_user_data_header_roundtrips_and_caps() {
+        let mut data = serde_json::Map::new();
+        data.insert("kz_GVPID".into(), serde_json::json!("s_1700000634"));
+        data.insert("kz_connid".into(), serde_json::json!("conn-1"));
+        let header = dispatch_user_data_header(&data).expect("small object carries");
+        assert!(header.name().eq_ignore_ascii_case(DISPATCH_USER_DATA_HEADER));
+        let carried = carried_dispatch_user_data(&header.value()).expect("roundtrip");
+        assert_eq!(&carried, &data);
+
+        // Empty object: nothing to carry.
+        assert!(dispatch_user_data_header(&serde_json::Map::new()).is_none());
+
+        // Over the carry cap: fall back to cluster replication (no header).
+        let mut huge = serde_json::Map::new();
+        huge.insert(
+            "blob".into(),
+            serde_json::json!("x".repeat(DISPATCH_USER_DATA_MAX_BYTES)),
+        );
+        assert!(dispatch_user_data_header(&huge).is_none());
+        assert!(carried_dispatch_user_data(&serde_json::Value::Object(huge).to_string()).is_none());
     }
 }

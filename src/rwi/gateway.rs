@@ -776,31 +776,46 @@ impl RwiGateway {
         Ok(())
     }
 
-    /// Get the user data object of a session (keyed by session_id).
+    /// Get the business data a session's events carry.
     /// Returns an empty map when nothing was set.
     ///
-    /// Transfer children inherit the ROOT call's user data: a child session's
-    /// `CallMeta.session_id` points at its root, and the payload was attached
-    /// to the root — reading it through either leg must return the same
-    /// shared object (screen-pop templates render it for consult legs too).
+    /// A leg inherits what it does not own: a child session's
+    /// `CallMeta.session_id` points at its root, so the payload attached to
+    /// the root is returned through either leg (screen-pop templates render
+    /// it for consult legs too). See [`Self::resolve_user_data`] for the
+    /// full order.
     pub fn get_user_data(
         &self,
         session_id: &SessionId,
     ) -> serde_json::Map<String, serde_json::Value> {
-        if let Some(d) = self.user_data.get(session_id) {
-            return d.data.clone();
-        }
-        if let Some(root) = self
-            .meta_store
-            .get_sync(session_id)
-            .and_then(|meta| meta.session_id)
-            .filter(|root| *root != *session_id)
-        {
-            if let Some(d) = self.user_data.get(&root) {
-                return d.data.clone();
-            }
-        }
-        serde_json::Map::new()
+        let meta = self.meta_store.get_sync(session_id);
+        self.resolve_user_data(
+            session_id,
+            meta.as_ref().and_then(|meta| meta.routing_session_id.as_deref()),
+            meta.as_ref().and_then(|meta| meta.session_id.as_deref()),
+        )
+        .unwrap_or_default()
+    }
+
+    /// The business data of a leg, from the nearest session that holds an
+    /// object: the leg's own session, then the routing session that
+    /// dispatched the leg (`CallMeta.routing_session_id`), then the business
+    /// root (`CallMeta.session_id`).
+    ///
+    /// First hit wins as a whole object. `set_user_data` replaces a session's
+    /// object wholesale, so a nearer session's explicit value — an empty one
+    /// included — is authoritative for that leg and is never patched from a
+    /// farther session.
+    fn resolve_user_data(
+        &self,
+        session_id: &str,
+        routing: Option<&str>,
+        root: Option<&str>,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        [Some(session_id), routing, root]
+            .into_iter()
+            .flatten()
+            .find_map(|key| self.user_data.get(key).map(|entry| entry.data.clone()))
     }
 
     /// Remove all user data for the given session (call hangup cleanup,
@@ -980,10 +995,12 @@ impl RwiGateway {
 
     fn enrich_flat_event(&self, flat: &RwiEvent) -> RwiEvent {
         let mut ctx_root: Option<String> = None;
+        let mut ctx_routing: Option<String> = None;
         let mut payload = if let Some(call_id) = &flat.call_id
             && let Some(meta) = self.meta_store.get_sync(call_id)
         {
             ctx_root = meta.session_id.clone();
+            ctx_routing = meta.routing_session_id.clone();
             let mut payload = flat.payload.clone();
             if flat.event_type == "call_transferred" {
                 Self::snapshot_transfer_source(&mut payload, &meta);
@@ -1061,13 +1078,20 @@ impl RwiGateway {
 
         // Attach the session user data object (REST/RWI-set business context)
         // under `user_data`. Keyed by session_id; for the main call the event
-        // `call_id` equals the session_id. A transferred leg emits under a
-        // child `call_id`, so fall back to the root session id carried in the
-        // leg's `CallMeta` — business context set on the root call must ride
-        // every leg's events. Existing keys win, matching the
+        // `call_id` equals the session_id. A leg that emits under a child
+        // `call_id` inherits through the sessions its `CallMeta` names: the
+        // routing session that dispatched it, then the root — business
+        // context set on the root call must ride every leg's events, and the
+        // data written for the current queue access must ride the callbacks
+        // of the leg that access dispatched. Existing keys win, matching the
         // `merge_event_context` convention (the `call_userdata_updated` event
         // carries its own `user_data` field, which is never overwritten).
-        self.inject_user_data(&mut payload, flat.call_id.as_deref(), ctx_root.as_deref());
+        self.inject_user_data(
+            &mut payload,
+            flat.call_id.as_deref(),
+            ctx_routing.as_deref(),
+            ctx_root.as_deref(),
+        );
 
         self.inject_origin_fields(&mut payload);
 
@@ -1111,14 +1135,16 @@ impl RwiGateway {
 
     /// Preserve only business data before asynchronous delivery; other fields stay dispatch-time values.
     pub(crate) fn snapshot_user_data(&self, mut event: RwiEvent) -> RwiEvent {
-        let root = event
+        let (routing, root) = event
             .call_id
             .as_ref()
             .and_then(|call_id| self.meta_store.get_sync(call_id))
-            .and_then(|meta| meta.session_id);
+            .map(|meta| (meta.routing_session_id, meta.session_id))
+            .unwrap_or_default();
         self.inject_user_data(
             &mut event.payload,
             event.call_id.as_deref(),
+            routing.as_deref(),
             root.as_deref(),
         );
         event
@@ -1128,6 +1154,7 @@ impl RwiGateway {
         &self,
         payload: &mut serde_json::Value,
         call_id: Option<&str>,
+        routing: Option<&str>,
         root: Option<&str>,
     ) {
         let Some(call_id) = call_id else { return };
@@ -1137,15 +1164,7 @@ impl RwiGateway {
         else {
             return;
         };
-        let data = self
-            .user_data
-            .get(call_id)
-            .map(|entry| entry.data.clone())
-            .or_else(|| {
-                let root = root.filter(|root| *root != call_id)?;
-                self.user_data.get(root).map(|entry| entry.data.clone())
-            });
-        if let Some(data) = data {
+        if let Some(data) = self.resolve_user_data(call_id, routing, root) {
             obj.insert("user_data".to_string(), serde_json::Value::Object(data));
         }
     }
@@ -2122,6 +2141,196 @@ mod tests {
         );
         gw.call_finished(&"child_two_test".into());
         assert!(gw.get_user_data(&"root_test".into()).is_empty());
+    }
+
+    fn user_data_object(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().expect("user data must be an object").clone()
+    }
+
+    /// Root + queue routing session + peer-dispatched agent leg. The root
+    /// keeps the data of the first IVR entry; the routing session holds the
+    /// data of the CURRENT queue access. Returns the current-access object.
+    fn seed_routing_dispatch(gw: &mut RwiGateway) -> serde_json::Value {
+        for (call_id, session_id, routing_session_id) in [
+            ("root-1", Some("root-1"), None),
+            ("queue-1", Some("root-1"), Some("queue-1")),
+            ("agent-leg-1", Some("root-1"), Some("queue-1")),
+        ] {
+            gw.meta_store.insert(
+                call_id.into(),
+                crate::rwi::proto::CallMeta {
+                    session_id: session_id.map(str::to_string),
+                    routing_session_id: routing_session_id.map(str::to_string),
+                    ..Default::default()
+                },
+            );
+        }
+        gw.set_user_data(
+            &"root-1".to_string(),
+            user_data_object(serde_json::json!({
+                "kz_GVPID": "session-1_1700000000", "kz_connid": "conn-1"
+            })),
+        )
+        .unwrap();
+        let current_access = serde_json::json!({
+            "kz_GVPID": "session-1_1700000634", "kz_connid": "conn-1"
+        });
+        gw.set_user_data(
+            &"queue-1".to_string(),
+            user_data_object(current_access.clone()),
+        )
+        .unwrap();
+        current_access
+    }
+
+    fn agent_leg_event(call_id: &str) -> RwiEvent {
+        RwiEvent::from_spec(
+            &crate::rwi::CallAnswered {
+                leg_id: Some("agent-leg-1".into()),
+                leg_role: Some("agent".into()),
+                call_id: call_id.into(),
+            },
+            None,
+        )
+    }
+
+    /// Production shape behind the stale GVPID on agent-answer callbacks
+    /// (2026-12-10): the queue routing session is not the logical root and
+    /// dispatches the agent leg to a peer node. The leg's own session holds
+    /// nothing, so its events resolve through the meta's
+    /// `routing_session_id` and must carry exactly what the queue-side
+    /// callback carries — never the root's older object.
+    #[tokio::test]
+    async fn dispatched_leg_reads_the_routing_session_before_the_root() {
+        let mut gw = RwiGateway::new();
+        let current_access = seed_routing_dispatch(&mut gw);
+
+        let queue_side = gw
+            .enrich_flat_event(&RwiEvent::from_spec(
+                &crate::rwi::event::QueueAgentConnected {
+                    call_id: "queue-1".into(),
+                    queue_id: "support".into(),
+                    agent_id: "1001".into(),
+                    leg_id: Some("agent-leg-1".into()),
+                    leg_role: None,
+                },
+                None,
+            ))
+            .payload;
+        let agent_answer = agent_leg_event("agent-leg-1");
+        let agent_side = gw.enrich_flat_event(&agent_answer).payload;
+
+        assert_eq!(queue_side["user_data"], current_access);
+        assert_eq!(
+            queue_side["routing_session_id"], agent_side["routing_session_id"],
+            "both callbacks name the same routing session"
+        );
+        assert_eq!(
+            agent_side["user_data"], queue_side["user_data"],
+            "the agent-answer callback must match the queue-side callback"
+        );
+
+        // The read path and the async-delivery snapshot resolve the same object.
+        assert_eq!(
+            gw.get_user_data(&"agent-leg-1".to_string()),
+            user_data_object(current_access.clone())
+        );
+        assert_eq!(gw.snapshot_user_data(agent_answer).payload["user_data"], current_access);
+    }
+
+    /// A routing session that holds no data of its own (never written, or a
+    /// peer-homed session whose replica has not landed) is not a dead end:
+    /// the leg still inherits the root's context exactly as before.
+    #[tokio::test]
+    async fn routing_session_without_data_keeps_the_root_fallback() {
+        let mut gw = RwiGateway::new();
+        for (call_id, routing_session_id) in [("root-1", None), ("agent-leg-1", Some("queue-1"))] {
+            gw.meta_store.insert(
+                call_id.into(),
+                crate::rwi::proto::CallMeta {
+                    session_id: Some("root-1".into()),
+                    routing_session_id: routing_session_id.map(str::to_string),
+                    ..Default::default()
+                },
+            );
+        }
+        gw.set_user_data(
+            &"root-1".to_string(),
+            user_data_object(serde_json::json!({"context_id": "root-value"})),
+        )
+        .unwrap();
+
+        assert_eq!(
+            gw.enrich_flat_event(&agent_leg_event("agent-leg-1")).payload["user_data"]["context_id"],
+            "root-value"
+        );
+        assert_eq!(
+            gw.get_user_data(&"agent-leg-1".to_string())["context_id"],
+            "root-value"
+        );
+    }
+
+    /// An object stored on the leg's own session is authoritative for that
+    /// leg (the CC addon materializes recording identities there): it still
+    /// replaces every inherited layer as a whole, an empty object included.
+    /// The layers are alternatives, never merged key by key.
+    #[tokio::test]
+    async fn leg_own_object_replaces_routing_and_root_including_empty() {
+        let mut gw = RwiGateway::new();
+        seed_routing_dispatch(&mut gw);
+        gw.set_user_data(
+            &"agent-leg-1".to_string(),
+            user_data_object(serde_json::json!({"kz_uuid": "rec-1"})),
+        )
+        .unwrap();
+
+        let own = serde_json::json!({"kz_uuid": "rec-1"});
+        assert_eq!(gw.get_user_data(&"agent-leg-1".to_string()), user_data_object(own.clone()));
+        assert_eq!(gw.enrich_flat_event(&agent_leg_event("agent-leg-1")).payload["user_data"], own);
+
+        gw.set_user_data(&"agent-leg-1".to_string(), serde_json::Map::new())
+            .unwrap();
+        assert!(gw.get_user_data(&"agent-leg-1".to_string()).is_empty());
+        assert_eq!(
+            gw.enrich_flat_event(&agent_leg_event("agent-leg-1")).payload["user_data"],
+            serde_json::json!({})
+        );
+    }
+
+    /// The routing session usually ends before the agent leg it dispatched
+    /// (the caller hangs up on the queue node first and the removal
+    /// replicates to the agent node). Its data must stay until the leg has
+    /// emitted its terminal events, exactly like a root's data waits for its
+    /// children.
+    #[test]
+    fn routing_session_removal_waits_for_the_dispatched_leg() {
+        let mut gw = RwiGateway::new();
+        gw.meta_store.insert(
+            "agent-leg-1".into(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("root-1".into()),
+                routing_session_id: Some("queue-1".into()),
+                ..Default::default()
+            },
+        );
+        let current_access = serde_json::json!({"kz_GVPID": "session-1_1700000634"});
+        gw.apply_remote_user_data(&"queue-1".into(), Some(current_access.clone()));
+        gw.apply_remote_user_data(&"queue-1".into(), None);
+
+        assert_eq!(
+            gw.enrich_flat_event(&agent_leg_event("agent-leg-1")).payload["user_data"],
+            current_access
+        );
+        assert_eq!(
+            gw.get_user_data(&"agent-leg-1".to_string()),
+            user_data_object(current_access)
+        );
+
+        gw.call_finished(&"agent-leg-1".into());
+        assert!(
+            gw.get_user_data(&"queue-1".to_string()).is_empty(),
+            "the last consumer releases the deferred removal"
+        );
     }
 
     #[tokio::test]

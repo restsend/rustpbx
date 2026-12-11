@@ -72,3 +72,6 @@ mod test_cluster_reentry_adopts_root_e2e;
 
 #[path = "proxy_e2e/test_cluster_cdr_single_writer_e2e.rs"]
 mod test_cluster_cdr_single_writer_e2e;
+
+#[path = "proxy_e2e/test_cluster_routing_user_data_e2e.rs"]
+mod test_cluster_routing_user_data_e2e;
