@@ -10,6 +10,8 @@ mod test_inbound_refer;
 #[cfg(test)]
 mod test_indialog_unknown_dialog;
 #[cfg(test)]
+mod test_dialog_event;
+#[cfg(test)]
 mod test_presence;
 #[cfg(test)]
 mod test_presence_e2e;

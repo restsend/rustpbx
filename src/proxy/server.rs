@@ -2413,6 +2413,9 @@ impl SipServerInner {
 
         // Atomically swap the live proxy config.
         self.proxy_config.store(new_arc.clone());
+        self.presence_manager
+            .dialog_events()
+            .set_configured(new_proxy.dialog_events);
 
         // Keep data_context in sync so trunk/route/ACL reloads reuse the
         // updated config (generated dirs, use_db_config, etc.).

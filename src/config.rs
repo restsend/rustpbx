@@ -2065,6 +2065,12 @@ pub struct ProxyConfig {
     /// shrink it to bound waits. Clamped to 3..=600.
     #[serde(default)]
     pub presence_sweep_secs: Option<u32>,
+    /// RFC 4235 dialog event package (`SUBSCRIBE` with `Event: dialog`, used
+    /// by BLF keys). Off by default: call sessions then skip all dialog-event
+    /// bookkeeping and such SUBSCRIBEs get `489 Bad Event`. Needs the
+    /// `presence` module. Hot-reloadable.
+    #[serde(default)]
+    pub dialog_events: bool,
     /// Locator REGISTER-expiry sweep cadence (seconds): reclaims bindings
     /// whose REGISTER lapsed without a goodbye and emits
     /// `LocatorEvent::Offline(expired)`. Default 15s. Clamped to 5..=300.
@@ -3047,6 +3053,7 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             presence_sweep_secs: None,
+            dialog_events: false,
             locator_sweep_secs: None,
             ivr_exec_webhook_allow_private_hosts: false,
             acl_rules: Some(vec!["allow all".to_string(), "deny all".to_string()]),

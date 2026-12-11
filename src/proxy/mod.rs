@@ -26,6 +26,7 @@ pub mod locator_error_catalog;
 pub mod locator_webhook;
 pub mod nat;
 pub mod number_pool;
+pub mod dialog_event;
 pub mod presence;
 pub mod scheme_lenient_udp;
 pub mod proxy_call;
