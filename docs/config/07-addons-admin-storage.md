@@ -90,6 +90,54 @@ archive_time = "03:00:00"
 retention_days = 90
 ```
 
+## Phonebook Addon
+Serves the extension directory to desk phones as a remote phonebook, so users
+can search colleagues by name on the phone and see names for internal calls.
+Entries are the extensions (display name, or the number when no name is set)
+plus optional static contacts, sorted by name.
+
+| URL | Phones |
+|-----|--------|
+| `/phonebook/yealink.xml` (alias `fanvil.xml`) | Yealink, Fanvil |
+| `/phonebook/snom.xml` | Snom |
+| `/phonebook/grandstream/phonebook.xml` | Grandstream (server path `…/phonebook/grandstream`) |
+| `/phonebook/phonebook.csv` | CSV import |
+
+```toml
+[proxy]
+addons = ["phonebook"]
+
+[addons.phonebook]
+# path = "/phonebook"          # base path
+# sip_auth = true              # HTTP Basic auth with an extension's SIP username/password
+# allowed_ips = ["192.168.10.0/24"]  # only these clients may fetch at all
+# tokens = ["at-least-16-chars-random"]  # ?token=… or /phonebook/t/<token>/…; needs allowed_ips
+# require_tls = false          # refuse plain HTTP
+# include_disabled = false     # also list extensions whose login is disabled
+# title = "Phonebook"          # shown by Snom
+
+# [[addons.phonebook.contacts]]
+# name = "Reception"
+# number = "03023125000"
+```
+
+Every request must authenticate; the directory is never public:
+
+- **SIP credentials (default):** enter the URL in the phone's remote phonebook
+  settings together with its own SIP username and password (HTTP Basic). The
+  user must exist in the configured user backends and be enabled.
+- **Token:** for provisioning templates without per-phone credentials. A token
+  is accepted only from clients inside `allowed_ips` and must be at least 16
+  characters; otherwise it is ignored. Tokens in URLs can end up in logs, so
+  prefer SIP credentials where the phone supports them.
+- `allowed_ips` restricts every request, also those with SIP credentials.
+- Failed attempts count towards the `[security.bans]` threshold like SIP
+  authentication failures, and banned addresses get `403`.
+- Basic auth sends the password in clear text over HTTP; use HTTPS (and
+  `require_tls = true`) when phones fetch the directory across untrusted networks.
+  Behind a reverse proxy set `trust_forward_headers = true` so the client
+  address and scheme are taken from the proxy headers.
+
 ## Wholesale Addon
 Enable the addon in the proxy configuration.
 
