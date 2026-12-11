@@ -998,6 +998,32 @@ impl SipSession {
             .add_event(leg_id.to_string(), event_type, peer_leg_id, details);
     }
 
+    /// Carrier codec passthrough detector: `Some(detail)` when an answered
+    /// leg's media arrived with a payload type outside the negotiated
+    /// audio/DTMF set (e.g. VOS3000 answering PCMU, then passing G.729
+    /// through as dynamic PT 102 after connect). The relay forwards such
+    /// packets unchanged; the peer and the recorder cannot decode them,
+    /// so the seat hears nothing and the recording's far side is empty.
+    pub(crate) fn pt_mismatch_detail(&self) -> Option<String> {
+        const PT_MISMATCH_MIN_PACKETS: u64 = 25;
+        let mut out = Vec::new();
+        for (side, id) in [("A", LegId::from("caller")), ("B", self.resolve_transfer_leg())] {
+            let Some(peer) = self.media_leg(&id) else {
+                continue;
+            };
+            let report = peer.quality_report(side);
+            if report.unknown_pt_packets.unwrap_or(0) >= PT_MISMATCH_MIN_PACKETS {
+                out.push(format!(
+                    "{} (pt {}, {} packets)",
+                    report.side,
+                    report.unknown_pt.unwrap_or(0),
+                    report.unknown_pt_packets.unwrap_or(0)
+                ));
+            }
+        }
+        (!out.is_empty()).then(|| out.join("; "))
+    }
+
     pub fn record_snapshot(&self) -> CallSessionRecordSnapshot {
         // Merge agent + routing data into a JSON map so the reporter picks it up.
         // Agent info was written into session extensions by CcCallSessionHook
@@ -1175,6 +1201,27 @@ impl SipSession {
                     "error_detail".to_string(),
                     serde_json::Value::String(detail.to_string()),
                 );
+            }
+            // Carrier codec passthrough: a connected leg's media arrived
+            // with a payload type outside the negotiated audio/DTMF set
+            // (VOS3000 answering PCMU, then passing G.729 through as
+            // dynamic PT 102 after connect). The relay forwards such
+            // packets unchanged; the peer and the recorder cannot decode
+            // them, so the far side of the recording stays empty while the
+            // wire looks healthy. Detection only — annotates the CDR;
+            // the trace entry is recorded by the hangup paths (which hold
+            // &mut self) via `pt_mismatch_detail`.
+            if self.meta.answer_time.is_some() {
+                if let Some(detail) = self.pt_mismatch_detail() {
+                    meta.insert(
+                        "ptMismatchLegs".to_string(),
+                        serde_json::Value::String(detail.clone()),
+                    );
+                    meta.insert(
+                        "pt_mismatch_detail".to_string(),
+                        serde_json::Value::String(detail),
+                    );
+                }
             }
             if let Some(ref app) = self.meta.app_name {
                 meta.insert(

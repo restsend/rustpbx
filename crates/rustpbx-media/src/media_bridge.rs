@@ -1327,6 +1327,12 @@ struct LegQualityWindow {
     ingress_report: Option<IngressQualityWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio_packet_samples: Option<crate::ingress_tap::AudioPacketSamples>,
+    /// Cumulative ingress packets with an un-negotiated payload type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unknown_pt_packets: Option<u64>,
+    /// The offending payload type, when any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unknown_pt: Option<u8>,
 }
 
 #[derive(serde::Serialize)]
@@ -1358,6 +1364,9 @@ struct LegSample {
     rtt_us: u64,
     fraction_lost: u8,
     recording_queue_drops: u64,
+    unknown_pt: u64,
+    unknown_pt_val: u8,
+    negotiated_pts: String,
     ingress_quality: Option<IngressSample>,
     ingress_recovery: Option<std::time::Instant>,
 }
@@ -1381,6 +1390,9 @@ fn sample_leg_counters(leg: &crate::leg::LegInner) -> LegSample {
         ingress_recovery: None,
         ingress: tap.ingress_packets,
         egress: tap.egress_packets,
+        unknown_pt: tap.unknown_pt_packets,
+        unknown_pt_val: tap.unknown_pt,
+        negotiated_pts: tap.negotiated_pts.clone(),
         transport_rx: leg.pc().received_rtp_packets(),
         transport_tx,
         jitter_us: rtcp.jitter_us,
@@ -1458,6 +1470,7 @@ struct LegSampleDelta {
     jitter_us: u64,
     rtt_us: u64,
     fraction_lost: u8,
+    unknown_pt: u64,
 }
 
 /// Inbound `(expected, lost)` for the window from the receiver's
@@ -1513,6 +1526,7 @@ fn leg_delta(cur: Option<&LegSample>, prev: Option<&LegSample>) -> LegSampleDelt
         jitter_us: cur.jitter_us,
         rtt_us: cur.rtt_us,
         fraction_lost: cur.fraction_lost,
+        unknown_pt: cur.unknown_pt.saturating_sub(prev.unknown_pt),
     }
 }
 
@@ -1579,6 +1593,8 @@ fn emit_quality_window(
             Some(LegQualityWindow {
                 audio_packet_samples: current
                     .and_then(|sample| sample.audio_packet_samples.clone()),
+                unknown_pt_packets: current.filter(|s| s.unknown_pt > 0).map(|s| s.unknown_pt),
+                unknown_pt: current.filter(|s| s.unknown_pt > 0).map(|s| s.unknown_pt_val),
                 leg_id: id.clone(),
                 side: if standalone {
                     "unknown"
@@ -1684,6 +1700,8 @@ struct QualitySampler {
     leg_report_counts: [u64; 2],
     sampled_ids: [Option<String>; 2],
     sampled_modes: [Option<&'static str>; 2],
+    /// One-shot: the bridge warned about an un-negotiated ingress PT.
+    pt_mismatch_warned: [bool; 2],
 }
 
 impl QualitySampler {
@@ -1709,6 +1727,7 @@ impl QualitySampler {
         let leg_report_counts = [0u64; 2];
         let sampled_ids = [None, None];
         let sampled_modes = [None, None];
+        let pt_mismatch_warned = [false; 2];
         Self {
             session_id,
             config,
@@ -1725,6 +1744,7 @@ impl QualitySampler {
             leg_report_counts,
             sampled_ids,
             sampled_modes,
+            pt_mismatch_warned,
         }
     }
 
@@ -1742,6 +1762,29 @@ impl QualitySampler {
         self.previous_sample = now;
         let observed_a = leg_delta(sa.as_ref(), self.sample_a.as_ref());
         let observed_b = leg_delta(sb.as_ref(), self.sample_b.as_ref());
+        // Carrier codec passthrough: ingress packets with a payload type
+        // outside the negotiated set flow through the relay but are
+        // undecodable by the peer (and the recorder). Warn once per leg.
+        for (side, observed) in [(0usize, &observed_a), (1usize, &observed_b)] {
+            if self.pt_mismatch_warned[side] || observed.unknown_pt < 25 {
+                continue;
+            }
+            let Some(leg) = (if side == 0 { la.as_ref() } else { lb.as_ref() }) else {
+                continue;
+            };
+            let Some(cur) = (if side == 0 { sa.as_ref() } else { sb.as_ref() }) else {
+                continue;
+            };
+            self.pt_mismatch_warned[side] = true;
+            warn!(
+                session_id = %self.session_id,
+                leg_id = %leg.id(),
+                negotiated = %cur.negotiated_pts,
+                observed_pt = cur.unknown_pt_val,
+                packets = observed.unknown_pt,
+                "ingress RTP payload type outside the negotiated set (carrier codec passthrough); audio undecodable downstream (code=proxy.pt_mismatch)"
+            );
+        }
         let ids = [
             la.map(|leg| leg.id().to_string()),
             lb.map(|leg| leg.id().to_string()),
@@ -1812,6 +1855,7 @@ impl QualitySampler {
                 self.last_ingress_ranges[side] = (None, None);
                 self.report_counts[side] = 0;
                 self.leg_report_counts[side] = 0;
+                self.pt_mismatch_warned[side] = false;
             }
             if let Some(leg) = leg {
                 let (current, previous, delta) = if side == 0 {
@@ -2902,6 +2946,9 @@ mod tests {
             rtt_us: 0,
             fraction_lost: 0,
             recording_queue_drops: 0,
+            unknown_pt: 0,
+            unknown_pt_val: 0,
+            negotiated_pts: String::new(),
             ingress_quality: None,
             ingress_recovery: None,
         };

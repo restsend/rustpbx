@@ -385,6 +385,25 @@ pub const LEG_INGRESS_STALLED: CallErrInfo = CallErrInfo {
     remediation_key: Some("errors.proxy.ingress_stalled.remediation"),
 };
 
+/// Answered call whose media arrived with a payload type outside the
+/// negotiated audio/DTMF set — VOS3000-class softswitches answer SDP with
+/// PCMU but pass the customer's real codec (e.g. G.729) through as a
+/// dynamic PT (102) after connect. The relay forwards such packets
+/// unchanged; the peer and the recorder cannot decode them, so the far
+/// side of the recording stays empty while the wire looks healthy.
+/// Detection-only: annotated into the CDR (error chip + trace), never
+/// changes the hangup outcome.
+pub const PT_MISMATCH: CallErrInfo = CallErrInfo {
+    app: "proxy",
+    code: "proxy.pt_mismatch",
+    message: "Answered but a leg's media arrived with an un-negotiated payload type",
+    sip_status: None,
+    hangup_reason: CallRecordHangupReason::Other(String::new()),
+    severity: ErrSeverity::Warn,
+    locale_key: "errors.proxy.pt_mismatch",
+    remediation_key: Some("errors.proxy.pt_mismatch.remediation"),
+};
+
 pub const CATALOG: &[CallErrInfo] = &[
     QUEUE_ABANDONED,
     QUEUE_ALL_AGENTS_UNAVAILABLE,
@@ -417,4 +436,5 @@ pub const CATALOG: &[CallErrInfo] = &[
     LEG_MEDIA_INCOMPLETE,
     LEG_MEDIA_STALLED,
     LEG_INGRESS_STALLED,
+    PT_MISMATCH,
 ];

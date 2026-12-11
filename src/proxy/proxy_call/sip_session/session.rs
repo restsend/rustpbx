@@ -12322,6 +12322,16 @@ if self.meta.transferred
         // CDR publication is gated on the suppression latch: a replaced
         // session that already handed its record to the successor must not
         // publish a second row here.
+        if let Some(detail) = self.pt_mismatch_detail() {
+            self.record_trace(
+                crate::call_errors::TraceEvent::new(
+                    crate::call_errors::TraceKind::Quality,
+                    format!("media arrived with an un-negotiated payload type (code=proxy.pt_mismatch): {detail}"),
+                )
+                .severity(crate::call_errors::ErrSeverity::Warn),
+            );
+            warn!(session_id = %self.id, "{detail} (code=proxy.pt_mismatch)");
+        }
         if !self.event_progress.cdr_sent.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(reporter) = &self.reporter
         {
@@ -18921,6 +18931,16 @@ impl Drop for SipSession {
 
         // Safety net: send CDR if cleanup() was never called
         // (e.g. tokio task cancellation, B2BUA session stuck in process()).
+        if let Some(detail) = self.pt_mismatch_detail() {
+            self.record_trace(
+                crate::call_errors::TraceEvent::new(
+                    crate::call_errors::TraceKind::Quality,
+                    format!("media arrived with an un-negotiated payload type (code=proxy.pt_mismatch): {detail}"),
+                )
+                .severity(crate::call_errors::ErrSeverity::Warn),
+            );
+            warn!(session_id = %self.id, "{detail} (code=proxy.pt_mismatch)");
+        }
         if !self.event_progress.cdr_sent.load(std::sync::atomic::Ordering::Relaxed) {
             if let Some(reporter) = &self.reporter {
                 let snapshot = self.record_snapshot();

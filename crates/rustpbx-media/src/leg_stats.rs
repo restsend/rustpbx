@@ -89,6 +89,19 @@ pub struct LegQualityReport {
     pub ingress_packets: u64,
     /// Plaintext packets sent to the remote peer (egress tap).
     pub egress_packets: u64,
+    /// Ingress packets with a payload type outside the negotiated audio/DTMF
+    /// set (carrier codec passthrough — undecodable by the peer/recorder).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_pt_packets: Option<u64>,
+    /// The offending payload type (last observed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_pt: Option<u8>,
+    /// Sender SSRC of the offending stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_pt_ssrc: Option<u32>,
+    /// Negotiated audio/DTMF payload types at capture time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negotiated_pts: Option<String>,
     /// Transport-level inbound RTP packets (post-SRTP).
     pub transport_rx_packets: u64,
     /// Latest RTCP jitter in microseconds (0 = unknown).

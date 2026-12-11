@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 use rustrtc::peer_connection::RtpObserver;
 use rustrtc::rtp::RtpPacket;
 use tokio::sync::broadcast;
-use tracing::trace;
+use tracing::{info, trace};
 
 use crate::dtmf::DtmfDetector;
 use crate::media_recorder::{CaptureChannel, RecorderSender};
@@ -116,6 +116,15 @@ pub(crate) struct TapStats {
     pub recording_queue_drops: u64,
     /// Video-queue drops (recorded while video capture is enabled).
     pub video_queue_drops: u64,
+    /// Ingress packets whose payload type is outside the negotiated audio
+    /// and DTMF sets (carrier codec passthrough — undecodable downstream).
+    pub unknown_pt_packets: u64,
+    /// The offending payload type (last seen).
+    pub unknown_pt: u8,
+    /// Sender SSRC of the offending stream.
+    pub unknown_pt_ssrc: u32,
+    /// Negotiated audio/DTMF payload types at the time of detection.
+    pub negotiated_pts: String,
     pub audio_packet_samples: Option<AudioPacketSamples>,
 }
 
@@ -158,6 +167,9 @@ impl AudioPacketSamples {
 pub struct IngressTap {
     // ── stats (lock-free) ────────────────────────────────────────────────
     ingress_packets: AtomicU64,
+    unknown_pt_packets: AtomicU64,
+    unknown_pt: AtomicU8,
+    unknown_pt_ssrc: AtomicU64,
     egress_packets: AtomicU64,
     audio_packet_samples_enabled: AtomicBool,
     audio_packet_samples: Mutex<Option<AudioPacketSamples>>,
@@ -244,6 +256,9 @@ impl IngressTap {
         };
         let tap = Arc::new(Self {
             ingress_packets: AtomicU64::new(0),
+            unknown_pt_packets: AtomicU64::new(0),
+            unknown_pt: AtomicU8::new(0),
+            unknown_pt_ssrc: AtomicU64::new(0),
             egress_packets: AtomicU64::new(0),
             audio_packet_samples_enabled: AtomicBool::new(false),
             audio_packet_samples: Mutex::new(None),
@@ -386,7 +401,22 @@ impl IngressTap {
                 .map(|sender| sender.dropped_video_packets())
                 .unwrap_or(0),
             audio_packet_samples: self.audio_packet_samples.lock().clone(),
+            unknown_pt_packets: self.unknown_pt_packets.load(Ordering::Relaxed),
+            unknown_pt: self.unknown_pt.load(Ordering::Relaxed),
+            unknown_pt_ssrc: self.unknown_pt_ssrc.load(Ordering::Relaxed) as u32,
+            negotiated_pts: self.negotiated_pts_csv(),
         }
+    }
+
+    /// Negotiated audio/DTMF payload types as a CSV (diagnostics).
+    fn negotiated_pts_csv(&self) -> String {
+        let mut pts: Vec<String> = Vec::new();
+        for pt in 0u8..=127 {
+            if self.audio_pt_mask.contains(pt) || self.dtmf_pt_mask.contains(pt) {
+                pts.push(pt.to_string());
+            }
+        }
+        pts.join(",")
     }
 
     /// Total inbound packets (convenience for RTP-timeout checks).
@@ -421,6 +451,20 @@ impl IngressTap {
         match direction {
             PacketDirection::Ingress => {
                 self.ingress_packets.fetch_add(1, Ordering::Relaxed);
+                // Carrier codec passthrough detector: an ingress payload type
+                // outside the negotiated audio/DTMF set cannot be decoded by
+                // the peer or the recorder (e.g. VOS3000 answering PCMU but
+                // passing G.729 through as a dynamic PT after connect).
+                let pt = packet.header.payload_type;
+                if !self.audio_pt_mask.contains(pt) && !self.dtmf_pt_mask.contains(pt) {
+                    let seen = self.unknown_pt_packets.fetch_add(1, Ordering::Relaxed);
+                    self.unknown_pt.store(pt, Ordering::Relaxed);
+                    self.unknown_pt_ssrc.store(packet.header.ssrc as u64, Ordering::Relaxed);
+                    if seen == 0 {
+                        info!(negotiated = %self.negotiated_pts_csv(), pt, ssrc = packet.header.ssrc,
+                              "ingress RTP payload type outside the negotiated set (carrier codec passthrough); audio undecodable downstream (code=proxy.pt_mismatch)");
+                    }
+                }
                 // Remember which SSRC carries which payload type (needed by the
                 // RTCP relay to rewrite PLI/NACK back onto the peer's sender
                 // SSRC). SSRC+PT are stable per stream, so a packed atomic
@@ -561,6 +605,28 @@ mod tests {
         let s = tap.stats();
         assert_eq!(s.ingress_packets, 3);
         assert_eq!(s.egress_packets, 2);
+    }
+
+    /// Payload types outside the negotiated audio/DTMF set are counted as
+    /// `unknown_pt_packets` (carrier codec passthrough detector) without
+    /// affecting the total ingress counter.
+    #[test]
+    fn unknown_payload_type_is_counted() {
+        let tap = IngressTap::new(8, vec![0], None);
+        for seq in 1..=3u16 {
+            let p = make_packet(0, seq, 160, 1234, vec![1u8; 160]);
+            tap.on_ingress(&p, test_addr());
+        }
+        for seq in 1..=2u16 {
+            let p = make_packet(102, seq, 160, 5678, vec![1u8; 20]);
+            tap.on_ingress(&p, test_addr());
+        }
+        let s = tap.stats();
+        assert_eq!(s.ingress_packets, 5);
+        assert_eq!(s.unknown_pt_packets, 2);
+        assert_eq!(s.unknown_pt, 102);
+        assert_eq!(s.unknown_pt_ssrc, 5678);
+        assert_eq!(s.negotiated_pts, "0");
     }
 
     /// The RTCP relay looks up the peer's real sender SSRC via the ingress
