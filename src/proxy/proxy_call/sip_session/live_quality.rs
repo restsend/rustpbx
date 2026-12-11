@@ -807,7 +807,7 @@ mod tests {
             cancel: parent.clone(),
             connections: Vec::new(),
         };
-        let mut spawn_conn = |side, parent: &CancellationToken| {
+        let spawn_conn = |side, parent: &CancellationToken| {
             let cancel = parent.child_token();
             let task_cancel = cancel.clone();
             let task = tokio::spawn(async move {

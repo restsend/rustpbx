@@ -218,7 +218,7 @@ mod tests {
             request_id: Option<String>,
         }
 
-        struct CaptureLayer(Arc<parking_lot::Mutex<Vec<String>>>);
+        struct CaptureLayer;
         struct Visitor(Captured);
 
         impl Visit for Visitor {
@@ -280,7 +280,7 @@ mod tests {
         let buf = LineBuf(Arc::new(parking_lot::Mutex::new(Vec::new())));
         let writer = buf.clone();
         let subscriber = tracing_subscriber::registry()
-            .with(CaptureLayer(seen.clone()))
+            .with(CaptureLayer)
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(false)
@@ -351,7 +351,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let _capture = tracing::subscriber::set_default(subscriber);
-        emit_rendered_lines(BrokenRenderer.on_request(&RequestFacts {
+        emit_rendered_lines(renderer.on_request(&RequestFacts {
             request_id: "x",
             method: "GET",
             uri: "/",

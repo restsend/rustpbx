@@ -172,7 +172,7 @@ mod envelope_preservation_tests {
         assert!(edited.contains("127.0.0.1:9090"));
 
         // And a plain re-read of the untouched original keeps it too.
-        let mut doc = load_document(path.to_str().unwrap()).unwrap();
+        let doc = load_document(path.to_str().unwrap()).unwrap();
         persist_document(path.to_str().unwrap(), doc.to_string()).unwrap();
         let roundtripped = fs::read_to_string(&path).unwrap();
         assert!(roundtripped.contains("e1.cfg.sk-real"));

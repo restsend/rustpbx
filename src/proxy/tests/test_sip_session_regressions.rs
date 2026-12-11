@@ -7758,7 +7758,6 @@ async fn concurrent_hangup_never_requeues_a_bye_sent_dialog() {
 /// `rtpTimeout` semantics in half the time.
 #[tokio::test]
 async fn relay_arm_failure_arms_short_media_watchdog() {
-    use crate::call::domain::HangupCommand;
     use crate::media::leg::{LegConfig, LegInner};
     use crate::media::media_bridge::MediaBridge;
 

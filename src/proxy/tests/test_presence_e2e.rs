@@ -221,12 +221,12 @@ async fn test_publish_opt_in_runs_confirm_and_skips_mirror() -> Result<()> {
 
     // Opt-in via the standard Accept negotiation (RFC 3842 MWI pattern) and
     // an authenticated identity: the receipt path must own the publication.
-    let mut publish = publish_request(vec![rsipstack::sip::Header::Accept(
+    let publish = publish_request(vec![rsipstack::sip::Header::Accept(
         rsipstack::sip::headers::Accept::new(
             "application/pidf+xml, application/vnd.restsend.presence-result+json",
         ),
     )]);
-    let mut cookie = TransactionCookie::default();
+    let cookie = TransactionCookie::default();
     cookie.set_user(SipUser {
         username: "bob".into(),
         ..Default::default()
@@ -269,7 +269,7 @@ async fn test_publish_without_opt_in_keeps_plain_path() -> Result<()> {
 
     // Authenticated but no Accept opt-in: historical on_publish path.
     let publish = publish_request(vec![]);
-    let mut cookie = TransactionCookie::default();
+    let cookie = TransactionCookie::default();
     cookie.set_user(SipUser {
         username: "bob".into(),
         ..Default::default()

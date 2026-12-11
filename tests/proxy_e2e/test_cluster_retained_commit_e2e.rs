@@ -328,7 +328,7 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         ivr_file.path(),
     )
     .await?;
-    let server_b = start_node(
+    let _server_b = start_node(
         &db_url,
         port_b,
         port_a,

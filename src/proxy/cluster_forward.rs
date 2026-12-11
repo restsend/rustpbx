@@ -979,7 +979,7 @@ mod tests {
     /// surface as their own outcomes.
     #[tokio::test]
     async fn proxy_stream_forwards_from_owning_peer() {
-        use crate::call::runtime::{MemorySessionRegistry, SessionInfo, SessionRegistry};
+        use crate::call::runtime::{MemorySessionRegistry, SessionInfo};
         use axum::{Router, extract::State, routing::get};
 
         let (tx, mut rx) =

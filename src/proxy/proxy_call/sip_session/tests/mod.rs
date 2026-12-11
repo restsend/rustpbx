@@ -6801,7 +6801,7 @@ async fn resolve_cc_customer_leg_virtual_transferor_originate() {
     // The agent stamp is irrelevant to the shape (the seat stamp may or may
     // not have landed yet when the API transfer arrives).
     let unstamped = {
-        let mut leg = session.legs.get_mut(&caller).unwrap();
+        let leg = session.legs.get_mut(&caller).unwrap();
         leg.agent_id = None;
         leg.clone()
     };

@@ -6501,7 +6501,6 @@ mod tests {
         let (logs, _log_guard, _interest_guard) = capture_queue_logs();
         let config = build_callback_config();
         let plan = config.to_plan();
-        let registry = Arc::new(HookRecordingRegistry::new());
         let mut stack = MockCallStack::run(
             Box::new(QueueApp::new(plan, config).with_call_id("call-cb-1".to_string())),
             "1001",

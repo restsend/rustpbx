@@ -586,7 +586,7 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
 
         let db = rustpbx::models::create_db("sqlite::memory:", None).await?;
         let cancel = CancellationToken::new();
-        let mut manager = rustpbx::callrecord::CallRecordManagerBuilder::new()
+        let manager = rustpbx::callrecord::CallRecordManagerBuilder::new()
             .with_main_db(db.clone())
             .with_cancel_token(cancel.clone())
             .with_batch_size(1)

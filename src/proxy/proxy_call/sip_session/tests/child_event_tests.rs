@@ -839,7 +839,7 @@ async fn check_transfer_max_duration(bye_transport_fails: bool) {
 /// removal or teardown must not repeat it).
 #[tokio::test]
 async fn local_three_way_third_party_leg_bye_reports_third_party_left_once() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -912,7 +912,7 @@ async fn local_three_way_third_party_leg_bye_reports_third_party_left_once() {
 
 #[tokio::test]
 async fn local_three_way_agent_merge_emits_releases_and_main_call_face() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     // Main call meta (the parent): chairman 1001, inbound — the
     // enrichment source for the room face.
     gateway.meta_store.insert(
@@ -1127,7 +1127,7 @@ async fn local_three_way_agent_merge_emits_releases_and_main_call_face() {
 /// attributes everything to the chairman on the main call.
 #[tokio::test]
 async fn local_three_way_external_merge_releases_only_the_chairman() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1223,7 +1223,7 @@ async fn local_three_way_external_merge_releases_only_the_chairman() {
 /// chairman gate specifically.
 #[tokio::test]
 async fn local_three_way_merge_without_chairman_is_not_reported() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1283,7 +1283,7 @@ async fn local_three_way_merge_without_chairman_is_not_reported() {
 /// release rides its leg hangup).
 #[tokio::test]
 async fn local_three_way_teardown_when_parent_already_ended_reports_parent_call_ended() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1361,7 +1361,7 @@ async fn local_three_way_teardown_when_parent_already_ended_reports_parent_call_
 /// (`chairman_exit`), distinguishable from a user hangup by the reason.
 #[tokio::test]
 async fn local_three_way_teardown_when_chairman_hangs_up_reports_chairman_exit() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1430,7 +1430,7 @@ async fn local_three_way_teardown_when_chairman_hangs_up_reports_chairman_exit()
 /// with its leg identity.
 #[tokio::test]
 async fn local_three_way_teardown_with_live_parent_reports_third_party_removed() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1507,7 +1507,7 @@ async fn local_three_way_teardown_with_live_parent_reports_third_party_removed()
 /// from a third-party removal by the reason.
 #[tokio::test]
 async fn local_three_way_teardown_after_parent_dies_in_grace_reports_chairman_exit() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1587,7 +1587,7 @@ async fn local_three_way_teardown_after_parent_dies_in_grace_reports_chairman_ex
 /// on the line after the main call is gone.
 #[tokio::test]
 async fn local_three_way_parent_watch_hangs_the_consult_up_when_the_main_call_ends() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1676,7 +1676,7 @@ async fn local_three_way_parent_watch_hangs_the_consult_up_when_the_main_call_en
 /// A `talk` edge riding a dead parent must keep the net armed.
 #[tokio::test]
 async fn local_three_way_talk_edge_after_parent_death_keeps_the_safety_net_armed() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1760,7 +1760,7 @@ async fn local_three_way_talk_edge_after_parent_death_keeps_the_safety_net_armed
 /// grace window confirms the parent survived.
 #[tokio::test]
 async fn local_three_way_talk_edge_with_live_parent_ends_membership_with_split_reason() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1849,7 +1849,7 @@ async fn local_three_way_talk_edge_with_live_parent_ends_membership_with_split_r
 /// deletion is `parent_call_ended`, attributed to the chairman.
 #[tokio::test]
 async fn local_three_way_talk_edge_after_parent_death_reports_parent_call_ended() {
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         "root-call".to_string(),
         crate::rwi::proto::CallMeta {
@@ -1996,7 +1996,7 @@ async fn consult_state_marker_confirms_locally_when_no_relay_target_answers() {
 
     let gateway = crate::rwi::gateway::RwiGateway::new();
     let mut events = gateway.subscribe_events();
-    let (mut server, _) = create_test_server_with_rwi_gateway(
+    let (server, _) = create_test_server_with_rwi_gateway(
         crate::config::ProxyConfig {
             route_originated_calls: false,
             ..Default::default()

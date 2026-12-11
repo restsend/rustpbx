@@ -1548,7 +1548,7 @@ async fn test_manager_flushes_when_batch_size_is_reached() {
     cancel.cancel();
 
     let serve_handle = tokio::spawn(async move {
-        let mut manager = manager;
+        let manager = manager;
         manager.serve().await;
     });
 
@@ -1584,7 +1584,7 @@ async fn test_manager_processes_non_empty_recv_many_batch() {
     let sender = manager.sender.clone();
     let cancel = manager.cancel_token.clone();
     let serve_handle = tokio::spawn(async move {
-        let mut manager = manager;
+        let manager = manager;
         manager.serve().await;
     });
 
@@ -1622,7 +1622,7 @@ async fn test_manager_cancellation_accepts_records_until_shutdown_timeout() {
     let sender = manager.sender.clone();
     let cancel = manager.cancel_token.clone();
     let serve_handle = tokio::spawn(async move {
-        let mut manager = manager;
+        let manager = manager;
         manager.serve().await;
     });
 
@@ -1673,7 +1673,7 @@ async fn test_enrich_phase_runs_before_completed_and_can_mutate() {
     let sender = manager.sender.clone();
     let cancel = manager.cancel_token.clone();
     let serve_handle = tokio::spawn(async move {
-        let mut mgr = manager;
+        let mgr = manager;
         mgr.serve().await;
     });
 
@@ -2914,7 +2914,7 @@ async fn test_manager_runs_both_hook_phases_for_a_record_it_does_not_persist() {
         .unwrap();
     let sender = manager.sender.clone();
     let serve_handle = tokio::spawn(async move {
-        let mut manager = manager;
+        let manager = manager;
         manager.serve().await;
     });
 
@@ -3536,7 +3536,7 @@ async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() 
     let overflow = Arc::new(CapturingOverflow(Mutex::new(Vec::new())));
     let (sender, receiver) = tokio::sync::mpsc::channel(8);
 
-    let mut manager = CallRecordManager {
+    let manager = CallRecordManager {
         batch_size: 4,
         sender: sender.clone(),
         overflow: Some(overflow.clone()),

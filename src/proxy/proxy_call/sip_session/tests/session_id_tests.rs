@@ -1766,11 +1766,11 @@ async fn bye_reaches_both_nodes_at_once_and_leaves_one_row_with_both_facts() {
         let minter_sender = minter_manager.sender.clone();
         let leg_sender = leg_manager.sender.clone();
         let minter_task = tokio::spawn({
-            let mut manager = minter_manager;
+            let manager = minter_manager;
             async move { manager.serve().await }
         });
         let leg_task = tokio::spawn({
-            let mut manager = leg_manager;
+            let manager = leg_manager;
             async move { manager.serve().await }
         });
 

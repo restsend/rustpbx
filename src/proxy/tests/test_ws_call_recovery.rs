@@ -199,11 +199,6 @@ async fn exercise_outbound_connection_loss(loss: FlowLoss) {
         .up(&SchemaManager::new(&shared_database))
         .await
         .unwrap();
-    let data_context = Arc::new(
-        crate::proxy::data::ProxyDataContext::new(config.clone(), None, None)
-            .await
-            .unwrap(),
-    );
     let users = MemoryUserBackend::new(None);
     for user in standard_test_users() {
         users.create_user(user).await.unwrap();

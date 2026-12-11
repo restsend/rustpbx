@@ -424,7 +424,7 @@ mod tests {
             flushes: AtomicUsize::new(0),
         });
 
-        let mut manager = CallRecordManagerBuilder::new()
+        let manager = CallRecordManagerBuilder::new()
             .with_cancel_token(cancel.clone())
             .with_config(CallRecordConfig {
                 channel_capacity: 4,

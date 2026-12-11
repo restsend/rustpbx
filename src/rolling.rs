@@ -309,13 +309,6 @@ impl RollingRuntime {
         self.is_predecessor()
     }
 
-    /// Test-only: shrink the rolling drain cap so the drain-timeout path
-    /// (hang up remaining calls -> CDRs complete -> exit) runs in seconds.
-    #[cfg(test)]
-    pub(crate) fn set_drain_cap_for_tests(&self, secs: u64) {
-        self.drain_cap_secs.store(secs, Ordering::SeqCst);
-    }
-
     fn drain_cap(&self) -> Duration {
         Duration::from_secs(self.drain_cap_secs.load(Ordering::SeqCst))
     }

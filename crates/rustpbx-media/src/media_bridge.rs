@@ -3583,7 +3583,6 @@ mod tests {
 
     #[tokio::test]
     async fn rtp_legs_negotiate_and_bridge_fastpath() {
-        use rustrtc::SdpType;
         let logs = RouteLogs::default();
         let captured = logs.0.clone();
         let _subscriber = tracing::subscriber::set_default(logs);
@@ -3779,7 +3778,6 @@ mod tests {
 
     #[tokio::test]
     async fn webrtc_rtp_cross_transport_bridge_transcodes() {
-        use rustrtc::SdpType;
         let logs = RouteLogs::default();
         let captured = logs.0.clone();
         let _subscriber = tracing::subscriber::set_default(logs);

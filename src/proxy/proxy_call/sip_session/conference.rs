@@ -672,7 +672,6 @@ mod broadcast_tests {
                     s as f32 * w as f32
                 })
                 .collect();
-            let len = seg.len() as f64;
             let mut best = (0.0f32, 0.0f64);
             // DFT scan at 2 Hz resolution across 500..750 Hz.
             let mut f = 500.0f64;

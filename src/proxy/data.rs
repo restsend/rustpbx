@@ -3134,7 +3134,6 @@ file = "db://ivr/lf-step-ivr.generated.toml"
 #[cfg(test)]
 mod credential_tests {
     use super::*;
-    use async_trait::async_trait;
     use rustpbx_crypto::FieldCipher;
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, Database};
     use sea_orm_migration::{MigrationTrait, SchemaManager};

@@ -203,11 +203,11 @@ async fn bye_across_two_nodes(minting_slow: Duration, leg_slow: Duration) -> Res
     let minting_sender = minting_manager.sender.clone();
     let leg_sender = leg_manager.sender.clone();
     let minting_task = tokio::spawn({
-        let mut manager = minting_manager;
+        let manager = minting_manager;
         async move { manager.serve().await }
     });
     let leg_task = tokio::spawn({
-        let mut manager = leg_manager;
+        let manager = leg_manager;
         async move { manager.serve().await }
     });
 
