@@ -624,7 +624,7 @@ impl PresenceManager {
             .await
     }
 
-    pub(crate) async fn update_projected_state_if(
+    pub async fn update_projected_state_if(
         &self,
         identity: &str,
         state: PresenceState,

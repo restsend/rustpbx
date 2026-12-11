@@ -12,8 +12,9 @@ use dashmap::DashMap;
 // ─── Node identity ──────────────────────────────────────────────────────────
 
 /// Pinned node identity — fixed by [`init_instance_identity`] at startup, or
-/// frozen lazily by [`instance_id`].
-static INSTANCE_ID: OnceLock<String> = OnceLock::new();
+/// frozen lazily by [`instance_id`]. Mutex-wrapped (upstream 0.5.1 shape) so
+/// the test hook can drop the pin and re-resolve.
+static INSTANCE_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Fix this node's identity for the process lifetime. Called once at startup,
 /// before any cluster/CC code runs: the identity keys CC presence ownership,
@@ -29,7 +30,8 @@ static INSTANCE_ID: OnceLock<String> = OnceLock::new();
 /// 3. the system hostname (`HOSTNAME`/`HOST` env first, then the kernel);
 /// 4. `"unknown"`.
 pub fn init_instance_identity(config: &Config) {
-    let _ = INSTANCE_ID.get_or_init(|| {
+    let mut pinned = INSTANCE_ID.lock().unwrap();
+    pinned.get_or_insert_with(|| {
         // Env reads stay at the call sites so tests can exercise every branch
         // without touching (and racing over) process env.
         let env_override = std::env::var("RUSTPBX_INSTANCE_ID")
@@ -64,8 +66,9 @@ pub fn init_instance_identity(config: &Config) {
 /// which skips the `[cluster].peers` self-match, since there is no config at
 /// hand. Cluster deployments must init early to get the peer-derived identity.
 pub fn instance_id() -> String {
-    INSTANCE_ID
-        .get_or_init(|| {
+    let mut pinned = INSTANCE_ID.lock().unwrap();
+    pinned
+        .get_or_insert_with(|| {
             // No config at hand (single-node processes, tests): skip the
             // configured override and the [cluster].peers self-match, and
             // fall through to the env/hostname chain.
@@ -79,6 +82,13 @@ pub fn instance_id() -> String {
             resolve_identity_from_parts(env_override, None, hostname_env, None, &local_ips())
         })
         .clone()
+}
+
+/// Test hook: drop the pinned identity so a later call re-resolves.
+/// Ungated (upstream shape): the cc crate's test suites call it through the
+/// path dependency, where core's own `cfg(test)` is not active.
+pub fn reset_instance_identity_for_test() {
+    *INSTANCE_ID.lock().unwrap() = None;
 }
 
 /// Pure identity resolution — env reads happen at the call sites so tests can

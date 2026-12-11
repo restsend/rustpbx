@@ -117,7 +117,9 @@ pub struct AppStateInner {
     /// Background `CallRecordManager::serve` task handle, awaited during
     /// shutdown before `addon_registry.shutdown_all()` so queued CDRs finish
     /// draining and overflow handlers flush before addons tear down.
-    pub(crate) callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// `pub` (not pub(crate)): the rustpbx-cc/wholesale crates re-assemble
+    /// `AppStateInner` from a built instance in their test fixtures.
+    pub callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 pub type AppState = Arc<AppStateInner>;
