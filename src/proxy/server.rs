@@ -1867,31 +1867,26 @@ impl SipServer {
             //   (the cancelled INVITE has no final response yet), so
             //   rejecting CANCEL here would make the hangup button dead
             //   during the drain window while the INVITE kept ringing.
-            if crate::shutdown::is_draining() {
-                let to_tag = tx
-                    .original
+            // The decision itself lives in `shutdown::drain_reject_code`
+            // (unit-tested there): draining + out-of-dialog + not exempt +
+            // the deployment kept `[rolling] drain_reply_5xx` on.
+            if let Some(code) = crate::shutdown::drain_reject_code(
+                &tx.original.method,
+                tx.original
                     .to_header()
                     .and_then(|to| to.tag())
                     .ok()
-                    .flatten();
-                let exempt = tx.original.method == rsipstack::sip::Method::Register
-                    || tx.original.method == rsipstack::sip::Method::Invite
-                    || tx.original.method == rsipstack::sip::Method::Cancel;
-                if to_tag.is_none() && !exempt {
-                    let code = if tx.original.method == rsipstack::sip::Method::Options {
-                        rsipstack::sip::StatusCode::ServerInternalError
-                    } else {
-                        rsipstack::sip::StatusCode::ServiceUnavailable
-                    };
-                    crate::metrics::transaction::rejected("shutting_down");
-                    warn!(
-                        key = %tx.key,
-                        method = %tx.original.method,
-                        "draining: rejecting out-of-dialog request"
-                    );
-                    tx.reply(code).await.ok();
-                    continue;
-                }
+                    .flatten()
+                    .as_deref(),
+            ) {
+                crate::metrics::transaction::rejected("shutting_down");
+                warn!(
+                    key = %tx.key,
+                    method = %tx.original.method,
+                    "draining: rejecting out-of-dialog request"
+                );
+                tx.reply(code).await.ok();
+                continue;
             }
             // Configured conference discovery is a service request, not an
             // unsolicited out-of-dialog probe. It still passes through modules.

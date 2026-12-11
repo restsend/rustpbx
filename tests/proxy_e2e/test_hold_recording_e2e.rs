@@ -28,7 +28,7 @@
 //! frame payload is identical), which lets the assertions discriminate the
 //! stereo channels by dominant frequency.
 
-use crate::common::audio_analysis::{dominant_frequency, rms};
+use crate::common::audio_analysis::{dominant_frequency, goertzel_power, rms};
 use crate::common::cdr_capture::CdrExpectation;
 use crate::common::e2e_test_server::E2eTestServer;
 use crate::common::rtp_utils::{RtpPacket, extract_media_endpoint};
@@ -116,6 +116,19 @@ fn window<'a>(channel: &'a [i16], from: f64, to: f64) -> &'a [i16] {
     let start = ((len as f64) * from) as usize;
     let end = ((len as f64) * to) as usize;
     &channel[start..end.max(start)]
+}
+
+/// Fraction of `samples`'s total energy concentrated at the single frequency
+/// `freq` (≈ 1.0 for a pure sine wave at `freq`, ≪ 0.01 for broadband music).
+/// Using this instead of a 2-way `dominant_frequency(&[400, 800])` avoids
+/// false positives when broadband hold music happens to have slightly more
+/// background energy at 800 Hz than at 400 Hz in a given window slice.
+fn tone_energy_share(samples: &[i16], rate: u32, freq: f64) -> f64 {
+    let level = rms(samples);
+    if samples.is_empty() || level == 0.0 {
+        return 0.0;
+    }
+    (2.0 * goertzel_power(samples, rate, freq)) / (samples.len() as f64 * level * level)
 }
 
 fn assert_tone(channel: &[i16], rate: u32, freq: f64, label: &str) {
@@ -435,18 +448,23 @@ async fn test_hold_keeps_both_parties_in_recording_and_rtp_continuous() -> Resul
          party hears (Q2.A)",
         rms(callee_windows[1])
     );
-    let (hold_dominant, _) = dominant_frequency(callee_windows[1], rate, &CANDIDATE_HZ);
+    // Verify neither party's pure tone leaked into the hold window. Compare
+    // spectral share at the tone's frequency (≈ 1.0 for a pure tone, < 0.001
+    // for broadband hold music) rather than picking max(400 Hz, 800 Hz).
+    const MAX_LEAK_TONE_SHARE: f64 = 0.05;
+    let callee_hold_tone_share = tone_energy_share(callee_windows[1], rate, CALLEE_TONE_HZ);
     assert!(
-        (hold_dominant - CALLEE_TONE_HZ).abs() > FREQ_TOLERANCE_HZ,
-        "callee channel DURING HOLD carries the callee's own tone \
-         (dominant {hold_dominant:.0} Hz) — live mic leaked into the hold window (Q2.A)"
+        callee_hold_tone_share < MAX_LEAK_TONE_SHARE,
+        "callee channel DURING HOLD carries the callee's own {CALLEE_TONE_HZ:.0} Hz tone \
+         (spectral share {:.4} >= {MAX_LEAK_TONE_SHARE}) — live mic leaked into the hold window (Q2.A)",
+        callee_hold_tone_share
     );
-    let (hold_dominant, _) = dominant_frequency(caller_windows[1], rate, &CANDIDATE_HZ);
+    let caller_hold_tone_share = tone_energy_share(caller_windows[1], rate, CALLER_TONE_HZ);
     assert!(
-        rms(caller_windows[1]) < RMS_FLOOR
-            || (hold_dominant - CALLER_TONE_HZ).abs() > FREQ_TOLERANCE_HZ,
-        "caller channel DURING HOLD carries the caller's own tone \
-         (dominant {hold_dominant:.0} Hz) — live mic leaked into the hold window (Q2.A)"
+        rms(caller_windows[1]) < RMS_FLOOR || caller_hold_tone_share < MAX_LEAK_TONE_SHARE,
+        "caller channel DURING HOLD carries the caller's own {CALLER_TONE_HZ:.0} Hz tone \
+         (spectral share {:.4} >= {MAX_LEAK_TONE_SHARE}) — live mic leaked into the hold window (Q2.A)",
+        caller_hold_tone_share
     );
 
     // ── RTP timeline continuity on the held leg's downlink ───────────────

@@ -1,8 +1,9 @@
 //! Graceful shutdown (drain) state.
 //!
 //! Once initiated, the node enters a *draining* state:
-//! - it stops accepting new registrations / calls (SIP layer replies
-//!   503, OPTIONS and HTTP health checks reply 500),
+//! - it stops accepting new requests (SIP layer replies 503, OPTIONS and
+//!   HTTP health checks reply 500) — the SIP 5xx is switched off by
+//!   `[rolling] drain_reply_5xx = false`, see [`drain_reply_5xx`],
 //! - existing calls are allowed to finish,
 //! - the process exits after the last call ends.
 //!
@@ -18,6 +19,27 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 static DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a draining node answers SIP with 5xx (503 to out-of-dialog
+/// requests, 500 to OPTIONS) to signal "take me out of rotation". Process
+/// global like [`DRAINING`]; set once at startup from
+/// `[rolling] drain_reply_5xx` (default: on).
+static DRAIN_REPLY_5XX: AtomicBool = AtomicBool::new(true);
+
+/// Startup wiring for `[rolling] drain_reply_5xx`.
+pub fn set_drain_reply_5xx(reply: bool) {
+    DRAIN_REPLY_5XX.store(reply, Ordering::SeqCst);
+}
+
+/// Whether a draining node answers SIP requests with 5xx just because it is
+/// draining. Off, the node keeps answering exactly as in steady state: in a
+/// rolling handover the successor already owns the public listeners, so
+/// these replies would only reach clients that still hold a connection on
+/// the draining process and would turn their normally-successful requests
+/// (OPTIONS keepalive, MESSAGE) into errors.
+pub fn drain_reply_5xx() -> bool {
+    DRAIN_REPLY_5XX.load(Ordering::SeqCst)
+}
 
 /// Poll interval of [`wait_until_drained`].
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -37,6 +59,46 @@ pub fn is_draining() -> bool {
     DRAINING.load(Ordering::SeqCst)
 }
 
+/// What a DRAINING node answers to an inbound request: the status it is
+/// rejected with, or `None` when it goes through normal processing.
+///
+/// Passed through in every mode, whatever the configuration says:
+/// - in-dialog requests (To-tag present) — BYE / re-INVITE / UPDATE / ACK
+///   belong to work this process already owns;
+/// - REGISTER: a registration refresh is not new work, and refusing it
+///   strands every WebSocket agent whose periodic re-register lands here
+///   (dev-1 2026-12-09 10:49:58);
+/// - INVITE and its CANCEL (2026-12-10 lc2enl4en): the idle-connection
+///   eviction re-homes idle agents on the successor, but a connection WITH a
+///   live call is kept, and a call placed on it is unreachable from the
+///   successor. The draining process serves it; the drain cap still bounds
+///   its lifetime. CANCEL has no To-tag (the INVITE has no final response
+///   yet) — rejecting it would make the hangup button dead while the INVITE
+///   keeps ringing.
+///
+/// Everything else out-of-dialog is rejected only while
+/// `[rolling] drain_reply_5xx` is on (the default; meant for load balancers
+/// that probe with OPTIONS): OPTIONS with 500, the rest with 503. A node
+/// that nothing probes this way turns it off — in a rolling handover the
+/// successor already owns the public listeners, so these replies reach only
+/// clients that still hold a connection on the draining process and merely
+/// turn requests that succeed in steady state (OPTIONS keepalive, MESSAGE)
+/// into errors for the rest of the window.
+pub fn drain_reject_code(
+    method: &rsipstack::sip::Method,
+    to_tag: Option<&str>,
+) -> Option<rsipstack::sip::StatusCode> {
+    if !is_draining() || to_tag.is_some() || !drain_reply_5xx() {
+        return None;
+    }
+    use rsipstack::sip::Method;
+    match method {
+        Method::Register | Method::Invite | Method::Cancel => None,
+        Method::Options => Some(rsipstack::sip::StatusCode::ServerInternalError),
+        _ => Some(rsipstack::sip::StatusCode::ServiceUnavailable),
+    }
+}
+
 /// TEST-ONLY: clear the process-global draining flag. The in-process
 /// rolling handover e2e runs two generations inside one process — the
 /// predecessor's drain must not leak the draining state into the successor
@@ -44,6 +106,7 @@ pub fn is_draining() -> bool {
 #[doc(hidden)]
 pub fn reset_for_tests() {
     DRAINING.store(false, Ordering::SeqCst);
+    DRAIN_REPLY_5XX.store(true, Ordering::SeqCst);
 }
 
 /// Outcome of [`wait_until_drained`].
@@ -103,9 +166,66 @@ pub fn log_drain_outcome(outcome: DrainOutcome) {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    /// `DRAINING` / `DRAIN_REPLY_5XX` are process-global: every test that
+    /// writes them holds this lock (the test runner is multi-threaded).
+    static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_drain_reject_code_matrix() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use rsipstack::sip::Method;
+        use rsipstack::sip::StatusCode::*;
+        let ping = Method::Other("PING".to_string());
+        reset_for_tests();
+
+        // Not draining: nothing is ever rejected.
+        for (m, tag) in [
+            (&Method::Register, None),
+            (&Method::Invite, None),
+            (&Method::Options, None),
+            (&Method::Subscribe, None),
+            (&ping, None),
+        ] {
+            assert_eq!(drain_reject_code(m, tag), None, "{m} while running");
+        }
+
+        initiate();
+
+        // Always passed through, in every mode.
+        for (m, tag) in [
+            (&Method::Register, None),
+            (&Method::Invite, None),
+            (&Method::Cancel, None),
+            (&Method::Options, Some("peer-tag")),
+            (&Method::Bye, Some("peer-tag")),
+            (&Method::Subscribe, Some("peer-tag")),
+            (&ping, Some("peer-tag")),
+        ] {
+            assert_eq!(drain_reject_code(m, tag), None, "{m} must pass while draining");
+        }
+
+        // Default (on): the load-balancer semantics.
+        assert_eq!(drain_reject_code(&Method::Options, None), Some(ServerInternalError));
+        assert_eq!(drain_reject_code(&Method::Subscribe, None), Some(ServiceUnavailable));
+        assert_eq!(drain_reject_code(&Method::Message, None), Some(ServiceUnavailable));
+        assert_eq!(drain_reject_code(&ping, None), Some(ServiceUnavailable));
+
+        // Opted out: nothing is rejected just because the node is draining.
+        set_drain_reply_5xx(false);
+        for m in [&Method::Options, &Method::Subscribe, &Method::Message, &ping] {
+            assert_eq!(drain_reject_code(m, None), None, "{m} with drain_reply_5xx off");
+        }
+        // ... and the always-passed set is unchanged.
+        assert_eq!(drain_reject_code(&Method::Register, None), None);
+
+        reset_for_tests();
+    }
 
     #[test]
     fn test_initiate_and_is_draining() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Reset for test isolation.
         DRAINING.store(false, Ordering::SeqCst);
         assert!(!is_draining());
@@ -116,6 +236,16 @@ mod tests {
         assert!(is_draining());
         DRAINING.store(false, Ordering::SeqCst);
         assert!(!is_draining());
+    }
+
+    #[test]
+    fn test_drain_reply_5xx_switch() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_drain_reply_5xx(true);
+        assert!(drain_reply_5xx(), "default: a draining node answers 5xx");
+        set_drain_reply_5xx(false);
+        assert!(!drain_reply_5xx());
+        set_drain_reply_5xx(true);
     }
 
     #[tokio::test(start_paused = true)]
