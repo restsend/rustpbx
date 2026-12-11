@@ -2373,6 +2373,27 @@ impl SipSession {
             }
         }
 
+        // Cross-node dispatch carry (split_peer_dispatch): the dispatching
+        // node freezes its resolved user_data into the INVITE — install it as
+        // this leg's own data BEFORE any callback, so the first
+        // ringing/answered already carry the current queue access's business
+        // data. Cluster user_data replication is fire-and-forget and can land
+        // after them (production 2026-12-11: callbacks with an EMPTY
+        // kz_GVPID). Only cluster-peer sources are trusted to carry it; the
+        // header is stamped only for agent-facing peer dispatches, and an
+        // installed own entry also pins the leg against later rewrites of the
+        // routing session (attempt-scoped attribution).
+        if let Some(ref gateway) = server.rwi_gateway
+            && SipSession::from_cluster_peer(&server, &session.context.cookie)
+            && let Some(carried) = crate::call::session_id::carried_dispatch_user_data(
+                &server_dialog.initial_request().headers,
+            )
+        {
+            gateway
+                .write()
+                .apply_remote_user_data(&session_id, Some(serde_json::Value::Object(carried)));
+        }
+
         session.reporter = Some(CallReporter {
             server: server.clone(),
             context: session.context.clone(),
@@ -17602,6 +17623,23 @@ impl SipSession {
                 crate::call::uui::build_uui_header(uui_root, None, None, None, Some(role))
             };
             headers.push(uui);
+            if split_peer_dispatch
+                && let Some(ref gateway) = self.server.rwi_gateway
+            {
+                // Freeze the dispatching (routing) session's resolved
+                // user_data into the dispatch INVITE: the agent-home node
+                // installs it at leg creation, so the first ringing/answered
+                // callbacks already carry the current queue access's business
+                // data. Cluster user_data replication is fire-and-forget and
+                // races immediate cross-node dispatch (production
+                // 2026-12-11: callbacks with an EMPTY kz_GVPID).
+                let snapshot = gateway.read().get_user_data(&self.context.session_id);
+                if let Some(header) =
+                    crate::call::session_id::dispatch_user_data_reason_header(&snapshot)
+                {
+                    headers.push(header);
+                }
+            }
             Self::agent_leg_call_id(&base, seq)
         } else {
             uuid::Uuid::new_v4().to_string()

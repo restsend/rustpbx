@@ -416,6 +416,15 @@ under `user_data` and is persisted into the CDR `metadata["user_data"]`.
 Read it back with `call.get_userdata` (`params`: `{ "call_id": "..." }`,
 result `data.user_data`).
 
+When a call spans several sessions, a leg's events carry the nearest object:
+the one stored on the leg's own session, else the one on the routing session
+that dispatched the leg (`routing_session_id`), else the one on the business
+root (`session_id`). The nearest object wins as a whole and is never merged
+with a farther one. A queue-dispatched agent leg therefore carries exactly
+what the queue-side events of that queue access carry: the data written to
+the session the queue runs in is what the agent leg's `call_ringing` /
+`call_answered` / `call_hangup` report.
+
 ### 5.3 Media Commands
 
 | Command | Description |

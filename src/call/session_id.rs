@@ -40,6 +40,89 @@ use std::sync::RwLock;
 
 use rsipstack::sip::{Header, HeadersExt, Request};
 
+/// Cross-node queue dispatch carries the dispatching (routing) session's
+/// resolved user_data so the agent-home node installs it at leg creation —
+/// cluster user_data replication is fire-and-forget and can land AFTER the
+/// first ringing/answered callbacks (production 2026-12-11: agent callbacks
+/// with an EMPTY kz_GVPID on immediate cross-node dispatch).
+///
+/// Wire channel: RFC 3326 `Reason` header with our protocol token and the
+/// snapshot as base64url(JSON) in the quoted `text` parameter — the same
+/// pattern as the blind-release facts. A quoted string has no length limit,
+/// and custom `X-*` headers are not allowed on the wire (protocol red line);
+/// the RFC 7433 UUI segment cannot carry this (256-octet cap vs 3.5 KB).
+pub(super) const DISPATCH_USER_DATA_REASON_PROTOCOL: &str = "RustPBX-Dispatch-UserData";
+/// Keep the dispatch INVITE datagram well below fragmentation scale; over-cap
+/// snapshots fall back to the fire-and-forget cluster replication.
+pub(crate) const DISPATCH_USER_DATA_MAX_BYTES: usize = 3500;
+
+/// Freeze a dispatching session's resolved user_data into the dispatch
+/// INVITE. `None` when the object is empty or over the size cap (the receiver
+/// then keeps its own resolution order — own → routing → root).
+pub(crate) fn dispatch_user_data_reason_header(
+    data: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Header> {
+    use base64::Engine as _;
+
+    if data.is_empty() {
+        return None;
+    }
+    let body = serde_json::Value::Object(data.clone()).to_string();
+    if body.len() > DISPATCH_USER_DATA_MAX_BYTES {
+        // 超限回落集群异步复制时留下计数，便于线上确认回落频率与是否需要上调携带上限。
+        metrics::counter!(
+            "rwi_dispatch_user_data_carry_fallback_total",
+            "reason" => "over_cap"
+        )
+        .increment(1);
+        tracing::warn!(
+            size = body.len(),
+            cap = DISPATCH_USER_DATA_MAX_BYTES,
+            "dispatch user_data over carry cap — falling back to cluster replication"
+        );
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body.as_bytes());
+    Some(Header::Reason(rsipstack::sip::Reason::new(format!(
+        "{DISPATCH_USER_DATA_REASON_PROTOCOL};text=\"{encoded}\""
+    ))))
+}
+
+/// Parse the carried user_data back out of a dispatch INVITE's `Reason`
+/// headers: exactly one header with our protocol token and a well-formed
+/// payload, else `None` — the receiver keeps its existing resolution order
+/// (own → routing → root).
+pub(crate) fn carried_dispatch_user_data(
+    headers: &rsipstack::sip::Headers,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use base64::Engine as _;
+
+    let mut facts = headers.iter().filter_map(|header| match header {
+        Header::Reason(reason)
+            if reason.value().trim_start().starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL) =>
+        {
+            let text = reason
+                .value()
+                .split_once("text=\"")
+                .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?;
+            Some(text.trim().to_string())
+        }
+        _ => None,
+    });
+    let encoded = facts.next()?;
+    if facts.next().is_some() {
+        return None;
+    }
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    let obj = parsed.as_object()?.clone();
+    if obj.is_empty() || serde_json::to_vec(&obj).ok()?.len() > DISPATCH_USER_DATA_MAX_BYTES {
+        return None;
+    }
+    Some(obj)
+}
 /// Outgoing `Session-ID` header wire format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1266,5 +1349,38 @@ mod tests {
             .count();
         assert_eq!(before, after);
         assert_eq!(after, 1);
+    }
+
+    #[test]
+    fn dispatch_user_data_header_roundtrips_and_caps() {
+        let mut data = serde_json::Map::new();
+        data.insert("kz_GVPID".into(), serde_json::json!("s_1700000634"));
+        data.insert("kz_connid".into(), serde_json::json!("conn-1"));
+        let header = dispatch_user_data_reason_header(&data).expect("small object carries");
+        // RFC 3326 Reason header with our protocol token (no custom X-*).
+        let rsipstack::sip::Header::Reason(reason) = &header else {
+            panic!("dispatch carry must be a Reason header");
+        };
+        assert!(reason
+            .value()
+            .starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL));
+        let headers = rsipstack::sip::Headers::from(vec![header]);
+        let carried = carried_dispatch_user_data(&headers).expect("roundtrip");
+        assert_eq!(&carried, &data);
+
+        // Empty object: nothing to carry.
+        assert!(dispatch_user_data_reason_header(&serde_json::Map::new()).is_none());
+
+        // Over the carry cap: fall back to cluster replication (no header).
+        let mut huge = serde_json::Map::new();
+        huge.insert(
+            "blob".into(),
+            serde_json::json!("x".repeat(DISPATCH_USER_DATA_MAX_BYTES)),
+        );
+        assert!(dispatch_user_data_reason_header(&huge).is_none());
+        assert!(
+            carried_dispatch_user_data(&rsipstack::sip::Headers::from(vec![])).is_none(),
+            "no carry header = no user data"
+        );
     }
 }
