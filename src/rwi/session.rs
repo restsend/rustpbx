@@ -318,6 +318,17 @@ pub enum RwiCommandPayload {
         #[serde(default)]
         body: String,
     },
+    /// Ask the ringing device to answer by itself (`NOTIFY` with
+    /// `Event: talk`). Unlike `call.answer`, which answers in the PBX, this
+    /// makes the phone go off-hook — when its vendor supports the event.
+    #[serde(rename = "call.answer_device")]
+    AnswerDevice {
+        #[serde(default)]
+        call_id: String,
+        /// The ringing leg; may be omitted when only one leg rings.
+        #[serde(default)]
+        leg_id: Option<String>,
+    },
     #[serde(rename = "sip.options_ping")]
     SipOptionsPing {
         #[serde(default)]
@@ -489,6 +500,7 @@ impl RwiCommandPayload {
             | RwiCommandPayload::SipMessage { call_id, .. }
             | RwiCommandPayload::SipNotify { call_id, .. }
             | RwiCommandPayload::SipOptionsPing { call_id }
+            | RwiCommandPayload::AnswerDevice { call_id, .. }
             | RwiCommandPayload::LegAdd { call_id, .. }
             | RwiCommandPayload::LegRemove { call_id, .. }
             | RwiCommandPayload::CallResume { call_id, .. } => Some(call_id.as_str()),

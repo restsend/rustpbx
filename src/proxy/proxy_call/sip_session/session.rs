@@ -23,6 +23,11 @@ pub(crate) const RECORDING_STOP_RETRY_DELAY: Duration = Duration::from_millis(10
 #[derive(Clone, Default)]
 struct RingTimeoutNotifications(HashMap<LegId, Box<rsipstack::dialog::invitation::InviteOption>>);
 
+/// Dial options of every outgoing leg, kept so a remote-answer request
+/// (`call.answer_device`) reaches the device the same way its INVITE did.
+#[derive(Clone, Default)]
+struct DeviceAnswerTargets(HashMap<LegId, Box<rsipstack::dialog::invitation::InviteOption>>);
+
 /// Merge routed application parameters with caller-provided Step-IVR variables.
 pub(crate) fn merge_ivr_exec_app_params(
     base_params: Option<serde_json::Value>,
@@ -5887,6 +5892,7 @@ impl SipSession {
             .as_ref()
             .map(|d| d.addr.to_string())
             .or_else(|| Some(callee_uri.host_with_port.to_string()));
+        self.remember_device_answer_target(&LegId::from(leg_id), &option);
 
         Ok((option, callee_uri, callee_call_id, route_via_home_proxy))
     }
@@ -14526,6 +14532,14 @@ impl SipSession {
                 Self::ok_or_failure(self.handle_send_sip_options_ping().await)
             }
 
+            CallCommand::DeviceAnswerTarget { leg_id, reply } => {
+                let _ = reply.send(
+                    self.device_answer_target(leg_id.as_deref())
+                        .map(crate::call::domain::DeviceDialTarget),
+                );
+                CommandResult::success()
+            }
+
             CallCommand::JoinMixer { mixer_id } => {
                 Self::ok_or_failure(self.handle_join_mixer(mixer_id).await)
             }
@@ -17650,6 +17664,7 @@ impl SipSession {
                 .0
                 .insert(leg_id.clone(), notification);
         }
+        self.remember_device_answer_target(&leg_id, &invite_option);
 
         // B-leg SIP destination for the CDR `calleePeer` field (see
         // build_target_invite_option; last dial wins). Bare `ip:port`;
@@ -18714,6 +18729,60 @@ impl SipSession {
             Err(e) => {
                 error!(session_id = %self.id, error = %e, "Failed to send SIP NOTIFY");
                 Err(anyhow!("Failed to send SIP NOTIFY: {}", e))
+            }
+        }
+    }
+
+    /// Remember how `leg_id` was dialed (without the SDP offer).
+    fn remember_device_answer_target(
+        &self,
+        leg_id: &LegId,
+        option: &rsipstack::dialog::invitation::InviteOption,
+    ) {
+        let mut target = Box::new(option.clone());
+        target.offer = None;
+        self.extensions
+            .write()
+            .get_or_insert_default::<DeviceAnswerTargets>()
+            .0
+            .insert(leg_id.clone(), target);
+    }
+
+    /// The dial options of the ringing leg a remote-answer request targets.
+    fn device_answer_target(
+        &self,
+        leg_id: Option<&str>,
+    ) -> std::result::Result<Box<rsipstack::dialog::invitation::InviteOption>, String> {
+        let extensions = self.extensions.read();
+        let Some(targets) = extensions.get::<DeviceAnswerTargets>() else {
+            return Err("no outgoing leg was dialed".to_string());
+        };
+        let mut ringing: Vec<(&LegId, &Box<rsipstack::dialog::invitation::InviteOption>)> = targets
+            .0
+            .iter()
+            .filter(|(id, _)| leg_id.is_none_or(|wanted| id.as_str() == wanted))
+            .filter(|(id, _)| {
+                self.legs.get(id).is_some_and(|leg| {
+                    matches!(
+                        leg.state,
+                        LegState::Initializing | LegState::Ringing | LegState::EarlyMedia
+                    )
+                })
+            })
+            .collect();
+        match ringing.len() {
+            0 => Err(match leg_id {
+                Some(id) => format!("leg {id} is not ringing"),
+                None => "no leg is ringing".to_string(),
+            }),
+            1 => Ok(ringing.remove(0).1.clone()),
+            _ => {
+                let mut ids: Vec<&str> = ringing.iter().map(|(id, _)| id.as_str()).collect();
+                ids.sort_unstable();
+                Err(format!(
+                    "several legs are ringing ({}); pass leg_id",
+                    ids.join(", ")
+                ))
             }
         }
     }

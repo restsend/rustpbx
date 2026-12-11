@@ -193,7 +193,8 @@ RWI 命令使用 JSON 带标签联合格式。`action` 标识命令类型，`par
 | 命令 | 说明 |
 |---------|-------------|
 | `call.originate` | 发起外呼 |
-| `call.answer` | 接听 |
+| `call.answer` | 接听（在 PBX 中） |
+| `call.answer_device` | 让正在振铃的话机自行接听（`Event: talk` 的 `NOTIFY`；取决于厂商） |
 | `call.reject` | 拒绝 |
 | `call.ring` | 发送振铃 |
 | `call.hangup` | 挂断 |
@@ -255,6 +256,17 @@ RWI 命令使用 JSON 带标签联合格式。`action` 标识命令类型，`par
 ```
 
 转接在会话内（B2BUA）拨打目标并与话机接通，会话保留原 call id、CDR 和录音。若设置 `blind_transfer_use_refer = true`，话机会收到 REFER；话机拒绝（405/420/501）时回退为会话内拨号。HTTP 外呼 API 可用 `"on_answer": {"type": "dial", "destination": "..."}` 一次完成两步。
+
+**在桌面话机上接听（远程接听）：**
+
+`call.answer` 在 PBX 中接听通话。若要让正在振铃的话机本身摘机（桌面话机的“点击接听”），请使用 `call.answer_device`。PBX 会向振铃设备发送一个对话外的 `NOTIFY`（`Event: talk`），寻址方式与该路的 INVITE 相同：
+
+```json
+{ "action": "call.answer_device", "action_id": "ans-1",
+  "params": { "call_id": "c_92f4", "leg_id": "callee" } }
+```
+
+只有一路在振铃时可省略 `leg_id`；多路同时振铃（并行振铃）时命令失败并列出这些路。是否支持取决于话机：Yealink、Snom、Polycom/BroadSoft 和 Grandstream 实现了 `talk` 事件，但通常需要在设备上启用（往往还需配置受信任的服务器地址）。命令会返回设备的响应——`489 Bad Event` 或 5 秒内无响应时命令失败，客户端可改用 `call.answer`。
 
 **桥接两通通话：**
 

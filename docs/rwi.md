@@ -189,7 +189,8 @@ Some commands support aliases for convenience:
 | Command | Description |
 |---------|-------------|
 | `call.originate` | Initiate outbound call |
-| `call.answer` | Answer call |
+| `call.answer` | Answer call (in the PBX) |
+| `call.answer_device` | Make the ringing phone answer by itself (`NOTIFY` with `Event: talk`; vendor-dependent) |
 | `call.reject` | Reject call |
 | `call.ring` | Send ringing |
 | `call.hangup` | Hangup call |
@@ -261,6 +262,25 @@ phone; the session keeps its call id, CDR and recording. With
 phone that rejects it (405/420/501) falls back to the in-session dial. The HTTP
 outbound API does both steps in one request with `"on_answer": {"type": "dial",
 "destination": "..."}`.
+
+**Answer on the desk phone (remote answer):**
+
+`call.answer` answers the call in the PBX. To make the ringing phone itself go
+off-hook — "answer by click" for a desk phone — use `call.answer_device`. The
+PBX sends the ringing device an out-of-dialog `NOTIFY` with `Event: talk`,
+addressed like the leg's INVITE:
+
+```json
+{ "action": "call.answer_device", "action_id": "ans-1",
+  "params": { "call_id": "c_92f4", "leg_id": "callee" } }
+```
+
+`leg_id` may be omitted while exactly one leg rings; with several ringing legs
+(parallel ring) the command fails and lists them. Support depends on the phone:
+Yealink, Snom, Polycom/BroadSoft and Grandstream implement the `talk` event,
+mostly only after it is enabled on the device (often together with a trusted
+server address). The command reports the device's answer — a `489 Bad Event`
+or no answer within 5 s fails it, so a client can fall back to `call.answer`.
 
 **Bridge two calls:**
 
