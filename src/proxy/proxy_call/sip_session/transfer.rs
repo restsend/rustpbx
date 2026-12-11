@@ -3050,7 +3050,6 @@ impl SipSession {
             && let Some(dialog) = self.legs.get_dialog(agent_leg)
             && let Some(gateway) = &self.server.rwi_gateway
             && let Some(release) = gateway.read().blind_transfer_release(&transfer)
-            && let Ok(body) = serde_json::to_vec(&release)
         {
             self.blind_release_byes.insert(dialog.id(), release.clone());
             Some(release)

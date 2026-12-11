@@ -460,20 +460,6 @@ fn build_active_model(
 const OWNER_ROW_WAIT_BUDGET: Duration = std::time::Duration::from_millis(1000);
 const OWNER_ROW_WAIT_INTERVAL: Duration = std::time::Duration::from_millis(20);
 
-/// Persist a batch and retain the canonical root row while storing later,
-/// physically disjoint episodes (overlapping trunk re-entries) under their
-/// own `cdr-<sha>` row id; the record's stored id is written back onto it.
-pub(super) async fn persist_call_record_batch(
-    db: &DatabaseConnection,
-    records: &mut [CallRecord],
-) -> anyhow::Result<()> {
-    let episode_ids = persist_records(db, records, OWNER_ROW_WAIT_BUDGET, true, &rustpbx_crypto::IdentityCipher).await?;
-    for (index, id) in episode_ids {
-        records[index].extensions.insert(super::StoredCallRecordId(id));
-    }
-    Ok(())
-}
-
 fn is_mysql_deadlock(error: &anyhow::Error) -> bool {
     use sea_orm::{DbErr, RuntimeErr::SqlxError};
 

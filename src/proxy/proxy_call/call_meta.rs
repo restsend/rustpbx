@@ -241,11 +241,3 @@ mod tests {
         );
     }
 }
-
-impl CallMeta {
-    pub(crate) fn set_transfer_outcome(&mut self, outcome: TransferOutcome) {
-        self.pending_transfer
-            .get_or_insert_with(|| PendingTransfer::new(TransferTimeouts::default()))
-            .outcome = outcome;
-    }
-}

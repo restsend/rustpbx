@@ -6328,7 +6328,9 @@ impl SipSession {
                 // the main-call face after the main call ended.
                 let pinned = pin_context(&gw, &main_call_id);
                 self.emit_local_three_way_left(&room, None, "chairman", "parent_call_ended");
-                unpin_context(&gw, &main_call_id);
+                if pinned {
+                    unpin_context(&gw, &main_call_id);
+                }
                 drop(third);
                 return;
             }
@@ -6434,7 +6436,9 @@ impl SipSession {
             drop(third);
             let pinned = pin_context(&self.server.rwi_gateway, &room.main_call_id);
             self.emit_local_three_way_left(&room, None, "chairman", "parent_call_ended");
-            unpin_context(&self.server.rwi_gateway, &room.main_call_id);
+            if pinned {
+                unpin_context(&self.server.rwi_gateway, &room.main_call_id);
+            }
             return;
         }
         if !parent_alive {
@@ -6443,7 +6447,9 @@ impl SipSession {
             drop(third);
             let pinned = pin_context(&self.server.rwi_gateway, &room.main_call_id);
             self.emit_local_three_way_left(&room, None, "chairman", "chairman_exit");
-            unpin_context(&self.server.rwi_gateway, &room.main_call_id);
+            if pinned {
+                unpin_context(&self.server.rwi_gateway, &room.main_call_id);
+            }
             return;
         }
         // The main call is still up: the chairman removed the third party.

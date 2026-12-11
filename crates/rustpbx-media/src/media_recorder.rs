@@ -5,6 +5,7 @@
 //! a time. File and Sipflow recording therefore share the same RTP queue and
 //! task lifecycle without exposing recorder mutation on the RTP hot path.
 
+#[cfg(test)]
 use crate::spawn_inherited;
 use std::borrow::Cow;
 use std::sync::Arc;

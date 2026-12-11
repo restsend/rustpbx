@@ -6428,7 +6428,7 @@ async fn reveal_call_record_phone(
     if let Some(resp) = check_reveal_rate_limit(&state, &user.username, limit) {
         return resp;
     }
-    let mut record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
+    let record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
         Ok(record) => record,
         Err(response) => return response,
     };

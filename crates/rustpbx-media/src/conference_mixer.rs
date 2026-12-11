@@ -495,7 +495,6 @@ impl ConferenceAudioMixer {
                     if let Some((leg_id, frame)) = frame {
                         if let Some(participant) = participants.iter_mut().find(|p| p.leg_id == leg_id) {
                             if !participant.muted {
-                                let room_clock = mix_clock.unwrap_or(0);
                                 participant.queue(frame, mix_clock, sample_rate, &counters);
                             }
                         }

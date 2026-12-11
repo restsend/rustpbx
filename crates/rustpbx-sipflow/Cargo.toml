@@ -13,7 +13,6 @@ async-trait = "0.1.88"
 audio-codec = "0.4.13"
 bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-dashmap = "6"
 flate2 = "1"
 base64 = "0.22"
 futures = "0.3.31"
@@ -41,3 +40,4 @@ tokio-util = "0.7.18"
 tracing = "0.1.43"
 
 [dev-dependencies]
+dashmap = "6"

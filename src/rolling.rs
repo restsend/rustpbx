@@ -805,6 +805,7 @@ impl RollingRuntime {
     /// Whether the connection `(kind, peer)` carries any live dialog. A
     /// connection owns a live dialog when the dialog's Call-ID (full or
     /// wire form) was last seen on it.
+    #[cfg(test)]
     fn connection_has_live_dialog(
         &self,
         kind: &str,
@@ -1005,7 +1006,7 @@ impl RollingRuntime {
             );
             for id in sip.inner.dialog_layer.all_dialog_ids() {
                 if let Some(handle) = sip.inner.active_call_registry.get_handle_by_dialog(&id) {
-                    handle.send_command(crate::call::domain::CallCommand::Hangup(
+                    let _ = handle.send_command(crate::call::domain::CallCommand::Hangup(
                         crate::call::domain::HangupCommand {
                             leg_id: None,
                             cascade: crate::call::domain::HangupCascade::All,
