@@ -1298,8 +1298,12 @@ pub struct PresenceModule {
 }
 
 impl PresenceModule {
-    pub fn create(server: SipServerRef, _config: Arc<ProxyConfig>) -> Result<Box<dyn ProxyModule>> {
+    pub fn create(server: SipServerRef, config: Arc<ProxyConfig>) -> Result<Box<dyn ProxyModule>> {
         let manager = server.presence_manager.clone();
+        // The dialog event package is served by this module: it is only on
+        // while the module is loaded and `[proxy] dialog_events` is set.
+        manager.dialog_events().set_configured(config.dialog_events);
+        manager.dialog_events().set_module_active(true);
         Ok(Box::new(PresenceModule { manager, server }))
     }
 }
@@ -1451,6 +1455,7 @@ impl ProxyModule for PresenceModule {
         // select! arms firing.
         self.manager.clear_notify_tx();
         self.manager.clear_mwi_tx();
+        self.manager.dialog_events().set_module_active(false);
         Ok(())
     }
 
@@ -1480,7 +1485,21 @@ impl ProxyModule for PresenceModule {
                 if event_val.starts_with("message-summary") {
                     self.handle_mwi_subscribe(tx, &cookie).await?;
                 } else if package == DIALOG_EVENT_PACKAGE {
-                    self.handle_dialog_subscribe(tx, &cookie).await?;
+                    if self.manager.dialog_events().is_enabled() {
+                        self.handle_dialog_subscribe(tx, &cookie).await?;
+                    } else {
+                        // `[proxy] dialog_events` is off (RFC 6665 §3.1.3).
+                        tx.reply_with(
+                            rsipstack::sip::StatusCode::BadEvent,
+                            vec![rsipstack::sip::Header::Other(
+                                "Allow-Events".into(),
+                                "presence, message-summary".into(),
+                            )],
+                            None,
+                        )
+                        .await
+                        .ok();
+                    }
                 } else {
                     self.handle_subscribe(tx, &cookie).await?;
                 }
@@ -2415,11 +2434,24 @@ impl PresenceModule {
         )
         .await
         {
+            Ok(Ok(Some(response))) if notify_response_ends_subscription(&response.status_code) => {
+                Err(anyhow!("watcher answered {}", response.status_code))
+            }
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(anyhow!("{:?}", e)),
             Err(_) => Err(anyhow!("dialog NOTIFY timed out")),
         }
     }
+}
+
+/// RFC 6665 §4.2.2: a `481` or `408` answer to a NOTIFY ends the
+/// subscription; any other response keeps it.
+fn notify_response_ends_subscription(status: &rsipstack::sip::StatusCode) -> bool {
+    matches!(
+        status,
+        rsipstack::sip::StatusCode::CallTransactionDoesNotExist
+            | rsipstack::sip::StatusCode::RequestTimeout
+    )
 }
 
 /// Whether a SUBSCRIBE's `Accept` headers admit `application/dialog-info+xml`
@@ -2531,6 +2563,25 @@ mod tests {
     use super::*;
     use crate::call::Location;
     use rsipstack::sip::Uri;
+
+    #[test]
+    fn notify_481_or_408_ends_a_dialog_subscription() {
+        use rsipstack::sip::StatusCode;
+        assert!(notify_response_ends_subscription(
+            &StatusCode::CallTransactionDoesNotExist
+        ));
+        assert!(notify_response_ends_subscription(
+            &StatusCode::RequestTimeout
+        ));
+        for kept in [
+            StatusCode::OK,
+            StatusCode::Accepted,
+            StatusCode::ServerInternalError,
+            StatusCode::BadEvent,
+        ] {
+            assert!(!notify_response_ends_subscription(&kept), "{kept}");
+        }
+    }
 
     /// 纯函数：REGISTER 从 Offline 恢复时的状态判定 —— 优先业务平面非 offline
     /// 状态，无业务语境才回退 Idle。

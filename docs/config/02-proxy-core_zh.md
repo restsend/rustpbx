@@ -131,6 +131,21 @@ modules = ["acl", "auth", "registrar", "call"]
 addons = ["wholesale", "monitor"]
 ```
 
+### BLF（对话事件包）
+
+桌面话机的 BLF 键通过 `SUBSCRIBE`（`Event: dialog`，RFC 4235）订阅某个用户的通话，并接收 `application/dialog-info+xml` 格式的 NOTIFY（trying、early、confirmed、保持、terminated）。该功能默认关闭：
+
+```toml
+[proxy]
+modules = ["acl", "auth", "presence", "registrar", "call"]
+dialog_events = true
+```
+
+- 需要加载 `presence` 模块，由它处理 SUBSCRIBE。
+- 关闭时，通话会话跳过全部对话事件处理（每次腿状态变化只做一次原子检查），`Event: dialog` 的 `SUBSCRIBE` 返回 `489 Bad Event`。
+- 运行时关闭（重新加载配置）会以 `Subscription-State: terminated;reason=rejected` 结束所有对话订阅。
+- NOTIFY 中包含用户通话的 call-id 和 tag。RFC 4235 §6 指出这可能被用于通过 `Replaces` 接管通话，因此应限制可订阅的用户。
+
 ## 媒体与编解码器
 
 ```toml

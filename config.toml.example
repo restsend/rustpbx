@@ -202,6 +202,12 @@ drain_timeout_secs = 300
 # Optional network conference service (use your PBX address).
 # conference_factory_uri = "sip:conference@pbx.example.com:5060"
 modules = ["acl", "auth", "presence", "registrar", "call"]
+# BLF (busy lamp field): RFC 4235 dialog event package, `SUBSCRIBE` with
+# `Event: dialog`. Off by default; needs the "presence" module. While off,
+# calls do no dialog-event bookkeeping and such SUBSCRIBEs get 489 Bad Event.
+# The NOTIFYs carry call-id and tags, which RFC 4235 §6 notes could be used
+# for call takeover via Replaces, so restrict who may subscribe. Hot-reloadable.
+# dialog_events = false
 addr = "0.0.0.0"
 udp_port = 15060
 registrar_expires = 60

@@ -17,10 +17,11 @@
 //! once as `terminated` and then dropped, so watchers can switch their lamps
 //! off even if they do not treat a missing dialog as terminated.
 
-use parking_lot::Mutex;
+use dashmap::DashMap;
 use rsipstack::dialog::DialogId;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
@@ -160,57 +161,136 @@ impl TrackedDialog {
     }
 }
 
+/// Key of a live dialog within its entity: the dialog id first, so the
+/// entity's dialogs iterate in id order, then the reporting session.
+type DialogKey = (String, String);
+
+/// Everything known about one watched or reporting entity. Each entity is
+/// its own map entry, so updates and fan-outs cost `O(dialogs of that
+/// entity)` and calls of different users do not contend.
 #[derive(Default)]
-struct Inner {
-    /// Live dialogs keyed by call session id.
-    sessions: HashMap<String, Vec<TrackedDialog>>,
-    /// Subscriptions keyed by watched entity.
-    subscribers: HashMap<String, Vec<DialogSubscriber>>,
+struct EntityState {
+    dialogs: BTreeMap<DialogKey, TrackedDialog>,
+    subscribers: Vec<DialogSubscriber>,
 }
 
-impl Inner {
-    fn live_entries(&self, entity: &str, now: Instant) -> Vec<DialogInfoEntry> {
-        let mut entries: Vec<DialogInfoEntry> = self
-            .sessions
+impl EntityState {
+    fn live_entries(&self, now: Instant) -> Vec<DialogInfoEntry> {
+        self.dialogs
             .values()
-            .flatten()
-            .filter(|tracked| tracked.dialog.entity == entity)
             .map(|tracked| tracked.entry(now))
-            .collect();
-        entries.sort_by(|a, b| a.dialog.id.cmp(&b.dialog.id));
-        entries
+            .collect()
     }
 
-    /// Queue a document for every subscriber of `entity`, dropping the ones
-    /// whose worker is gone.
-    fn fan_out(&mut self, entity: &str, dialogs: Vec<DialogInfoEntry>, now: Instant) {
-        let Some(subs) = self.subscribers.get_mut(entity) else {
-            return;
-        };
-        subs.retain(|sub| {
-            sub.queue
+    /// Queue a document for every subscriber. Returns the dialog ids of the
+    /// subscribers dropped because their worker is gone.
+    fn fan_out(&mut self, dialogs: Vec<DialogInfoEntry>, now: Instant) -> Vec<DialogId> {
+        let mut dropped = Vec::new();
+        self.subscribers.retain(|sub| {
+            let sent = sub
+                .queue
                 .send(DialogNotify {
                     dialogs: dialogs.clone(),
                     expires_left: Some(sub.expires_left(now)),
                     terminate_reason: None,
                 })
-                .is_ok()
+                .is_ok();
+            if !sent {
+                dropped.push(sub.dialog_id.clone());
+            }
+            sent
         });
-        if subs.is_empty() {
-            self.subscribers.remove(entity);
-        }
+        dropped
+    }
+
+    /// Queue the final `terminated` document for `sub`.
+    fn end(&self, sub: &DialogSubscriber, reason: Option<&'static str>, now: Instant) {
+        let _ = sub.queue.send(DialogNotify {
+            dialogs: self.live_entries(now),
+            expires_left: None,
+            terminate_reason: reason,
+        });
+    }
+
+    fn is_idle(&self) -> bool {
+        self.dialogs.is_empty() && self.subscribers.is_empty()
     }
 }
 
+/// `reason` of the final NOTIFY sent when the package is switched off.
+const DISABLED_REASON: &str = "rejected";
+
 /// State store of the dialog event package.
+///
+/// The package is off unless `[proxy] dialog_events = true` and the presence
+/// module is loaded; while off, [`Self::is_enabled`] is a single atomic load
+/// and nothing is tracked.
 #[derive(Default)]
 pub struct DialogEventManager {
-    inner: Mutex<Inner>,
+    /// `[proxy] dialog_events`.
+    configured: AtomicBool,
+    /// The presence module (which serves `SUBSCRIBE`/`NOTIFY`) is loaded.
+    module_active: AtomicBool,
+    /// `configured && module_active`; read on every call leg transition.
+    enabled: AtomicBool,
+    /// Serializes switching the package on and off.
+    toggle: parking_lot::Mutex<()>,
+    /// Which dialogs each call session reported last, as `(entity, id)`.
+    sessions: DashMap<String, Vec<(String, String)>>,
+    /// Live dialogs and subscriptions, by entity.
+    entities: DashMap<String, EntityState>,
+    /// Entity of each subscription, by its SIP dialog.
+    subscriptions: DashMap<DialogId, String>,
 }
 
 impl DialogEventManager {
+    /// A store with the package switched off.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether the package is on. Call sessions check this before building
+    /// any report, so a deployment without BLF pays one atomic load per leg
+    /// transition.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    /// Apply `[proxy] dialog_events` (at start and on config reload).
+    pub fn set_configured(&self, on: bool) {
+        self.configured.store(on, Ordering::SeqCst);
+        self.apply();
+    }
+
+    /// Record whether the presence module is loaded.
+    pub fn set_module_active(&self, on: bool) {
+        self.module_active.store(on, Ordering::SeqCst);
+        self.apply();
+    }
+
+    fn apply(&self) {
+        let _toggle = self.toggle.lock();
+        let on =
+            self.configured.load(Ordering::SeqCst) && self.module_active.load(Ordering::SeqCst);
+        if self.enabled.swap(on, Ordering::SeqCst) && !on {
+            self.clear();
+        }
+    }
+
+    /// Forget every dialog and end every subscription (package switched off).
+    fn clear(&self) {
+        let now = Instant::now();
+        self.sessions.clear();
+        let mut ended = Vec::new();
+        self.entities.retain(|_, state| {
+            ended.append(&mut state.subscribers);
+            false
+        });
+        self.subscriptions.clear();
+        let empty = EntityState::default();
+        for sub in ended {
+            empty.end(&sub, Some(DISABLED_REASON), now);
+        }
     }
 
     /// Replace the dialogs reported by `session_id` with `dialogs` and notify
@@ -219,34 +299,75 @@ impl DialogEventManager {
     /// Dialogs that disappeared, or are reported as terminated, are sent once
     /// with state `terminated` and then forgotten.
     pub fn update_session(&self, session_id: &str, dialogs: Vec<LegDialog>) {
+        if !self.is_enabled() {
+            return;
+        }
         let now = Instant::now();
-        let mut inner = self.inner.lock();
-        let previous = inner.sessions.remove(session_id).unwrap_or_default();
+        let previous = self
+            .sessions
+            .remove(session_id)
+            .map(|(_, reported)| reported)
+            .unwrap_or_default();
         if previous.is_empty() && dialogs.is_empty() {
             return;
         }
 
-        let mut changed: BTreeSet<String> = BTreeSet::new();
-        let mut ended: Vec<DialogInfoEntry> = Vec::new();
-        let mut previous: HashMap<String, TrackedDialog> = previous
+        // Per entity: the dialog ids this session reported before, and now.
+        let mut by_entity: BTreeMap<String, (Vec<String>, Vec<LegDialog>)> = BTreeMap::new();
+        for (entity, id) in previous {
+            by_entity.entry(entity).or_default().0.push(id);
+        }
+        for dialog in dialogs {
+            by_entity
+                .entry(dialog.entity.clone())
+                .or_default()
+                .1
+                .push(dialog);
+        }
+
+        let mut reported = Vec::new();
+        for (entity, (old_ids, new)) in by_entity {
+            self.update_entity(session_id, &entity, old_ids, new, now, &mut reported);
+        }
+        if !reported.is_empty() {
+            self.sessions.insert(session_id.to_string(), reported);
+        }
+        // Raced with switching the package off: drop what was just stored.
+        if !self.is_enabled() {
+            self.clear();
+        }
+    }
+
+    fn update_entity(
+        &self,
+        session_id: &str,
+        entity: &str,
+        old_ids: Vec<String>,
+        new: Vec<LegDialog>,
+        now: Instant,
+        reported: &mut Vec<(String, String)>,
+    ) {
+        let mut state = self.entities.entry(entity.to_string()).or_default();
+        let mut old: HashMap<String, TrackedDialog> = old_ids
             .into_iter()
-            .map(|tracked| (tracked.dialog.id.clone(), tracked))
+            .filter_map(|id| {
+                let tracked = state
+                    .dialogs
+                    .remove(&(id.clone(), session_id.to_string()))?;
+                Some((id, tracked))
+            })
             .collect();
 
-        let mut live = Vec::with_capacity(dialogs.len());
-        for dialog in dialogs {
-            let created = match previous.remove(&dialog.id) {
-                Some(old) => {
-                    if old.dialog != dialog {
-                        changed.insert(dialog.entity.clone());
-                        if old.dialog.entity != dialog.entity {
-                            changed.insert(old.dialog.entity.clone());
-                        }
-                    }
-                    old.created
+        let mut changed = false;
+        let mut ended = Vec::new();
+        for dialog in new {
+            let created = match old.remove(&dialog.id) {
+                Some(previous) => {
+                    changed |= previous.dialog != dialog;
+                    previous.created
                 }
                 None => {
-                    changed.insert(dialog.entity.clone());
+                    changed = true;
                     now
                 }
             };
@@ -254,31 +375,30 @@ impl DialogEventManager {
             if tracked.dialog.state == DialogInfoState::Terminated {
                 ended.push(tracked.entry(now));
             } else {
-                live.push(tracked);
+                reported.push((entity.to_string(), tracked.dialog.id.clone()));
+                state
+                    .dialogs
+                    .insert((tracked.dialog.id.clone(), session_id.to_string()), tracked);
             }
         }
-        for (_, gone) in previous {
-            changed.insert(gone.dialog.entity.clone());
+        for (_, gone) in old {
+            changed = true;
             let mut entry = gone.entry(now);
             entry.dialog.state = DialogInfoState::Terminated;
             ended.push(entry);
         }
 
-        if !live.is_empty() {
-            inner.sessions.insert(session_id.to_string(), live);
-        }
-        for entity in changed {
-            if !inner.subscribers.contains_key(&entity) {
-                continue;
+        if changed && !state.subscribers.is_empty() {
+            let mut entries = state.live_entries(now);
+            entries.extend(ended);
+            for id in state.fan_out(entries, now) {
+                self.subscriptions.remove(&id);
             }
-            let mut entries = inner.live_entries(&entity, now);
-            entries.extend(
-                ended
-                    .iter()
-                    .filter(|entry| entry.dialog.entity == entity)
-                    .cloned(),
-            );
-            inner.fan_out(&entity, entries, now);
+        }
+        let idle = state.is_idle();
+        drop(state);
+        if idle {
+            self.entities.remove_if(entity, |_, state| state.is_idle());
         }
     }
 
@@ -289,7 +409,10 @@ impl DialogEventManager {
 
     /// Current dialogs of `entity` (full state).
     pub fn dialogs_of(&self, entity: &str) -> Vec<DialogInfoEntry> {
-        self.inner.lock().live_entries(entity, Instant::now())
+        self.entities
+            .get(entity)
+            .map(|state| state.live_entries(Instant::now()))
+            .unwrap_or_default()
     }
 
     /// Register a subscription and queue its initial full-state document.
@@ -300,12 +423,14 @@ impl DialogEventManager {
     /// watcher that this one replaces.
     pub fn add_subscriber(&self, entity: &str, sub: DialogSubscriber) -> Vec<DialogId> {
         let now = Instant::now();
-        let mut inner = self.inner.lock();
-        let dialogs = inner.live_entries(entity, now);
-        let watcher = watcher_key(&sub.aor);
-        let subs = inner.subscribers.entry(entity.to_string()).or_default();
+        let mut state = self.entities.entry(entity.to_string()).or_default();
+        let dialogs = state.live_entries(now);
 
-        if let Some(existing) = subs.iter_mut().find(|s| s.dialog_id == sub.dialog_id) {
+        if let Some(existing) = state
+            .subscribers
+            .iter_mut()
+            .find(|s| s.dialog_id == sub.dialog_id)
+        {
             existing.expires = sub.expires;
             let _ = existing.queue.send(DialogNotify {
                 dialogs,
@@ -315,8 +440,9 @@ impl DialogEventManager {
             return Vec::new();
         }
 
+        let watcher = watcher_key(&sub.aor);
         let mut replaced = Vec::new();
-        subs.retain(|s| {
+        state.subscribers.retain(|s| {
             if watcher_key(&s.aor) == watcher {
                 replaced.push(s.dialog_id.clone());
                 false
@@ -324,42 +450,57 @@ impl DialogEventManager {
                 true
             }
         });
+        for id in &replaced {
+            self.subscriptions.remove(id);
+        }
         let _ = sub.queue.send(DialogNotify {
             dialogs,
             expires_left: Some(sub.expires_left(now)),
             terminate_reason: None,
         });
-        subs.push(sub);
+        let dialog_id = sub.dialog_id.clone();
+        self.subscriptions
+            .insert(dialog_id.clone(), entity.to_string());
+        state.subscribers.push(sub);
+        drop(state);
+        // Raced with switching the package off: end it right away.
+        if !self.is_enabled() {
+            self.unsubscribe(&dialog_id, Some(DISABLED_REASON));
+        }
         replaced
     }
 
     /// Whether `dialog_id` belongs to a live dialog-event subscription.
     pub fn has_subscription(&self, dialog_id: &DialogId) -> bool {
-        self.inner
-            .lock()
+        self.subscriptions.contains_key(dialog_id)
+    }
+
+    /// Remove the subscription `dialog_id` from its entity.
+    fn take(&self, dialog_id: &DialogId) -> Option<(String, DialogSubscriber)> {
+        let (_, entity) = self.subscriptions.remove(dialog_id)?;
+        let mut state = self.entities.get_mut(&entity)?;
+        let index = state
             .subscribers
-            .values()
-            .flatten()
-            .any(|s| &s.dialog_id == dialog_id)
+            .iter()
+            .position(|s| &s.dialog_id == dialog_id)?;
+        let sub = state.subscribers.remove(index);
+        Some((entity, sub))
+    }
+
+    fn drop_if_idle(&self, entity: &str) {
+        self.entities.remove_if(entity, |_, state| state.is_idle());
     }
 
     /// End a subscription: queue a final `terminated` NOTIFY and drop it.
     /// Returns true if it existed.
     pub fn unsubscribe(&self, dialog_id: &DialogId, reason: Option<&'static str>) -> bool {
-        let now = Instant::now();
-        let mut inner = self.inner.lock();
-        let Some((entity, sub)) = take_subscriber(&mut *inner, |_, s| &s.dialog_id == dialog_id)
-            .into_iter()
-            .next()
-        else {
+        let Some((entity, sub)) = self.take(dialog_id) else {
             return false;
         };
-        let dialogs = inner.live_entries(&entity, now);
-        let _ = sub.queue.send(DialogNotify {
-            dialogs,
-            expires_left: None,
-            terminate_reason: reason,
-        });
+        if let Some(state) = self.entities.get(&entity) {
+            state.end(&sub, reason, Instant::now());
+        }
+        self.drop_if_idle(&entity);
         true
     }
 
@@ -369,26 +510,29 @@ impl DialogEventManager {
     pub fn unsubscribe_watcher(&self, entity: &str, aor: &rsipstack::sip::Uri) -> usize {
         let now = Instant::now();
         let watcher = watcher_key(aor);
-        let mut inner = self.inner.lock();
-        let ended = take_subscriber(&mut *inner, |sub_entity, s| {
-            sub_entity == entity && watcher_key(&s.aor) == watcher
-        });
-        let count = ended.len();
-        for (sub_entity, sub) in ended {
-            let dialogs = inner.live_entries(&sub_entity, now);
-            let _ = sub.queue.send(DialogNotify {
-                dialogs,
-                expires_left: None,
-                terminate_reason: None,
-            });
+        let Some(mut state) = self.entities.get_mut(entity) else {
+            return 0;
+        };
+        let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.subscribers)
+            .into_iter()
+            .partition(|s| watcher_key(&s.aor) == watcher);
+        state.subscribers = kept;
+        for sub in &ended {
+            state.end(sub, None, now);
+            self.subscriptions.remove(&sub.dialog_id);
         }
-        count
+        drop(state);
+        self.drop_if_idle(entity);
+        ended.len()
     }
 
     /// Drop a subscription without a final NOTIFY (its dialog is gone).
     pub fn remove_subscriber_by_dialog(&self, dialog_id: &DialogId) -> bool {
-        let mut inner = self.inner.lock();
-        !take_subscriber(&mut *inner, |_, s| &s.dialog_id == dialog_id).is_empty()
+        let Some((entity, _)) = self.take(dialog_id) else {
+            return false;
+        };
+        self.drop_if_idle(&entity);
+        true
     }
 
     /// Drop every subscription of the watcher `user` (it went offline).
@@ -397,63 +541,56 @@ impl DialogEventManager {
         if user.is_empty() {
             return Vec::new();
         }
-        let mut inner = self.inner.lock();
-        take_subscriber(&mut *inner, |_, s| {
-            s.aor
-                .user()
-                .map(|u| u.eq_ignore_ascii_case(&user))
-                .unwrap_or(false)
-        })
-        .into_iter()
-        .map(|(_, sub)| sub.dialog_id)
-        .collect()
+        let mut removed = Vec::new();
+        self.entities.retain(|_, state| {
+            state.subscribers.retain(|s| {
+                let matches = s
+                    .aor
+                    .user()
+                    .map(|u| u.eq_ignore_ascii_case(&user))
+                    .unwrap_or(false);
+                if matches {
+                    removed.push(s.dialog_id.clone());
+                }
+                !matches
+            });
+            !state.is_idle()
+        });
+        for id in &removed {
+            self.subscriptions.remove(id);
+        }
+        removed
     }
 
     /// End expired subscriptions with a final `terminated;reason=timeout`
     /// NOTIFY (RFC 6665 §4.2.2).
     pub fn cleanup_expired(&self) -> usize {
         let now = Instant::now();
-        let mut inner = self.inner.lock();
-        let expired = take_subscriber(&mut *inner, |_, s| s.expires <= now);
-        let count = expired.len();
-        for (entity, sub) in expired {
-            let dialogs = inner.live_entries(&entity, now);
-            let _ = sub.queue.send(DialogNotify {
-                dialogs,
-                expires_left: None,
-                terminate_reason: Some("timeout"),
-            });
+        let mut expired = Vec::new();
+        self.entities.retain(|_, state| {
+            let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.subscribers)
+                .into_iter()
+                .partition(|s| s.expires <= now);
+            state.subscribers = kept;
+            for sub in &ended {
+                state.end(sub, Some("timeout"), now);
+            }
+            expired.extend(ended.into_iter().map(|s| s.dialog_id));
+            !state.is_idle()
+        });
+        for id in &expired {
+            self.subscriptions.remove(id);
         }
-        count
+        expired.len()
     }
 
     pub fn subscribers_len(&self) -> usize {
-        self.inner.lock().subscribers.values().map(Vec::len).sum()
+        self.subscriptions.len()
     }
 
     pub fn tracked_sessions_len(&self) -> usize {
-        self.inner.lock().sessions.len()
+        self.sessions.len()
     }
-}
-
-fn take_subscriber(
-    inner: &mut Inner,
-    mut matches: impl FnMut(&str, &DialogSubscriber) -> bool,
-) -> Vec<(String, DialogSubscriber)> {
-    let mut taken = Vec::new();
-    inner.subscribers.retain(|entity, subs| {
-        let mut kept = Vec::with_capacity(subs.len());
-        for sub in subs.drain(..) {
-            if matches(entity, &sub) {
-                taken.push((entity.clone(), sub));
-            } else {
-                kept.push(sub);
-            }
-        }
-        *subs = kept;
-        !subs.is_empty()
-    });
-    taken
 }
 
 fn watcher_key(uri: &rsipstack::sip::Uri) -> String {
@@ -503,7 +640,11 @@ pub fn identity_uri(value: &str) -> Option<String> {
 }
 
 /// Build an RFC 4235 dialog-info document with `state="full"`.
-pub fn build_dialog_info_body(entity_uri: &str, version: u32, dialogs: &[DialogInfoEntry]) -> String {
+pub fn build_dialog_info_body(
+    entity_uri: &str,
+    version: u32,
+    dialogs: &[DialogInfoEntry],
+) -> String {
     let mut xml = String::with_capacity(256 + dialogs.len() * 320);
     let _ = write!(
         xml,
@@ -581,6 +722,13 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn enabled_manager() -> DialogEventManager {
+        let manager = DialogEventManager::new();
+        manager.set_configured(true);
+        manager.set_module_active(true);
+        manager
+    }
+
     fn leg(id: &str, entity: &str, state: DialogInfoState) -> LegDialog {
         LegDialog {
             id: id.to_string(),
@@ -602,8 +750,7 @@ mod tests {
     ) -> (DialogSubscriber, mpsc::UnboundedReceiver<DialogNotify>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let sub = DialogSubscriber {
-            aor: rsipstack::sip::Uri::try_from(format!("sip:{watcher}@pbx.test").as_str())
-                .unwrap(),
+            aor: rsipstack::sip::Uri::try_from(format!("sip:{watcher}@pbx.test").as_str()).unwrap(),
             dialog_id: DialogId {
                 call_id: call_id.to_string(),
                 local_tag: "l".to_string(),
@@ -632,7 +779,10 @@ mod tests {
             normalize_entity("\"Bob\" <sip:1002@pbx;transport=udp>").as_deref(),
             Some("1002")
         );
-        assert_eq!(normalize_entity("tel:+4930123;phone-context=x").as_deref(), Some("+4930123"));
+        assert_eq!(
+            normalize_entity("tel:+4930123;phone-context=x").as_deref(),
+            Some("+4930123")
+        );
         assert_eq!(normalize_entity("sip:@pbx"), None);
         assert_eq!(normalize_entity(""), None);
     }
@@ -643,15 +793,21 @@ mod tests {
             identity_uri("\"Bob\" <sip:1002@pbx>").as_deref(),
             Some("sip:1002@pbx")
         );
-        assert_eq!(identity_uri("sip:1002@pbx").as_deref(), Some("sip:1002@pbx"));
-        assert_eq!(identity_uri("tel:+4930123").as_deref(), Some("tel:+4930123"));
+        assert_eq!(
+            identity_uri("sip:1002@pbx").as_deref(),
+            Some("sip:1002@pbx")
+        );
+        assert_eq!(
+            identity_uri("tel:+4930123").as_deref(),
+            Some("tel:+4930123")
+        );
         assert_eq!(identity_uri("1002"), None);
         assert_eq!(identity_uri("sip:"), None);
     }
 
     #[test]
     fn initial_notify_carries_current_dialogs() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         manager.update_session("s1", vec![leg("d1", "1002", DialogInfoState::Early)]);
 
         let (sub, mut rx) = subscriber("2000", "sub-1");
@@ -664,7 +820,7 @@ mod tests {
 
     #[test]
     fn state_changes_are_pushed_in_order_and_termination_is_reported_once() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         let (sub, mut rx) = subscriber("2000", "sub-1");
         manager.add_subscriber("1002", sub);
         assert!(rx.try_recv().unwrap().dialogs.is_empty());
@@ -694,7 +850,7 @@ mod tests {
 
     #[test]
     fn only_watchers_of_the_changed_entity_are_notified() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         let (sub_a, mut rx_a) = subscriber("2000", "sub-a");
         let (sub_b, mut rx_b) = subscriber("2001", "sub-b");
         manager.add_subscriber("1001", sub_a);
@@ -706,10 +862,19 @@ mod tests {
         caller.direction = DialogDirection::Initiator;
         manager.update_session(
             "s1",
-            vec![caller.clone(), leg("callee", "1002", DialogInfoState::Trying)],
+            vec![
+                caller.clone(),
+                leg("callee", "1002", DialogInfoState::Trying),
+            ],
         );
-        assert_eq!(states(&rx_a.try_recv().unwrap()), vec![("caller", DialogInfoState::Proceeding)]);
-        assert_eq!(states(&rx_b.try_recv().unwrap()), vec![("callee", DialogInfoState::Trying)]);
+        assert_eq!(
+            states(&rx_a.try_recv().unwrap()),
+            vec![("caller", DialogInfoState::Proceeding)]
+        );
+        assert_eq!(
+            states(&rx_b.try_recv().unwrap()),
+            vec![("callee", DialogInfoState::Trying)]
+        );
 
         // Only the callee leg changes.
         manager.update_session(
@@ -717,12 +882,15 @@ mod tests {
             vec![caller, leg("callee", "1002", DialogInfoState::Early)],
         );
         assert!(rx_a.try_recv().is_err());
-        assert_eq!(states(&rx_b.try_recv().unwrap()), vec![("callee", DialogInfoState::Early)]);
+        assert_eq!(
+            states(&rx_b.try_recv().unwrap()),
+            vec![("callee", DialogInfoState::Early)]
+        );
     }
 
     #[test]
     fn a_dropped_leg_is_reported_terminated_next_to_live_dialogs() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         manager.update_session(
             "s1",
             vec![
@@ -734,7 +902,10 @@ mod tests {
         manager.add_subscriber("1002", sub);
         rx.try_recv().unwrap();
 
-        manager.update_session("s1", vec![leg("fork-0", "1002", DialogInfoState::Confirmed)]);
+        manager.update_session(
+            "s1",
+            vec![leg("fork-0", "1002", DialogInfoState::Confirmed)],
+        );
         assert_eq!(
             states(&rx.try_recv().unwrap()),
             vec![
@@ -747,7 +918,7 @@ mod tests {
 
     #[test]
     fn refresh_keeps_the_queue_and_same_watcher_replaces_old_subscription() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         let (sub, mut rx) = subscriber("2000", "sub-1");
         manager.add_subscriber("1002", sub.clone());
         rx.try_recv().unwrap();
@@ -772,7 +943,7 @@ mod tests {
 
     #[test]
     fn unsubscribe_and_expiry_send_a_final_notify() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         let (sub, mut rx) = subscriber("2000", "sub-1");
         let dialog_id = sub.dialog_id.clone();
         manager.add_subscriber("1002", sub);
@@ -796,7 +967,7 @@ mod tests {
 
     #[test]
     fn unsubscribe_watcher_only_ends_that_entity() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         let (sub_a, mut rx_a) = subscriber("2000", "sub-a");
         let (sub_b, _rx_b) = subscriber("2000", "sub-b");
         let aor = sub_a.aor.clone();
@@ -811,7 +982,7 @@ mod tests {
 
     #[test]
     fn watchers_whose_worker_is_gone_are_dropped() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         let (sub, rx) = subscriber("2000", "sub-1");
         manager.add_subscriber("1002", sub);
         drop(rx);
@@ -821,13 +992,89 @@ mod tests {
 
     #[test]
     fn remove_subscribers_for_watcher_matches_user_part() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         let (sub, _rx) = subscriber("2000", "sub-1");
         let id = sub.dialog_id.clone();
         manager.add_subscriber("1002", sub);
         assert!(manager.remove_subscribers_for_watcher("9999").is_empty());
         assert_eq!(manager.remove_subscribers_for_watcher("2000"), vec![id]);
         assert_eq!(manager.subscribers_len(), 0);
+    }
+
+    #[test]
+    fn disabled_package_tracks_nothing() {
+        let manager = DialogEventManager::new();
+        assert!(!manager.is_enabled(), "off by default");
+        manager.update_session("s1", vec![leg("d1", "1002", DialogInfoState::Early)]);
+        assert_eq!(manager.tracked_sessions_len(), 0);
+        assert!(manager.dialogs_of("1002").is_empty());
+
+        // Configured alone is not enough: the presence module must be loaded.
+        manager.set_configured(true);
+        assert!(!manager.is_enabled());
+        manager.set_module_active(true);
+        assert!(manager.is_enabled());
+    }
+
+    #[test]
+    fn switching_the_package_off_ends_subscriptions_and_forgets_dialogs() {
+        let manager = enabled_manager();
+        manager.update_session("s1", vec![leg("d1", "1002", DialogInfoState::Early)]);
+        let (sub, mut rx) = subscriber("2000", "sub-1");
+        let dialog_id = sub.dialog_id.clone();
+        manager.add_subscriber("1002", sub);
+        rx.try_recv().unwrap();
+
+        manager.set_configured(false);
+        let last = rx.try_recv().expect("final notify");
+        assert_eq!(last.subscription_state(), "terminated;reason=rejected");
+        assert!(last.dialogs.is_empty());
+        assert!(!manager.has_subscription(&dialog_id));
+        assert_eq!(manager.subscribers_len(), 0);
+        assert_eq!(manager.tracked_sessions_len(), 0);
+
+        // Back on: sessions report again from scratch.
+        manager.set_configured(true);
+        manager.update_session("s1", vec![leg("d1", "1002", DialogInfoState::Confirmed)]);
+        assert_eq!(manager.dialogs_of("1002").len(), 1);
+    }
+
+    #[test]
+    fn entities_are_indexed_independently() {
+        let manager = enabled_manager();
+        manager.update_session(
+            "s1",
+            vec![
+                leg("a", "1001", DialogInfoState::Confirmed),
+                leg("b", "1002", DialogInfoState::Confirmed),
+            ],
+        );
+        manager.update_session("s2", vec![leg("c", "1002", DialogInfoState::Early)]);
+        let ids = |entity: &str| -> Vec<String> {
+            manager
+                .dialogs_of(entity)
+                .into_iter()
+                .map(|e| e.dialog.id)
+                .collect()
+        };
+        assert_eq!(ids("1001"), vec!["a"]);
+        assert_eq!(ids("1002"), vec!["b", "c"]);
+
+        // A leg that now faces another user leaves its old entity.
+        manager.update_session(
+            "s1",
+            vec![
+                leg("a", "1001", DialogInfoState::Confirmed),
+                leg("b", "1003", DialogInfoState::Confirmed),
+            ],
+        );
+        assert_eq!(ids("1002"), vec!["c"]);
+        assert_eq!(ids("1003"), vec!["b"]);
+
+        manager.end_session("s1");
+        manager.end_session("s2");
+        assert_eq!(manager.tracked_sessions_len(), 0);
+        assert!(manager.entities.is_empty(), "idle entities are dropped");
     }
 
     #[test]
@@ -871,7 +1118,7 @@ mod tests {
 
     #[test]
     fn hold_is_pushed_and_rendered_as_sip_rendering_no() {
-        let manager = DialogEventManager::new();
+        let manager = enabled_manager();
         let (sub, mut rx) = subscriber("2000", "sub-1");
         manager.add_subscriber("1002", sub);
         rx.try_recv().unwrap();
@@ -887,7 +1134,11 @@ mod tests {
 
         let notifies: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let held_flags: Vec<bool> = notifies.iter().map(|n| n.dialogs[0].dialog.held).collect();
-        assert_eq!(held_flags, vec![false, true, false], "hold and resume each notify");
+        assert_eq!(
+            held_flags,
+            vec![false, true, false],
+            "hold and resume each notify"
+        );
 
         let held_body = build_dialog_info_body("sip:1002@pbx.test", 1, &notifies[1].dialogs);
         assert!(held_body.contains("<state>confirmed</state>"));

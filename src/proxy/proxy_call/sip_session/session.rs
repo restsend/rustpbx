@@ -18139,23 +18139,28 @@ impl SipSession {
     /// Report this session's legs to the RFC 4235 dialog event package.
     /// Each leg facing a user is one INVITE dialog of that user; the manager
     /// diffs against the previous report and notifies only on change.
+    ///
+    /// Off (`[proxy] dialog_events = false`, the default) this is a single
+    /// atomic load: nothing is allocated and no lock is taken.
     fn publish_dialog_events(&self) {
+        let events = self.server.presence_manager.dialog_events();
+        if !events.is_enabled() {
+            return;
+        }
         let dialogs = self
             .legs
             .iter()
             .filter_map(|(id, leg)| self.leg_dialog_info(id, leg))
             .collect();
-        self.server
-            .presence_manager
-            .dialog_events()
-            .update_session(&self.dialog_events_key(), dialogs);
+        events.update_session(&self.dialog_events_key(), dialogs);
     }
 
     fn end_dialog_events(&self) {
-        self.server
-            .presence_manager
-            .dialog_events()
-            .end_session(&self.dialog_events_key());
+        let events = self.server.presence_manager.dialog_events();
+        if !events.is_enabled() {
+            return;
+        }
+        events.end_session(&self.dialog_events_key());
     }
 
     /// The leg as an INVITE dialog of the party it faces, from that party's
