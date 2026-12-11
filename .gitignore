@@ -23,6 +23,9 @@ Cargo.lock
 .env
 cdr/
 *.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.sqlite3-journal
 *.generated.toml
 *.bak
 /.idea/
@@ -49,6 +52,9 @@ config/
 # In-band DTMF reference fixtures (upstream dtmfdecoder testdata, s16le PCM).
 !crates/rustpbx-media/testdata/*.raw
 *.db
+*.db-shm
+*.db-wal
+*.db-journal
 *.toml
 !Cargo.toml
 !crates/*/Cargo.toml
