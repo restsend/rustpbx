@@ -58,6 +58,9 @@ config/
 *.toml
 !Cargo.toml
 !crates/*/Cargo.toml
+# Translation files (core and addon locales) are source, not local config
+!/locales/*.toml
+!/src/addons/*/locales/*.toml
 /archive/
 /storage/
 *.md
