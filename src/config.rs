@@ -1038,6 +1038,13 @@ fn default_locales() -> std::collections::HashMap<String, LocaleInfo> {
             native_name: "Deutsch".to_string(),
         },
     );
+    m.insert(
+        "ar".to_string(),
+        LocaleInfo {
+            name: "Arabic".to_string(),
+            native_name: "العربية".to_string(),
+        },
+    );
     m
 }
 
