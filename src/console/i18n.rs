@@ -6,6 +6,11 @@ use std::sync::RwLock;
 /// Flat translation map: "nav.dashboard" -> "Dashboard"
 pub type Translations = HashMap<String, String>;
 
+/// Last-resort locale for keys missing in both the requested and the
+/// configured default locale. Every core and addon string is written in
+/// English first, so this locale is complete by construction.
+const FALLBACK_LOCALE: &str = "en";
+
 /// Info about a single locale exposed to templates
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocaleInfo {
@@ -91,22 +96,65 @@ impl I18n {
     // ------------------------------------------------------------------
 
     /// (Re)load all translations from disk, replacing the current cache.
+    ///
+    /// Each locale is loaded first (core, then enabled addons on top). Keys
+    /// it lacks are then filled from the fallback chain: the configured
+    /// default locale, then English. A partial translation, such as an addon
+    /// that ships no `de.toml`, therefore shows the fallback text instead of
+    /// the raw key, both in server-side `t()` and in the JS map served at
+    /// `/locales/<lang>.js`.
     pub fn reload(&self) {
-        self.translations.clear();
-
-        // Load core locales
         let addon_dirs = self
             .addon_locales_dirs
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        for info in &self.config.available {
-            let mut flat = Self::load_or_empty(&self.core_locales_dir, &info.code, false);
+        let load = |code: &str, warn_if_missing: bool| {
+            let mut flat = Self::load_or_empty(&self.core_locales_dir, code, !warn_if_missing);
             // Merge enabled addon locales on top
             for dir in addon_dirs.iter() {
-                Self::merge_locale_dir(&mut flat, dir, &info.code);
+                Self::merge_locale_dir(&mut flat, dir, code);
             }
-            self.translations.insert(info.code.clone(), flat);
+            flat
+        };
+
+        let mut loaded: HashMap<String, Translations> = self
+            .config
+            .available
+            .iter()
+            .map(|info| (info.code.clone(), load(&info.code, true)))
+            .collect();
+
+        // Second pass: fill gaps from the fallback chain. English is loaded
+        // here even when it is not offered as a selectable locale.
+        for fallback in self.fallback_chain() {
+            let source = loaded
+                .get(&fallback)
+                .cloned()
+                .unwrap_or_else(|| load(&fallback, false));
+            for (code, flat) in loaded.iter_mut() {
+                if *code == fallback {
+                    continue;
+                }
+                for (key, value) in &source {
+                    flat.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
         }
+
+        self.translations.clear();
+        for (code, flat) in loaded {
+            self.translations.insert(code, flat);
+        }
+    }
+
+    /// Locales whose keys fill gaps in every other locale, in priority order:
+    /// the configured default, then English.
+    fn fallback_chain(&self) -> Vec<String> {
+        let mut chain = vec![self.config.default.clone()];
+        if self.config.default != FALLBACK_LOCALE {
+            chain.push(FALLBACK_LOCALE.to_string());
+        }
+        chain
     }
 
     fn load_or_empty(base_dir: &str, locale: &str, addon: bool) -> Translations {
@@ -197,8 +245,11 @@ impl I18n {
 
     /// Look up a translation key for the given locale.
     ///
-    /// Falls back to `self.config.default` if the key is missing in the
-    /// requested locale, and finally returns the key itself as a last resort.
+    /// Loaded locales already contain their fallback text (see [`reload`]);
+    /// the default-locale lookup covers locale codes that were never loaded.
+    /// The key itself is returned as a last resort.
+    ///
+    /// [`reload`]: Self::reload
     pub fn t(&self, locale: &str, key: &str) -> String {
         // 1. Requested locale
         if let Some(flat) = self.translations.get(locale)
@@ -478,6 +529,94 @@ save = "保存"
         let json = i18n.get_translations_json("en");
         let save = &json["common"]["save"];
         assert_eq!(save.as_str().unwrap(), "Save");
+    }
+
+    #[test]
+    fn js_map_fills_missing_keys_from_default_locale() {
+        let tmp = TempDir::new().unwrap();
+        let i18n = make_i18n(&tmp);
+        // "common.cancel" and "messages.saved" exist only in English.
+        let json = i18n.get_translations_json("zh");
+        assert_eq!(json["common"]["save"].as_str(), Some("保存"));
+        assert_eq!(json["common"]["cancel"].as_str(), Some("Cancel"));
+        assert_eq!(json["messages"]["saved"].as_str(), Some("{{name}} saved."));
+    }
+
+    #[test]
+    fn addon_without_locale_file_falls_back_to_english() {
+        let tmp = TempDir::new().unwrap();
+        let i18n = make_i18n(&tmp);
+        let addon_dir = tmp.path().join("addon_locales");
+        std::fs::create_dir_all(&addon_dir).unwrap();
+        std::fs::write(addon_dir.join("en.toml"), "[demo]\ntitle = \"Demo\"\n").unwrap();
+        // The addon ships no zh.toml at all.
+        i18n.register_addon_locales("demo", addon_dir.to_string_lossy().to_string());
+
+        assert_eq!(i18n.t("zh", "demo.title"), "Demo");
+        let json = i18n.get_translations_json("zh");
+        assert_eq!(json["demo"]["title"].as_str(), Some("Demo"));
+    }
+
+    #[test]
+    fn english_fills_gaps_even_when_not_offered() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("locales");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("en.toml"),
+            "[common]\nsave = \"Save\"\ncancel = \"Cancel\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("de.toml"), "[common]\nsave = \"Speichern\"\n").unwrap();
+
+        // German is the default and the only selectable locale.
+        let config = LocaleConfig {
+            default: "de".to_string(),
+            available: vec![LocaleInfo {
+                code: "de".into(),
+                name: "German".into(),
+                native_name: "Deutsch".into(),
+            }],
+        };
+        let i18n = I18n::new_with_core_dir(config, dir.to_string_lossy().to_string());
+
+        assert_eq!(i18n.t("de", "common.save"), "Speichern");
+        assert_eq!(i18n.t("de", "common.cancel"), "Cancel");
+        let json = i18n.get_translations_json("de");
+        assert_eq!(json["common"]["cancel"].as_str(), Some("Cancel"));
+        // English is only a fallback source, not an offered locale.
+        assert_eq!(i18n.available_locales().len(), 1);
+    }
+
+    #[test]
+    fn default_locale_wins_over_english_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("locales");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("en.toml"),
+            "[common]\nok = \"OK\"\nhelp = \"Help\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("de.toml"), "[common]\nok = \"In Ordnung\"\n").unwrap();
+        std::fs::write(dir.join("zh.toml"), "").unwrap();
+
+        let config = LocaleConfig {
+            default: "de".to_string(),
+            available: ["de", "zh"]
+                .iter()
+                .map(|c| LocaleInfo {
+                    code: (*c).into(),
+                    name: (*c).into(),
+                    native_name: (*c).into(),
+                })
+                .collect(),
+        };
+        let i18n = I18n::new_with_core_dir(config, dir.to_string_lossy().to_string());
+
+        // zh lacks both keys: the default locale is tried first, English last.
+        assert_eq!(i18n.t("zh", "common.ok"), "In Ordnung");
+        assert_eq!(i18n.t("zh", "common.help"), "Help");
     }
 
     #[test]
