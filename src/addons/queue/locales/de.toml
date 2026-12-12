@@ -1,0 +1,233 @@
+[queue]
+# Sidebar
+sidebar_name = "Warteschlangen"
+
+# Page titles & headings
+title = "Warteschlangen"
+subtitle = "Service-Warteschlangen"
+subtitle_desc = "Sprach-Warteschlangen anlegen, Wartemusik verwalten und Ausweichverhalten konfigurieren."
+
+# List page actions
+reload_queues = "Aus Dateien neu laden"
+export_all = "Alle exportieren"
+new_queue = "Neue Warteschlange"
+
+# Stats cards
+total_queues = "Warteschlangen gesamt"
+active = "Aktiv"
+paused = "Pausiert"
+
+# Filter / search
+all_statuses = "Alle Status"
+search_placeholder = "Nach Name oder Notiz suchen"
+
+# Table columns
+col_queue = "Warteschlange"
+col_hold_treatment = "Warteverhalten"
+col_targets = "Ziele"
+col_fallback = "Ausweichziel"
+col_prompts = "Ansagen"
+col_updated = "Aktualisiert"
+col_actions = "Aktionen"
+
+# Table states
+loading = "Warteschlangen werden geladen…"
+no_queues = "Keine Warteschlangen gefunden. Legen Sie eine an, um zu beginnen."
+
+# Status labels
+status_active = "Aktiv"
+status_paused = "Pausiert"
+
+# Pagination
+showing = "Zeige"
+of = "von"
+prev = "Zurück"
+next = "Weiter"
+page = "Seite"
+
+# Row actions (sr-only)
+view_queue = "Warteschlange anzeigen"
+export_queue = "Warteschlange exportieren"
+delete_queue = "Warteschlange löschen"
+
+# Confirm dialogs
+delete_confirm_title = "Warteschlange löschen"
+delete_confirm_msg = "Warteschlange {name} löschen? Dies kann nicht rückgängig gemacht werden."
+delete_confirm_label = "Löschen"
+reload_confirm_title = "Warteschlangen neu laden"
+reload_confirm_msg = "Warteschlangen-Konfiguration aus Dateien neu laden? Exportierte Änderungen werden damit im laufenden System übernommen."
+reload_confirm_label = "Neu laden"
+export_all_confirm_title = "Alle Warteschlangen exportieren"
+export_all_confirm_msg = "Aktualisierte Konfigurationsdateien für alle Warteschlangen erzeugen? Vorhandene Dateien werden ersetzt."
+export_confirm_label = "Exportieren"
+
+# Flash messages
+queue_deleted = "Warteschlange gelöscht."
+queues_reloaded = "{count} Routing-Regeln neu geladen."
+queues_exported_n = "{count} Warteschlangen-Datei exportiert."
+queues_exported_n_plural = "{count} Warteschlangen-Dateien exportiert."
+queues_exported = "Warteschlangen exportiert."
+queue_exported_to = "Warteschlange nach {path} exportiert."
+queue_exported = "Warteschlange exportiert."
+
+# Error messages
+load_error = "Warteschlangen konnten nicht geladen werden"
+file_queues_title = "Dateibasierte Warteschlangen (schreibgeschützt)"
+file_queues_notice = "Diese Warteschlangen werden aus .toml-Konfigurationsdateien geladen und können nicht über die Oberfläche bearbeitet werden."
+delete_error = "Warteschlange konnte nicht gelöscht werden"
+export_error = "Warteschlange konnte nicht exportiert werden"
+export_all_error = "Warteschlangen konnten nicht exportiert werden"
+reload_error = "Warteschlangen konnten nicht neu geladen werden"
+
+# Hold summaries (JS)
+hold_immediate_passthrough = "Sofort annehmen · Freiton durchreichen"
+hold_immediate_audio = "Sofort annehmen · Warteansage bevorzugt"
+hold_default = "Standard-Warteton"
+hold_immediate = "Sofort annehmen · Freiton durchreichen"
+
+# Target summaries (JS)
+targets_route_trunks = "Trunks der Route (keine eigenen Ziele)"
+targets_parallel = "Parallel"
+targets_sequential = "Nacheinander"
+targets_timeout = "{timeout} s Zeitlimit"
+targets_count = "{count} Ziel"
+targets_count_plural = "{count} Ziele"
+targets_configure = "Bei Bedarf eigene SIP-URIs pro Warteschlange konfigurieren"
+
+# Fallback summaries (JS)
+fallback_redirect = "Weiterleiten an {uri}"
+fallback_fail = "Auflegen ({code})"
+
+# ── Detail / form page ──────────────────────────────────────────────────────
+
+detail_back = "Zurück zu den Warteschlangen"
+detail_subtitle_create = "Neue Sprach-Warteschlange mit Warteansagen und Fehlerbehandlung veröffentlichen."
+detail_subtitle_edit = "Warteablauf, Ausweichaktion und Status dieser Warteschlange ändern."
+detail_summary_title = "Übersicht der Warteschlange"
+detail_name_label = "Name"
+detail_updated_label = "Zuletzt aktualisiert"
+
+# Tabs
+tab_overview = "Übersicht"
+tab_targets = "Ziele"
+tab_fallback = "Ausweichziel"
+tab_voice_prompts = "Sprachansagen"
+
+# Overview section
+section_basics = "Grundeinstellungen"
+field_name = "Name der Warteschlange"
+field_name_placeholder = "support-primary"
+field_name_hint = "Wird in Routing-Zielen verwendet."
+field_status = "Status"
+field_status_hint = "Pausierte Warteschlangen bleiben bearbeitbar, erhalten aber keine Anrufe."
+field_description = "Beschreibung"
+field_description_placeholder = "Interne Notizen für Bediener."
+field_accept_immediately = "Sofort annehmen"
+field_accept_immediately_label = "Anrufer vor der Warteansage mit dem Agenten verbinden"
+field_passthrough_ringback = "Freiton der Gegenstelle"
+field_passthrough_ringback_desc = "Erlaubt, dass Freizeichen-Melodien der Gegenstelle die Wartemusik ersetzen, während auf Agenten gewartet wird. Nicht aktivieren, um weiter die Wartemusik der Warteschlange zu spielen."
+field_tags = "Tags (durch Komma getrennt)"
+field_tags_placeholder = "premium, apac, vip"
+
+# Hold section
+section_hold = "Warteverhalten"
+section_hold_desc = "Ansagen separat hochladen und hier den Speicherpfad angeben. Leer lassen, um config/sounds/queue-waiting-8k.wav zu verwenden."
+hold_enable_label = "Eigene Wartemusik abspielen"
+hold_audio_file = "Pfad der Audiodatei"
+hold_audio_file_placeholder = "sounds/hold.wav"
+hold_loop = "In Schleife abspielen"
+
+# Targets section
+section_targets = "Wählstrategie für Agenten"
+section_targets_desc = "Legt fest, ob diese Warteschlange SIP-Ziele nacheinander oder parallel anruft, bevor das Ausweichziel greift."
+field_dial_mode = "Wählmodus"
+dial_sequential = "Nacheinander (Hunt)"
+dial_parallel = "Parallel (alle gleichzeitig)"
+field_ring_timeout = "Klingeldauer (Sekunden)"
+field_ring_timeout_placeholder = "0"
+field_ring_timeout_hint = "0 übernimmt das Zeitlimit der Route."
+field_acd_policy = "ACD-Richtlinie"
+field_acd_policy_placeholder = "ACD-Richtlinie auswählen"
+field_acd_policy_hint = "Optional: Richtlinie für die Reihenfolge der Agenten und die Verteilung der Anrufe."
+dial_targets_title = "Wählziele"
+add_target = "Ziel hinzufügen"
+add_skill_group_target = "Skill-Gruppe hinzufügen"
+no_targets = "Keine Ziele definiert. Fügen Sie SIP-URIs hinzu, die diese Warteschlange anrufen soll."
+target_uri = "Ziel-URI"
+target_uri_placeholder = "sip:agent@pbx.local"
+target_skill_group = "Skill-Gruppe"
+skill_group_select_placeholder = "Skill-Gruppe auswählen"
+skill_group_search_placeholder = "Skill-Gruppe suchen..."
+skill_group_no_results = "Keine passenden Skill-Gruppen"
+target_label = "Bezeichnung (optional)"
+target_label_placeholder = "Stufe 1"
+remove_target = "Entfernen"
+
+# Fallback section
+section_fallback = "Ausweichverhalten"
+section_fallback_desc = "Legt fest, was passiert, wenn kein Agent verfügbar ist."
+fallback_hangup_opt = "Auflegen"
+fallback_redirect_opt = "An Ziel weiterleiten"
+fallback_redirect_label = "Weiterleitungsziel"
+fallback_code_label = "SIP-Fehlercode (optional)"
+fallback_code_placeholder = "480"
+fallback_reason_label = "Fehlergrund (optional)"
+fallback_reason_placeholder = "Alle Agenten besetzt"
+
+# Wait-for-callback option (default OFF)
+cb_enable = "Rückruf anbieten"
+cb_enable_desc = "Nach der eingestellten Wartezeit wird dem Anrufer ein Rückruf angeboten; ein Tastendruck registriert den Rückrufwunsch und beendet das Warten (ohne Ausweichziel). Standardmäßig aus."
+cb_offer_after = "Angebot nach (Sekunden)"
+cb_offer_after_placeholder = "30"
+cb_offer_after_hint = "Gesamte Wartezeit seit Eintritt in die Warteschlange; Wechsel von Überlauf- oder Eskalationsstufen setzen sie nicht zurück."
+cb_key = "Taste zur Rückrufbestätigung"
+cb_key_placeholder = "2"
+cb_key_hint = "Diese Taste drückt der Anrufer während des Wartens, um einen Rückruf anzufordern."
+cb_offer_prompt = "Ansage für Rückrufangebot (optional)"
+cb_prompt_placeholder = "sounds/callback-offer-en.wav oder https://example.com/tts.wav"
+cb_offer_prompt_hint = "Kündigt „Drücken Sie X für einen Rückruf“ an; leer lassen, um den Rückruf nur per Taste ohne Ansage anzubieten."
+cb_confirm_prompt = "Ansage zur Rückrufbestätigung (optional)"
+cb_confirm_prompt_hint = "Wird nach dem Tastendruck gespielt („Ihr Rückruf wurde registriert“), danach legt die Warteschlange auf; leer lassen, um sofort zu registrieren und aufzulegen."
+
+# Voice Prompts
+section_voice_prompts = "Sprachansagen"
+section_voice_prompts_desc = "Integrierte Sprachansagen für Ereignisse der Warteschlange konfigurieren (Weiterleitung, besetzt, keine Antwort, außerhalb der Geschäftszeiten)."
+vp_none = "Deaktiviert"
+vp_chinese = "Chinesisch (zh-CN)"
+vp_english = "Englisch (en-US)"
+vp_custom = "Eigene URL / eigener Pfad"
+vp_url_placeholder = "https://example.com/prompt.wav oder sounds/prompt.wav"
+vp_download = "Herunterladen"
+vp_downloading = "Wird heruntergeladen..."
+vp_preview = "Vorhören"
+vp_transfer = "Weiterleitungsansage"
+vp_transfer_desc = "Wird gespielt, bevor der Anrufer mit einem Agenten verbunden wird, z. B. „Einen Moment bitte, Sie werden verbunden“."
+vp_service = "Begrüßungsansage"
+vp_service_desc = "Optional; wird dem Anrufer erst gespielt, nachdem sich der Agent verbunden hat, z. B. „Ein Mitarbeiter ist jetzt für Sie da“. Eigene Werte können eine Audiodatei oder eine http(s)-URL sein; der Platzhalter {agent} wird durch den Namen des Agenten ersetzt"
+vp_busy = "Besetztansage"
+vp_busy_desc = "Wird gespielt, wenn alle Agenten besetzt sind, z. B. „Leider sind alle Mitarbeiter im Gespräch“."
+vp_off_hours = "Ansage außerhalb der Geschäftszeiten"
+vp_off_hours_desc = "Wird gespielt, wenn die Warteschlange außerhalb der Geschäftszeiten ist, z. B. „Leider rufen Sie außerhalb unserer Geschäftszeiten an“."
+vp_no_answer = "Ansage bei keiner Antwort"
+vp_no_answer_desc = "Wird gespielt, wenn kein Agent erreichbar ist (keine Antwort), z. B. „Leider hat der Mitarbeiter nicht geantwortet“."
+
+# Form footer
+save_hint = "Änderungen an der Warteschlange gelten sofort nach dem Speichern."
+btn_cancel = "Abbrechen"
+btn_save = "Änderungen speichern"
+btn_create = "Warteschlange anlegen"
+
+# JS messages
+queue_updated = "Warteschlange aktualisiert."
+queue_created = "Warteschlange angelegt."
+save_failed = "Warteschlange konnte nicht gespeichert werden"
+
+# Comfort / final-destination prompts (Voice Prompts tab)
+section_comfort = "Zwischenansagen"
+section_comfort_desc = "Während der Wartezeit eigene Ansagen abspielen, um Anrufer zu beruhigen."
+comfort_add = "Ansage hinzufügen"
+comfort_audio_placeholder = "Pfad oder URL der Audiodatei"
+comfort_empty = "Keine Zwischenansagen konfiguriert."
+section_final_prompt = "Ansage vor dem Endziel"
+section_final_prompt_desc = "Wird gespielt, bevor an Voicemail oder eine externe Nummer weitergeleitet wird, wenn alle Eskalationsstufen abgelaufen sind."
+seconds = "Sek."
