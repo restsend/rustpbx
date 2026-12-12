@@ -1,0 +1,65 @@
+[acme]
+# Sidebar
+sidebar_name = "SSL-Zertifikate"
+
+# Page titles & headings
+title = "SSL-Zertifikate"
+subtitle = "Addon"
+subtitle_desc = "HTTPS- und SIP-TLS-Zertifikate über Let's Encrypt verwalten."
+
+# Request form
+section_request = "Zertifikat anfordern"
+section_request_desc = "Ein neues Zertifikat für Ihre Domain erzeugen."
+field_domain = "Domainname"
+field_domain_placeholder = "pbx.example.com"
+field_email = "E-Mail-Adresse"
+field_email_placeholder = "admin@example.com"
+enable_https_label = "HTTPS/WSS aktivieren"
+enable_https_desc = "Konfiguration so ändern, dass dieses Zertifikat für SSL/TLS verwendet wird."
+enable_sip_tls_label = "SIP-TLS aktivieren"
+enable_sip_tls_desc = "SIP über TLS auf Port 5061 aktivieren."
+btn_request = "Zertifikat anfordern"
+btn_requesting = "Wird verarbeitet..."
+
+# Auto-renew section
+section_auto_renew = "Automatische Verlängerung"
+section_auto_renew_desc = "Automatische Zertifikatsverlängerung konfigurieren."
+auto_renew_enabled = "Automatische Verlängerung aktivieren"
+auto_renew_enabled_desc = "Zertifikate vor ihrem Ablauf automatisch verlängern."
+auto_renew_threshold = "Verlängerungsschwelle (Stunden)"
+auto_renew_threshold_desc = "Zertifikat verlängern, wenn es innerhalb dieser Anzahl Stunden abläuft."
+auto_renew_https = "HTTPS nach Verlängerung neu laden"
+auto_renew_https_desc = "HTTPS ohne Neustart im laufenden Betrieb neu laden."
+auto_renew_sips = "SIP-TLS nach Verlängerung neu laden"
+auto_renew_sips_desc = "SIP-TLS ohne Neustart im laufenden Betrieb neu laden."
+auto_renew_domain = "Verwaltete Domain"
+auto_renew_domain_desc = "Domain, die auf Verlängerung überwacht wird (leer lassen für automatische Erkennung)."
+current_cert = "Aktuelles Zertifikat"
+cert_expiry = "Läuft ab"
+cert_expiry_never = "Nie oder unbekannt"
+btn_save = "Einstellungen speichern"
+btn_saved = "Gespeichert!"
+btn_save_error = "Speichern fehlgeschlagen"
+
+# Status section
+section_status = "Vorgangsstatus"
+section_status_desc = "Rückmeldungen des ACME-Clients in Echtzeit."
+status_ready = "Bereit für Anfragen."
+
+# Certificates list
+section_certs = "Vorhandene Zertifikate"
+section_certs_desc = "Liste der von diesem Addon verwalteten Zertifikate."
+col_domain = "Domain"
+col_path = "Pfad"
+col_created_at = "Erstellt am"
+no_certs = "Keine Zertifikate gefunden."
+
+# JS messages
+error_missing_fields = "Bitte geben Sie Domain und E-Mail-Adresse ein."
+error_request_failed = "Anfrage fehlgeschlagen"
+status_starting = "Anfrage wird gestartet..."
+status_running = "Läuft: "
+status_success = "Erfolgreich: "
+status_error = "Fehler: "
+status_restart_notice = "\n\nWICHTIG: Der Dienst muss NEU GESTARTET werden, damit die Änderungen wirksam werden."
+status_renew_notice = "\n\nHinweis: Bei aktivierter automatischer Verlängerung werden Zertifikate automatisch neu geladen."
