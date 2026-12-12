@@ -68,6 +68,9 @@ fn default_core_locales_dir() -> String {
 pub struct I18n {
     /// lang code -> flat translation map
     translations: DashMap<String, Translations>,
+    /// lang code -> fingerprint of its translation map; changes whenever the
+    /// served text changes, so it can version the `/locales/<lang>.js` URL
+    versions: DashMap<String, String>,
     config: LocaleConfig,
     core_locales_dir: String,
     /// Extra locale directories registered by addons
@@ -83,6 +86,7 @@ impl I18n {
     fn new_with_core_dir(config: LocaleConfig, core_locales_dir: String) -> Self {
         let i18n = Self {
             translations: DashMap::new(),
+            versions: DashMap::new(),
             config,
             core_locales_dir,
             addon_locales_dirs: RwLock::new(vec![]),
@@ -145,6 +149,8 @@ impl I18n {
         for (code, flat) in loaded {
             self.translations.insert(code, flat);
         }
+        drop(addon_dirs);
+        self.refresh_versions();
     }
 
     /// Locales whose keys fill gaps in every other locale, in priority order:
@@ -155,6 +161,28 @@ impl I18n {
             chain.push(FALLBACK_LOCALE.to_string());
         }
         chain
+    }
+
+    /// Recompute the per-locale fingerprints from the loaded maps.
+    fn refresh_versions(&self) {
+        self.versions.clear();
+        for entry in self.translations.iter() {
+            self.versions
+                .insert(entry.key().clone(), Self::fingerprint(entry.value()));
+        }
+    }
+
+    /// Stable fingerprint of a translation map. Entries are sorted first
+    /// because `HashMap` iteration order is random. `DefaultHasher::new()`
+    /// uses fixed keys, so the same text gives the same value across restarts
+    /// of one build and browser caches stay valid.
+    fn fingerprint(flat: &Translations) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut entries: Vec<_> = flat.iter().collect();
+        entries.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        entries.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
     }
 
     fn load_or_empty(base_dir: &str, locale: &str, addon: bool) -> Translations {
@@ -338,6 +366,18 @@ impl I18n {
 
     pub fn available_locales(&self) -> &[LocaleInfo] {
         &self.config.available
+    }
+
+    /// Fingerprint of the map served for `locale`, falling back to the
+    /// default locale the same way [`get_translations_json`] does.
+    ///
+    /// [`get_translations_json`]: Self::get_translations_json
+    pub fn version(&self, locale: &str) -> String {
+        self.versions
+            .get(locale)
+            .or_else(|| self.versions.get(&self.config.default))
+            .map(|v| v.clone())
+            .unwrap_or_default()
     }
 
     pub fn default_locale(&self) -> &str {
@@ -617,6 +657,35 @@ save = "保存"
         // zh lacks both keys: the default locale is tried first, English last.
         assert_eq!(i18n.t("zh", "common.ok"), "In Ordnung");
         assert_eq!(i18n.t("zh", "common.help"), "Help");
+    }
+
+    #[test]
+    fn version_is_stable_and_changes_with_content() {
+        let tmp = TempDir::new().unwrap();
+        let i18n = make_i18n(&tmp);
+        let en = i18n.version("en");
+        assert_eq!(en.len(), 16);
+        assert_ne!(en, i18n.version("zh"));
+
+        // Same files, new instance: same fingerprint (browser cache stays valid).
+        let again = make_i18n(&tmp);
+        assert_eq!(again.version("en"), en);
+        i18n.reload();
+        assert_eq!(i18n.version("en"), en);
+
+        // An addon adding keys changes the fingerprint.
+        let addon_dir = tmp.path().join("addon_locales");
+        std::fs::create_dir_all(&addon_dir).unwrap();
+        std::fs::write(addon_dir.join("en.toml"), "[demo]\ntitle = \"Demo\"\n").unwrap();
+        i18n.register_addon_locales("demo", addon_dir.to_string_lossy().to_string());
+        assert_ne!(i18n.version("en"), en);
+    }
+
+    #[test]
+    fn version_of_unknown_locale_is_the_default_one() {
+        let tmp = TempDir::new().unwrap();
+        let i18n = make_i18n(&tmp);
+        assert_eq!(i18n.version("xx"), i18n.version("en"));
     }
 
     #[test]

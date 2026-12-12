@@ -420,6 +420,8 @@ impl ConsoleState {
                 .or_insert_with(|| serde_json::Value::String(locale.to_string()));
             map.entry("t")
                 .or_insert_with(|| self.i18n.get_translations_json(locale));
+            map.entry("locale_version")
+                .or_insert_with(|| self.i18n.version(locale).into());
             map.entry("available_locales")
                 .or_insert_with(|| self.i18n.available_locales_json());
         }
