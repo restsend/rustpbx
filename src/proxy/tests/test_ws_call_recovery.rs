@@ -55,7 +55,7 @@ pub async fn serve_ws(
             async move |client: crate::handler::middleware::clientaddr::ClientAddr,
                         upgrade: axum::extract::WebSocketUpgrade| {
                 upgrade.protocols(["sip"]).on_upgrade(async move |socket| {
-                    crate::proxy::ws::sip_ws_handler(ws_cancel, client, socket, endpoint, None)
+                    crate::proxy::ws::sip_ws_handler(ws_cancel, client, socket, endpoint, None, None)
                         .await;
                 })
             },
@@ -228,7 +228,7 @@ async fn exercise_outbound_connection_loss(loss: FlowLoss) {
             async move |client: crate::handler::middleware::clientaddr::ClientAddr,
                         upgrade: axum::extract::WebSocketUpgrade| {
                 upgrade.protocols(["sip"]).on_upgrade(async move |socket| {
-                    crate::proxy::ws::sip_ws_handler(ws_cancel, client, socket, endpoint, None).await;
+                    crate::proxy::ws::sip_ws_handler(ws_cancel, client, socket, endpoint, None, None).await;
                 })
             },
         ),
@@ -575,7 +575,7 @@ async fn websocket_in_dialog_invite_from_unregistered_flow_gets_no_response() {
             async move |client: crate::handler::middleware::clientaddr::ClientAddr,
                         upgrade: axum::extract::WebSocketUpgrade| {
                 upgrade.protocols(["sip"]).on_upgrade(async move |socket| {
-                    crate::proxy::ws::sip_ws_handler(ws_cancel, client, socket, endpoint, None)
+                    crate::proxy::ws::sip_ws_handler(ws_cancel, client, socket, endpoint, None, None)
                         .await;
                 })
             },

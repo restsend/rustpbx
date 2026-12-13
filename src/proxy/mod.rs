@@ -14,6 +14,7 @@ pub mod auth_error_catalog;
 pub mod call;
 pub mod capability_headers;
 pub mod cluster_event;
+pub mod drain;
 pub mod cluster_forward;
 pub mod cluster_sync;
 pub mod data;

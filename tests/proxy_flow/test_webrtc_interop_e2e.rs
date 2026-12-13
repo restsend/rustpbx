@@ -2039,7 +2039,7 @@ mod single_ip_ws_harness {
                                 upgrade: axum::extract::WebSocketUpgrade| {
                         upgrade.protocols(["sip"]).on_upgrade(async move |socket| {
                             rustpbx::proxy::ws::sip_ws_handler(
-                                ws_cancel, client, socket, endpoint, None,
+                                ws_cancel, client, socket, endpoint, None, None,
                             )
                             .await;
                         })

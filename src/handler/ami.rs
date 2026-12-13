@@ -318,8 +318,8 @@ async fn shutdown_handler(
         %client_ip,
         active_calls,
         timeout_secs = req.timeout_secs,
-        "Graceful shutdown initiated: draining, new calls/registrations rejected, \
-         health/OPTIONS report 500 until exit"
+        "Graceful shutdown initiated: draining, new calls rejected (REGISTER/CANCEL pass), \
+         WS upgrades refused, idle connections evicted, health/OPTIONS report 500 until exit"
     );
 
     let drain_state = state.clone();
@@ -330,14 +330,7 @@ async fn shutdown_handler(
             .timeout_secs
             .map(Duration::from_secs)
             .or_else(|| drain_state.config().graceful_shutdown_timeout());
-        let sip = drain_state.sip_server();
-        let outcome = crate::shutdown::wait_until_drained(
-            || sip.inner.active_call_registry.count() == 0 && sip.inner.dialog_layer.is_empty(),
-            timeout,
-        )
-        .await;
-        crate::shutdown::log_drain_outcome(outcome);
-        drain_state.token().cancel();
+        crate::shutdown::drain_and_stop(&drain_state, timeout).await;
     });
 
     Json(serde_json::json!({
@@ -364,9 +357,11 @@ impl DialogInfo for rsipstack::dialog::dialog::Dialog {
 
 async fn list_dialogs(State(state): State<AppState>) -> Response {
     let mut result = Vec::new();
-    let ids = state.sip_server().inner.dialog_layer.all_dialog_ids();
+    // Typed identities: the Display form is ambiguous when the wire
+    // Call-ID itself contains '-' (queue re-dial legs dial `{base}-rN`).
+    let ids = state.sip_server().inner.dialog_layer.dialog_ids();
     for id in ids {
-        if let Some(dialog) = state.sip_server().inner.dialog_layer.get_dialog_with(&id) {
+        if let Some(dialog) = state.sip_server().inner.dialog_layer.get_dialog(&id) {
             result.push(dialog.to_json());
         }
     }

@@ -288,6 +288,20 @@ impl ActiveProxyCallRegistry {
         self.handles_by_dialog.get(dialog_id).map(|e| e.clone())
     }
 
+    /// Typed lookup — the mirror of [`Self::register_dialog_identity`].
+    /// The registry indexes dialog ownership by BARE Call-ID, so callers
+    /// must never format a `DialogId` into its Display string
+    /// (`{call_id}-{local}-{remote}` stops matching the moment the wire
+    /// Call-ID itself contains '-', e.g. queue re-dial legs dial
+    /// `{base}-rN`): pass the dialog identity and let this method pick the
+    /// key.
+    pub fn get_handle_by_dialog_identity(
+        &self,
+        dialog_id: &rsipstack::dialog::DialogId,
+    ) -> Option<SipSessionHandle> {
+        self.get_handle_by_dialog(&dialog_id.call_id)
+    }
+
     pub fn register_call_id(&self, call_id: String, handle: SipSessionHandle) {
         self.register_dialog(call_id, handle);
     }

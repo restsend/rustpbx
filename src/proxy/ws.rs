@@ -1,5 +1,7 @@
 use crate::handler::middleware::clientaddr::ClientAddr;
-use axum::extract::ws::{Message, WebSocket};
+use crate::proxy::drain::DrainConns;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use rsipstack::sip::{
     SipMessage,
@@ -12,6 +14,7 @@ use rsipstack::{
     transport::{SipAddr, SipConnection, TransportEvent, channel::ChannelConnection},
 };
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::{select, sync::mpsc};
 use tokio_util::sync::CancellationToken;
@@ -48,6 +51,10 @@ struct WsChannelCleanupGuard {
     rolling: Option<std::sync::Arc<crate::rolling::RollingRuntime>>,
     conn_kind: &'static str,
     peer: SocketAddr,
+    /// Drain-time eviction registry entry: the connection's close handle
+    /// and Call-ID attributions must not outlive the connection.
+    drain: Option<Arc<DrainConns>>,
+    conn_id: Option<u64>,
 }
 
 impl Drop for WsChannelCleanupGuard {
@@ -60,6 +67,9 @@ impl Drop for WsChannelCleanupGuard {
             .remove_connection(&self.sip_connection);
         if let Some(r) = self.rolling.as_ref() {
             r.unregister_real_close(self.conn_kind, self.peer);
+        }
+        if let (Some(drain), Some(conn_id)) = (self.drain.as_ref(), self.conn_id) {
+            drain.unregister(conn_id);
         }
         debug!(addr = %self.addr, "ws channel cleanup: transport entry removed");
     }
@@ -119,12 +129,71 @@ fn force_channel_via_stamp(
     Ok(())
 }
 
+/// Record a frame's wire Call-ID on this connection for the drain-time
+/// eviction. Every parsed frame in BOTH directions is attributed: WSS UAs
+/// put a random domain in Contact (RFC 7118 §5.2), so frame sniffing is
+/// the only way to tell which connection carries a dialog — a missed
+/// attribution makes a call-carrying connection look idle and evictable.
+fn note_call_owner(
+    drain: Option<&Arc<DrainConns>>,
+    conn_id: Option<u64>,
+    sip_msg: &SipMessage,
+) {
+    if let (Some(drain), Some(conn_id)) = (drain, conn_id)
+        && let Some(call_id) = sip_msg.call_id_header().ok().map(|c| c.value().to_string())
+    {
+        drain.note_call(&call_id, conn_id);
+    }
+}
+
+/// The axum upgrade entry for the SIP WebSocket route (shared by the app's
+/// router and the proxy tests, so the harness exercises the production gate
+/// and per-connection token wiring).
+///
+/// A draining node accepts NO new connections: evicted clients would
+/// reconnect here, re-register and be evicted again — a connect/evict loop
+/// whose register/unregister event pairs storm the event consumers.
+///
+/// The upgrade installs a FRESH per-connection token (deliberately NOT a
+/// child of the app token) instead of handing the shared app token to the
+/// handler: the rolling handover cancels the app token at engage while
+/// established calls are supposed to keep running on the predecessor, and
+/// the drain-time eviction closes exactly one connection by cancelling that
+/// fresh token — a child of the app token would hard-kill every in-flight
+/// browser call at rolling engage (dev_1 2026-12-11), and sharing the app
+/// token would kill every connection on the first eviction.
+pub(crate) async fn sip_ws_upgrade(
+    _app_token: CancellationToken,
+    rolling: Option<std::sync::Arc<crate::rolling::RollingRuntime>>,
+    drain: Option<Arc<DrainConns>>,
+    endpoint_ref: EndpointInnerRef,
+    client_addr: ClientAddr,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Some(code) = crate::shutdown::ws_upgrade_reject_code() {
+        return (code, "draining").into_response();
+    }
+    let conn_token = CancellationToken::new();
+    ws.protocols(["sip"]).on_upgrade(async move |socket| {
+        sip_ws_handler(
+            conn_token,
+            client_addr,
+            socket,
+            endpoint_ref,
+            rolling,
+            drain,
+        )
+        .await
+    })
+}
+
 pub async fn sip_ws_handler(
     token: CancellationToken,
     client_addr: ClientAddr,
     socket: WebSocket,
     endpoint_ref: EndpointInnerRef,
     rolling: Option<std::sync::Arc<crate::rolling::RollingRuntime>>,
+    drain: Option<Arc<DrainConns>>,
 ) {
     let (mut ws_sink, mut ws_read) = socket.split();
     let (from_ws_tx, from_ws_rx) = mpsc::unbounded_channel();
@@ -191,6 +260,13 @@ pub async fn sip_ws_handler(
         .transport_layer
         .add_connection(sip_connection.clone());
 
+    // Drain-time eviction handle: closing exactly ONE connection means
+    // cancelling THIS token — the one the tail `select!` below watches.
+    // Cancelling only the child `ws_token` instead leaves the socket
+    // half-open, silently black-holing every later request on it (UPDATE /
+    // BYE dropped without a reply, dev-1 2026-12-11).
+    let conn_id = drain.as_ref().map(|d| d.register(token.clone()));
+
     // From here on, every exit path (client Close/EOF, ping failure, idle
     // timeout, token cancellation, handler future being dropped mid-flight,
     // panic unwind) runs the cleanup — the transport-table entry cannot
@@ -204,12 +280,16 @@ pub async fn sip_ws_handler(
         rolling: rolling.clone(),
         conn_kind,
         peer: client_addr.addr,
+        drain: drain.clone(),
+        conn_id,
     };
 
     const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
     let local_addr_clone = local_addr.clone();
     let sip_connection_clone = sip_connection.clone();
+    let drain_for_read = drain.clone();
     let read_from_websocket_loop = async move {
+        let conn_id_for_read = conn_id;
         loop {
             // Bound the wait for the next inbound frame: a healthy client
             // answers our 25s pings with auto-pongs, so 90s of silence means
@@ -278,6 +358,11 @@ pub async fn sip_ws_handler(
                                             );
                                         }
                                     }
+                                    note_call_owner(
+                                        drain_for_read.as_ref(),
+                                        conn_id_for_read,
+                                        &sip_msg,
+                                    );
                                     let mut msg = sip_msg;
                                     if let Err(e) =
                                         force_channel_via_stamp(&mut msg, client_addr.addr, transport_type)
@@ -325,6 +410,11 @@ pub async fn sip_ws_handler(
                                     "WebSocket received binary SIP message: \n{}",
                                     sip_msg.to_string()
                                 );
+                                note_call_owner(
+                                    drain_for_read.as_ref(),
+                                    conn_id_for_read,
+                                    &sip_msg,
+                                );
                                 let msg = match SipConnection::update_msg_received(
                                     sip_msg,
                                     client_addr.addr,
@@ -367,6 +457,8 @@ pub async fn sip_ws_handler(
     };
     let local_addr_clone = local_addr.clone();
     let write_to_websocket_loop = async move {
+        let drain_for_write = drain.clone();
+        let conn_id_for_write = conn_id;
         let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
         ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -375,6 +467,16 @@ pub async fn sip_ws_handler(
                     let Some(event) = event else { break; };
                     match event {
                         TransportEvent::Incoming(sip_msg, _, _) => {
+                            // Attribute BEFORE writing: a dispatch INVITE to
+                            // a WSS agent must mark its connection busy the
+                            // moment the frame goes out, or the eviction
+                            // sees an idle connection during the whole
+                            // ring-until-first-response window.
+                            note_call_owner(
+                                drain_for_write.as_ref(),
+                                conn_id_for_write,
+                                &sip_msg,
+                            );
                             let raw_message = sip_msg.to_string();
                             let cseq = sip_msg.cseq_header().ok();
                             trace!(
@@ -587,6 +689,8 @@ mod channel_cleanup_tests {
             rolling: None,
             conn_kind: "Ws",
             peer: "203.0.113.7:54323".parse().unwrap(),
+            drain: None,
+            conn_id: None,
         };
         drop(guard);
 
@@ -648,6 +752,8 @@ mod channel_cleanup_tests {
             rolling: None,
             conn_kind: "Ws",
             peer: "203.0.113.7:54323".parse().unwrap(),
+            drain: None,
+            conn_id: None,
         };
         drop(guard);
 

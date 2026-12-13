@@ -356,7 +356,7 @@ async fn merged_marker_is_confirmed_before_the_relay_completes() {
     use rsipstack::transport::udp::UdpConnection;
     use tokio::net::UdpSocket;
 
-    let mut gateway = crate::rwi::gateway::RwiGateway::new();
+    let gateway = crate::rwi::gateway::RwiGateway::new();
     gateway.meta_store.insert(
         MAIN.into(),
         crate::rwi::proto::CallMeta {

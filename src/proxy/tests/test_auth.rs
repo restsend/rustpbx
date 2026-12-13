@@ -524,6 +524,8 @@ async fn test_guest_call_allowed_extension() {
         // `is_same_realm` on its user_backend fallback.
         local_listen_addrs: Vec::new(),
         dialog_layer,
+        drain_conns: Arc::new(crate::proxy::drain::DrainConns::new()),
+        drain_eviction_started: std::sync::atomic::AtomicBool::new(false),
         dialplan_inspectors: Arc::new(parking_lot::RwLock::new(Vec::new())),
         create_route_invites: Vec::new(),
         ignore_out_of_dialog_request: true,

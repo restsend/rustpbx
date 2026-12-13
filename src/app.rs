@@ -16,7 +16,6 @@ use crate::{
         presence::PresenceModule,
         registrar::RegistrarModule,
         server::{SipServer, SipServerBuilder},
-        ws::sip_ws_handler,
     },
     tls_reloader::TlsReloaderRegistry,
 };
@@ -1254,35 +1253,21 @@ pub fn with_ws_routes(state: &AppState, mut router: Router) -> Router {
         );
         let endpoint_ref = state.sip_server().inner.endpoint.inner.clone();
         let rolling = state.rolling.clone();
+        let drain = state.sip_server().inner.drain_conns.clone();
+        let app_token = state.token().clone();
         router = router.route(
             ws_handler,
             axum::routing::get(
                 async move |client_ip: ClientAddr, ws: WebSocketUpgrade| -> Response {
-                    ws.protocols(["sip"]).on_upgrade(async move |socket| {
-                        // Per-CONNECTION token, NOT a child of state.token().
-                        // The rolling handover cancels state.token() at engage
-                        // (drain machinery) while established calls are
-                        // supposed to keep running on the predecessor — a
-                        // child token would hard-kill every in-flight browser
-                        // call at engage (dev_1 2026-12-11 14:48: phone.html
-                        // call dropped the moment rolling engaged, rtpTimeout
-                        // tore the carrier leg down ~70s later). A fresh
-                        // token lives for exactly this connection: the
-                        // drain-time idle eviction closes it via
-                        // register_real_close (ws.rs) when the connection is
-                        // idle, and established calls keep serving on the
-                        // predecessor until they end — same treatment as UDP
-                        // trunk calls. Process exit reaps the tasks anyway.
-                        let conn_token = CancellationToken::new();
-                        sip_ws_handler(
-                            conn_token,
-                            client_ip,
-                            socket,
-                            endpoint_ref.clone(),
-                            rolling.clone(),
-                        )
-                        .await
-                    })
+                    crate::proxy::ws::sip_ws_upgrade(
+                        app_token,
+                        rolling.clone(),
+                        Some(drain.clone()),
+                        endpoint_ref.clone(),
+                        client_ip,
+                        ws,
+                    )
+                    .await
                 },
             ),
         );

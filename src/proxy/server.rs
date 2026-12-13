@@ -105,6 +105,14 @@ pub struct SipServerInner {
     /// each call clones and stringifies thousands of remote addresses.
     pub local_listen_addrs: Vec<(String, Option<u16>)>,
     pub dialog_layer: Arc<DialogLayer>,
+    /// Drain-time idle-connection registry: close handles + Call-ID
+    /// attribution for every bridged WS/WSS connection. Populated by ws.rs;
+    /// consumed by the eviction loop the drain starts.
+    pub drain_conns: Arc<crate::proxy::drain::DrainConns>,
+    /// Idempotence guard for the eviction loop: drain mode can be entered
+    /// from several entry points (signal, AMI /shutdown, boot flag) and the
+    /// loop must spawn exactly once per process.
+    pub drain_eviction_started: std::sync::atomic::AtomicBool,
     pub create_route_invites: Vec<FnCreateRouteInvite>,
     pub ignore_out_of_dialog_request: bool,
     pub locator_events: Option<LocatorEventSender>,
@@ -477,6 +485,14 @@ impl SipServerBuilder {
 
     pub fn with_locator(mut self, locator: Box<dyn Locator>) -> Self {
         self.locator = Some(locator);
+        self
+    }
+
+    /// Pre-built data context (trunk registrar, NAT inspector, session-id
+    /// correlation): lets a test harness share ONE context across two server
+    /// instances the way a cluster pair does in production.
+    pub fn with_data_context(mut self, data_context: Arc<ProxyDataContext>) -> Self {
+        self.data_context = Some(data_context);
         self
     }
 
@@ -1513,6 +1529,8 @@ impl SipServerBuilder {
                 addrs
             },
             dialog_layer,
+            drain_conns: Arc::new(crate::proxy::drain::DrainConns::new()),
+            drain_eviction_started: std::sync::atomic::AtomicBool::new(false),
             dialplan_inspectors: Arc::new(parking_lot::RwLock::new(self.dialplan_inspectors)),
             create_route_invites: self.create_route_invites,
             ignore_out_of_dialog_request: self.ignore_out_of_dialog_request,
