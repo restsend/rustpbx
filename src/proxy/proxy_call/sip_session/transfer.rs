@@ -2352,7 +2352,7 @@ impl SipSession {
                 // transfer_return_app is intentionally kept here even though
                 // SIP REFER cannot carry it: if the peer rejects the REFER we
                 // fall back to the B2BUA path below, which CAN honor it. It is
-                // cleared once the REFER is accepted (202) or definitively
+                // cleared once the REFER is accepted (2xx) or definitively
                 // fails without fallback.
 
                 let Some(server_dialog) = self.caller_dialog.as_ref() else {
@@ -2390,8 +2390,9 @@ impl SipSession {
                         .await;
 
                         match status {
-                            202 => {
-                                info!(session_id = %self.id, "REFER accepted (202), transfer in progress");
+                            // RFC 7647 deprecates 202: peers may answer 200.
+                            200..=299 => {
+                                info!(session_id = %self.id, status = %status, "REFER accepted, transfer in progress");
                                 self.meta.transfer_return_app = None;
                                 self.update_leg_state(&leg_id, LegState::Ending);
                             }
