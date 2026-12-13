@@ -1,6 +1,6 @@
 [package]
 name = "rustpbx-media"
-version = "0.5.2-rc"
+version = "0.5.2"
 edition = "2024"
 description = "RustPBX component: media"
 license = "MIT"
@@ -16,9 +16,9 @@ minimp3 = "0.6.1"
 mp4 = "0.14.0"
 parking_lot = "0.12"
 rand = "0.10"
-rustpbx-http-util = { path = "../rustpbx-http-util", version = "0.5.2-rc" }
-rustpbx-sipflow = { path = "../rustpbx-sipflow", version = "0.5.2-rc" }
-rustpbx-record-common = { path = "../rustpbx-record-common", version = "0.5.2-rc" }
+rustpbx-http-util = { path = "../rustpbx-http-util", version = "0.5.2" }
+rustpbx-sipflow = { path = "../rustpbx-sipflow", version = "0.5.2" }
+rustpbx-record-common = { path = "../rustpbx-record-common", version = "0.5.2" }
 # Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
 # >=0.6.12 registers direct RTP sockets on the configured media runtime handle.
 rustrtc = "0.6.16"

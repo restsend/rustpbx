@@ -1,6 +1,6 @@
 [package]
 name = "rustpbx-crypto"
-version = "0.5.2-rc"
+version = "0.5.2"
 edition = "2024"
 description = "RustPBX component: field-level encryption for persisted sensitive values"
 license = "MIT"
