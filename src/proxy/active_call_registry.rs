@@ -260,6 +260,20 @@ impl ActiveProxyCallRegistry {
         self.handles_by_dialog.get(dialog_id).map(|e| e.clone())
     }
 
+    /// Typed lookup — the mirror of [`Self::register_dialog_identity`].
+    /// The registry indexes dialog ownership by BARE Call-ID, so callers
+    /// must never format a `DialogId` into its Display string
+    /// (`{call_id}-{local}-{remote}` stops matching the moment the wire
+    /// Call-ID itself contains '-', e.g. queue re-dial legs dial
+    /// `{base}-rN`): pass the dialog identity and let this method pick the
+    /// key.
+    pub fn get_handle_by_dialog_identity(
+        &self,
+        dialog_id: &rsipstack::dialog::DialogId,
+    ) -> Option<SipSessionHandle> {
+        self.get_handle_by_dialog(&dialog_id.call_id)
+    }
+
     pub fn register_call_id(&self, call_id: String, handle: SipSessionHandle) {
         self.register_dialog(call_id, handle);
     }
@@ -331,6 +345,22 @@ impl ActiveProxyCallRegistry {
 
     pub fn get_context_meta(&self, session_id: &str) -> Option<ActiveCallContextMeta> {
         self.context_meta.get(session_id).map(|e| e.clone())
+    }
+
+    /// True when at least one live call carries queue context (`queue_id`
+    /// stamped by the queue app). Used by the drain-time idle-connection
+    /// eviction as a busy gate: while callers are waiting in a queue, the
+    /// draining node must keep its agent connections reachable — evicting
+    /// them strands the waiters, because WS upgrades are refused while
+    /// draining and the agents cannot come back to serve the queue.
+    ///
+    /// Note the gate is deliberately conservative: `queue_id` is stamped at
+    /// queue entry and kept for the call's lifetime, so the pause covers
+    /// answered queue calls too.
+    pub fn has_queued_calls(&self) -> bool {
+        self.context_meta
+            .iter()
+            .any(|e| e.value().queue_id.is_some())
     }
 
     pub fn count(&self) -> usize {
@@ -789,5 +819,38 @@ mod tests {
         registry.remove_if_current(root, new_instance);
         assert!(registry.get(root).is_none());
         assert!(registry.get_handle(root).is_none());
+    }
+
+    /// The drain-time eviction busy gate: a call with queue context holds
+    /// the gate open until the call (and its context) is gone; a call
+    /// without queue context never trips it.
+    #[test]
+    fn has_queued_calls_gate() {
+        let registry = ActiveProxyCallRegistry::new();
+        assert!(!registry.has_queued_calls());
+
+        let handle = make_handle("queued-1");
+        registry.upsert(make_entry("queued-1"), handle);
+        registry.set_context_meta(
+            "queued-1".to_string(),
+            ActiveCallContextMeta {
+                queue_id: Some("1001".into()),
+                ..Default::default()
+            },
+        );
+        assert!(registry.has_queued_calls(), "a queued call holds the gate");
+
+        let handle2 = make_handle("plain-1");
+        registry.upsert(make_entry("plain-1"), handle2);
+        assert!(
+            registry.has_queued_calls(),
+            "gate stays held while any queued call is live"
+        );
+
+        registry.remove("queued-1");
+        assert!(
+            !registry.has_queued_calls(),
+            "gate releases when the queued call's context is gone"
+        );
     }
 }

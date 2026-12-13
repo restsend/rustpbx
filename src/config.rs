@@ -2207,14 +2207,17 @@ pub struct AmiConfig {
 /// `/shutdown` endpoint and SIGTERM/SIGINT (docker stop / systemctl stop).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GracefulShutdownConfig {
-    /// Fallback max seconds to wait for active calls to finish before
-    /// force exiting, when the caller did not give an explicit timeout
-    /// (signal-triggered drains, AMI `/shutdown` without `timeout_secs`).
+    /// Fallback max seconds to wait for active calls to finish before the
+    /// remaining ones are hung up through their sessions (so every CDR
+    /// completes) and the process exits — when the caller did not give an
+    /// explicit timeout (signal-triggered drains, AMI `/shutdown` without
+    /// `timeout_secs`).
     #[serde(default = "default_graceful_shutdown_drain_timeout")]
     pub drain_timeout_secs: u64,
-    /// Start the process already draining (maintenance hold: replies
-    /// 503/500 to everything out-of-dialog, never takes traffic until a
-    /// restart without the flag). Default `false`.
+    /// Start the process already draining (maintenance hold: new calls are
+    /// rejected (503) and WS upgrades refused — REGISTER/CANCEL keep
+    /// passing — so the node takes no call traffic until a restart without
+    /// the flag). Default `false`.
     #[serde(default)]
     pub enabled_at_startup: bool,
 }

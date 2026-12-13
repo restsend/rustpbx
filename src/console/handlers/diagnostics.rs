@@ -815,8 +815,8 @@ pub async fn list_dialogs(
     let mut items = Vec::new();
     let mut has_more = false;
 
-    for id in dialog_layer.all_dialog_ids() {
-        if let Some(dialog) = dialog_layer.get_dialog_with(&id)
+    for id in dialog_layer.dialog_ids() {
+        if let Some(dialog) = dialog_layer.get_dialog(&id)
             && let Some(summary) = summarize_dialog(&dialog)
         {
             if let Some(ref call_id) = call_id_filter

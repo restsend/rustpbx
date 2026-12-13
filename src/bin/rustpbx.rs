@@ -21,48 +21,21 @@ use tracing_subscriber::{
     EnvFilter, fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
-/// Signal-triggered graceful shutdown: enter drain mode (new calls and
-/// registrations rejected with 503, OPTIONS/health report 500 — the
-/// in-front load balancer stops routing here within one probe), wait
-/// for active calls to finish, then cancel the runtime token.
+/// Signal-triggered graceful shutdown: enter drain mode (REGISTER/CANCEL
+/// keep passing, other out-of-dialog requests rejected, OPTIONS/health
+/// report 500 — the in-front load balancer stops routing here within one
+/// probe), evict idle WS/WSS connections so their clients re-home onto the
+/// surviving nodes, wait for active calls to finish (hanging them up
+/// through their sessions if the cap is reached, so CDRs complete), then
+/// cancel the runtime token.
 ///
 /// Same behaviour as AMI `POST /shutdown`: `docker stop` /
-/// `systemctl stop` and the HTTP endpoint are interchangeable. The
-/// drain timeout comes from `[graceful_shutdown].drain_timeout_secs`
+/// `systemctl stop` and the HTTP endpoint are interchangeable. The drain
+/// timeout comes from `[graceful_shutdown].drain_timeout_secs`
 /// (default 300s, 0 = wait forever).
 async fn drain_and_stop(state: &rustpbx::app::AppState) {
-    let first = rustpbx::shutdown::initiate();
     let timeout = state.config().graceful_shutdown_timeout();
-    let sip = state.sip_server();
-    if first {
-        let active_calls = sip.inner.active_call_registry.count();
-        info!(
-            ?timeout,
-            active_calls,
-            "draining: rejecting new calls/registrations, waiting for active calls to end"
-        );
-    } else {
-        // Already draining (AMI /shutdown raced the signal): join the
-        // same wait instead of cancelling now — an immediate cancel
-        // would cut active calls the drain is protecting. Cancelling
-        // the token afterwards is idempotent.
-        info!("already draining; joining the drain wait");
-    }
-    let outcome = rustpbx::shutdown::wait_until_drained(
-        || {
-            sip.inner.active_call_registry.count() == 0
-                && !sip.inner.dialog_layer.all_dialog_ids().iter().any(|id| {
-                    matches!(
-                        sip.inner.dialog_layer.get_dialog_with(id),
-                        Some(rsipstack::dialog::dialog::Dialog::Invite(_))
-                    )
-                })
-        },
-        timeout,
-    )
-    .await;
-    rustpbx::shutdown::log_drain_outcome(outcome);
-    state.token().cancel();
+    rustpbx::shutdown::drain_and_stop(state, timeout).await;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -751,7 +724,7 @@ fn main() -> Result<()> {
                 rustpbx::shutdown::initiate();
                 info!(
                     "booting in drain mode ([graceful_shutdown].enabled_at_startup = true): \
-                     new calls/registrations rejected until restart"
+                     new calls rejected (REGISTER/CANCEL pass), WS upgrades refused until restart"
                 );
             }
 

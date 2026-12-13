@@ -101,6 +101,14 @@ pub struct SipServerInner {
     /// each call clones and stringifies thousands of remote addresses.
     pub local_listen_addrs: Vec<(String, Option<u16>)>,
     pub dialog_layer: Arc<DialogLayer>,
+    /// Drain-time idle-connection registry: close handles + Call-ID
+    /// attribution for every bridged WS/WSS connection. Populated by ws.rs;
+    /// consumed by the eviction loop the drain starts.
+    pub drain_conns: Arc<crate::proxy::drain::DrainConns>,
+    /// Idempotence guard for the eviction loop: drain mode can be entered
+    /// from several entry points (signal, AMI /shutdown, boot flag) and the
+    /// loop must spawn exactly once per process.
+    pub drain_eviction_started: std::sync::atomic::AtomicBool,
     pub create_route_invites: Vec<FnCreateRouteInvite>,
     pub ignore_out_of_dialog_request: bool,
     pub locator_events: Option<LocatorEventSender>,
@@ -1325,6 +1333,8 @@ impl SipServerBuilder {
                 .map(|a| (a.addr.host.to_string(), a.addr.port.map(|p| p.value())))
                 .collect(),
             dialog_layer,
+            drain_conns: Arc::new(crate::proxy::drain::DrainConns::new()),
+            drain_eviction_started: std::sync::atomic::AtomicBool::new(false),
             dialplan_inspectors: Arc::new(parking_lot::RwLock::new(self.dialplan_inspectors)),
             create_route_invites: self.create_route_invites,
             ignore_out_of_dialog_request: self.ignore_out_of_dialog_request,
@@ -1643,34 +1653,32 @@ impl SipServer {
                     .ok();
                 continue;
             }
-            // Graceful shutdown (drain): while draining, reject ALL
-            // out-of-dialog requests (new REGISTER / INVITE / SUBSCRIBE /
-            // OPTIONS / ...) so no new registrations or calls are accepted.
-            // In-dialog requests (To-tag present, e.g. BYE / re-INVITE / ACK)
-            // keep flowing so active calls can finish cleanly. Health probes
-            // answer 500 to signal the draining state to the load balancer.
-            if crate::shutdown::is_draining() {
-                let to_tag = tx
-                    .original
+            // Graceful shutdown (drain): the decision matrix lives in
+            // `shutdown::drain_reject_code` (unit-tested there). While
+            // draining, REGISTER and CANCEL keep passing (a registration
+            // refresh is not new work — refusing it makes the restsend
+            // client recycle its WebSocket and cut the call riding it;
+            // CANCEL has no To-tag and must stay cancellable), in-dialog
+            // requests keep flowing so active calls finish cleanly, and
+            // everything else out-of-dialog is rejected (OPTIONS with 500
+            // signals the load balancer).
+            if let Some(code) = crate::shutdown::drain_reject_code(
+                &tx.original.method,
+                tx.original
                     .to_header()
                     .and_then(|to| to.tag())
                     .ok()
-                    .flatten();
-                if to_tag.is_none() {
-                    let code = if tx.original.method == rsipstack::sip::Method::Options {
-                        rsipstack::sip::StatusCode::ServerInternalError
-                    } else {
-                        rsipstack::sip::StatusCode::ServiceUnavailable
-                    };
-                    crate::metrics::transaction::rejected("shutting_down");
-                    warn!(
-                        key = %tx.key,
-                        method = %tx.original.method,
-                        "draining: rejecting out-of-dialog request"
-                    );
-                    tx.reply(code).await.ok();
-                    continue;
-                }
+                    .flatten()
+                    .as_deref(),
+            ) {
+                crate::metrics::transaction::rejected("shutting_down");
+                warn!(
+                    key = %tx.key,
+                    method = %tx.original.method,
+                    "draining: rejecting out-of-dialog request"
+                );
+                tx.reply(code).await.ok();
+                continue;
             }
             // Configured conference discovery is a service request, not an
             // unsolicited out-of-dialog probe. It still passes through modules.

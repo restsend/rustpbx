@@ -16,7 +16,6 @@ use crate::{
         presence::PresenceModule,
         registrar::RegistrarModule,
         server::{SipServer, SipServerBuilder},
-        ws::sip_ws_handler,
     },
     tls_reloader::TlsReloaderRegistry,
 };
@@ -1051,16 +1050,20 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
             ws_handler
         );
         let endpoint_ref = state.sip_server().inner.endpoint.inner.clone();
+        let drain = state.sip_server().inner.drain_conns.clone();
         let token = token.clone();
         router = router.route(
             ws_handler,
             axum::routing::get(
                 async move |client_ip: ClientAddr, ws: WebSocketUpgrade| -> Response {
-                    let token = token.clone();
-
-                    ws.protocols(["sip"]).on_upgrade(async move |socket| {
-                        sip_ws_handler(token, client_ip, socket, endpoint_ref.clone()).await
-                    })
+                    crate::proxy::ws::sip_ws_upgrade(
+                        token.clone(),
+                        Some(drain.clone()),
+                        endpoint_ref.clone(),
+                        client_ip,
+                        ws,
+                    )
+                    .await
                 },
             ),
         );

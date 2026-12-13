@@ -71,8 +71,9 @@ pub mod sip {
     }
 
     /// 1 while the node is draining (graceful shutdown in progress):
-    /// new calls/registrations rejected, waiting for active calls to
-    /// end before exit. Sampled alongside the dialog gauge.
+    /// new calls are rejected (REGISTER/CANCEL keep passing, WS upgrades
+    /// refused), active calls finish before exit. Sampled alongside the
+    /// dialog gauge.
     pub fn set_draining(draining: bool) {
         metrics::gauge!("rustpbx_draining").set(draining as u8 as f64);
     }

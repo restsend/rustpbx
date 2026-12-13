@@ -14,6 +14,7 @@ mod test_presence_e2e;
 #[cfg(test)]
 mod test_presence_subscription_leak;
 #[cfg(test)]
+mod test_drain_eviction;
 mod test_proxy;
 #[cfg(test)]
 pub(crate) mod test_ws_call_recovery;
