@@ -876,7 +876,7 @@ mod tests {
                     "targets": ["sip:1001@127.0.0.1"],
                     "media_proxy": "none",
                     "headers": {
-                        "X-Custom-Header": "test-value"
+                        "Vendor-Custom-Header": "test-value"
                     },
                     "extensions": {
                         "custom_id": "123456"
@@ -966,7 +966,7 @@ mod tests {
 
         let target = dialplan.first_target().unwrap();
         let header = target.headers.as_ref().unwrap().first().unwrap();
-        assert_eq!(header.to_string(), "X-Custom-Header: test-value");
+        assert_eq!(header.to_string(), "Vendor-Custom-Header: test-value");
 
         let exts = dialplan
             .extensions

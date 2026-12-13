@@ -235,14 +235,14 @@ mod tests {
                 name: Some("tenant".into()),
                 priority: 1,
                 match_conditions: MatchConditions {
-                    headers: HashMap::from([("header.X-Tenant".into(), "acme".into())]),
+                    headers: HashMap::from([("header.Vendor-Tenant".into(), "acme".into())]),
                     ..Default::default()
                 },
                 target: "acme_ivr".into(),
             }],
             Some("default_ivr"),
         );
-        let headers = HashMap::from([("x-tenant".into(), "acme".into())]);
+        let headers = HashMap::from([("vendor-tenant".into(), "acme".into())]);
         assert_eq!(
             resolve_fallback_target(&config, "1001", "4000", Some(&headers)).as_deref(),
             Some("acme_ivr")

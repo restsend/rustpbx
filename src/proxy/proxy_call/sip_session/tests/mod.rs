@@ -10176,11 +10176,11 @@ fn test_application_route_config() -> crate::config::ProxyConfig {
         priority: 100,
         match_conditions: MatchConditions {
             request_uri_user: Some("39230".to_string()),
-            headers: HashMap::from([("header.X-Carried".to_string(), "original".to_string())]),
+            headers: HashMap::from([("header.Vendor-Carried".to_string(), "original".to_string())]),
             ..Default::default()
         },
         rewrite: Some(RewriteRules {
-            headers: HashMap::from([("header.X-Business-Type".to_string(), "34".to_string())]),
+            headers: HashMap::from([("header.Vendor-Business-Type".to_string(), "34".to_string())]),
             ..Default::default()
         }),
         action: RouteAction {
@@ -10210,7 +10210,7 @@ async fn route_leg_resolves_application_with_carried_and_rewritten_headers() {
         .unwrap();
     let contact = caller.clone();
     let carry_headers = vec![rsipstack::sip::Header::Other(
-        "X-Carried".to_string(),
+        "Vendor-Carried".to_string(),
         "original".to_string(),
     )];
 
@@ -10243,7 +10243,7 @@ async fn route_leg_resolves_application_with_carried_and_rewritten_headers() {
             assert!(auto_answer);
             assert!(option.headers.as_ref().is_some_and(|headers| {
                 headers.iter().any(|header| {
-                    header.name().eq_ignore_ascii_case("X-Business-Type") && header.value() == "34"
+                    header.name().eq_ignore_ascii_case("Vendor-Business-Type") && header.value() == "34"
                 })
             }));
         }

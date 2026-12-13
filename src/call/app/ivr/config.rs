@@ -1209,7 +1209,7 @@ entries = []
                 "type": "transfer",
                 "target": "2001",
                 "headers": {
-                    "X-Route-Metadata": "workflow=example"
+                    "Vendor-Route-Metadata": "workflow=example"
                 }
             }
         });
@@ -1231,7 +1231,7 @@ entries = []
                 target, headers, ..
             } => {
                 assert_eq!(target, "2001");
-                assert_eq!(headers["X-Route-Metadata"], "workflow=example");
+                assert_eq!(headers["Vendor-Route-Metadata"], "workflow=example");
             }
             _ => panic!("expected Transfer"),
         }

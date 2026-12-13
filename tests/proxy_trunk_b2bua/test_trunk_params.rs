@@ -109,7 +109,7 @@ async fn test_trunk_register_headers_loaded() -> Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let mut extra_headers = HashMap::new();
-    extra_headers.insert("X-Custom".to_string(), "custom-value".to_string());
+    extra_headers.insert("Vendor-Custom".to_string(), "custom-value".to_string());
 
     let config = trunk_config_with(TrunkConfig {
         dest: "sip:127.0.0.1:5099".to_string(),
@@ -129,7 +129,7 @@ async fn test_trunk_register_headers_loaded() -> Result<()> {
             .register_extra_headers
             .as_ref()
             .unwrap()
-            .contains_key("X-Custom"),
+            .contains_key("Vendor-Custom"),
         "register_extra_headers should be set"
     );
 

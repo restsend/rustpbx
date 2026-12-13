@@ -548,7 +548,7 @@ mod tests {
                 loop {
                     let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
                     let request = String::from_utf8(buffer[..size].to_vec()).unwrap();
-                    if request.contains("X-Challenge: yes") {
+                    if request.contains("Vendor-Challenge: yes") {
                         if let Some(value) = request.lines().find_map(|line| line.strip_prefix("Authorization: ")) {
                             let auth = rsipstack::sip::typed::Authorization::parse(value).unwrap();
                             assert!(rsipstack::dialog::authenticate::verify_digest(
@@ -556,7 +556,7 @@ mod tests {
                             ), "invalid Digest response: {request}");
                         }
                     }
-                    let challenge = request.contains("X-Challenge: yes")
+                    let challenge = request.contains("Vendor-Challenge: yes")
                         && !request.contains("Authorization:") && !request.contains("Expires: 0\r\n");
                     let mut response = String::from(if challenge {
                         "SIP/2.0 401 Unauthorized\r\n"
@@ -568,7 +568,7 @@ mod tests {
                         if ["via", "from", "to", "call-id", "cseq", "contact", "expires"]
                             .contains(&name.to_ascii_lowercase().as_str())
                         {
-                            if name.eq_ignore_ascii_case("via") && request.contains("X-Challenge: yes") {
+                            if name.eq_ignore_ascii_case("via") && request.contains("Vendor-Challenge: yes") {
                                 let contact = request.lines().find(|line| line.starts_with("Contact:")).unwrap();
                                 let address = contact.split('@').nth(1).unwrap().split([';', '>']).next().unwrap();
                                 let (host, port) = address.rsplit_once(':').unwrap();
@@ -594,7 +594,7 @@ mod tests {
             register_enabled: Some(true),
             register_expires: Some(300),
             register_extra_headers: Some(HashMap::from([
-                (" X-Tenant-Id ".into(), " tenant-42 ".into()),
+                (" Vendor-Tenant-Id ".into(), " tenant-42 ".into()),
                 ("User-Agent".into(), "Carrier UA".into()),
                 (" ".into(), "ignored".into()),
             ])),
@@ -604,7 +604,7 @@ mod tests {
         let (server, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
         assert_eq!(server, 0);
         assert!(request.starts_with(&format!("REGISTER sip:{} ", addresses[0])));
-        assert!(request.contains("X-Tenant-Id: tenant-42\r\n"));
+        assert!(request.contains("Vendor-Tenant-Id: tenant-42\r\n"));
         assert!(request.contains("User-Agent: Carrier UA\r\n"));
         assert_eq!(request.matches("User-Agent:").count(), 1);
         assert!(!request.contains("ignored"));
@@ -618,7 +618,7 @@ mod tests {
         let (server, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
         assert_eq!(server, 0);
         assert!(request.contains("Expires: 0\r\n"));
-        assert!(request.contains("X-Tenant-Id: tenant-42\r\n"));
+        assert!(request.contains("Vendor-Tenant-Id: tenant-42\r\n"));
         let (server, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
         assert_eq!(server, 1);
         assert!(request.starts_with(&format!("REGISTER sip:{} ", addresses[1])));
@@ -640,14 +640,14 @@ mod tests {
 
         // Reloading only the custom headers must replace the registration too.
         trunks.get_mut("trunk").unwrap().register_extra_headers = Some(HashMap::from([
-            ("X-Tenant-Id".into(), "tenant-43".into()),
+            ("Vendor-Tenant-Id".into(), "tenant-43".into()),
         ]));
         registrar.reconcile(&trunks).await;
         let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
         assert!(request.contains("Expires: 0\r\n"));
-        assert!(request.contains("X-Tenant-Id: tenant-42\r\n"));
+        assert!(request.contains("Vendor-Tenant-Id: tenant-42\r\n"));
         let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
-        assert!(request.contains("X-Tenant-Id: tenant-43\r\n"));
+        assert!(request.contains("Vendor-Tenant-Id: tenant-43\r\n"));
         assert!(!request.contains("User-Agent: Carrier UA\r\n"));
 
         // The first REGISTER must use the selected IMS profile, even though
@@ -664,7 +664,7 @@ mod tests {
         trunks.get_mut("trunk").unwrap().dest = "sip:ims.invalid".into();
         trunks.get_mut("trunk").unwrap().outbound_proxy = Some(addresses[1].to_string());
         trunks.get_mut("trunk").unwrap().register_extra_headers = Some(HashMap::from([
-            ("X-Challenge".into(), "yes".into()),
+            ("Vendor-Challenge".into(), "yes".into()),
         ]));
         registrar.reconcile(&trunks).await;
         let (_, request) = timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();

@@ -520,7 +520,7 @@ mod tests {
             uri: Uri::try_from("sip:test@pbx.com").unwrap(),
             version: rsipstack::sip::Version::V2,
             headers: vec![
-                Header::Other("X-Custom".to_string(), "original-value".to_string()),
+                Header::Other("Vendor-Custom".to_string(), "original-value".to_string()),
                 Header::Other("x-custom".to_string(), "duplicate-value".to_string()),
                 Header::Other("X-Forwarded-For".to_string(), "192.168.1.1".to_string()),
             ]
@@ -538,7 +538,7 @@ mod tests {
         );
 
         let original = extract_sip_headers(&req);
-        assert_eq!(original.get("X-Custom").unwrap(), "original-value");
+        assert_eq!(original.get("Vendor-Custom").unwrap(), "original-value");
         assert_eq!(original.get("x-custom").unwrap(), "duplicate-value");
         assert_eq!(original.get("X-Forwarded-For").unwrap(), "192.168.1.1");
         assert!(
@@ -567,7 +567,7 @@ mod tests {
         assert_eq!(
             merged
                 .keys()
-                .filter(|key| key.eq_ignore_ascii_case("X-Custom"))
+                .filter(|key| key.eq_ignore_ascii_case("Vendor-Custom"))
                 .count(),
             1
         );

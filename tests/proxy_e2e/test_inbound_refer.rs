@@ -1248,7 +1248,7 @@ action = {{ type = "hangup", prompt = "fixtures/sample.wav" }}
         conditional
             .match_conditions
             .headers
-            .insert("header.X-Route-Mode".into(), "survey".into());
+            .insert("header.Vendor-Route-Mode".into(), "survey".into());
         config.routes = Some(vec![route, missing, conditional]);
         config.ivr_dir = Some(ivr.path().parent().unwrap().to_string_lossy().into_owned());
         let mut users = crate::common::test_helpers::standard_test_users();

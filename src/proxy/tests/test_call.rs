@@ -445,7 +445,7 @@ impl RouteInvite for RoutePointApplicationRouteInvite {
             Some("39230")
         );
         option.headers = Some(vec![rsipstack::sip::Header::Other(
-            "X-Business-Key".into(),
+            "Vendor-Business-Key".into(),
             "driver-spring-festival".into(),
         )]);
         Ok(RouteResult::Application {
@@ -2084,7 +2084,7 @@ async fn default_resolve_always_forwarding_route_point_uses_application_route_co
             .as_ref()
             .and_then(|headers| headers.iter().find_map(|header| match header {
                 rsipstack::sip::Header::Other(name, value)
-                    if name.eq_ignore_ascii_case("X-Business-Key") =>
+                    if name.eq_ignore_ascii_case("Vendor-Business-Key") =>
                 {
                     Some(value.as_str())
                 }
@@ -2262,7 +2262,7 @@ async fn default_resolve_application_carries_routed_headers() {
     };
 
     let expected_headers = Some(vec![
-        rsipstack::sip::Header::Other("X-Custom".to_string(), "custom-value".to_string()),
+        rsipstack::sip::Header::Other("Vendor-Custom".to_string(), "custom-value".to_string()),
         rsipstack::sip::Header::Other(
             "P-Asserted-Identity".to_string(),
             "<sip:routing@pbx.com>".to_string(),

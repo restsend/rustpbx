@@ -99,6 +99,9 @@ pub struct TestUa {
     provisional_headers: Arc<Mutex<Vec<(String, String)>>>,
     /// Headers of the 200 OK answering each outgoing INVITE.
     answer_headers: Arc<Mutex<HashMap<DialogId, Vec<(String, String)>>>>,
+    /// Headers of the 200 OK that answered the REGISTER (e.g. the phone-auth
+    /// token injector's `X-Agent-Token`, when wired). Wire-lint surface.
+    register_response_headers: Arc<Mutex<Vec<(String, String)>>>,
     /// Store negotiated answer SDP received by caller side after INVITE 200 OK
     negotiated_answer_sdps: Arc<Mutex<HashMap<DialogId, String>>>,
     /// Real rustrtc PeerConnection used when the UA runs with live media
@@ -325,6 +328,7 @@ impl TestUa {
             incoming_invite_headers: Arc::new(Mutex::new(HashMap::new())),
             provisional_headers: Arc::new(Mutex::new(Vec::new())),
             answer_headers: Arc::new(Mutex::new(HashMap::new())),
+            register_response_headers: Arc::new(Mutex::new(Vec::new())),
             negotiated_answer_sdps: Arc::new(Mutex::new(HashMap::new())),
             webrtc_pc,
             media_mode,
@@ -517,6 +521,11 @@ impl TestUa {
             .map_err(|e| e.into_anyhow())?;
 
         if resp.status_code == rsipstack::sip::StatusCode::OK {
+            *self.register_response_headers.lock().await = resp
+                .headers
+                .iter()
+                .map(|h| (h.name().to_string(), h.value().to_string()))
+                .collect();
             debug!("Registration successful for {}", self.config.username);
             Ok(())
         } else {
@@ -785,6 +794,42 @@ impl TestUa {
             .filter(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
             .collect()
+    }
+
+    /// All headers of the 200 OK that answered the REGISTER (wire-lint
+    /// surface; see docs/x-header-inventory.md).
+    pub async fn register_response_headers(&self) -> Vec<(String, String)> {
+        self.register_response_headers.lock().await.clone()
+    }
+
+    /// All headers of the incoming initial INVITE for `dialog_id`
+    /// (wire-lint surface).
+    pub async fn incoming_invite_all_headers(
+        &self,
+        dialog_id: &DialogId,
+    ) -> Vec<(String, String)> {
+        self.incoming_invite_headers
+            .lock()
+            .await
+            .get(dialog_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// All 1xx response headers seen on this UA's dialogs (wire-lint surface).
+    pub async fn provisional_all_headers(&self) -> Vec<(String, String)> {
+        self.provisional_headers.lock().await.clone()
+    }
+
+    /// All headers of the 200 OK that answered the outgoing INVITE of
+    /// `dialog_id` (wire-lint surface).
+    pub async fn answer_all_headers(&self, dialog_id: &DialogId) -> Vec<(String, String)> {
+        self.answer_headers
+            .lock()
+            .await
+            .get(dialog_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Get negotiated answer SDP for a successfully established outgoing INVITE.

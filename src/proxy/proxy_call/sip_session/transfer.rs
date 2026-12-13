@@ -5572,7 +5572,7 @@ mod tests {
 
     #[test]
     fn test_parse_voip_bridge_with_pct_encoded_headers() {
-        let target = "voip_bridge:wss://room.example.com/ws?_hdr_X-Custom=hello%20world%26more";
+        let target = "voip_bridge:wss://room.example.com/ws?_hdr_Vendor-Custom=hello%20world%26more";
         let parsed = super::parse_transfer_target(target);
         match parsed {
             TransferTarget::Bridge {
@@ -5580,7 +5580,7 @@ mod tests {
             } => {
                 assert_eq!(endpoint, "wss://room.example.com/ws");
                 assert_eq!(
-                    headers.get("X-Custom"),
+                    headers.get("Vendor-Custom"),
                     Some(&"hello world&more".to_string())
                 );
             }

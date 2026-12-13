@@ -51,3 +51,6 @@ mod test_outbound_cancel_e2e;
 
 #[path = "proxy_flow/test_call_error_e2e.rs"]
 mod test_call_error_e2e;
+
+#[path = "proxy_flow/test_wire_lint.rs"]
+mod test_wire_lint;

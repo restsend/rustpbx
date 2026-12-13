@@ -323,7 +323,7 @@ async fn non_await_transfer_rejects_headers_instead_of_silently_dropping_them() 
     let mut stack = MockCallStack::run(
         Box::new(mock_app(vec![ActionNode::new(EntryAction::Transfer {
             target: "2001".into(),
-            headers: HashMap::from([("X-Route-Metadata".into(), "workflow=example".into())]),
+            headers: HashMap::from([("Vendor-Route-Metadata".into(), "workflow=example".into())]),
             params: HashMap::new(),
             return_app: None,
             return_target: None,
@@ -364,7 +364,7 @@ async fn transfer_result_finalizes_pending_trace_with_original_trigger() {
     });
     transfer.wait_for_result = true;
     if let EntryAction::Transfer { headers, .. } = &mut transfer.action {
-        headers.insert("X-Route-Metadata".into(), "workflow=example".into());
+        headers.insert("Vendor-Route-Metadata".into(), "workflow=example".into());
     }
     transfer.step_id = Some("transfer-step".into());
     transfer.extra = Some(serde_json::json!({"nodetype": "transfer"}));
@@ -382,7 +382,7 @@ async fn transfer_result_finalizes_pending_trace_with_original_trigger() {
         .assert_cmd(2000, "transfer", |c| {
             matches!(c, CallCommand::TransferAwaitResult { target, headers, .. }
                 if target == "2001"
-                    && headers.get("X-Route-Metadata").map(String::as_str)
+                    && headers.get("Vendor-Route-Metadata").map(String::as_str)
                         == Some("workflow=example"))
         })
         .await;

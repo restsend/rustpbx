@@ -1224,7 +1224,7 @@ async fn test_save_with_http_with_media() {
 async fn test_save_with_http_with_custom_headers() {
     let mut headers = HashMap::new();
     headers.insert("Authorization".to_string(), "Bearer test_token".to_string());
-    headers.insert("X-Custom-Header".to_string(), "test_value".to_string());
+    headers.insert("Vendor-Custom-Header".to_string(), "test_value".to_string());
 
     let record = CallRecord {
         call_id: "test_call_headers_789".to_string(),
@@ -1269,7 +1269,7 @@ async fn test_save_with_http_with_custom_headers() {
 async fn test_save_with_s3_like_with_custom_headers() {
     let mut headers = HashMap::new();
     headers.insert("Authorization".to_string(), "Bearer test_token".to_string());
-    headers.insert("X-Custom-Header".to_string(), "test_value".to_string());
+    headers.insert("Vendor-Custom-Header".to_string(), "test_value".to_string());
 
     let record = CallRecord {
         call_id: "test_call_headers_789".to_string(),

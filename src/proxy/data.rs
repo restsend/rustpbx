@@ -2313,10 +2313,10 @@ auto_answer = true
 "to.user" = "^88880002$"
 
 [routes.rewrite]
-"header.X-Entry-Node-ID" = "1411020000U"
+"header.Vendor-Entry-Node-ID" = "1411020000U"
 "header.tenantId" = "didi"
-"header.X-Business-Type" = "1411"
-"header.X-Customer-Type" = "2"
+"header.Vendor-Business-Type" = "1411"
+"header.Vendor-Customer-Type" = "2"
 
 [routes.app_params]
 file = "db://ivr/lf-step-ivr.generated.toml"

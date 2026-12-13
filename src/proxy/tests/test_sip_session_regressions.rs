@@ -6243,7 +6243,7 @@ async fn route_point_fallback_matches_current_invocation_context() {
             priority: 100,
             match_conditions: MatchConditions {
                 callee: Some("route-200".to_string()),
-                headers: HashMap::from([("header.X-Business-Type".to_string(), "34".to_string())]),
+                headers: HashMap::from([("header.Vendor-Business-Type".to_string(), "34".to_string())]),
                 ..Default::default()
             },
             target: "routed-safe".to_string(),
@@ -6258,7 +6258,7 @@ async fn route_point_fallback_matches_current_invocation_context() {
             callee: "original-100".to_string(),
             direction: "inbound".to_string(),
             started_at: chrono::Utc::now(),
-            sip_headers: HashMap::from([("X-Business-Type".to_string(), "old".to_string())]),
+            sip_headers: HashMap::from([("Vendor-Business-Type".to_string(), "old".to_string())]),
             route_name: None,
         },
         Arc::new(crate::config::Config::default()),
@@ -6269,7 +6269,7 @@ async fn route_point_fallback_matches_current_invocation_context() {
     runtime.invocation = Some(AppInvocationContext {
         app_execution_id: 2,
         callee: "route-200".to_string(),
-        sip_headers: HashMap::from([("X-Business-Type".to_string(), "34".to_string())]),
+        sip_headers: HashMap::from([("Vendor-Business-Type".to_string(), "34".to_string())]),
         variables: HashMap::new(),
     });
     let runtime = Arc::new(runtime);

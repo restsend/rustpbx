@@ -98,7 +98,7 @@ mod tests {
             instructions: None,
             sample_rate: Some(rate),
             timeout_ms: None,
-            extra_headers: vec![("X-Custom".into(), "v".into())],
+            extra_headers: vec![("Vendor-Custom".into(), "v".into())],
             hangup_on_disconnect: true,
         }
     }
@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(p.sample_rate(&no_rate), 8000);
         assert_eq!(p.sample_rate(&params(16000)), 16000);
         let hdrs = p.upgrade_headers(&params(8000));
-        assert_eq!(hdrs, vec![("X-Custom".to_string(), "v".to_string())]);
+        assert_eq!(hdrs, vec![("Vendor-Custom".to_string(), "v".to_string())]);
         assert!(p.session_open_messages(&params(8000)).is_empty());
         assert!(p.cancel_response().is_none());
         assert_eq!(p.connect_url(&params(8000)), params(8000).url);
