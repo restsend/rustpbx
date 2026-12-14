@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::{Attribute, Attributes, PutOptions};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::recording_artifacts::upload_success_marker_path;
@@ -226,6 +227,10 @@ struct CachedRecordingTargets {
 pub struct RecordingUploadRuntime {
     slot: RecordingPolicySlot,
     cached: ArcSwapOption<CachedRecordingTargets>,
+    /// Wakes background workers (e.g. [`RecordingRetryWorker`]) immediately when
+    /// `[recording]` is hot-reloaded so a worker parked in `local`/absent mode
+    /// starts scanning without waiting for a restart or old interval.
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl RecordingUploadRuntime {
@@ -233,7 +238,51 @@ impl RecordingUploadRuntime {
         Self {
             slot,
             cached: ArcSwapOption::const_empty(),
+            notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Wake any background workers waiting on `[recording]` policy changes.
+    pub fn notify_policy_changed(&self) {
+        self.notify.notify_waiters();
+    }
+
+    /// Validate that an enabled upload policy (`s3` or `http`) has complete,
+    /// constructible upload targets before swapping it into the live slot.
+    /// Disabled or local/sipflow policies pass unconditionally so operators can
+    /// save draft upload fields while recording is off.
+    pub fn validate_policy(policy: &RecordingPolicy) -> Result<()> {
+        if !policy.enabled.unwrap_or(false) {
+            return Ok(());
+        }
+        match policy.effective_recording_type() {
+            RecordingType::S3 => {
+                if policy
+                    .bucket
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .is_none()
+                {
+                    return Err(anyhow!("recording.bucket is required for s3 upload"));
+                }
+                build_recording_targets(policy)?;
+            }
+            RecordingType::Http => {
+                if policy
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .is_none()
+                {
+                    return Err(anyhow!("recording.url is required for http upload"));
+                }
+                build_recording_targets(policy)?;
+            }
+            RecordingType::Local | RecordingType::Sipflow => {}
+        }
+        Ok(())
     }
 
     /// Standalone runtime seeded with a fixed policy (tests, embedded callers
@@ -572,6 +621,7 @@ pub struct RecordingUploadManager {
     receiver: tokio::sync::mpsc::Receiver<PendingRecordingUpload>,
     /// See [`RecordingUploadHook::db`] — trace patches for async uploads.
     db: Option<sea_orm::DatabaseConnection>,
+    cancel_token: CancellationToken,
 }
 
 const RECORDING_UPLOAD_CHANNEL_CAPACITY: usize = 65_536;
@@ -603,35 +653,35 @@ impl RecordingUploadHook {
         runtime: Arc<RecordingUploadRuntime>,
         db: Option<sea_orm::DatabaseConnection>,
     ) -> Result<(Self, Option<RecordingUploadManager>, Option<Storage>)> {
-        // Validate at startup: S3 storage construction errors must fail fast
-        // (historical behavior), and the storage clone seeds the console's
-        // presign path until the first reload.
-        let (_, upload_storage) = runtime
-            .resolve()?
-            .unwrap_or_else(|| (RecordingPolicy::default(), None));
-        let recording_type = runtime
+        // Validate at startup when recording is active (or unspecified in unit
+        // tests): broken S3 credentials must fail fast, while an explicitly
+        // disabled draft (`enabled = false`) must not block boot.
+        let upload_storage = if runtime
             .policy()
-            .unwrap_or_default()
-            .effective_recording_type();
-        let (s3_upload_sender, upload_manager) = if recording_type == RecordingType::S3 {
-            let (sender, receiver) = tokio::sync::mpsc::channel(RECORDING_UPLOAD_CHANNEL_CAPACITY);
-            (
-                Some(sender),
-                Some(RecordingUploadManager {
-                    runtime: runtime.clone(),
-                    receiver,
-                    db: db.clone(),
-                }),
-            )
+            .is_some_and(|policy| policy.enabled == Some(false))
+        {
+            None
         } else {
-            (None, None)
+            runtime
+                .resolve()?
+                .map(|(_, storage)| storage)
+                .unwrap_or(None)
         };
+        // Always wire the background S3 upload channel so hot-switching from
+        // absent / local / http to s3 works immediately without restarting.
+        let (sender, receiver) = tokio::sync::mpsc::channel(RECORDING_UPLOAD_CHANNEL_CAPACITY);
+        let upload_manager = Some(RecordingUploadManager {
+            runtime: runtime.clone(),
+            receiver,
+            db: db.clone(),
+            cancel_token: CancellationToken::new(),
+        });
 
         Ok((
             Self {
                 runtime,
                 rwi_gateway: None,
-                s3_upload_sender,
+                s3_upload_sender: Some(sender),
                 db,
             },
             upload_manager,
@@ -718,8 +768,32 @@ impl RecordingUploadHook {
 }
 
 impl RecordingUploadManager {
+    pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
+        self.cancel_token = token;
+        self
+    }
+
     pub async fn serve(&mut self) {
-        while let Some(pending) = self.receiver.recv().await {
+        let mut draining = false;
+        loop {
+            let pending = if draining {
+                match self.receiver.try_recv() {
+                    Ok(pending) => pending,
+                    Err(_) => break,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    item = self.receiver.recv() => match item {
+                        Some(pending) => pending,
+                        None => break,
+                    },
+                    _ = self.cancel_token.cancelled() => {
+                        draining = true;
+                        continue;
+                    }
+                }
+            };
             let call_id = pending.call_id.as_deref();
             let resolved = match self.runtime.resolve_targets() {
                 Ok(Some((policy, targets))) => Some((policy, targets)),
@@ -974,6 +1048,7 @@ pub struct RecordingRetryWorker {
     runtime: Arc<RecordingUploadRuntime>,
     /// See [`RecordingUploadHook::db`] — trace patches for retried uploads.
     db: Option<sea_orm::DatabaseConnection>,
+    cancel_token: CancellationToken,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1105,7 +1180,11 @@ async fn sweep_uploaded_locals(root: &Path, cutoff: std::time::Duration) -> Resu
 
 impl RecordingRetryWorker {
     pub fn with_runtime(runtime: Arc<RecordingUploadRuntime>) -> Self {
-        Self { runtime, db: None }
+        Self {
+            runtime,
+            db: None,
+            cancel_token: CancellationToken::new(),
+        }
     }
 
     /// Attach the main-DB handle for post-save CDR trace patches and the
@@ -1115,39 +1194,69 @@ impl RecordingRetryWorker {
         self
     }
 
+    pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
+        self.cancel_token = token;
+        self
+    }
+
     pub async fn serve(self) {
-        let Some(policy) = self.runtime.policy() else {
-            info!("recording upload retry worker idle (no [recording] policy)");
-            return;
-        };
-        let interval = policy.effective_retry_interval_secs();
-        if interval == 0 {
-            info!("recording upload retry worker disabled (retry_interval_secs=0)");
-            return;
-        }
-        let ty = policy.effective_recording_type();
-        if !matches!(ty, RecordingType::Http | RecordingType::S3) {
-            info!(?ty, "recording upload retry worker idle (local/sipflow)");
-            return;
-        }
-        info!(
-            interval_secs = interval,
-            sla_secs = policy.effective_upload_sla_secs(),
-            "recording upload retry worker started"
-        );
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval));
+        let mut logged_idle = false;
         loop {
-            ticker.tick().await;
-            // Re-resolve per scan so policy hot-reloads take effect.
-            let resolved = match self.runtime.resolve_targets() {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    warn!(%err, "recording upload retry storage unavailable");
-                    continue;
+            // Register notification BEFORE inspecting the slot so a reload
+            // landing between read and await cannot be missed.
+            let notified = self.runtime.notify.notified();
+            tokio::pin!(notified);
+
+            let active = self.runtime.policy().and_then(|policy| {
+                if policy.enabled == Some(false) {
+                    return None;
+                }
+                let interval = policy.effective_retry_interval_secs();
+                let ty = policy.effective_recording_type();
+                if interval > 0 && matches!(ty, RecordingType::Http | RecordingType::S3) {
+                    Some((interval, policy.effective_upload_sla_secs(), ty))
+                } else {
+                    None
+                }
+            });
+
+            let Some((interval, sla_secs, _ty)) = active else {
+                if !logged_idle {
+                    debug!("recording upload retry worker parked (no active remote upload policy)");
+                    logged_idle = true;
+                }
+                tokio::select! {
+                    _ = self.cancel_token.cancelled() => return,
+                    _ = notified => continue,
                 }
             };
-            if let Err(err) = self.scan_once(resolved).await {
-                warn!(%err, "recording upload retry scan failed");
+
+            logged_idle = false;
+            info!(
+                interval_secs = interval,
+                sla_secs,
+                "recording upload retry worker active"
+            );
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = self.cancel_token.cancelled() => return,
+                    _ = &mut notified => break,
+                    _ = ticker.tick() => {
+                        // Re-resolve per scan so policy hot-reloads take effect.
+                        let resolved = match self.runtime.resolve_targets() {
+                            Ok(resolved) => resolved,
+                            Err(err) => {
+                                warn!(%err, "recording upload retry storage unavailable");
+                                continue;
+                            }
+                        };
+                        if let Err(err) = self.scan_once(resolved).await {
+                            warn!(%err, "recording upload retry scan failed");
+                        }
+                    }
+                }
             }
         }
     }
@@ -1677,6 +1786,13 @@ fn build_segment_recording_metadata(
 #[async_trait]
 impl CallRecordHook for RecordingUploadHook {
     async fn on_record_enrich(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
+        if self
+            .runtime
+            .policy()
+            .is_some_and(|policy| policy.enabled == Some(false))
+        {
+            return Ok(());
+        }
         // Runs BEFORE `CallRecordSaver::save`, so `append_trace` here persists
         // with the CDR for every saver type — no database patch needed.
         let resolved = match self.runtime.resolve_targets() {
@@ -1741,6 +1857,14 @@ impl CallRecordHook for RecordingUploadHook {
     async fn on_record_completed(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
         use crate::callrecord::write_upload_failed_marker_ex;
         use std::time::Instant;
+
+        if self
+            .runtime
+            .policy()
+            .is_some_and(|policy| policy.enabled == Some(false))
+        {
+            return Ok(());
+        }
 
         // Runs AFTER `CallRecordSaver::save`: buffer post-save trace events
         // across the batch and flush them in a single DB round-trip.
@@ -2704,6 +2828,7 @@ mod tests {
             runtime,
             receiver,
             db: None,
+            cancel_token: CancellationToken::new(),
         };
         let uploader = crate::utils::spawn(async move {
             manager.serve().await;
@@ -3722,6 +3847,7 @@ mod tests {
             runtime,
             receiver,
             db: None,
+            cancel_token: CancellationToken::new(),
         };
         let uploader = crate::utils::spawn(async move { manager.serve().await });
         sender
@@ -4142,6 +4268,7 @@ mod tests {
                 receiver
             },
             db: Some(db.clone()),
+            cancel_token: CancellationToken::new(),
         };
         manager.serve().await;
 
@@ -4507,5 +4634,184 @@ mod tests {
         );
         assert!(direct_file.exists());
         assert!(explicit_file.exists());
+    }
+
+    #[tokio::test]
+    async fn hot_switch_from_local_to_s3_uploads_without_restart() {
+        let recorder_dir = tempfile::tempdir().expect("recorder tempdir");
+        let bucket_dir = tempfile::tempdir().expect("bucket tempdir");
+        let wav_path = recorder_dir.path().join("hot-switch.wav");
+        tokio::fs::write(&wav_path, b"RIFF-test-wav")
+            .await
+            .expect("write wav");
+
+        // Boot in Local mode (historically `s3_upload_sender` was None here, so
+        // switching to S3 at runtime failed with "uploader is not initialized").
+        let local_policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Local),
+            path: Some(recorder_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(local_policy)));
+        let (hook, manager, _) =
+            RecordingUploadHook::with_runtime(runtime.clone()).expect("hook");
+        let cancel = CancellationToken::new();
+        let mut manager = manager
+            .expect("S3 upload manager must always be wired")
+            .with_cancel_token(cancel.clone());
+        let uploader = crate::utils::spawn(async move {
+            manager.serve().await;
+        });
+
+        // Hot-reload to S3 mode without restarting the hook or manager.
+        let s3_policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::S3),
+            path: Some(recorder_dir.path().to_string_lossy().into_owned()),
+            bucket: Some("hot-bucket".into()),
+            ..Default::default()
+        };
+        let local_store = Storage::new(&StorageConfig::Local {
+            path: bucket_dir.path().to_string_lossy().into_owned(),
+        })
+        .expect("local object store");
+        runtime.slot.store(Arc::new(Some(s3_policy.clone())));
+        runtime.seed_storage(&s3_policy, local_store);
+        runtime.notify_policy_changed();
+
+        let now = chrono::Utc::now();
+        let mut record = CallRecord {
+            call_id: "hot-s3-call".into(),
+            start_time: now,
+            end_time: now,
+            recorder: vec![CallRecordMedia {
+                unique_id: None,
+                track_id: "mixed".into(),
+                path: wav_path.to_string_lossy().into_owned(),
+                size: 13,
+                extra: None,
+            }],
+            details: CallDetails::default(),
+            ..Default::default()
+        };
+
+        hook.on_record_enrich(std::slice::from_mut(&mut record))
+            .await
+            .expect("enrich in S3 mode");
+        assert!(
+            record
+                .details
+                .recording_url
+                .as_deref()
+                .is_some_and(|u| u.contains("hot-bucket") && u.ends_with("hot-switch.wav")),
+            "expected preconstructed S3 URL, got {:?}",
+            record.details.recording_url
+        );
+
+        hook.on_record_completed(std::slice::from_mut(&mut record))
+            .await
+            .expect("completed queues S3 upload");
+
+        let uploaded_path = bucket_dir.path().join("hot-switch.wav");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !uploaded_path.exists() || wav_path.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "S3 upload did not complete after hot-switch"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(tokio::fs::read(&uploaded_path).await.unwrap(), b"RIFF-test-wav");
+
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), uploader)
+            .await
+            .expect("manager exits promptly on cancel")
+            .expect("manager task ok");
+    }
+
+    #[tokio::test]
+    async fn retry_worker_parks_when_local_and_wakes_on_hot_reload_to_http() {
+        use axum::{Router, body::Bytes, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let recorder_dir = tempfile::tempdir().expect("recorder tempdir");
+        let wav_path = recorder_dir.path().join("retry-wake.wav");
+        tokio::fs::write(&wav_path, b"retry-bytes")
+            .await
+            .expect("write wav");
+        let marker = crate::callrecord::upload_failed_marker_path(&wav_path);
+        tokio::fs::write(
+            &marker,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "time": chrono::Utc::now().to_rfc3339(),
+                "address": "http://placeholder",
+                "duration_ms": 1,
+                "error": "previous failure",
+                "attempts": 1,
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("write marker");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = Router::new().route(
+            "/upload",
+            post(move |_body: Bytes| {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Start retry worker with NO recording policy (previously exited immediately).
+        let runtime = Arc::new(RecordingUploadRuntime::for_policy(None));
+        let cancel = CancellationToken::new();
+        let worker = RecordingRetryWorker::with_runtime(runtime.clone())
+            .with_cancel_token(cancel.clone());
+        let worker_task = crate::utils::spawn(async move {
+            worker.serve().await;
+        });
+
+        // Yield briefly so the worker parks in the idle branch, then hot-reload
+        // to HTTP upload pointing at the new recorder_dir and notify it.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        runtime.slot.store(Arc::new(Some(RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            path: Some(recorder_dir.path().to_string_lossy().into_owned()),
+            url: Some(format!("http://{addr}/upload")),
+            retry_interval_secs: Some(60),
+            ..Default::default()
+        })));
+        runtime.notify_policy_changed();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while hits.load(Ordering::Relaxed) == 0 || marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "parked retry worker did not wake and retry after hot-reload"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker_task)
+            .await
+            .expect("retry worker exits promptly on cancel")
+            .expect("retry worker task ok");
+        server_task.abort();
     }
 }

@@ -3,7 +3,7 @@ use crate::config::{
     CallRecordConfig, CallRecordStorageConfig, Config, HttpRouterConfig, IvrFallbackConfig,
     LocatorWebhookConfig, NetworkProfile, ProxyConfig, UserBackendConfig,
 };
-#[cfg(feature = "commerce")]
+#[cfg(feature = "console")]
 use crate::console::ReloadTarget;
 use crate::console::config_helpers::{
     ensure_table_mut, find_or_404, get_config_path, json_error, load_document,
@@ -464,6 +464,7 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
             "http_addr": config.http_addr.clone(),
             "log_level": config.log_level.clone(),
             "log_file": config.log_file.clone(),
+            "trust_forward_headers": config.trust_forward_headers,
             "config_loaded_at": app_state.config_loaded_at.to_rfc3339(),
             "config_path": app_state.config_path.clone(),
             "generated_at": now.to_rfc3339(),
@@ -1648,10 +1649,12 @@ fn build_port_list(proxy_cfg: &ProxyConfig) -> Vec<JsonValue> {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct PlatformSettingsPayload {
-    #[serde(default)]
+    #[serde(default, with = "serde_with::rust::double_option")]
     log_level: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, with = "serde_with::rust::double_option")]
     log_file: Option<Option<String>>,
+    #[serde(default)]
+    trust_forward_headers: Option<bool>,
     #[serde(default, with = "serde_with::rust::double_option")]
     external_ip: Option<Option<String>>,
     #[serde(default, with = "serde_with::rust::double_option")]
@@ -1885,6 +1888,11 @@ pub(crate) async fn update_platform_settings(
         modified = true;
     }
 
+    if let Some(trust) = payload.trust_forward_headers {
+        doc["trust_forward_headers"] = value(trust);
+        modified = true;
+    }
+
     if let Some(ext_opt) = payload.external_ip {
         if let Some(ip) = normalize_opt_string(ext_opt) {
             doc["external_ip"] = value(ip);
@@ -2001,25 +2009,25 @@ pub(crate) async fn update_platform_settings(
         );
     }
 
-    if modified && let Err(resp) = persist_document(&config_path, doc_text) {
-        return resp;
+    if modified {
+        if let Some(level) = config.log_level.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Err(error) = crate::log_reload::validate_level(level)
+        {
+            return json_error(StatusCode::UNPROCESSABLE_ENTITY, error);
+        }
+        if let Err(resp) = persist_document(&config_path, doc_text) {
+            return resp;
+        }
     }
 
-    // Hot-reload: log level (immediate) + platform settings (new calls only).
-    let mut log_level_applied = false;
-    if let Some(ref level) = config.log_level {
-        log_level_applied = crate::log_reload::apply_log_level(level).is_ok();
-    }
-
+    // Hot-reload: the platform reload applies the log level (only when the
+    // configuration's level changed, so a temporary diagnostic level set via
+    // the AMI survives an unrelated save) and every other live platform
+    // setting, among them `trust_forward_headers`.
     let mut platform_applied = false;
     let mut platform_msg = String::new();
     if let Some(app_state) = state.app_state() {
-        match app_state
-            .sip_server()
-            .inner
-            .reload_proxy_config(&config_path)
-            .await
-        {
+        match app_state.reload_proxy_config(&config_path).await {
             Ok(msg) => {
                 platform_applied = true;
                 platform_msg = msg;
@@ -2029,6 +2037,17 @@ pub(crate) async fn update_platform_settings(
             }
         }
     }
+    // The banner reflects reality: a save that could not hot-apply leaves a
+    // pending platform reload marker; a successful one clears any stale mark.
+    if platform_applied {
+        state.clear_pending_reload(ReloadTarget::Platform);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Platform);
+    }
+
+    // Report the level in force: with a temporary diagnostic level active,
+    // `active` differs from the configured level the save just recorded.
+    let log_status = crate::log_reload::status();
 
     Json(json!({
         "status": "ok",
@@ -2037,6 +2056,13 @@ pub(crate) async fn update_platform_settings(
         "platform": {
             "log_level": config.log_level,
             "log_file": config.log_file,
+            "trust_forward_headers": config.trust_forward_headers,
+        },
+        "log_level": {
+            "active": log_status.active,
+            "configured": log_status.configured,
+            "temporary": log_status.temporary,
+            "expires_at": log_status.expires_at,
         },
         "rtp": {
             "external_ip": config.external_ip,
@@ -2051,7 +2077,13 @@ pub(crate) async fn update_platform_settings(
             "contact_lan_use_bind": config.contact_lan_use_bind,
             "sip_contact_always_bind": config.sip_contact_always_bind,
         },
-        "log_level_applied": log_level_applied,
+        "log_level_applied": crate::log_reload::is_initialized()
+            && (log_status.temporary
+                || log_status.active
+                    == crate::log_reload::LevelSpec::configured(
+                        config.log_level.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    )
+                    .directives),
         "platform_applied": platform_applied,
     }))
     .into_response()
@@ -2237,12 +2269,7 @@ pub(crate) async fn update_network_profiles(
     let mut applied = false;
     let mut message = String::new();
     if let Some(app_state) = state.app_state() {
-        match app_state
-            .sip_server()
-            .inner
-            .reload_proxy_config(&config_path)
-            .await
-        {
+        match app_state.reload_proxy_config(&config_path).await {
             Ok(msg) => {
                 applied = true;
                 message = msg;
@@ -2251,6 +2278,11 @@ pub(crate) async fn update_network_profiles(
                 message = format!("Failed: {e}");
             }
         }
+    }
+    if applied {
+        state.clear_pending_reload(ReloadTarget::Platform);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Platform);
     }
 
     let profiles = display_network_profiles(&config);
@@ -2547,12 +2579,7 @@ pub(crate) async fn update_proxy_settings(
     let mut reload_message = String::new();
     let mut reload_applied = false;
     if let Some(app_state) = state.app_state() {
-        match app_state
-            .sip_server()
-            .inner
-            .reload_proxy_config(&config_path)
-            .await
-        {
+        match app_state.reload_proxy_config(&config_path).await {
             Ok(msg) => {
                 reload_applied = true;
                 reload_message = msg;
@@ -2561,6 +2588,11 @@ pub(crate) async fn update_proxy_settings(
                 reload_message = format!("Failed: {e}");
             }
         }
+    }
+    if reload_applied {
+        state.clear_pending_reload(ReloadTarget::Platform);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Platform);
     }
 
     Json(json!({
@@ -2665,20 +2697,21 @@ pub(crate) async fn update_storage_settings(
         Err(resp) => return resp,
     };
 
+    if let Some(policy) = config.proxy.recording.as_ref().or(config.recording.as_ref())
+        && let Err(err) = crate::callrecord::recording_upload::RecordingUploadRuntime::validate_policy(policy)
+    {
+        return json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string());
+    }
+
     if modified && let Err(resp) = persist_document(&config_path, doc_text) {
         return resp;
     }
 
-    // Hot-reload recording policy.
+    // Hot-reload recording policy (and wake retry worker if active).
     let mut recording_applied = false;
     let mut recording_msg = String::from("Storage settings saved.");
     if let Some(app_state) = state.app_state() {
-        match app_state
-            .sip_server()
-            .inner
-            .reload_recording_settings(&config_path)
-            .await
-        {
+        match app_state.reload_recording_config(&config_path).await {
             Ok(msg) => {
                 recording_applied = true;
                 recording_msg = format!("Recording policy applied. {msg}");
@@ -2687,6 +2720,11 @@ pub(crate) async fn update_storage_settings(
                 recording_msg = format!("Recording reload failed: {e}");
             }
         }
+    }
+    if recording_applied {
+        state.clear_pending_reload(ReloadTarget::Recording);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Recording);
     }
 
     let (storage_meta, storage_profiles) = build_storage_profiles(&config);
@@ -2808,7 +2846,7 @@ pub(crate) async fn update_security_settings(
             .data_context
             .reload_acl_rules(false, Some(Arc::new(config.proxy.clone())))
             .await;
-        match inner.reload_proxy_config(&config_path).await {
+        match app_state.reload_proxy_config(&config_path).await {
             Ok(msg) => {
                 reload_applied = true;
                 reload_message = msg;
@@ -2817,6 +2855,13 @@ pub(crate) async fn update_security_settings(
                 reload_message = format!("Failed: {e}");
             }
         }
+    }
+    if reload_applied {
+        state.clear_pending_reload(ReloadTarget::Acl);
+        state.clear_pending_reload(ReloadTarget::Platform);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Acl);
+        state.mark_pending_reload(ReloadTarget::Platform);
     }
 
     Json(json!({
@@ -3100,6 +3145,7 @@ async fn cluster_reload_sse_handler(
         trunks: query.trunks,
         routes: query.routes,
         addons: query.addons,
+        sections: Vec::new(),
     };
 
     let app = app_state.clone();
@@ -4876,6 +4922,9 @@ mod tests {
 
     #[tokio::test]
     async fn quality_settings_persist_reload_and_reject_invalid_values() {
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let config = crate::config::Config { database_url: "sqlite::memory:".into(), ..Default::default() };
@@ -4906,6 +4955,9 @@ mod tests {
 
     #[tokio::test]
     async fn platform_external_ip_modes_can_be_cleared() {
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let config = crate::config::Config {
@@ -4950,6 +5002,90 @@ mod tests {
                 }
             }
         }
+        app.token().cancel();
+    }
+
+    #[tokio::test]
+    async fn update_platform_settings_validates_clears_and_reloads_log_level_and_trust_forward() {
+        let (_log_guard, _layer) = crate::log_reload::TestLogFilterGuard::install(
+            crate::log_reload::LevelSpec::configured(None),
+            None,
+        );
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustpbx.toml");
+        std::fs::write(&path, "[proxy]\naddr = \"0.0.0.0\"\n").unwrap();
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ..Default::default()
+            })
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let state = setup_state().await;
+        state.set_app_state(Some(Arc::downgrade(&app)));
+
+        // 1. Invalid log_level is rejected before writing to disk.
+        let resp = update_platform_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(serde_json::from_value(json!({"log_level": "info,bad["})).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("bad["), "{disk}");
+
+        // 2. Setting log_level and trust_forward_headers applies immediately.
+        let resp = update_platform_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(
+                serde_json::from_value(json!({
+                    "log_level": "debug",
+                    "trust_forward_headers": true,
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(crate::log_reload::status().active, "debug");
+        assert!(crate::handler::middleware::clientaddr::forwarded_headers_trusted());
+
+        // 3. Explicit null clears log_level from the file and resets the live filter to "info".
+        let resp = update_platform_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(serde_json::from_value(json!({"log_level": null})).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("log_level").is_none(), "{saved}");
+        assert_eq!(crate::log_reload::status().active, "info");
+
+        // 4. An unrelated platform save preserves an active temporary diagnostic level.
+        crate::log_reload::apply_temporary_log_level(
+            "trace",
+            std::time::Duration::from_secs(300),
+        )
+        .unwrap();
+        let resp = update_platform_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(serde_json::from_value(json!({"external_ip": "203.0.113.5"})).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(crate::log_reload::temporary_level_active());
+        assert_eq!(crate::log_reload::status().active, "trace");
+
         app.token().cancel();
     }
 

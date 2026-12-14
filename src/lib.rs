@@ -40,6 +40,7 @@ pub mod preflight;
 pub mod prelude;
 pub mod proc_stats;
 pub mod proxy;
+pub mod reload;
 pub mod report;
 pub mod rolling;
 pub mod rwi;

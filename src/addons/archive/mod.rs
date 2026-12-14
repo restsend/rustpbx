@@ -489,7 +489,7 @@ impl ArchiveAddon {
             if should_run {
                 info!("Starting scheduled archive job");
                 let archive_dir =
-                    archive_config.effective_archive_dir(&state.config().recorder_path());
+                    archive_config.effective_archive_dir(&state.recorder_path());
                 if let Err(e) =
                     Self::perform_archive(state.db(), &archive_config, &archive_dir).await
                 {

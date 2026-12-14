@@ -2401,12 +2401,43 @@ impl SipServerInner {
         let config = crate::config::Config::load_async(config_path)
             .await
             .map_err(|e| anyhow!("Failed to load config: {e}"))?;
+        let parts = self.reload_proxy_config_loaded(config).await?;
+        Ok(Self::format_proxy_reload_message(&parts))
+    }
+
+    pub(crate) fn format_proxy_reload_message(parts: &[String]) -> String {
+        if parts.is_empty() {
+            "Proxy config reloaded (no changes detected)".to_string()
+        } else {
+            tracing::info!(changed = %parts.join(", "), "Proxy config hot-reloaded");
+            format!("Proxy config applied: {}", parts.join(", "))
+        }
+    }
+
+    /// Apply a freshly parsed `Config` to the live proxy/platform slots.
+    /// Validates hot-reloaded settings fail-closed before mutating live state.
+    pub(crate) async fn reload_proxy_config_loaded(
+        &self,
+        config: crate::config::Config,
+    ) -> Result<Vec<String>> {
+        // Validate top-level hot-reloaded settings before mutating any live state.
+        if let Some(level) = config
+            .log_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::log_reload::validate_level(level).map_err(|e| anyhow!("{e}"))?;
+        }
 
         let mut new_proxy = config.proxy.clone();
         if new_proxy.recording.is_none() {
             new_proxy.recording = config.recording.clone();
         }
         new_proxy.ensure_recording_defaults();
+        if let Some(ref policy) = new_proxy.recording {
+            crate::callrecord::recording_upload::RecordingUploadRuntime::validate_policy(policy)?;
+        }
 
         let old_proxy = self.proxy_config.load();
         let new_arc = Arc::new(new_proxy.clone());
@@ -2554,14 +2585,16 @@ impl SipServerInner {
         if format!("{:?}", old.locator_webhook) != format!("{:?}", new_proxy.locator_webhook) {
             parts.push("locator_webhook".to_string());
         }
+        // Auth/user backends and HttpCallRouter are built once at startup
+        // (see SipServerBuilder::build); mark them honestly as restart-required.
         if format!("{:?}", old.jwt_auth) != format!("{:?}", new_proxy.jwt_auth) {
-            parts.push("jwt_auth".to_string());
+            parts.push("jwt_auth (restart required)".to_string());
         }
         if format!("{:?}", old.user_backends) != format!("{:?}", new_proxy.user_backends) {
-            parts.push("user_backends".to_string());
+            parts.push("user_backends (restart required)".to_string());
         }
         if format!("{:?}", old.http_router) != format!("{:?}", new_proxy.http_router) {
-            parts.push("http_router".to_string());
+            parts.push("http_router (restart required)".to_string());
         }
         if old.ua_white_list != new_proxy.ua_white_list
             || old.ua_black_list != new_proxy.ua_black_list
@@ -2610,24 +2643,58 @@ impl SipServerInner {
                 .store(Arc::new(config.rwi_webhook.clone()));
         }
 
-        if parts.is_empty() {
-            Ok("Proxy config reloaded (no changes detected)".to_string())
-        } else {
-            tracing::info!(changed = %parts.join(", "), "Proxy config hot-reloaded");
-            Ok(format!("Proxy config applied: {}", parts.join(", ")))
+        let prev_trust_forward =
+            crate::handler::middleware::clientaddr::forwarded_headers_trusted();
+        if prev_trust_forward != config.trust_forward_headers {
+            crate::handler::middleware::clientaddr::set_trust_forwarded_headers(
+                config.trust_forward_headers,
+            );
+            tracing::info!(
+                trust_forward_headers = config.trust_forward_headers,
+                "trust_forward_headers hot-reloaded"
+            );
+            parts.push("trust_forward_headers".to_string());
         }
+
+        if crate::log_reload::sync_configured_log_level(config.log_level.as_deref())
+            .map_err(|e| anyhow!("{e}"))?
+        {
+            parts.push("log_level".to_string());
+        }
+
+        if format!("{:?}", old.recording) != format!("{:?}", new_proxy.recording) {
+            parts.push("recording".to_string());
+        }
+
+        Ok(parts)
     }
 
     /// Hot-reload recording policy from the on-disk configuration. New calls
     /// will use the updated policy immediately; existing calls are unaffected.
+    /// Fails closed if an enabled S3/HTTP upload target cannot be built.
     pub async fn reload_recording_settings(&self, config_path: &str) -> Result<String> {
         let config = crate::config::Config::load_async(config_path)
             .await
             .map_err(|e| anyhow!("Failed to load config: {e}"))?;
 
-        let new_policy = config.proxy.recording.or(config.recording);
+        let mut new_policy = config.proxy.recording.or(config.recording);
+        if let Some(ref mut policy) = new_policy {
+            if policy.path.is_none() {
+                policy.path = Some(crate::config::default_config_recorder_path());
+            }
+            crate::callrecord::recording_upload::RecordingUploadRuntime::validate_policy(policy)?;
+        }
 
         self.recording_policy.store(Arc::new(new_policy.clone()));
+
+        // Keep `proxy_config.recording` in sync so callers that fall back from
+        // `recording_policy` to `proxy_config.recording` cannot resurrect a
+        // cleared policy from boot.
+        let mut updated_proxy = (**self.proxy_config.load()).clone();
+        updated_proxy.recording = new_policy.clone();
+        let updated_proxy = Arc::new(updated_proxy);
+        self.proxy_config.store(updated_proxy.clone());
+        self.data_context.update_config(updated_proxy);
 
         if let Some(ref policy) = new_policy {
             if policy.enabled.unwrap_or(false) {
@@ -3362,6 +3429,9 @@ mod contact_uri_tests {
         use crate::proxy::tests::common::create_test_server;
         use std::io::Write;
 
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
         let (server, _) = create_test_server().await;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3406,6 +3476,10 @@ max_ring_time = 45
         use crate::proxy::tests::common::create_test_server;
         use std::io::Write;
 
+        let (_log_guard, _layer) =
+            crate::log_reload::TestLogFilterGuard::install(crate::log_reload::LevelSpec::configured(None), None);
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
         let (server, config) = create_test_server().await;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3431,6 +3505,67 @@ max_ring_time = 45
             msg.contains("no changes detected"),
             "expected no-op message, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn reload_proxy_config_hot_reloads_trust_forward_headers_and_log_level_and_fails_closed() {
+        use crate::handler::middleware::clientaddr::{
+            TrustForwardedHeadersGuard, forwarded_headers_trusted,
+        };
+        use crate::log_reload::{LevelSpec, TestLogFilterGuard, status};
+        use crate::proxy::tests::common::create_test_server;
+
+        let (_log_guard, _layer) = TestLogFilterGuard::install(LevelSpec::configured(None), None);
+        let _trust_guard = TrustForwardedHeadersGuard::set(false);
+        let (server, _) = create_test_server().await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rustpbx.toml");
+
+        // 1. Flip trust_forward_headers on and raise log_level to debug.
+        std::fs::write(
+            &path,
+            "trust_forward_headers = true\nlog_level = \"debug\"\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        let msg = server
+            .reload_proxy_config(path.to_str().unwrap())
+            .await
+            .expect("valid reload");
+        assert!(msg.contains("trust_forward_headers"), "{msg}");
+        assert!(msg.contains("log_level"), "{msg}");
+        assert!(forwarded_headers_trusted());
+        assert_eq!(status().active, "debug");
+        assert_eq!(status().configured, "debug");
+
+        // 2. Malformed log_level fails closed BEFORE mutating trust_forward_headers.
+        std::fs::write(
+            &path,
+            "trust_forward_headers = false\nlog_level = \"info,bad[\"\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        let err = server
+            .reload_proxy_config(path.to_str().unwrap())
+            .await
+            .expect_err("invalid log_level must fail closed");
+        assert!(err.to_string().contains("Invalid log level"), "{err}");
+        assert!(
+            forwarded_headers_trusted(),
+            "failed reload must leave trust_forward_headers untouched"
+        );
+        assert_eq!(status().active, "debug");
+
+        // 3. Clearing log_level and turning trust_forward_headers off both apply.
+        std::fs::write(&path, "trust_forward_headers = false\n[proxy]\naddr = \"0.0.0.0\"\n")
+            .unwrap();
+        let msg = server
+            .reload_proxy_config(path.to_str().unwrap())
+            .await
+            .expect("clear reload");
+        assert!(msg.contains("trust_forward_headers"), "{msg}");
+        assert!(msg.contains("log_level"), "{msg}");
+        assert!(!forwarded_headers_trusted());
+        assert_eq!(status().active, "info");
     }
 
     /// The live sipflow slot is shared with the app-level upload hooks and

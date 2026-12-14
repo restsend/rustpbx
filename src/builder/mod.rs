@@ -22,7 +22,7 @@ use std::sync::atomic::Ordering;
 use tokio::time::{Duration, sleep};
 use tracing::{debug, info};
 use tracing_subscriber::{
-    EnvFilter, fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
+    fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
 /// Signal-triggered graceful shutdown: enter drain mode (new calls and
@@ -297,39 +297,17 @@ impl AppBuilder {
                 return Ok(());
             }
 
-            let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                let mut env_filter = if let Some(level) = config.log_level.as_deref() {
-                    EnvFilter::new(level)
-                } else {
-                    EnvFilter::new("info")
-                };
-
-                // Suppress noisy third-party crates to warn level by default when
-                // the user did not provide an explicit RUST_LOG override. rustrtc is
-                // pinned to info (not warn) so its media milestone INFO logs — first
-                // inbound RTP/RTCP, both-directions confirmed — still surface while
-                // its per-connection DEBUG lifecycle noise is silenced. Targets the
-                // user already named in `log_level` are left untouched: a later
-                // directive would override the user's explicit per-target level.
-                let configured = config.log_level.as_deref().unwrap_or_default();
-                let mut noisy = vec!["hyper_util", "rustls", "sqlx", "rsipstack", "reqwest"];
-                noisy.retain(|t| !configured.contains(t));
-                for target in &noisy {
-                    if let Ok(d) = format!("{}=warn", target).parse() {
-                        env_filter = env_filter.add_directive(d);
-                    }
-                }
-                if !configured.contains("rustrtc") && let Ok(d) = "rustrtc=info".parse() {
-                    env_filter = env_filter.add_directive(d);
-                }
-
-                env_filter
-            });
-
+            // One builder for the start-up filter and for every later change
+            // (console, reload, temporary diagnostic level): `RUST_LOG` when it
+            // is set and valid, else `log_level` from the configuration, else
+            // "info" — and, for a configured level, the default suppression of
+            // noisy third-party crates the directives did not name.
+            let (startup_level, env_filter) = log_reload::startup_filter(config.log_level.as_deref());
             // Wrap EnvFilter in a reloadable layer so the log level can be changed
             // at runtime without restarting the service.
             let (filter_layer, filter_handle) = log_reload::ReloadableFilterLayer::new(env_filter);
             log_reload::set_log_filter_handle(filter_handle);
+            log_reload::init_level_state(startup_level, config.log_level.as_deref());
 
             let tokio_console_enabled = cli.tokio_console.is_some();
             let mut console_layer = None;
@@ -441,6 +419,7 @@ impl AppBuilder {
             let mut retry_count = 0;
             let max_retries = 10;
             let retry_interval = Duration::from_secs(5);
+            let mut first_boot = true;
 
             loop {
                 let config = if let Some(cfg) = cached_config.take() {
@@ -473,6 +452,18 @@ impl AppBuilder {
                 } else {
                     Config::default()
                 };
+
+                if !first_boot {
+                    crate::handler::middleware::clientaddr::set_trust_forwarded_headers(
+                        config.trust_forward_headers,
+                    );
+                    if let Err(err) =
+                        log_reload::sync_configured_log_level(config.log_level.as_deref())
+                    {
+                        tracing::warn!(error = %err, "Failed to sync log_level on app reload");
+                    }
+                }
+                first_boot = false;
 
                 let mut state_builder = AppStateBuilder::new()
                     .with_config(config.clone())

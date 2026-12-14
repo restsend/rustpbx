@@ -1,9 +1,6 @@
-#[cfg(feature = "console")]
-use crate::console::ReloadTarget;
 use crate::rwi::RwiGatewayRef;
 use crate::{
     app::AppState,
-    config::{Config, ProxyConfig},
     handler::middleware::clientaddr::ClientAddr,
     preflight,
 };
@@ -17,7 +14,9 @@ use axum::{
 };
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, atomic::Ordering};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::time::{Duration, sleep};
 use tracing::{info, warn};
 
@@ -37,7 +36,19 @@ pub fn ami_router(app_state: AppState) -> Router<AppState> {
         .route("/reload/trunks", post(reload_trunks_handler))
         .route("/trunk_registrations", get(trunk_registrations_handler))
         .route("/reload/routes", post(reload_routes_handler))
-        .route("/reload/acl", post(reload_acl_handler));
+        .route("/reload/acl", post(reload_acl_handler))
+        .route(
+            "/reload",
+            get(reload_sections_list_handler).post(reload_pipeline_handler),
+        )
+        .route("/reload/proxy", post(reload_proxy_handler))
+        .route("/reload/recording", post(reload_recording_handler))
+        .route(
+            "/log_level",
+            get(log_level_status_handler)
+                .put(log_level_update_handler)
+                .delete(log_level_restore_handler),
+        );
     #[cfg(feature = "console")]
     let r = r.route("/reload/console_acl", post(reload_console_acl_handler));
     let r = r
@@ -429,6 +440,7 @@ async fn finish_trunk_route_reload(
             trunks,
             routes,
             addons: Vec::new(),
+            sections: Vec::new(),
         };
         let peers = fanout_reload_to_peers(state, &payload).await;
         let peers_json = serde_json::to_value(&peers).unwrap_or(serde_json::json!([]));
@@ -470,46 +482,18 @@ async fn reload_trunks_handler(
         "Reload SIP trunks via /reload/trunks endpoint"
     );
 
-    let config_override = match load_proxy_config_override(&state).await {
-        Ok(cfg) => cfg,
-        Err(response) => return response,
-    };
-
-    match state
-        .sip_server()
-        .inner
-        .data_context
-        .reload_trunks(true, config_override)
-        .await
-    {
-        Ok(metrics) => {
-            let total = metrics.total;
-            #[cfg(feature = "console")]
-            {
-                if let Some(ref console) = state.console {
-                    console.clear_pending_reload(ReloadTarget::Trunks);
-                }
-            }
-            finish_trunk_route_reload(
-                &state,
-                serde_json::json!({
-                    "status": "ok",
-                    "trunks_reloaded": total,
-                    "metrics": metrics,
-                }),
-                params.sync_cluster,
-                true,
-                false,
-            )
-            .await
+    match run_single_section(&state, "trunks").await {
+        Ok(details) => {
+            finish_trunk_route_reload(&state, set_section_ok(details), params.sync_cluster, true, false)
+                .await
         }
-        Err(error) => {
-            warn!(%client_ip, error = %error, "Trunk reload failed");
+        Err(message) => {
+            warn!(%client_ip, error = %message, "Trunk reload failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
                     "status": "error",
-                    "message": error.to_string(),
+                    "message": message,
                 })),
             )
                 .into_response()
@@ -530,120 +514,417 @@ async fn trunk_registrations_handler(State(state): State<AppState>) -> Response 
     .into_response()
 }
 
-async fn reload_routes_handler(
+/// Maximum auto-revert window accepted on `PUT /log_level` (24 hours).
+const MAX_TEMPORARY_LOG_LEVEL_SECS: u64 = 86_400;
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct LogLevelUpdateParams {
+    /// Also set the level on every configured cluster peer.
+    #[serde(default)]
+    sync_cluster: bool,
+}
+
+/// Body of `PUT /log_level`:
+///
+/// - `level`: filter directives to put in force, e.g. `"debug"` or
+///   `"info,rustpbx::proxy=debug"`; an explicit `null` restores the configured
+///   level; omitted keeps the level in force.
+/// - `revert_after_secs`: keep it only for a while, then restore the configured
+///   level (`1..=86400`); `0` drops any pending revert timer; omitted = keep
+///   until changed again.
+///
+/// `{"level": "debug", "revert_after_secs": 600}` is the diagnostic session:
+/// debug for ten minutes, then back to the configured level even if the
+/// operator walks away. `{"revert_after_secs": 600}` re-arms the timer of the
+/// level in force. `{"level": null}` (or `DELETE /log_level`) restores the
+/// configured level now.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogLevelUpdatePayload {
+    #[serde(default, with = "serde_with::rust::double_option")]
+    level: Option<Option<String>>,
+    #[serde(default)]
+    revert_after_secs: Option<u64>,
+}
+
+enum LevelChange {
+    /// Keep these directives for a while, then restore the configured level.
+    Temporary(String, std::time::Duration),
+    /// Replace the configured level.
+    Persistent(String),
+    /// Restore the configured level, ending a temporary one.
+    Restore,
+    /// Keep the level in force, re-arming its timer (`None` = drop the timer
+    /// and keep the level as the configured one).
+    Retime(Option<std::time::Duration>),
+}
+
+fn plan_level_change(payload: LogLevelUpdatePayload) -> Result<LevelChange, String> {
+    if let Some(secs) = payload.revert_after_secs
+        && secs > MAX_TEMPORARY_LOG_LEVEL_SECS
+    {
+        return Err(format!(
+            "revert_after_secs must not exceed {MAX_TEMPORARY_LOG_LEVEL_SECS}"
+        ));
+    }
+    match (payload.level, payload.revert_after_secs) {
+        (Some(Some(level)), Some(secs)) if secs > 0 => {
+            crate::log_reload::validate_level(&level)?;
+            Ok(LevelChange::Temporary(
+                level,
+                std::time::Duration::from_secs(secs),
+            ))
+        }
+        (Some(Some(level)), _) => {
+            crate::log_reload::validate_level(&level)?;
+            Ok(LevelChange::Persistent(level))
+        }
+        (Some(None), _) => Ok(LevelChange::Restore),
+        (None, Some(secs)) if secs > 0 => Ok(LevelChange::Retime(Some(
+            std::time::Duration::from_secs(secs),
+        ))),
+        (None, Some(0)) => Ok(LevelChange::Retime(None)),
+        (None, None) => Err("nothing to change: give level or revert_after_secs".to_string()),
+        (None, Some(_)) => unreachable!(),
+    }
+}
+
+fn log_level_response(status: &crate::log_reload::LogLevelStatus) -> serde_json::Value {
+    let mut body = serde_json::to_value(status).unwrap_or_default();
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("status".into(), serde_json::Value::String("ok".into()));
+    }
+    body
+}
+
+/// The level in force, the configured level and whether a temporary one is
+/// active — so an operator (or the console) can see that a diagnostic level
+/// is still on and when it reverts.
+async fn log_level_status_handler(State(_state): State<AppState>, client: ClientAddr) -> Response {
+    tracing::debug!(%client, "Log level status via /log_level endpoint");
+    Json(log_level_response(&crate::log_reload::status())).into_response()
+}
+
+/// Restore the configured log level now, ending any temporary diagnostic level.
+async fn log_level_restore_handler(
+    State(state): State<AppState>,
+    client: ClientAddr,
+    Query(params): Query<LogLevelUpdateParams>,
+) -> Response {
+    info!(%client, sync_cluster = params.sync_cluster, "Restore log level via DELETE /log_level");
+    let status = match crate::log_reload::restore_persistent_level() {
+        Ok(status) => status,
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "status": "error", "message": error })),
+            )
+                .into_response();
+        }
+    };
+    let mut body = log_level_response(&status);
+    if params.sync_cluster {
+        let payload = LogLevelUpdatePayload {
+            level: Some(None),
+            revert_after_secs: None,
+        };
+        let peers = fanout_log_level_to_peers(&state, &payload).await;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("peers".into(), serde_json::Value::Array(peers));
+        }
+    }
+    Json(body).into_response()
+}
+
+/// Change the log level at runtime. This node only, unless `sync_cluster=true`
+/// fans the same change out to every configured cluster peer (each node owns
+/// its own log filter).
+async fn log_level_update_handler(
+    State(state): State<AppState>,
+    client: ClientAddr,
+    Query(params): Query<LogLevelUpdateParams>,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    info!(%client, sync_cluster = params.sync_cluster, "Update log level via /log_level endpoint");
+    let payload: LogLevelUpdatePayload = match body {
+        Some(Json(body)) => match serde_json::from_value(body) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({ "status": "invalid", "message": error.to_string() })),
+                )
+                    .into_response();
+            }
+        },
+        None => LogLevelUpdatePayload::default(),
+    };
+    let change = match plan_level_change(payload.clone()) {
+        Ok(change) => change,
+        Err(error) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "status": "invalid", "message": error })),
+            )
+                .into_response();
+        }
+    };
+
+    let result = match change {
+        LevelChange::Temporary(level, revert_after) => {
+            crate::log_reload::apply_temporary_log_level(&level, revert_after)
+        }
+        LevelChange::Persistent(level) => {
+            crate::log_reload::apply_log_level(&level).map(|()| crate::log_reload::status())
+        }
+        LevelChange::Restore => crate::log_reload::restore_persistent_level(),
+        LevelChange::Retime(revert_after) => {
+            crate::log_reload::retime_level_in_force(revert_after)
+        }
+    };
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "status": "error", "message": error })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut body = log_level_response(&status);
+    if params.sync_cluster {
+        let peers = fanout_log_level_to_peers(&state, &payload).await;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("peers".into(), serde_json::Value::Array(peers));
+        }
+    }
+    Json(body).into_response()
+}
+
+/// PUT the same change to every configured cluster peer and report each.
+async fn fanout_log_level_to_peers(
+    state: &AppState,
+    payload: &LogLevelUpdatePayload,
+) -> Vec<serde_json::Value> {
+    let Some(cluster) = state.config().cluster.as_ref() else {
+        return Vec::new();
+    };
+    let ami_path = state
+        .config()
+        .proxy
+        .ami_path
+        .clone()
+        .unwrap_or_else(|| crate::config::DEFAULT_AMI_PATH.to_string());
+    // Preserve the omitted vs explicit-null distinction for `level`.
+    let mut peer_map = serde_json::Map::new();
+    if let Some(ref level_opt) = payload.level {
+        peer_map.insert(
+            "level".into(),
+            match level_opt {
+                Some(s) => serde_json::Value::String(s.clone()),
+                None => serde_json::Value::Null,
+            },
+        );
+    }
+    if let Some(secs) = payload.revert_after_secs {
+        peer_map.insert("revert_after_secs".into(), serde_json::Value::from(secs));
+    }
+    let peer_payload = serde_json::Value::Object(peer_map);
+    let opts = crate::http_util::HttpFetchOptions::new()
+        .with_timeout(std::time::Duration::from_secs(30));
+    let mut results = Vec::new();
+    for peer in &cluster.peers {
+        let label = format!("{}:{}", peer.addr, peer.ami_port);
+        let url = format!("http://{}:{}{}/log_level", peer.addr, peer.ami_port, ami_path);
+        let req = state.http_client().put(&url).json(&peer_payload);
+        let entry = match crate::http_util::execute_request(req, &opts.headers, opts.timeout).await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let applied = resp.json::<serde_json::Value>().await.ok();
+                serde_json::json!({ "peer": label, "status": "ok", "applied": applied })
+            }
+            Ok(resp) => serde_json::json!({
+                "peer": label, "status": "error", "code": resp.status().as_u16(),
+            }),
+            Err(error) => serde_json::json!({
+                "peer": label, "status": "error", "error": error.to_string(),
+            }),
+        };
+        results.push(entry);
+    }
+    results
+}
+
+/// Hot-reload live proxy and top-level platform settings (`trust_forward_headers`,
+/// `log_level`, RTP/SIP contact/codecs/timers/emergency/rwi_webhook) from the
+/// on-disk configuration without restarting listeners. Fail-closed on parse or
+/// validation errors.
+/// Copy the requested per-section endpoints' contract onto unified-pipeline
+/// results: `status = "ok"` rides inside the details object exactly as the
+/// pre-pipeline handlers emitted it.
+fn set_section_ok(mut details: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert("status".into(), serde_json::Value::String("ok".into()));
+    }
+    details
+}
+
+/// Run exactly one unified-pipeline section and return its details (compat
+/// wrapper for the per-section `/reload/*` endpoints).
+async fn run_single_section(
+    state: &AppState,
+    id: &str,
+) -> Result<serde_json::Value, String> {
+    let mut results = crate::reload::reload_sections(state, &[id.to_string()]).await;
+    match results.pop() {
+        Some(result) => result.outcome,
+        None => Err(format!("unknown reload section {id}")),
+    }
+}
+
+/// `GET /ami/v1/reload` — the reloadable sections this node offers (core
+/// config-file sections first, then addon export-reload handlers), each with
+/// its effect class, so operators can discover the pipeline without docs.
+async fn reload_sections_list_handler(State(state): State<AppState>) -> Response {
+    let registry = crate::reload::ReloadRegistry::core();
+    let mut sections: Vec<serde_json::Value> = registry
+        .sections()
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "display_name": s.display_name,
+                "class": s.class.as_str(),
+            })
+        })
+        .collect();
+    for (id, display_name) in state.addon_registry.export_reload.list() {
+        sections.push(serde_json::json!({
+            "id": id,
+            "display_name": display_name,
+            "class": "hot",
+        }));
+    }
+    Json(serde_json::json!({
+        "status": "ok",
+        "sections": sections,
+    }))
+    .into_response()
+}
+
+/// Body of `POST /ami/v1/reload`. Unknown fields are rejected so a typo like
+/// `"section"` cannot silently mean "reload everything".
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadPipelineBody {
+    /// Sections to reload; empty or omitted = every known section
+    /// (core + addon). Addon ids (queue/ivr/cc/…) resolve through the
+    /// export-reload registry.
+    #[serde(default)]
+    sections: Vec<String>,
+    #[serde(default)]
+    sync_cluster: bool,
+}
+
+/// `POST /ami/v1/reload` — the unified config-reload pipeline: run the
+/// selected sections (validate → swap → notify → detail) and report one
+/// outcome per section. An empty body reloads every known section. With
+/// `sync_cluster=true` (commerce builds) the same section set is applied to
+/// every configured cluster peer via `/cluster/reload_sync`.
+///
+/// Fail-closed per section: a section that fails validation reports
+/// `"status": "error"` with its message and leaves the running config for
+/// that section untouched; other sections still apply (overall status
+/// `partial`). `/reload/app` remains the listener/pool-level rebuild path.
+async fn reload_pipeline_handler(
     State(state): State<AppState>,
     client_ip: ClientAddr,
     Query(params): Query<ReloadAddonParams>,
+    body: Option<Json<serde_json::Value>>,
 ) -> Response {
+    let body: ReloadPipelineBody = match body {
+        Some(Json(body)) => match serde_json::from_value(body) {
+            Ok(body) => body,
+            Err(error) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({ "status": "invalid", "message": error.to_string() })),
+                )
+                    .into_response();
+            }
+        },
+        None => ReloadPipelineBody::default(),
+    };
+    let sync_cluster = params.sync_cluster || body.sync_cluster;
     info!(
         %client_ip,
-        sync_cluster = params.sync_cluster,
-        "Reload routing rules via /reload/routes endpoint"
+        sections = ?body.sections,
+        sync_cluster,
+        "Reload config sections via /reload endpoint"
     );
 
-    let config_override = match load_proxy_config_override(&state).await {
-        Ok(cfg) => cfg,
-        Err(response) => return response,
+    let results = if body.sections.is_empty() {
+        crate::reload::reload_all_sections(&state).await
+    } else {
+        crate::reload::reload_sections(&state, &body.sections).await
     };
+    let overall = crate::reload::overall_status(&results);
+    let sections_json: Vec<serde_json::Value> =
+        results.iter().map(|result| result.to_json()).collect();
 
-    match state
-        .sip_server()
-        .inner
-        .data_context
-        .reload_routes(true, config_override)
-        .await
-    {
-        Ok(metrics) => {
-            let total = metrics.total;
-            #[cfg(feature = "console")]
-            {
-                if let Some(ref console) = state.console {
-                    console.clear_pending_reload(ReloadTarget::Routes);
-                }
-            }
-            finish_trunk_route_reload(
-                &state,
-                serde_json::json!({
-                    "status": "ok",
-                    "routes_reloaded": total,
-                    "metrics": metrics,
-                }),
-                params.sync_cluster,
-                false,
-                true,
-            )
-            .await
-        }
-        Err(error) => {
-            warn!(%client_ip, error = %error, "Route reload failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "status": "error",
-                    "message": error.to_string(),
-                })),
-            )
-                .into_response()
+    let mut body = serde_json::json!({
+        "status": overall,
+        "sections": sections_json,
+    });
+
+    #[cfg(feature = "commerce")]
+    if sync_cluster {
+        let payload = PingReloadPayload {
+            trunks: false,
+            routes: false,
+            addons: Vec::new(),
+            sections: body
+                .get("sections")
+                .and_then(|s| s.as_array())
+                .map(|array| {
+                    array
+                        .iter()
+                        .filter_map(|s| s.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let peers = fanout_reload_to_peers(&state, &payload).await;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("synced".into(), serde_json::Value::Bool(true));
+            obj.insert(
+                "peers".into(),
+                serde_json::to_value(&peers).unwrap_or(serde_json::json!([])),
+            );
         }
     }
-}
 
-async fn reload_acl_handler(State(state): State<AppState>, client_ip: ClientAddr) -> Response {
-    info!(%client_ip, "Reload ACL rules via /reload/acl endpoint");
-    let context = state.sip_server().inner.data_context.clone();
-
-    let config_override = match load_proxy_config_override(&state).await {
-        Ok(cfg) => cfg,
-        Err(response) => return response,
-    };
-
-    match context.reload_acl_rules(true, config_override).await {
-        Ok(metrics) => {
-            let total = metrics.total;
-            let active_rules = context.acl_rules_snapshot();
-            Json(serde_json::json!({
-                "status": "ok",
-                "acl_rules_reloaded": total,
-                "metrics": metrics,
-                "active_rules": active_rules,
-            }))
-        }
-        .into_response(),
-        Err(error) => {
-            warn!(%client_ip, error = %error, "ACL reload failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "status": "error",
-                    "message": error.to_string(),
-                })),
-            )
-                .into_response()
+    #[cfg(not(feature = "commerce"))]
+    if sync_cluster {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("synced".into(), serde_json::Value::Bool(false));
+            obj.insert("peers".into(), serde_json::json!([]));
+            obj.insert(
+                "note".into(),
+                serde_json::Value::String(
+                    "cluster sync requires the 'commerce' feature".to_string(),
+                ),
+            );
         }
     }
+
+    Json(body).into_response()
 }
 
-/// Apply `[console.acl]` from the on-disk configuration to the running
-/// console (first-account bootstrap + registration source restrictions).
-/// The config file is re-parsed in full first: a malformed file aborts the
-/// reload with 422 and leaves the running ACL untouched (fail-closed, same
-/// contract as `load_proxy_config_override`).
-#[cfg(feature = "console")]
-async fn reload_console_acl_handler(
-    State(state): State<AppState>,
-    client_ip: ClientAddr,
-) -> Response {
-    info!(%client_ip, "Reload console ACL via /reload/console_acl endpoint");
-    let Some(console) = state.console.clone() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "status": "error",
-                "message": "console is not running",
-            })),
-        )
-            .into_response();
-    };
+async fn reload_proxy_handler(State(state): State<AppState>, client_ip: ClientAddr) -> Response {
+    info!(%client_ip, "Reload proxy/platform config via /reload/proxy endpoint");
     let Some(path) = state.config_path.clone() else {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -655,15 +936,16 @@ async fn reload_console_acl_handler(
             .into_response();
     };
 
-    match console.reload_acl_config(&path).await {
-        Ok(acl) => Json(serde_json::json!({
+    match state.reload_proxy_config(&path).await {
+        Ok(message) => Json(serde_json::json!({
             "status": "ok",
-            "bootstrap": acl.bootstrap,
-            "registration": acl.registration,
+            "message": message,
+            "trust_forward_headers": crate::handler::middleware::clientaddr::forwarded_headers_trusted(),
+            "log_level": crate::log_reload::status(),
         }))
         .into_response(),
         Err(error) => {
-            warn!(%client_ip, error = %error, "console ACL reload failed");
+            warn!(%client_ip, error = %error, "Proxy config reload failed");
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({
@@ -676,26 +958,115 @@ async fn reload_console_acl_handler(
     }
 }
 
-#[allow(clippy::result_large_err)]
-pub(crate) async fn load_proxy_config_override(
-    state: &AppState,
-) -> Result<Option<Arc<ProxyConfig>>, Response> {
-    let Some(path) = state.config_path.as_ref() else {
-        return Ok(None);
+/// Hot-reload `[recording]` settings (path, scopes, S3/HTTP upload targets,
+/// retry worker parameters) from the on-disk configuration without restarting.
+/// Fail-closed if an enabled upload target cannot be constructed.
+async fn reload_recording_handler(State(state): State<AppState>, client_ip: ClientAddr) -> Response {
+    info!(%client_ip, "Reload recording settings via /reload/recording endpoint");
+    let Some(path) = state.config_path.clone() else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "status": "invalid",
+                "message": "no configuration file path configured",
+            })),
+        )
+            .into_response();
     };
 
-    match Config::load_async(path).await {
-        Ok(cfg) => Ok(Some(Arc::new(cfg.proxy))),
-        Err(err) => {
-            warn!(path = %path, ?err, "configuration reload failed during parsing");
-            Err((
+    match state.reload_recording_config(&path).await {
+        Ok(message) => Json(serde_json::json!({
+            "status": "ok",
+            "message": message,
+            "recorder_path": state.recorder_path(),
+        }))
+        .into_response(),
+        Err(error) => {
+            warn!(%client_ip, error = %error, "Recording settings reload failed");
+            (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({
                     "status": "invalid",
-                    "message": format!("Failed to load configuration: {}", err),
+                    "message": error.to_string(),
                 })),
             )
-                .into_response())
+                .into_response()
+        }
+    }
+}
+
+async fn reload_routes_handler(
+    State(state): State<AppState>,
+    client_ip: ClientAddr,
+    Query(params): Query<ReloadAddonParams>,
+) -> Response {
+    info!(
+        %client_ip,
+        sync_cluster = params.sync_cluster,
+        "Reload routing rules via /reload/routes endpoint"
+    );
+
+    match run_single_section(&state, "routes").await {
+        Ok(details) => {
+            finish_trunk_route_reload(&state, set_section_ok(details), params.sync_cluster, false, true)
+                .await
+        }
+        Err(message) => {
+            warn!(%client_ip, error = %message, "Route reload failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "message": message,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn reload_acl_handler(State(state): State<AppState>, client_ip: ClientAddr) -> Response {
+    info!(%client_ip, "Reload ACL rules via /reload/acl endpoint");
+
+    match run_single_section(&state, "acl").await {
+        Ok(details) => Json(set_section_ok(details)).into_response(),
+        Err(message) => {
+            warn!(%client_ip, error = %message, "ACL reload failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "message": message,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Apply `[console.acl]` from the on-disk configuration to the running
+/// console (first-account bootstrap + registration source restrictions).
+/// Delegates to the unified pipeline's `console_acl` section — the config
+/// file is re-parsed in full first: a malformed file aborts the reload with
+/// 422 and leaves the running ACL untouched (fail-closed).
+#[cfg(feature = "console")]
+async fn reload_console_acl_handler(
+    State(state): State<AppState>,
+    client_ip: ClientAddr,
+) -> Response {
+    info!(%client_ip, "Reload console ACL via /reload/console_acl endpoint");
+    match run_single_section(&state, "console_acl").await {
+        Ok(details) => Json(set_section_ok(details)).into_response(),
+        Err(message) => {
+            warn!(%client_ip, error = %message, "console ACL reload failed");
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "status": "invalid",
+                    "message": message,
+                })),
+            )
+                .into_response()
         }
     }
 }
@@ -1483,6 +1854,12 @@ pub struct PingReloadPayload {
     pub routes: bool,
     #[serde(default)]
     pub addons: Vec<String>,
+    /// Unified-pipeline section ids (`POST /ami/v1/reload` fan-out). Peers
+    /// running the unified pipeline apply them via `reload_sections`; peers
+    /// on older builds ignore the field (their deserializer skips unknown
+    /// keys), which keeps rolling upgrades safe.
+    #[serde(default)]
+    pub sections: Vec<String>,
 }
 
 #[cfg(feature = "commerce")]
@@ -1503,6 +1880,7 @@ impl<'de> serde::Deserialize<'de> for PingReloadPayload {
                 let mut trunks = false;
                 let mut routes = false;
                 let mut addons: Vec<String> = Vec::new();
+                let mut sections: Vec<String> = Vec::new();
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -1518,6 +1896,10 @@ impl<'de> serde::Deserialize<'de> for PingReloadPayload {
                             let v = map.next_value_seed(AddonsSeed)?;
                             addons.extend(v);
                         }
+                        "sections" => {
+                            let v = map.next_value_seed(AddonsSeed)?;
+                            sections.extend(v);
+                        }
                         _ => {
                             let _ = map.next_value::<de::IgnoredAny>()?;
                         }
@@ -1528,6 +1910,7 @@ impl<'de> serde::Deserialize<'de> for PingReloadPayload {
                     trunks,
                     routes,
                     addons,
+                    sections,
                 })
             }
         }
@@ -1853,6 +2236,14 @@ async fn cluster_reload_sync_handler(
 ) -> Response {
     let mut results: Vec<serde_json::Value> = Vec::new();
 
+    // Unified-pipeline sections (`POST /ami/v1/reload?sync_cluster=true`
+    // fan-out): core + addon sections applied through one registry.
+    if !payload.sections.is_empty() {
+        for result in crate::reload::reload_sections(&state, &payload.sections).await {
+            results.push(result.to_json());
+        }
+    }
+
     if payload.trunks {
         let r = reload_trunks_on_node(&state, "current").await;
         results.push(r);
@@ -1933,61 +2324,25 @@ async fn cluster_evaluate_route_handler(
 
 #[cfg(feature = "commerce")]
 async fn reload_trunks_on_node(state: &AppState, _node: &str) -> serde_json::Value {
-    let config_override = match load_proxy_config_override(state).await {
-        Ok(cfg) => cfg,
-        Err(_) => {
-            return serde_json::json!({ "addon": "trunks", "status": "error", "message": "Failed to load config" });
-        }
-    };
-    match state
-        .sip_server()
-        .inner
-        .data_context
-        .reload_trunks(true, config_override)
-        .await
-    {
-        Ok(metrics) => {
-            #[cfg(feature = "console")]
-            {
-                if let Some(ref console) = state.console {
-                    console.clear_pending_reload(ReloadTarget::Trunks);
-                }
-            }
-            serde_json::json!({ "addon": "trunks", "status": "ok", "reloaded": metrics.total })
-        }
-        Err(e) => {
-            serde_json::json!({ "addon": "trunks", "status": "error", "message": e.to_string() })
-        }
+    match run_single_section(state, "trunks").await {
+        Ok(details) => serde_json::json!({
+            "addon": "trunks",
+            "status": "ok",
+            "reloaded": details.get("trunks_reloaded").cloned().unwrap_or_default(),
+        }),
+        Err(message) => serde_json::json!({ "addon": "trunks", "status": "error", "message": message }),
     }
 }
 
 #[cfg(feature = "commerce")]
 async fn reload_routes_on_node(state: &AppState, _node: &str) -> serde_json::Value {
-    let config_override = match load_proxy_config_override(state).await {
-        Ok(cfg) => cfg,
-        Err(_) => {
-            return serde_json::json!({ "addon": "routes", "status": "error", "message": "Failed to load config" });
-        }
-    };
-    match state
-        .sip_server()
-        .inner
-        .data_context
-        .reload_routes(true, config_override)
-        .await
-    {
-        Ok(metrics) => {
-            #[cfg(feature = "console")]
-            {
-                if let Some(ref console) = state.console {
-                    console.clear_pending_reload(ReloadTarget::Routes);
-                }
-            }
-            serde_json::json!({ "addon": "routes", "status": "ok", "reloaded": metrics.total })
-        }
-        Err(e) => {
-            serde_json::json!({ "addon": "routes", "status": "error", "message": e.to_string() })
-        }
+    match run_single_section(state, "routes").await {
+        Ok(details) => serde_json::json!({
+            "addon": "routes",
+            "status": "ok",
+            "reloaded": details.get("routes_reloaded").cloned().unwrap_or_default(),
+        }),
+        Err(message) => serde_json::json!({ "addon": "routes", "status": "error", "message": message }),
     }
 }
 
@@ -2141,6 +2496,7 @@ pub async fn reload_addons_with_sync(
             trunks: false,
             routes: false,
             addons: selected.clone(),
+            sections: Vec::new(),
         };
         let peers = fanout_reload_to_peers(app, &payload).await;
         let peers_json = serde_json::to_value(&peers).unwrap_or(serde_json::json!([]));
@@ -3228,6 +3584,28 @@ mod cluster_tests {
     }
 
     #[test]
+    fn ping_payload_sections_roundtrip_and_unknown_keys_ignored() {
+        // The unified-pipeline fan-out carries `sections`; peers on older
+        // builds ignore it, and the console SSE query-string form keeps
+        // working unchanged.
+        let payload = PingReloadPayload {
+            trunks: false,
+            routes: false,
+            addons: vec![],
+            sections: vec!["recording".into(), "platform".into()],
+        };
+        let json_str = serde_json::to_string(&payload).unwrap();
+        let decoded: PingReloadPayload = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded.sections, vec!["recording", "platform"]);
+        assert!(decoded.addons.is_empty());
+
+        // Unknown keys stay ignored (rolling-upgrade compatibility).
+        let decoded: PingReloadPayload =
+            serde_json::from_str(r#"{"sections":["acl"],"future_field":1}"#).unwrap();
+        assert_eq!(decoded.sections, vec!["acl"]);
+    }
+
+    #[test]
     fn test_json_roundtrip() {
         // Use JSON for roundtrip instead of serde_urlencoded which has
         // known limitations with Vec serialization.
@@ -3235,6 +3613,7 @@ mod cluster_tests {
             trunks: true,
             routes: false,
             addons: vec!["queue".into(), "ivr".into()],
+            sections: Vec::new(),
         };
         let json_str = serde_json::to_string(&payload).unwrap();
         let decoded: PingReloadPayload = serde_json::from_str(&json_str).unwrap();
@@ -3280,11 +3659,671 @@ mod cluster_tests {
             trunks: false,
             routes: false,
             addons: vec!["queue".into()],
+            sections: Vec::new(),
         };
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&payload).unwrap()).unwrap();
         assert_eq!(v["trunks"], false);
         assert_eq!(v["routes"], false);
         assert_eq!(v["addons"][0], "queue");
+    }
+}
+
+#[cfg(test)]
+mod log_level_and_proxy_reload_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    async fn send_ami(
+        router: &Router,
+        method: axum::http::Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:8080".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        for (name, val) in extra_headers {
+            req = req.header(*name, *val);
+        }
+        let body = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                axum::body::Body::from(serde_json::to_vec(&v).unwrap())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let response = router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn ami_log_level_lifecycle_and_cluster_fanout() {
+        let (_log_guard, _layer) = crate::log_reload::TestLogFilterGuard::install(
+            crate::log_reload::LevelSpec::configured(None),
+            None,
+        );
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+
+        // Start a mock cluster peer that records every PUT /ami/v1/log_level body.
+        let received = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+        let received_clone = received.clone();
+        let peer_app = Router::new().route(
+            "/ami/v1/log_level",
+            axum::routing::put(move |Json(body): Json<serde_json::Value>| {
+                let received = received_clone.clone();
+                async move {
+                    received.lock().push(body);
+                    Json(serde_json::json!({ "status": "ok" }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_port = listener.local_addr().unwrap().port();
+        let peer_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, peer_app).await;
+        });
+
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ami: Some(crate::config::AmiConfig::default()),
+                cluster: Some(crate::config::ClusterConfig {
+                    peers: vec![crate::config::ClusterPeer {
+                        addr: "127.0.0.1".into(),
+                        sip_port: 5060,
+                        ami_port: peer_port,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let router = ami_router(app.clone()).with_state(app.clone());
+
+        // GET reports initial state.
+        let (code, body) = send_ami(&router, axum::http::Method::GET, "/ami/v1/log_level", None, &[]).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["active"], "info");
+        assert_eq!(body["configured"], "info");
+        assert_eq!(body["temporary"], false);
+        assert!(body.get("expires_at").is_none());
+
+        // Validation errors: empty body, invalid directive, excessive TTL.
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"level": "info,bad["}),
+            serde_json::json!({"level": "debug", "revert_after_secs": 999_999}),
+        ] {
+            let (code, _) = send_ami(
+                &router,
+                axum::http::Method::PUT,
+                "/ami/v1/log_level",
+                Some(bad),
+                &[],
+            )
+            .await;
+            assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        // Temporary debug with cluster fanout.
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::PUT,
+            "/ami/v1/log_level?sync_cluster=true",
+            Some(serde_json::json!({"level": "debug", "revert_after_secs": 300})),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["active"], "debug");
+        assert_eq!(body["configured"], "info");
+        assert_eq!(body["temporary"], true);
+        assert!(body["expires_at"].is_string());
+        assert_eq!(body["peers"][0]["status"], "ok");
+
+        // Re-arm timer only: peer must NOT receive `"level": null` (which would restore!).
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::PUT,
+            "/ami/v1/log_level?sync_cluster=true",
+            Some(serde_json::json!({"revert_after_secs": 600})),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["active"], "debug");
+        assert_eq!(body["temporary"], true);
+
+        // DELETE restores configured level and fans out `{"level": null}` to peers.
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::DELETE,
+            "/ami/v1/log_level?sync_cluster=true",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["active"], "info");
+        assert_eq!(body["temporary"], false);
+        assert_eq!(body["peers"][0]["status"], "ok");
+
+        // Verify the exact payloads forwarded to the peer.
+        let forwarded = received.lock().clone();
+        assert_eq!(forwarded.len(), 3, "{forwarded:?}");
+        assert_eq!(
+            forwarded[0],
+            serde_json::json!({"level": "debug", "revert_after_secs": 300})
+        );
+        assert_eq!(forwarded[1], serde_json::json!({"revert_after_secs": 600}));
+        assert_eq!(forwarded[2], serde_json::json!({"level": null}));
+
+        // Persistent change + explicit null restore.
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::PUT,
+            "/ami/v1/log_level",
+            Some(serde_json::json!({"level": "warn"})),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["active"], "warn");
+        assert_eq!(body["configured"], "warn");
+        assert_eq!(body["temporary"], false);
+
+        let (code, _) = send_ami(
+            &router,
+            axum::http::Method::PUT,
+            "/ami/v1/log_level",
+            Some(serde_json::json!({"level": "debug", "revert_after_secs": 300})),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::PUT,
+            "/ami/v1/log_level",
+            Some(serde_json::json!({"level": null})),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["active"], "warn");
+        assert_eq!(body["temporary"], false);
+
+        peer_task.abort();
+        app.token().cancel();
+    }
+
+    /// Hot-reloading `trust_forward_headers` through `POST /ami/v1/reload/proxy`
+    /// changes live `ClientAddr` + `ami_auth_middleware` enforcement immediately,
+    /// without restarting the process.
+    #[tokio::test]
+    async fn ami_reload_proxy_hot_switches_trust_forward_headers_live() {
+        let (_log_guard, _layer) = crate::log_reload::TestLogFilterGuard::install(
+            crate::log_reload::LevelSpec::configured(None),
+            None,
+        );
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustpbx.toml");
+        std::fs::write(
+            &path,
+            "trust_forward_headers = false\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ami: Some(crate::config::AmiConfig::default()),
+                ..Default::default()
+            })
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let router = ami_router(app.clone()).with_state(app.clone());
+
+        // 1. With trust_forward_headers = false, X-Forwarded-For is ignored -> 127.0.0.1 allowed.
+        let (code, _) = send_ami(
+            &router,
+            axum::http::Method::GET,
+            "/ami/v1/health",
+            None,
+            &[("x-forwarded-for", "203.0.113.7")],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+
+        // 2. Flip trust_forward_headers = true in config.toml and reload via AMI.
+        std::fs::write(
+            &path,
+            "trust_forward_headers = true\nlog_level = \"debug\"\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload/proxy",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["trust_forward_headers"], true);
+        assert_eq!(body["log_level"]["active"], "debug");
+
+        // 3. The exact same request is now seen as 203.0.113.7 and rejected by AMI allowlist.
+        let (code, _) = send_ami(
+            &router,
+            axum::http::Method::GET,
+            "/ami/v1/health",
+            None,
+            &[("x-forwarded-for", "203.0.113.7")],
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+
+        // 4. Flip back off and reload -> spoofed header ignored again.
+        std::fs::write(
+            &path,
+            "trust_forward_headers = false\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload/proxy",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["trust_forward_headers"], false);
+        assert_eq!(body["log_level"]["active"], "info");
+
+        let (code, _) = send_ami(
+            &router,
+            axum::http::Method::GET,
+            "/ami/v1/health",
+            None,
+            &[("x-forwarded-for", "203.0.113.7")],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+
+        app.token().cancel();
+    }
+
+    #[tokio::test]
+    async fn ami_reload_recording_updates_recorder_path_clears_policy_and_fails_closed() {
+        let (_log_guard, _layer) = crate::log_reload::TestLogFilterGuard::install(
+            crate::log_reload::LevelSpec::configured(None),
+            None,
+        );
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let rec1 = dir.path().join("rec1");
+        let rec2 = dir.path().join("rec2");
+        let path = dir.path().join("rustpbx.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[proxy]\naddr = \"0.0.0.0\"\n\n[recording]\nenabled = true\ntype = \"local\"\npath = {:?}\n",
+                rec1.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let cfg = crate::config::Config::load(path.to_str().unwrap()).unwrap();
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ami: Some(crate::config::AmiConfig::default()),
+                ..cfg
+            })
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let router = ami_router(app.clone()).with_state(app.clone());
+
+        assert_eq!(app.recorder_path(), rec1.to_string_lossy());
+        assert!(app.get_recorder_file("call-1").starts_with(rec1.to_str().unwrap()));
+
+        // 1. Hot-reload to a new recorder path.
+        std::fs::write(
+            &path,
+            format!(
+                "[proxy]\naddr = \"0.0.0.0\"\n\n[recording]\nenabled = true\ntype = \"local\"\npath = {:?}\n",
+                rec2.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload/recording",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["recorder_path"], rec2.to_string_lossy().as_ref());
+        assert_eq!(app.recorder_path(), rec2.to_string_lossy());
+        assert!(app.get_recorder_file("call-2").starts_with(rec2.to_str().unwrap()));
+
+        // 2. Broken enabled S3 policy fails closed without touching live state.
+        std::fs::write(
+            &path,
+            "[proxy]\naddr = \"0.0.0.0\"\n\n[recording]\nenabled = true\ntype = \"s3\"\nbucket = \"\"\n",
+        )
+        .unwrap();
+        let (code, _) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload/recording",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(app.recorder_path(), rec2.to_string_lossy());
+
+        // 3. Clearing [recording] clears BOTH recording_policy and proxy_config.recording
+        //    so callers cannot fall back to the stale boot policy.
+        std::fs::write(&path, "[proxy]\naddr = \"0.0.0.0\"\n").unwrap();
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload/recording",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("cleared")),
+            "{body}"
+        );
+        assert!(app.sip_server().inner.recording_policy.load().is_none());
+        assert!(app.sip_server().inner.proxy_config.load().recording.is_none());
+
+        app.token().cancel();
+    }
+
+    #[tokio::test]
+    async fn ami_reload_proxy_hot_reloads_ami_allowlist_live() {
+        let (_log_guard, _layer) = crate::log_reload::TestLogFilterGuard::install(
+            crate::log_reload::LevelSpec::configured(None),
+            None,
+        );
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustpbx.toml");
+        std::fs::write(
+            &path,
+            "[ami]\nallows = [\"127.0.0.1\"]\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ami: Some(crate::config::AmiConfig {
+                    allows: Some(vec!["127.0.0.1".into()]),
+                }),
+                ..Default::default()
+            })
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let router = ami_router(app.clone()).with_state(app.clone());
+
+        let check_from = |ip: &'static str| {
+            let router = router.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(axum::http::Method::GET)
+                    .uri("/ami/v1/health")
+                    .extension(axum::extract::ConnectInfo(
+                        format!("{ip}:9000").parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                router.oneshot(req).await.unwrap().status()
+            }
+        };
+
+        assert_eq!(check_from("10.9.8.7").await, StatusCode::FORBIDDEN);
+
+        // Allow 10.9.8.7 in config.toml and hot-reload via /reload/proxy.
+        std::fs::write(
+            &path,
+            "[ami]\nallows = [\"127.0.0.1\", \"10.9.8.7\"]\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload/proxy",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(
+            body["message"].as_str().is_some_and(|m| m.contains("ami")),
+            "{body}"
+        );
+        assert_eq!(check_from("10.9.8.7").await, StatusCode::OK);
+
+        // Revoke 10.9.8.7 and hot-reload again.
+        std::fs::write(
+            &path,
+            "[ami]\nallows = [\"127.0.0.1\"]\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        let (code, _) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload/proxy",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(check_from("10.9.8.7").await, StatusCode::FORBIDDEN);
+
+        app.token().cancel();
+    }
+
+    /// `GET /ami/v1/reload` lists the sections; `POST /ami/v1/reload` runs the
+    /// unified pipeline with per-section outcomes (all / subset / unknown id)
+    /// and reports an honest overall status.
+    #[tokio::test]
+    async fn ami_unified_reload_pipeline_lifecycle() {
+        let (_log_guard, _layer) = crate::log_reload::TestLogFilterGuard::install(
+            crate::log_reload::LevelSpec::configured(None),
+            None,
+        );
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustpbx.toml");
+        std::fs::write(&path, "[proxy]\naddr = \"0.0.0.0\"\n").unwrap();
+
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ami: Some(crate::config::AmiConfig::default()),
+                ..Default::default()
+            })
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let router = ami_router(app.clone()).with_state(app.clone());
+
+        // 1. GET lists core sections (recording + platform included).
+        let (code, body) = send_ami(&router, axum::http::Method::GET, "/ami/v1/reload", None, &[]).await;
+        assert_eq!(code, StatusCode::OK);
+        let ids: Vec<&str> = body["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        for expected in ["trunks", "routes", "acl", "recording", "platform"] {
+            assert!(ids.contains(&expected), "{ids:?}");
+        }
+        let platform = body["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "platform")
+            .unwrap();
+        assert_eq!(platform["class"], "hot");
+
+        // 2. Explicit core-section subset: all ok, details stable.
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload",
+            Some(serde_json::json!({
+                "sections": ["trunks", "routes", "acl", "recording", "platform"]
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+        let entries = body["sections"].as_array().unwrap();
+        assert_eq!(entries.len(), 5);
+        for entry in entries {
+            assert_eq!(entry["status"], "ok", "{entry}");
+        }
+        // Per-section detail survived the pipeline (metrics etc.).
+        let trunks = entries.iter().find(|s| s["id"] == "trunks").unwrap();
+        assert!(trunks["details"]["trunks_reloaded"].is_u64());
+        let platform = entries.iter().find(|s| s["id"] == "platform").unwrap();
+        assert_eq!(platform["details"]["log_level"]["active"], "info");
+
+        // 3. Empty body = every known section (core + addon ids listed by GET).
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(
+            body["status"].as_str().is_some_and(|s| s == "ok" || s == "partial"),
+            "{body}"
+        );
+        let run_ids: Vec<&str> = body["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        for expected in ["trunks", "routes", "acl", "recording", "platform", "queue"] {
+            assert!(run_ids.contains(&expected), "{run_ids:?}");
+        }
+
+        // 3. Subset selection runs exactly the requested sections.
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload",
+            Some(serde_json::json!({"sections": ["recording"]})),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+        let run = body["sections"].as_array().unwrap();
+        assert_eq!(run.len(), 1);
+        assert_eq!(run[0]["id"], "recording");
+        assert_eq!(run[0]["status"], "ok");
+        assert!(run[0]["details"]["recorder_path"].is_string());
+
+        // 4. Unknown section → error entry, overall "error"; other sections
+        //    still apply when mixed (partial).
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload",
+            Some(serde_json::json!({"sections": ["nope"]})),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["sections"][0]["id"], "nope");
+        assert_eq!(body["sections"][0]["status"], "error");
+
+        let (code, body) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload",
+            Some(serde_json::json!({"sections": ["acl", "nope"]})),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["status"], "partial");
+        assert_eq!(body["sections"][0]["status"], "ok");
+        assert_eq!(body["sections"][1]["status"], "error");
+
+        // 5. Body with unknown fields is rejected (strict contract).
+        let (code, _) = send_ami(
+            &router,
+            axum::http::Method::POST,
+            "/ami/v1/reload",
+            Some(serde_json::json!({"wat": true})),
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+        app.token().cancel();
     }
 }

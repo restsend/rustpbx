@@ -386,7 +386,9 @@ REST 端点挂载在控制台的 `api_prefix` 下（默认为 `/api`，通过 `[
 **基础 URL**：`http://<rustpbx-ip>:8080/ami/v1`
 
 - **健康状态**：`GET /health`——系统关键统计（运行时长、活动通话数、负载）。
-- **重载**：`POST /reload/trunks`、`/reload/routes`、`/reload/acl`——不重启地热重载配置。
+- **重载**：`POST /reload/trunks`、`/reload/routes`、`/reload/acl`、`/reload/proxy`、`/reload/recording`——不重启地热重载配置（`/reload/proxy` 同步热换 `trust_forward_headers`、`log_level` 与 `[ami].allows`；`/reload/recording` 热换 `[recording]` 路径、scope、上传目标与重试 worker；语法或上传目标无效时均失败回退）。
+- **统一重载**：`GET /reload` 列出全部可重载段及其生效类；`POST /reload` 传 `{"sections": ["trunks", "recording", "queue"], "sync_cluster": true}` 走统一管线（校验 → 换槽 → 通知）并逐段返回结果（`ok`/`error`，整体 `ok`/`partial`/`error`）。空 body = 全部已知段（core + addon）。旧的分段端点保留且共用同一实现。`/reload/app` 仍为 listener/连接池级重建专用。
+- **日志级别**：`GET /log_level`、`PUT /log_level`（`{"level": "debug", "revert_after_secs": 600}`）、`DELETE /log_level`——查询、调整或临时提升运行时日志级别并自动回落（附 `?sync_cluster=true` 可同步到集群对端）。
 - **关闭**：`POST /shutdown`——优雅关闭（停止接收新通话，等待活动通话结束）。
 - **对话**：`GET /dialogs`——输出内部 SIP 对话的原始状态（用于调试）。
 - **SipFlow 信令**：`GET /sipflow/flow/{call_id}`——查询 SIP 梯形时序数据。

@@ -18067,6 +18067,9 @@ model = "test-model"
     assert!(factory.create_app("realtime", Some(serde_json::json!({"preset": "inworld"})), app_ctx).await.unwrap().is_some());
     assert!(factory.create_app("realtime", Some(serde_json::json!({"preset": "missing"})), app_ctx).await.is_err());
 
+    let _log_lock = crate::log_reload::test_lock();
+    let _trust_guard =
+        crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let mut updated = config.clone();

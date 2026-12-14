@@ -406,7 +406,9 @@ Low-level system operations. Protected by IP whitelist (`[ami].allows` in config
 **Base URL**: `http://<rustpbx-ip>:8080/ami/v1`
 
 - **Health**: `GET /health` - System vital stats (uptime, active calls, load).
-- **Reload**: `POST /reload/trunks`, `/reload/routes`, `/reload/acl` - Hot reload config without restart.
+- **Reload**: `POST /reload/trunks`, `/reload/routes`, `/reload/acl`, `/reload/proxy`, `/reload/recording` - Hot reload config without restart (`/reload/proxy` also hot-reloads `trust_forward_headers`, `log_level`, and `[ami].allows`; `/reload/recording` hot-reloads `[recording]` path, scopes, upload targets, and retry worker; both fail closed on invalid directives or upload targets).
+- **Unified reload**: `GET /reload` lists every reloadable section with its effect class; `POST /reload` with `{"sections": ["trunks", "recording", "queue"], "sync_cluster": true}` runs the unified pipeline (validate → swap → notify) and returns one outcome per section (`ok`/`error`, overall `ok`/`partial`/`error`). An empty body reloads every known section (core + addon). The legacy per-section endpoints remain and share the same implementation. `/reload/app` stays the listener/pool-level rebuild path.
+- **Log level**: `GET /log_level`, `PUT /log_level` (`{"level": "debug", "revert_after_secs": 600}`), `DELETE /log_level` - Inspect, change, or temporarily raise the runtime log filter with auto-revert (pass `?sync_cluster=true` to apply to cluster peers).
 - **Shutdown**: `POST /shutdown` - Graceful shutdown (stops accepting new calls, waits for active ones).
 - **Dialogs**: `GET /dialogs` - Raw dump of internal SIP dialog states (for debugging).
 - **SipFlow signaling**: `GET /sipflow/flow/{call_id}` - Query SIP ladder data.

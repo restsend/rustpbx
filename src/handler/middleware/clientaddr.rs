@@ -15,7 +15,8 @@ use std::{
 /// `Secure` cookie attribute, ban lists). Set `trust_forward_headers = true`
 /// in the config only when RustPBX runs behind a reverse proxy that
 /// unconditionally overwrites them. Wired from `Config::trust_forward_headers`
-/// at startup in `src/builder/mod.rs`.
+/// at startup (`src/builder/mod.rs`) and hot-reloaded by
+/// `SipServerInner::reload_proxy_config` and `/reload/app`.
 static TRUST_FORWARDED_HEADERS: AtomicBool = AtomicBool::new(false);
 
 pub fn set_trust_forwarded_headers(trusted: bool) {
@@ -117,5 +118,61 @@ where
 impl fmt::Display for ClientAddr {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.addr)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TrustForwardedHeadersGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: bool,
+}
+
+#[cfg(test)]
+impl TrustForwardedHeadersGuard {
+    pub(crate) fn set(trusted: bool) -> Self {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let lock = LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = forwarded_headers_trusted();
+        set_trust_forwarded_headers(trusted);
+        Self { _lock: lock, prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TrustForwardedHeadersGuard {
+    fn drop(&mut self) {
+        set_trust_forwarded_headers(self.prev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn trust_forward_headers_switch_takes_effect_immediately_per_request() {
+        let _guard = TrustForwardedHeadersGuard::set(false);
+        let uri: Uri = "http://pbx.local/ami/v1/health".parse().unwrap();
+        let peer: SocketAddr = "10.0.0.5:43210".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9, 10.0.0.5"));
+
+        // Off: spoofable X-Forwarded-For is ignored; socket peer wins.
+        let addr = ClientAddr::from_http_parts(&uri, &headers, Some(peer));
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
+
+        // Flip on at runtime: the very next request reads the forwarded IP.
+        set_trust_forwarded_headers(true);
+        let addr = ClientAddr::from_http_parts(&uri, &headers, Some(peer));
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+
+        // Flip back off: immediately ignored again.
+        set_trust_forwarded_headers(false);
+        let addr = ClientAddr::from_http_parts(&uri, &headers, Some(peer));
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
     }
 }

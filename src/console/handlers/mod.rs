@@ -110,17 +110,25 @@ pub fn router(state: Arc<ConsoleState>) -> Router {
         .with_state(state)
 }
 
-pub async fn pending_reloads_handler(State(state): State<Arc<ConsoleState>>) -> impl IntoResponse {
+/// The pending-reload banner payload, extracted so tests (and future
+/// callers) assert on the same shape the handler serves.
+pub(crate) fn pending_reloads_json(state: &Arc<ConsoleState>) -> serde_json::Value {
     let targets = state.pending_reload_targets();
-    Json(json!({
+    json!({
         "pending": {
             "routes": targets.contains(&ReloadTarget::Routes),
             "trunks": targets.contains(&ReloadTarget::Trunks),
             "queues": targets.contains(&ReloadTarget::Queues),
             "app": targets.contains(&ReloadTarget::App),
             "acl": targets.contains(&ReloadTarget::Acl),
+            "recording": targets.contains(&ReloadTarget::Recording),
+            "platform": targets.contains(&ReloadTarget::Platform),
         }
-    }))
+    })
+}
+
+pub async fn pending_reloads_handler(State(state): State<Arc<ConsoleState>>) -> impl IntoResponse {
+    Json(pending_reloads_json(&state))
 }
 
 #[cfg(any(test, feature = "test-support"))]

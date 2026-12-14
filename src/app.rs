@@ -105,6 +105,8 @@ pub struct AppStateInner {
     pub tls_reloader: Arc<RwLock<Option<Arc<TlsReloaderRegistry>>>>,
     /// Cluster config with RwLock for live updates (written on save, read by UI).
     pub cluster_config: std::sync::RwLock<Option<ClusterConfig>>,
+    /// Live `[ami]` configuration (allowlist etc.), hot-reloaded without restart.
+    pub ami_config: arc_swap::ArcSwap<Option<crate::config::AmiConfig>>,
     /// Shared outbound dial concurrency limiter (`[outbound] max_concurrent`).
     /// Every `/ami/v1/outbound/dial` holds a permit from originate until its
     /// SSE pipeline terminates. `None` when the outbound module is disabled.
@@ -217,14 +219,30 @@ impl AppStateInner {
         self.skip_migrate
     }
 
+    /// Live recorder root directory from the current `[recording]` policy
+    /// (falls back to the boot config when no policy is installed).
+    pub fn recorder_path(&self) -> String {
+        self.sip_server
+            .inner
+            .recording_policy
+            .load()
+            .as_ref()
+            .as_ref()
+            .map(|policy| policy.recorder_path())
+            .unwrap_or_else(|| self.config().recorder_path())
+    }
+
     pub fn get_recorder_file(&self, session_id: &str) -> String {
         let sanitized_id = crate::utils::sanitize_id(session_id);
         let dir = self
-            .config()
-            .recording
+            .sip_server
+            .inner
+            .recording_policy
+            .load()
+            .as_ref()
             .as_ref()
             .map(|policy| policy.recording_output_dir(chrono::Utc::now()))
-            .unwrap_or_else(|| std::path::PathBuf::from(self.config().recorder_path()));
+            .unwrap_or_else(|| std::path::PathBuf::from(self.recorder_path()));
         if !dir.exists() {
             match std::fs::create_dir_all(&dir) {
                 Ok(_) => {
@@ -242,6 +260,45 @@ impl AppStateInner {
         let mut recorder_file = dir.join(sanitized_id);
         recorder_file.set_extension("wav");
         recorder_file.to_string_lossy().to_string()
+    }
+
+    /// Hot-reload proxy, platform (`trust_forward_headers`, `log_level`,
+    /// `[recording]`), and `[ami]` settings from disk in a single fail-closed
+    /// pass, waking recording background workers if the policy changed.
+    pub async fn reload_proxy_config(&self, config_path: &str) -> Result<String> {
+        let config = crate::config::Config::load_async(config_path)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
+        let new_ami = config.ami.clone();
+        let mut parts = self
+            .sip_server
+            .inner
+            .reload_proxy_config_loaded(config)
+            .await?;
+        let old_ami = self.ami_config.load();
+        if format!("{:?}", old_ami.as_ref()) != format!("{:?}", &new_ami) {
+            self.ami_config.store(Arc::new(new_ami));
+            parts.push("ami".to_string());
+        }
+        if let Some(runtime) = self.core.recording_upload.as_ref() {
+            runtime.notify_policy_changed();
+        }
+        Ok(crate::proxy::server::SipServerInner::format_proxy_reload_message(&parts))
+    }
+
+    /// Hot-reload `[recording]` settings from disk (fail-closed) and wake the
+    /// recording retry worker immediately so mode / path / interval changes
+    /// take effect without restarting.
+    pub async fn reload_recording_config(&self, config_path: &str) -> Result<String> {
+        let msg = self
+            .sip_server
+            .inner
+            .reload_recording_settings(config_path)
+            .await?;
+        if let Some(runtime) = self.core.recording_upload.as_ref() {
+            runtime.notify_policy_changed();
+        }
+        Ok(msg)
     }
 }
 
@@ -396,15 +453,22 @@ impl AppStateBuilder {
         let sipflow_upload_runtime = Arc::new(SipFlowUploadRuntime::new(sipflow_config_slot.clone()));
         let sipflow_upload_config: Option<crate::config::SipFlowUploadConfig> =
             sipflow_upload_runtime.config();
+        // Seed the shared recording policy slot from `[proxy.recording]` first,
+        // falling back to top-level `[recording]` (matching `reload_recording_settings`).
+        let mut initial_recording_policy = config
+            .proxy
+            .recording
+            .clone()
+            .or_else(|| config.recording.clone());
+        if let Some(ref mut policy) = initial_recording_policy
+            && policy.path.is_none()
+        {
+            policy.path = Some(crate::config::default_config_recorder_path());
+        }
         let recording_policy_slot: RecordingPolicySlot =
-            Arc::new(ArcSwap::new(Arc::new(config.recording.clone())));
+            Arc::new(ArcSwap::new(Arc::new(initial_recording_policy)));
         let recording_upload_runtime =
             Arc::new(RecordingUploadRuntime::new(recording_policy_slot.clone()));
-        let recording_upload_policy = config
-            .recording
-            .as_ref()
-            .filter(|policy| policy.uploads_recording())
-            .cloned();
 
         // Create RWI gateway early so it can be shared with call record hooks
         // (e.g. RecordingUploadHook emits RecordingMetadataAvailable after upload).
@@ -421,7 +485,6 @@ impl AppStateBuilder {
         let mut callrecord_overflow = None;
         let mut callrecord_manager = None;
         let mut recording_upload_manager: Option<RecordingUploadManager> = None;
-        let mut recording_retry_policy: Option<crate::config::RecordingPolicy> = None;
         // Late-bound handle to the SipFlow wrapper, shared with the call-record
         // upload hooks. Filled in as soon as the SIP server (owning SipFlow)
         // has been built below.
@@ -503,13 +566,15 @@ impl AppStateBuilder {
                 }
             }
 
-            if recording_upload_policy.is_some() {
+            // Always wire the recording upload hook + background S3 manager so
+            // hot-reloading `[recording]` from absent/local to http/s3 works
+            // without a process restart.
+            {
                 let (mut hook, upload_manager, _) = RecordingUploadHook::with_runtime_and_db(
                     recording_upload_runtime.clone(),
                     Some(db_conn.clone()),
                 )?;
                 recording_upload_manager = upload_manager;
-                recording_retry_policy = recording_upload_policy.clone();
                 if let Some(ref gw) = rwi_gateway {
                     hook = hook.with_rwi_gateway(gw.clone());
                 }
@@ -779,6 +844,7 @@ impl AppStateBuilder {
             console: console_state,
             tls_reloader: Arc::new(RwLock::new(Some(Arc::new(TlsReloaderRegistry::new())))),
             cluster_config: std::sync::RwLock::new(config.cluster.clone()),
+            ami_config: arc_swap::ArcSwap::from_pointee(config.ami.clone()),
             rolling: self.rolling.clone(),
             outbound_limiter: config
                 .outbound
@@ -796,15 +862,20 @@ impl AppStateBuilder {
             }
         }
 
-        if let Some(mut manager) = recording_upload_manager {
+        if let Some(manager) = recording_upload_manager {
+            let mut manager = manager.with_cancel_token(core.token.child_token());
             crate::utils::spawn(async move {
                 manager.serve().await;
             });
         }
 
-        if recording_retry_policy.is_some() {
+        // Always run the retry worker (parked with zero I/O when no remote
+        // upload policy is active; wakes immediately on policy hot-reload and
+        // exits cleanly on shutdown token cancellation).
+        {
             let worker = RecordingRetryWorker::with_runtime(recording_upload_runtime.clone())
-                .with_db(db_conn.clone());
+                .with_db(db_conn.clone())
+                .with_cancel_token(core.token.child_token());
             crate::utils::spawn(async move {
                 worker.serve().await;
             });

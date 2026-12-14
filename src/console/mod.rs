@@ -74,6 +74,13 @@ pub enum ReloadTarget {
     Queues,
     App,
     Acl,
+    /// `[recording]` / `[proxy.recording]` policy (hot-applicable; pending
+    /// means the last save failed to hot-apply).
+    Recording,
+    /// Platform & proxy settings (RTP/SIP contact, `trust_forward_headers`,
+    /// `log_level`, `[ami]`, …; hot-applicable; pending means the last save
+    /// failed to hot-apply).
+    Platform,
 }
 
 #[derive(Clone)]
@@ -1194,6 +1201,20 @@ mod tests {
         );
         state.clear_all_pending_reload();
         assert!(state.pending_reload_targets().is_empty());
+
+        // The hot-applicable sections added with the unified reload pipeline
+        // participate in the same banner contract.
+        state.mark_pending_reload(ReloadTarget::Recording);
+        state.mark_pending_reload(ReloadTarget::Platform);
+        let json = crate::console::handlers::pending_reloads_json(&state);
+        assert_eq!(json["pending"]["recording"], true);
+        assert_eq!(json["pending"]["platform"], true);
+        assert_eq!(json["pending"]["routes"], false);
+        state.clear_pending_reload(ReloadTarget::Recording);
+        state.clear_pending_reload(ReloadTarget::Platform);
+        let json = crate::console::handlers::pending_reloads_json(&state);
+        assert_eq!(json["pending"]["recording"], false);
+        assert_eq!(json["pending"]["platform"], false);
     }
 
     #[tokio::test]

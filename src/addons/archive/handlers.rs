@@ -49,13 +49,14 @@ pub async fn ui_index(
     {
         if let Some(console) = &state.console {
             let config = archive_state.config.read().unwrap().clone();
+            let recorder_path = state.recorder_path();
             let archive_dir = config
                 .as_ref()
-                .map(|c| c.effective_archive_dir(&state.config().recorder_path()))
+                .map(|c| c.effective_archive_dir(&recorder_path))
                 .unwrap_or_else(|| {
                     format!(
                         "{}/archive",
-                        state.config().recorder_path().trim_end_matches('/')
+                        recorder_path.trim_end_matches('/')
                     )
                 });
             let archives = list_archive_files(&archive_dir).await.unwrap_or_default();
@@ -85,13 +86,14 @@ pub async fn list_archives(
     Extension(archive_state): Extension<ArchiveState>,
 ) -> impl IntoResponse {
     let config = archive_state.config.read().unwrap().clone();
+    let recorder_path = state.recorder_path();
     let archive_dir = config
         .as_ref()
-        .map(|c| c.effective_archive_dir(&state.config().recorder_path()))
+        .map(|c| c.effective_archive_dir(&recorder_path))
         .unwrap_or_else(|| {
             format!(
                 "{}/archive",
-                state.config().recorder_path().trim_end_matches('/')
+                recorder_path.trim_end_matches('/')
             )
         });
     let archives = list_archive_files(&archive_dir).await.unwrap_or_default();
@@ -112,13 +114,14 @@ pub async fn delete_archive(
     }
 
     let config = archive_state.config.read().unwrap().clone();
+    let recorder_path = state.recorder_path();
     let archive_dir = config
         .as_ref()
-        .map(|c| c.effective_archive_dir(&state.config().recorder_path()))
+        .map(|c| c.effective_archive_dir(&recorder_path))
         .unwrap_or_else(|| {
             format!(
                 "{}/archive",
-                state.config().recorder_path().trim_end_matches('/')
+                recorder_path.trim_end_matches('/')
             )
         });
     let full_path = format!("{}/{}", archive_dir, payload.filename);
@@ -329,13 +332,14 @@ pub async fn manual_archive(
         .insert(task_id.clone(), task_status.clone());
 
     let config = archive_state.config.read().unwrap().clone();
+    let recorder_path = state.recorder_path();
     let archive_dir = config
         .as_ref()
-        .map(|c| c.effective_archive_dir(&state.config().recorder_path()))
+        .map(|c| c.effective_archive_dir(&recorder_path))
         .unwrap_or_else(|| {
             format!(
                 "{}/archive",
-                state.config().recorder_path().trim_end_matches('/')
+                recorder_path.trim_end_matches('/')
             )
         });
     let db = state.db().clone();
