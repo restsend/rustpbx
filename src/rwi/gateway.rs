@@ -89,15 +89,6 @@ pub type WsEventSender = mpsc::UnboundedSender<serde_json::Value>;
 
 pub type RwiGatewayRef = StdArc<RwLock<RwiGateway>>;
 
-/// Cross-node replication hook for session user data.
-///
-/// Invoked on every local change with `Some(object)` (upsert) or `None`
-/// (removal), so the cluster layer can push the change to peers. Peers apply
-/// it via [`RwiGateway::apply_remote_user_data`] and then enrich their own
-/// events — otherwise a call that migrates between nodes emits events without
-/// the business context set on the original node.
-pub type UserDataSyncHook = StdArc<dyn Fn(&SessionId, Option<serde_json::Value>) + Send + Sync>;
-
 /// Resolve an agent-stage recording identity for a call, agent and lifecycle event.
 pub type RecordingIdentityLookup = StdArc<dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync>;
 
@@ -225,8 +216,6 @@ pub struct RwiGateway {
     /// AgentRegistry at dispatch time — no per-event locator/DB query).
     client_ip_lookup: Option<ClientIpLookup>,
     recording_identity_lookup: Option<RecordingIdentityLookup>,
-    /// Optional cross-node user-data replication hook (cluster mode only).
-    user_data_sync: Option<UserDataSyncHook>,
     /// Optional handle to the CC addon's database holding the shared
     /// `cc_acd_queue` table. Injected by the CC addon at init (next to the
     /// shared-queue tracker); consumed by `queue.set_priority` so runtime
@@ -305,7 +294,6 @@ impl RwiGateway {
             node_ip: None,
             client_ip_lookup: None,
             recording_identity_lookup: None,
-            user_data_sync: None,
             shared_queue_db: None,
         }
     }
@@ -342,14 +330,13 @@ impl RwiGateway {
         self.recording_identity_lookup = lookup;
     }
 
-    /// Install (or clear) the cross-node user-data replication hook. When set,
-    /// every successful [`Self::set_user_data`] / [`Self::remove_user_data`]
-    /// also publishes the change to cluster peers.
-    pub fn set_user_data_sync(&mut self, hook: Option<UserDataSyncHook>) {
-        self.user_data_sync = hook;
-    }
-
     /// Apply a user-data change replicated from a peer node.
+    ///
+    /// Session user data is node-local state (#11) — this node never
+    /// replicates its own changes outward. The receive side stays live for
+    /// one release so peers on older builds that still broadcast do not 404
+    /// during a rolling upgrade; once the cluster is uniformly upgraded the
+    /// broadcast ceases everywhere and this becomes unreachable.
     ///
     /// Does NOT re-broadcast (avoids a replication storm) and does NOT emit a
     /// `call_userdata_updated` event (peers observe the change silently, then
@@ -838,11 +825,9 @@ impl RwiGateway {
                 user_data: serde_json::Value::Object(data.clone()),
             });
         }
-        // Replicate to peers (cluster mode) so calls that migrate to another
-        // node still enrich their events with this context.
-        if let Some(hook) = &self.user_data_sync {
-            hook(session_id, Some(serde_json::Value::Object(data)));
-        }
+        // Session user data is node-local state (#11): never replicated
+        // outward. The `apply_remote_user_data` receive side exists only for
+        // the mixed-version rolling window (see its doc).
         Ok(())
     }
 
@@ -889,13 +874,11 @@ impl RwiGateway {
     }
 
     /// Remove all user data for the given session (call hangup cleanup,
-    /// same lifecycle as the call-meta store). Also tells cluster peers to
-    /// request removal of their replicated copy after local consumers finish.
+    /// same lifecycle as the call-meta store). Node-local state (#11): the
+    /// removal is never pushed to peers; the `/cluster/event/user_data`
+    /// receive side exists only for the mixed-version rolling window.
     pub fn remove_user_data(&mut self, session_id: &SessionId) {
-        let existed = self.request_user_data_removal(session_id);
-        if existed && let Some(hook) = &self.user_data_sync {
-            hook(session_id, None);
-        }
+        let _existed = self.request_user_data_removal(session_id);
     }
 
     fn request_user_data_removal(&mut self, session_id: &SessionId) -> bool {
@@ -2050,11 +2033,6 @@ mod tests {
         let mut gw = RwiGateway::new();
         let mut rx = setup_owned_call(&mut gw, "sess-1");
         let session_id = "sess-1".to_string();
-        let log = StdArc::new(parking_lot::Mutex::new(Vec::new()));
-        let hook_log = log.clone();
-        gw.set_user_data_sync(Some(StdArc::new(move |sid: &SessionId, data| {
-            hook_log.lock().push((sid.clone(), data));
-        })));
         gw.apply_remote_user_data(&session_id, Some(serde_json::json!({"ticket": ""})));
         gw.initialize_user_data(
             &session_id,
@@ -2080,10 +2058,6 @@ mod tests {
         assert_eq!(event["user_data"]["context"], "context_test");
         gw.call_finished(&session_id);
         assert!(gw.get_user_data(&session_id).is_empty());
-        let entries = log.lock();
-        assert_eq!(entries.len(), 2, "one initialization and one removal");
-        assert_eq!(entries[0].1.as_ref().unwrap()["context"], "context_test");
-        assert!(entries[1].1.is_none());
     }
 
     #[tokio::test]
@@ -2271,31 +2245,6 @@ mod tests {
             gw.enrich_flat_event(flat.clone()).payload["user_data"],
             serde_json::json!({})
         );
-    }
-
-    /// The cluster replication hook must fire on both upsert and removal so
-    /// peers track the full lifecycle.
-    #[tokio::test]
-    async fn test_user_data_sync_hook_fires_on_set_and_remove() {
-        let mut gw = RwiGateway::new();
-        let _rx = setup_owned_call(&mut gw, "sess-1");
-        type Log = StdArc<parking_lot::Mutex<Vec<(String, Option<serde_json::Value>)>>>;
-        let log: Log = StdArc::new(parking_lot::Mutex::new(Vec::new()));
-        let log2 = log.clone();
-        gw.set_user_data_sync(Some(StdArc::new(move |sid: &SessionId, data| {
-            log2.lock().push((sid.clone(), data));
-        })));
-
-        let mut data = serde_json::Map::new();
-        data.insert("crm_id".to_string(), serde_json::json!("C-1"));
-        gw.set_user_data(&"sess-1".to_string(), data).unwrap();
-        gw.call_finished(&"sess-1".to_string());
-
-        let entries = log.lock();
-        assert_eq!(entries.len(), 2, "one upsert + one removal");
-        assert_eq!(entries[0].0, "sess-1");
-        assert_eq!(entries[0].1.as_ref().unwrap()["crm_id"], "C-1");
-        assert!(entries[1].1.is_none(), "removal must replicate as null");
     }
 
     #[test]

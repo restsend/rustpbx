@@ -313,9 +313,14 @@ pub fn uui_param_present(headers: &[Header], keys: &[&str]) -> bool {
 
 /// Read one parameter from the first `User-to-User` header carrying it.
 /// Generalization of [`uui_param_present`] for consumers that need the value
-/// (e.g. the hold-music selection, `hold-music=`).
-pub fn uui_param_from_headers(headers: &[Header], key: &str) -> Option<String> {
-    headers.iter().find_map(|h| {
+/// (e.g. the hold-music selection, `hold-music=`). Accepts any header
+/// iterator — a slice's `iter()` or `rsipstack::sip::Headers::iter()` — so
+/// hot paths need not clone the header list.
+pub fn uui_param_from_headers<'a>(
+    headers: impl IntoIterator<Item = &'a Header>,
+    key: &str,
+) -> Option<String> {
+    headers.into_iter().find_map(|h| {
         h.name()
             .eq_ignore_ascii_case(UUI_HEADER_NAME)
             .then(|| uui_param(&h.value(), key))

@@ -345,9 +345,10 @@ impl SipSession {
         request_headers: &[rsipstack::sip::Header],
     ) -> Option<crate::call::domain::MediaSource> {
         // 1. re-INVITE UUI `hold-music=` parameter (standard carrier).
-        if let Some(val) =
-            crate::call::uui::uui_param_from_headers(request_headers, HOLD_MUSIC_UUI_PARAM)
-        {
+        if let Some(val) = crate::call::uui::uui_param_from_headers(
+            request_headers.iter(),
+            HOLD_MUSIC_UUI_PARAM,
+        ) {
             return Some(Self::parse_hold_music_value(&val));
         }
         // 2. Legacy X-Hold-Music header (one release window, then removed).

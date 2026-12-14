@@ -42,12 +42,13 @@ impl JwtAuthBackend {
 /// scheme first (several SIP stacks allow multiple Authorization headers and
 /// the digest challenge/response rides the same field — only the Bearer
 /// scheme is consumed here), then the legacy configured header (warns).
-pub(crate) fn extract_sip_jwt(
-    headers: &[Header],
+pub(crate) fn extract_sip_jwt<'a>(
+    headers: impl IntoIterator<Item = &'a Header>,
     legacy_header_name: &str,
 ) -> Option<(String, &'static str)> {
+    let headers: Vec<&Header> = headers.into_iter().collect();
     // 1. Standard: `Authorization: Bearer <token>`.
-    for header in headers {
+    for header in &headers {
         let value = match header {
             Header::Authorization(auth) => auth.value(),
             Header::Other(name, value) if name.eq_ignore_ascii_case("Authorization") => value,
@@ -87,8 +88,8 @@ impl AuthBackend for JwtAuthBackend {
         original: &rsipstack::sip::Request,
         _cookie: &TransactionCookie,
     ) -> Result<Option<SipUser>, AuthError> {
-        let headers: Vec<Header> = original.headers.iter().cloned().collect();
-        let Some((jwt, carrier)) = extract_sip_jwt(&headers, &self.sip_header_name) else {
+        let Some((jwt, carrier)) = extract_sip_jwt(original.headers.iter(), &self.sip_header_name)
+        else {
             return Ok(None);
         };
 

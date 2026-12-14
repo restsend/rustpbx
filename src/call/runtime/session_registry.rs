@@ -4,6 +4,31 @@
 //! *"which cluster node owns call X?"* — the foundation for routing
 //! supervisor / console / RWI commands to the node hosting a live session.
 //!
+//! ## Transitional-surface verdict (C6 review)
+//!
+//! Three surfaces were evaluated and settled as deliberate, not transitional:
+//!
+//! - **Legacy alias rows** (`direction = "alias:<session_id>"`, written before
+//!   the `target_session_id` column existed): the read compatibility in
+//!   [`SessionInfo::canonical_session_id`] / [`SessionInfo::is_alias`] **is
+//!   kept** for the mixed-version rolling window — an older peer in the same
+//!   cluster still writes the prefix form, and every node must resolve the
+//!   aliases it writes. The surface self-cleans: rows live at most
+//!   `session_max_age_secs` (default 12h) before the age sweeper reclaims
+//!   them, so once the cluster is uniformly upgraded no legacy row can exist.
+//!   Removing the read early would break cross-node call lookup mid-roll.
+//! - **Three backends** (noop / memory / db) are a deployment selection, not
+//!   duplication: noop = single-node or explicitly disabled, memory =
+//!   cluster peers with an in-process map (small deploys that accept
+//!   per-node routing knowledge), db = the cluster default with shared
+//!   ownership. See the backend selection in `SipServerBuilder::build`.
+//! - **Not folded with `ActiveProxyCallRegistry`**: this registry answers
+//!   *"which node"* (cluster ownership, sweepable rows, cross-node reads),
+//!   the active-call registry answers *"give me the live handle on this
+//!   node"* (process-local DashMaps holding `SipSessionHandle`s, heartbeats,
+//!   context meta). Folding would force one store to serve both consistency
+//!   models; see `active_call_registry.rs` for the paired verdict.
+//!
 //! ## Design
 //!
 //! - [`SessionRegistry`] is a backend-agnostic trait.  Two real backends are

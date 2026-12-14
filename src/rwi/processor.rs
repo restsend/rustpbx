@@ -218,6 +218,14 @@ impl RwiCommandProcessor {
         Some(TransferNotifyListener { server, tx, cancel })
     }
 
+    /// Try the unified session-runtime path (`rwi_to_call_command` adapter →
+    /// `CallCommand`) for the simple session-scoped subset.
+    ///
+    /// Returns `None` when the command is not session-dispatchable — the
+    /// processor's own handlers own everything else (orchestration over
+    /// several sessions, queue/conference/transfer state, event-emitting
+    /// wrappers like `call_hold`). See `call/adapters/rwi_adapter.rs` for the
+    /// layering contract; the split is intentional, not transitional.
     fn dispatch_unified_command(
         &self,
         call_id: &str,
