@@ -357,6 +357,25 @@ what the queue-side events of that queue access carry: the data written to
 the session the queue runs in is what the agent leg's `call_ringing` /
 `call_answered` / `call_hangup` report.
 
+An explicit empty object is a value: writing `{}` clears the session's object
+and, like any other object, wins over a farther session's data.
+
+When a leg is dispatched to another node (the agent is registered on a
+cluster peer), the dispatching session's object is frozen when the dispatch
+INVITE leaves and installed on the agent's node as the leg's own object
+before the leg's first callback — so the order above holds without waiting
+for a replicated copy. This covers queue dispatches and consult legs. An
+object up to 3500 bytes serialized rides in the INVITE; a larger one (up to
+the 16 KiB limit) is fetched from the dispatching node while the leg is
+created, bounded to one second. Should that node not answer the fetch, the
+leg follows the order above on its own node.
+
+The dispatched object is the leg's own object for the rest of the leg's
+lifetime: a later `call.set_userdata` on the routing session or on the root
+changes their events and later dispatches, not this leg's callbacks. To
+change what one leg reports, call `call.set_userdata` with that leg's own
+session id (the `call_id` of its events).
+
 ### 5.3 Media Commands
 
 | Command | Description |

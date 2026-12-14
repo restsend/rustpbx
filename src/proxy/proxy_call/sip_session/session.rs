@@ -2407,6 +2407,69 @@ impl SipSession {
             .await
     }
 
+    /// Total time a leg creation may spend fetching a dispatch object that
+    /// could not ride the INVITE. A LAN round trip is milliseconds; the bound
+    /// only matters when the dispatching node's HTTP endpoint is down while
+    /// its SIP is not.
+    const DISPATCH_USER_DATA_PULL_BUDGET: Duration = Duration::from_secs(1);
+
+    /// The object a dispatch INVITE carried by name: the resolved
+    /// `user_data` of session `source`, read from the node hosting it — the
+    /// same owner-routed `userdata get` that `call.get_userdata` uses. `None`
+    /// when the owner does not answer within
+    /// [`Self::DISPATCH_USER_DATA_PULL_BUDGET`]; the caller then keeps the
+    /// plain nearest-object order, exactly as if nothing had been carried.
+    async fn fetch_dispatch_user_data(
+        server: &SipServerRef,
+        source: &str,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let self_node_id = server
+            .cluster_self_addr
+            .as_ref()
+            .map(|addr| addr.to_string());
+        let ami_path = server
+            .proxy_config
+            .load()
+            .ami_path
+            .clone()
+            .unwrap_or_else(|| crate::config::DEFAULT_AMI_PATH.to_string());
+        let fetched = tokio::time::timeout(
+            Self::DISPATCH_USER_DATA_PULL_BUDGET,
+            crate::proxy::cluster_forward::routed_op_on_owner(
+                &server.session_registry,
+                &server.cluster_peers,
+                self_node_id.as_deref(),
+                &ami_path,
+                &server.http_client,
+                source,
+                &crate::proxy::cluster_forward::UserdataOp::Get,
+            ),
+        )
+        .await;
+        let data = match fetched {
+            Ok(crate::proxy::cluster_forward::OwnerOpOutcome::Applied(status, body))
+                if status == reqwest::StatusCode::OK =>
+            {
+                body.get("data")
+                    .and_then(|data| data.as_object())
+                    .cloned()
+            }
+            _ => None,
+        };
+        if data.is_none() {
+            metrics::counter!(
+                "rwi_dispatch_user_data_carry_fallback_total",
+                "reason" => "pull_failed"
+            )
+            .increment(1);
+            warn!(
+                source,
+                "dispatch user_data could not be fetched from its owner — the leg keeps the nearest-object order"
+            );
+        }
+        data
+    }
+
     async fn serve_inner(
         server: SipServerRef,
         context: CallContext,
@@ -2472,32 +2535,52 @@ impl SipSession {
             }
         }
 
-        // Cross-node dispatch carry (split_peer_dispatch): the dispatching
-        // node freezes its resolved user_data into the INVITE — install it as
-        // this leg's own data BEFORE any callback, so the first
-        // ringing/answered already carry the current queue access's business
-        // data. Cluster user_data replication is fire-and-forget and can land
-        // after them (production 2026-12-11: callbacks with an EMPTY
-        // kz_GVPID). Only cluster-peer sources are trusted to carry it; the
-        // header is stamped only for agent-facing peer dispatches, and an
-        // installed own entry also pins the leg against later rewrites of the
-        // routing session (attempt-scoped attribution).
+        // Cross-node dispatch carry: the dispatching node freezes its resolved
+        // user_data into the INVITE — install it as this leg's own data
+        // BEFORE any callback, so the first ringing/answered already carry the
+        // current queue access's business data. Cluster user_data replication
+        // is fire-and-forget and can land after them (production 2026-12-11:
+        // callbacks with an EMPTY kz_GVPID). Only cluster-peer sources are
+        // trusted to carry it; the header is stamped only for agent-facing
+        // peer dispatches, and an installed own entry also pins the leg
+        // against later rewrites of the routing session (attempt-scoped
+        // attribution). An object too large for the INVITE arrives by name
+        // and is fetched from its owner here — still before any callback.
         if let Some(ref gateway) = server.rwi_gateway
             && SipSession::from_cluster_peer(&server, &session.context.cookie)
-            && let Some(header) = server_dialog
-                .initial_request()
-                .headers
-                .iter()
-                .find(|header| header.name().eq_ignore_ascii_case(
-                    crate::call::session_id::DISPATCH_USER_DATA_HEADER,
-                ))
-            && let Some(carried) = crate::call::session_id::carried_dispatch_user_data(
-                &header.value(),
-            )
         {
-            gateway
-                .write()
-                .apply_remote_user_data(&session_id, Some(serde_json::Value::Object(carried)));
+            // Owned copies only: nothing may borrow the request across the fetch.
+            let (inline, pull_from) = {
+                let initial = server_dialog.initial_request();
+                let dispatch_header = |name: &str| {
+                    initial
+                        .headers
+                        .iter()
+                        .find(|header| header.name().eq_ignore_ascii_case(name))
+                };
+                let inline = dispatch_header(crate::call::session_id::DISPATCH_USER_DATA_HEADER)
+                    .and_then(|header| {
+                        crate::call::session_id::carried_dispatch_user_data(header.value())
+                    });
+                let pull_from = dispatch_header(
+                    crate::call::session_id::DISPATCH_USER_DATA_PULL_HEADER,
+                )
+                .map(|header| header.value().trim().to_string())
+                .filter(|source| !source.is_empty());
+                (inline, pull_from)
+            };
+            let carried = match inline {
+                Some(carried) => Some(carried),
+                None => match pull_from {
+                    Some(source) => Self::fetch_dispatch_user_data(&server, &source).await,
+                    None => None,
+                },
+            };
+            if let Some(carried) = carried {
+                gateway
+                    .write()
+                    .apply_remote_user_data(&session_id, Some(serde_json::Value::Object(carried)));
+            }
         }
 
         session.reporter = Some(CallReporter {
@@ -19613,21 +19696,37 @@ impl SipSession {
                 crate::call::uui::build_uui_header(root, None, None, None, Some(role))
             };
             headers.push(uui);
-            if split_peer_dispatch
+            // Every agent-facing dial that leaves for another node — not only
+            // a `split_peer_dispatch`. That flag also requires the dialing
+            // session to be trunk-rooted, which a consult session (or any
+            // call that did not arrive over a trunk) never is: its cross-node
+            // consult leg then had no object of its own and reported the
+            // root's replica (review 2026-12-14 §B). The receiving side
+            // trusts the cluster peer alone and needs no other condition.
+            if route_via_home_proxy
                 && let Some(ref gateway) = self.server.rwi_gateway
             {
-                // Freeze the dispatching (routing) session's resolved
-                // user_data into the dispatch INVITE: the agent-home node
-                // installs it at leg creation, so the first ringing/answered
-                // callbacks already carry the current queue access's business
-                // data. Cluster user_data replication is fire-and-forget and
-                // races immediate cross-node dispatch (production
-                // 2026-12-11: callbacks with an EMPTY kz_GVPID).
-                let snapshot = gateway.read().get_user_data(&self.context.session_id);
-                if let Some(header) =
-                    crate::call::session_id::dispatch_user_data_header(&snapshot)
-                {
-                    headers.push(header);
+                // Freeze the dispatching session's resolved user_data into the
+                // dispatch INVITE: the agent-home node installs it at leg
+                // creation, so the first ringing/answered callbacks already
+                // carry the current queue access's business data. Cluster
+                // user_data replication is fire-and-forget and races
+                // immediate cross-node dispatch (production 2026-12-11:
+                // callbacks with an EMPTY kz_GVPID). An explicit clear
+                // travels like any other object; only a session whose chain
+                // holds no object at all carries nothing. An object too large
+                // for the INVITE travels by name instead.
+                let resolved = gateway
+                    .read()
+                    .resolved_user_data(&self.context.session_id);
+                if let Some(snapshot) = resolved {
+                    match crate::call::session_id::dispatch_user_data_header(&snapshot) {
+                        Some(header) => headers.push(header),
+                        None => headers.push(rsipstack::sip::Header::Other(
+                            crate::call::session_id::DISPATCH_USER_DATA_PULL_HEADER.to_string(),
+                            self.context.session_id.clone(),
+                        )),
+                    }
                 }
             }
             Self::agent_leg_call_id(&base, seq)

@@ -44,38 +44,47 @@ use rsipstack::sip::{Header, HeadersExt, Param, Request, ToTypedHeader};
 pub(crate) const PEER_REENTRY_ROOT_HEADER: &str = "X-RustPBX-Reentry-Root";
 pub(crate) const PEER_REENTRY_FROM_PARAM: &str = "rustpbx-reentry-v1";
 
-/// Cross-node queue dispatch carries the dispatching (routing) session's
-/// resolved user_data so the agent-home node installs it at leg creation —
-/// cluster user_data replication is fire-and-forget and can land AFTER the
-/// first ringing/answered callbacks (production 2026-12-11: agent callbacks
-/// with an EMPTY kz_GVPID on immediate cross-node dispatch).
+/// A cross-node agent-facing dial (queue dispatch, consult leg) carries the
+/// dispatching session's resolved user_data so the agent-home node installs
+/// it at leg creation — cluster user_data replication is fire-and-forget and
+/// can land AFTER the first ringing/answered callbacks (production
+/// 2026-12-11: agent callbacks with an EMPTY kz_GVPID on immediate
+/// cross-node dispatch).
 pub(crate) const DISPATCH_USER_DATA_HEADER: &str = "X-RustPBX-Dispatch-UserData";
-/// Keep the dispatch INVITE datagram well below fragmentation scale; over-cap
-/// snapshots fall back to the fire-and-forget cluster replication.
+/// An object too large for the INVITE travels by name instead: the value is
+/// the dispatching session's id, and the agent-home node fetches the object
+/// from the node hosting that session while the leg is created.
+pub(crate) const DISPATCH_USER_DATA_PULL_HEADER: &str = "X-RustPBX-Dispatch-UserData-Pull";
+/// The inter-node hop is UDP and rsipstack reads datagrams of at most 8 KiB:
+/// a larger object cannot ride the INVITE at all.
 pub(crate) const DISPATCH_USER_DATA_MAX_BYTES: usize = 3500;
 
 /// Freeze a dispatching session's resolved user_data into a dispatch INVITE
-/// header. `None` when the object is empty or over the size cap (the receiver
-/// then keeps its own resolution order — own → routing → root).
+/// header — an empty object included: an explicit clear is a value and wins
+/// over a farther session's older object exactly like any other. Callers pass
+/// a RESOLVED object, never a default: a session whose chain holds no object
+/// at all carries nothing.
+///
+/// `None` when the object is over the size cap; the caller then names the
+/// dispatching session in [`DISPATCH_USER_DATA_PULL_HEADER`] instead. Neither
+/// road falls back to the fire-and-forget replication — that is the race the
+/// carry exists for.
 pub(crate) fn dispatch_user_data_header(
     data: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<Header> {
-    if data.is_empty() {
-        return None;
-    }
     let body = serde_json::Value::Object(data.clone()).to_string();
     if body.len() > DISPATCH_USER_DATA_MAX_BYTES {
-        // 可观测性（复核非阻塞细节 2）：超限回落集群异步复制时留下计数，
-        // 便于线上确认回落频率与是否需要上调携带上限。
+        // Observability (review detail 2): count the dispatches that take the
+        // fetch road, to see how often it happens in production.
         metrics::counter!(
             "rwi_dispatch_user_data_carry_fallback_total",
             "reason" => "over_cap"
         )
         .increment(1);
-        tracing::warn!(
+        tracing::debug!(
             size = body.len(),
             cap = DISPATCH_USER_DATA_MAX_BYTES,
-            "dispatch user_data over carry cap — falling back to cluster replication"
+            "dispatch user_data over the inline carry cap — the agent node fetches it instead"
         );
         return None;
     }
@@ -86,14 +95,15 @@ pub(crate) fn dispatch_user_data_header(
 }
 
 /// Parse the carried user_data back out of a dispatch INVITE header value.
-/// `None` = malformed / empty / over cap — the receiver keeps its existing
-/// resolution order (own → routing → root).
+/// An empty object parses as itself (an explicit clear). `None` = malformed
+/// or over the size cap — the receiver then keeps its own resolution order
+/// (own → routing → root).
 pub(crate) fn carried_dispatch_user_data(
     value: &str,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let parsed: serde_json::Value = serde_json::from_str(value.trim()).ok()?;
     let obj = parsed.as_object()?.clone();
-    if obj.is_empty() || serde_json::to_vec(&obj).ok()?.len() > DISPATCH_USER_DATA_MAX_BYTES {
+    if serde_json::to_vec(&obj).ok()?.len() > DISPATCH_USER_DATA_MAX_BYTES {
         return None;
     }
     Some(obj)
@@ -1187,15 +1197,40 @@ mod tests {
         let carried = carried_dispatch_user_data(&header.value()).expect("roundtrip");
         assert_eq!(&carried, &data);
 
-        // Empty object: nothing to carry.
-        assert!(dispatch_user_data_header(&serde_json::Map::new()).is_none());
-
-        // Over the carry cap: fall back to cluster replication (no header).
-        let mut huge = serde_json::Map::new();
-        huge.insert(
-            "blob".into(),
-            serde_json::json!("x".repeat(DISPATCH_USER_DATA_MAX_BYTES)),
+        // An explicit clear is a value: it rides the dispatch and parses back
+        // as an empty object — never as "nothing carried".
+        let header = dispatch_user_data_header(&serde_json::Map::new())
+            .expect("an explicit clear carries");
+        assert!(
+            carried_dispatch_user_data(&header.value())
+                .expect("an explicit clear roundtrips")
+                .is_empty()
         );
+
+        // Exactly at the carry cap still rides the INVITE.
+        let mut at_cap = serde_json::Map::new();
+        at_cap.insert("kz_GVPID".into(), serde_json::json!("s_1700000634"));
+        at_cap.insert("blob".into(), serde_json::json!(""));
+        let base = serde_json::Value::Object(at_cap.clone()).to_string().len();
+        at_cap.insert(
+            "blob".into(),
+            serde_json::json!("x".repeat(DISPATCH_USER_DATA_MAX_BYTES - base)),
+        );
+        assert_eq!(
+            serde_json::Value::Object(at_cap.clone()).to_string().len(),
+            DISPATCH_USER_DATA_MAX_BYTES
+        );
+        let header = dispatch_user_data_header(&at_cap).expect("an object at the cap carries");
+        assert_eq!(
+            carried_dispatch_user_data(&header.value()).as_ref(),
+            Some(&at_cap)
+        );
+
+        // Over the carry cap nothing rides the INVITE — the dial names the
+        // dispatching session in the pull header instead — and a peer that
+        // pushes an over-cap header is not honoured.
+        let mut huge = at_cap;
+        huge.insert("blob".into(), serde_json::json!("x".repeat(DISPATCH_USER_DATA_MAX_BYTES)));
         assert!(dispatch_user_data_header(&huge).is_none());
         assert!(carried_dispatch_user_data(&serde_json::Value::Object(huge).to_string()).is_none());
     }

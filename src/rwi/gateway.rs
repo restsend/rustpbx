@@ -788,13 +788,25 @@ impl RwiGateway {
         &self,
         session_id: &SessionId,
     ) -> serde_json::Map<String, serde_json::Value> {
+        self.resolved_user_data(session_id).unwrap_or_default()
+    }
+
+    /// The object a leg of `session_id` reports, resolved through its chain
+    /// ([`Self::resolve_user_data`]). `None` when no session of the chain
+    /// holds an object; `Some` of an empty map for an explicit clear. The two
+    /// are different facts and a caller that freezes the value (the dispatch
+    /// carry) must keep them apart: a clear has to travel, "nothing" must not
+    /// be turned into one.
+    pub(crate) fn resolved_user_data(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
         let meta = self.meta_store.get_sync(session_id);
         self.resolve_user_data(
             session_id,
             meta.as_ref().and_then(|meta| meta.routing_session_id.as_deref()),
             meta.as_ref().and_then(|meta| meta.session_id.as_deref()),
         )
-        .unwrap_or_default()
     }
 
     /// The business data of a leg, from the nearest session that holds an
@@ -2087,6 +2099,37 @@ mod tests {
         assert_eq!(
             gw.enrich_flat_event(&flat).payload["user_data"],
             serde_json::json!({})
+        );
+    }
+
+    /// A leg that has no object at all and a leg whose root was explicitly
+    /// cleared both read as "empty" through [`RwiGateway::get_user_data`].
+    /// `resolved_user_data` keeps them apart: the dispatch carry must travel
+    /// for the clear and must not for "nothing".
+    #[tokio::test]
+    async fn test_resolved_user_data_tells_no_object_from_an_explicit_clear() {
+        let mut gw = RwiGateway::new();
+        let mut rx = setup_owned_call(&mut gw, "routing-1");
+        gw.meta_store.insert(
+            "child-1".to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("routing-1".to_string()),
+                ..Default::default()
+            },
+        );
+
+        // Nothing was written anywhere on the chain.
+        assert!(gw.resolved_user_data(&"child-1".into()).is_none());
+        assert!(gw.get_user_data(&"child-1".into()).is_empty());
+
+        gw.set_user_data(&"routing-1".to_string(), serde_json::Map::new())
+            .unwrap();
+        let _ = rx.recv().await.unwrap(); // consume call_userdata_updated
+
+        // The root was explicitly cleared: the leg resolves an empty object.
+        assert_eq!(
+            gw.resolved_user_data(&"child-1".into()),
+            Some(serde_json::Map::new())
         );
     }
 
