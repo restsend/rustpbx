@@ -1,6 +1,5 @@
 #[cfg(test)]
 mod tests {
-    use arc_swap::ArcSwap;
     use axum::{Json, Router, routing::post};
     use rustpbx::call::{DialStrategy, DialplanFlow, SipUser, TransactionCookie};
     use rustpbx::config::{HttpRouterConfig, MediaProxyMode, RtpConfig};
@@ -25,6 +24,26 @@ mod tests {
                 None,
             ))
         }
+    }
+
+    async fn test_server_with(
+        rtp_config: RtpConfig,
+        network_profiles: Vec<rustpbx::config::NetworkProfile>,
+        default_profile_id: Option<String>,
+    ) -> rustpbx::proxy::server::SipServerRef {
+        let mut proxy_cfg = rustpbx::config::ProxyConfig::default();
+        proxy_cfg.media_proxy = MediaProxyMode::None;
+        let mut builder = rustpbx::proxy::server::SipServerBuilder::new(Arc::new(proxy_cfg))
+            .with_no_bind(true)
+            .with_rtp_config(rtp_config);
+        if !network_profiles.is_empty() {
+            builder = builder.with_network_profiles(network_profiles, default_profile_id);
+        }
+        builder.build().await.unwrap().get_inner()
+    }
+
+    async fn default_test_server() -> rustpbx::proxy::server::SipServerRef {
+        test_server_with(RtpConfig::default(), Vec::new(), None).await
     }
 
     /// Trunk registry holding `trunks`.
@@ -98,26 +117,13 @@ mod tests {
             timeout_ms: Some(1000),
         };
         let data_context = data_context(trunks).await;
-        if !network_profiles.is_empty() {
-            let default_profile = network_profiles
-                .iter()
-                .find(|p| p.id == default_profile_id)
-                .cloned()
-                .unwrap_or_else(|| rustpbx::config::Config::default().default_network_profile());
-            data_context.trunk_registrar().set_network_profiles(
-                network_profiles,
-                default_profile,
-                rustpbx::config::ProxyConfig::default(),
-            );
-        }
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context,
-        );
+        let server = test_server_with(
+            RtpConfig::default(),
+            network_profiles,
+            Some(default_profile_id.to_string()),
+        )
+        .await;
+        let router = HttpCallRouter::new(config, data_context);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -143,6 +149,7 @@ mod tests {
                 Box::new(StubRouteInvite),
                 &caller,
                 &cookie,
+                &server,
             )
             .await
     }
@@ -260,14 +267,8 @@ mod tests {
             timeout_ms: Some(1000),
         };
 
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = default_test_server().await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -312,7 +313,7 @@ mod tests {
         let route_invite = Box::new(DummyRouteInvite);
 
         let dialplan = router
-            .resolve(&request, route_invite, &caller, &cookie)
+            .resolve(&request, route_invite, &caller, &cookie, &server)
             .await
             .unwrap();
 
@@ -356,14 +357,8 @@ mod tests {
             timeout_ms: Some(1000),
         };
 
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = default_test_server().await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -405,7 +400,7 @@ mod tests {
         }
 
         let dialplan = router
-            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie)
+            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie, &server)
             .await
             .unwrap();
 
@@ -522,14 +517,8 @@ mod tests {
             timeout_ms: Some(1000),
         };
 
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = default_test_server().await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -573,7 +562,7 @@ mod tests {
         let route_invite = Box::new(DummyRouteInvite);
 
         let result = router
-            .resolve(&request, route_invite, &caller, &cookie)
+            .resolve(&request, route_invite, &caller, &cookie, &server)
             .await;
 
         match result {
@@ -626,14 +615,8 @@ mod tests {
             timeout_ms: Some(1000),
         };
 
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = default_test_server().await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -675,7 +658,7 @@ mod tests {
         }
 
         let result = router
-            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie)
+            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie, &server)
             .await;
 
         let err = result.expect_err("abort should return error");
@@ -722,14 +705,8 @@ mod tests {
             timeout_ms: Some(1000),
         };
 
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = default_test_server().await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -765,7 +742,7 @@ mod tests {
         }
 
         let result = router
-            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie)
+            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie, &server)
             .await;
 
         let err = result.expect_err("reject should return error");
@@ -805,14 +782,8 @@ mod tests {
             timeout_ms: Some(1000),
         };
 
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = default_test_server().await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -848,7 +819,7 @@ mod tests {
         }
 
         let result = router
-            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie)
+            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie, &server)
             .await;
 
         let err = result.expect_err("abort should return error");
@@ -900,14 +871,8 @@ mod tests {
             timeout_ms: Some(1000),
         };
 
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = default_test_server().await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -943,7 +908,7 @@ mod tests {
         }
 
         let dialplan = router
-            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie)
+            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie, &server)
             .await
             .unwrap();
 
@@ -1013,14 +978,8 @@ mod tests {
             ..Default::default()
         };
 
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(rtp_config)),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = test_server_with(rtp_config, Vec::new(), None).await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -1056,7 +1015,7 @@ mod tests {
         }
 
         let dialplan = router
-            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie)
+            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie, &server)
             .await
             .unwrap();
 
@@ -1103,14 +1062,8 @@ mod tests {
             timeout_ms: Some(1000),
         };
 
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = default_test_server().await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -1154,7 +1107,7 @@ mod tests {
         let route_invite = Box::new(DummyRouteInvite);
 
         let dialplan = router
-            .resolve(&request, route_invite, &caller, &cookie)
+            .resolve(&request, route_invite, &caller, &cookie, &server)
             .await
             .unwrap();
 
@@ -1204,14 +1157,8 @@ mod tests {
             fallback_to_static: false,
             timeout_ms: Some(1000),
         };
-        let router = HttpCallRouter::new(
-            config,
-            ArcSwap::new(Arc::new(RtpConfig::default())),
-            ArcSwap::new(Arc::new(MediaProxyMode::None)),
-            true,
-            None,
-            data_context(Default::default()).await,
-        );
+        let server = default_test_server().await;
+        let router = HttpCallRouter::new(config, data_context(Default::default()).await);
 
         let request = rsipstack::sip::Request {
             method: rsipstack::sip::Method::Invite,
@@ -1241,7 +1188,7 @@ mod tests {
         }
 
         let dialplan = router
-            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie)
+            .resolve(&request, Box::new(DummyRouteInvite), &caller, &cookie, &server)
             .await
             .unwrap();
 
@@ -1620,7 +1567,7 @@ mod tests {
             "action": "forward", "targets": ["sip:legacy@example.com"]
         })).await.unwrap();
         assert!(plan.caller_media_network.external_ip.is_none());
-        assert!(plan.caller_media_network.bind_ip.is_none());
+        assert_eq!(plan.caller_media_network.bind_ip, plan.media.bind_ip);
     }
 
     #[tokio::test]

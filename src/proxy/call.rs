@@ -87,6 +87,7 @@ pub trait CallRouter: Send + Sync {
         route_invite: Box<dyn RouteInvite>,
         caller: &SipUser,
         cookie: &TransactionCookie,
+        server: &crate::proxy::server::SipServerInner,
     ) -> Result<Dialplan, RouteError>;
 }
 
@@ -1984,7 +1985,7 @@ impl CallModule {
 
         let dialplan = if let Some(resolver) = self.inner.server.call_router.as_ref() {
             resolver
-                .resolve(&tx.original, route_invite, caller, &cookie)
+                .resolve(&tx.original, route_invite, caller, &cookie, &self.inner.server)
                 .await
         } else {
             self.default_resolve(&tx.original, route_invite, caller, &cookie)
