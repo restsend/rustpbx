@@ -424,6 +424,19 @@ impl SessionRegistry for DbSessionRegistry {
             }
         }
     }
+
+    /// DB-backed override: a query failure surfaces as
+    /// [`RegistryError::Unavailable`] instead of collapsing into "not found"
+    /// (the same contract as [`Self::lookup_owner_checked`]).
+    async fn lookup_checked(&self, call_id: &str) -> Result<Option<SessionInfo>, RegistryError> {
+        match Entity::find_by_id(call_id).one(&self.db).await {
+            Ok(row) => Ok(row.map(from_model)),
+            Err(e) => {
+                tracing::error!(call_id, error = %e, "session registry lookup failed");
+                Err(RegistryError::Unavailable(e.to_string()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -616,6 +629,43 @@ mod tests {
         assert_eq!(full.caller, "1001");
         assert_eq!(r.list_by_node("node-2").await, vec!["b".to_string()]);
         assert_eq!(r.list_all(10).await.len(), 2);
+    }
+
+    /// `lookup_checked` keeps the three outcomes apart — hit (with the
+    /// canonical id), miss, backend failure — where `lookup` folds a failure
+    /// into a miss.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lookup_checked_separates_hit_miss_and_backend_failure() {
+        let r = reg().await;
+        r.register(&info("a", "node-1")).await.unwrap();
+        let hit = r.lookup_checked("a").await.unwrap().expect("row");
+        assert_eq!(hit.node_id, "node-1");
+        assert_eq!(hit.canonical_session_id(), "a");
+        assert!(r.lookup_checked("nope").await.unwrap().is_none());
+
+        let down = DbSessionRegistry::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::MySql)
+                .append_query_errors([
+                    sea_orm::DbErr::Custom("registry storage unavailable".into()),
+                    sea_orm::DbErr::Custom("registry storage unavailable".into()),
+                ])
+                .into_connection(),
+            Duration::from_secs(3600),
+            Duration::from_secs(crate::call::runtime::DEFAULT_SESSION_MAX_AGE_SECS),
+        );
+        down.sweeper_cancel.cancel();
+        assert!(
+            matches!(
+                down.lookup_checked("a").await,
+                Err(RegistryError::Unavailable(message))
+                    if message.contains("registry storage unavailable")
+            ),
+            "a backend failure must stay distinguishable from a miss"
+        );
+        assert!(
+            down.lookup("a").await.is_none(),
+            "the Option variant still folds the failure into a miss"
+        );
     }
 
     #[tokio::test]

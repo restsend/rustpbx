@@ -256,6 +256,30 @@ mod tests {
         assert_eq!(all.len(), 2);
     }
 
+    /// The default `lookup_checked` mirrors `lookup`: a hit carries the row
+    /// (owner + canonical id) and a miss is `Ok(None)` — the in-memory
+    /// backend has no failure mode to keep apart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lookup_checked_mirrors_lookup_for_the_memory_backend() {
+        let r = reg(Duration::from_secs(3600));
+        seed(&r, "a", "node-1").await;
+        r.register(&SessionInfo::dialog_alias("dialog-1", "a", "node-1"))
+            .await
+            .unwrap();
+
+        let hit = r.lookup_checked("a").await.unwrap().expect("row");
+        assert_eq!(hit.node_id, "node-1");
+        assert_eq!(hit.canonical_session_id(), "a");
+        let alias = r
+            .lookup_checked("dialog-1")
+            .await
+            .unwrap()
+            .expect("alias row");
+        assert_eq!(alias.node_id, "node-1");
+        assert_eq!(alias.canonical_session_id(), "a");
+        assert!(r.lookup_checked("nope").await.unwrap().is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn unregister_removes() {
         let r = reg(Duration::from_secs(3600));

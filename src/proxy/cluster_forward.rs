@@ -389,14 +389,23 @@ pub async fn routed_op_on_owner(
         return OwnerOpOutcome::UnknownCall;
     }
 
-    // Prefer the canonical session id when handed a dialog Call-ID alias.
-    let forward_id =
-        crate::call::runtime::resolve_owner_and_session(registry, session_id)
-            .await
-            .map(|(_, sid)| sid)
-            .unwrap_or_else(|| session_id.to_string());
+    // Prefer the canonical session id when handed a dialog Call-ID alias, and
+    // take the owner from the same registry row: one read on the hit path.
+    // A miss or a backend failure keeps the historical second read
+    // (`locate_owner`), so the not-found / unavailable outcomes — and the
+    // fallback to the caller's id — stay exactly what they were.
+    let (forward_id, location) = match registry.lookup_checked(session_id).await {
+        Ok(Some(info)) => (
+            info.canonical_session_id().to_string(),
+            OwnerLocation::Found(info.node_id.clone()),
+        ),
+        _ => (
+            session_id.to_string(),
+            locate_owner(registry, session_id).await,
+        ),
+    };
 
-    match locate_owner(registry, session_id).await {
+    match location {
         OwnerLocation::Unknown => OwnerOpOutcome::UnknownCall,
         OwnerLocation::Unavailable(e) => OwnerOpOutcome::RegistryUnavailable(e),
         OwnerLocation::Found(owner) => {
@@ -431,8 +440,12 @@ pub async fn routed_op_on_owner(
             }
 
             // 2. Fan-out fallback (registry stale / node_id mismatch): first
-            //    non-404 response wins.  Bounded: one round, no recursion.
-            let mut handles = Vec::new();
+            //    non-404 response wins, in COMPLETION order — a slow peer no
+            //    longer holds back an answer another peer already delivered.
+            //    Returning drops the set, which aborts the remaining lookups
+            //    (so does the caller's future being dropped). Bounded: one
+            //    round, no recursion.
+            let mut in_flight = tokio::task::JoinSet::new();
             for peer in peers {
                 let url = format!(
                     "{}/{}",
@@ -442,12 +455,12 @@ pub async fn routed_op_on_owner(
                 let client = client.clone();
                 let body = op.body(&forward_id);
                 let method = method.clone();
-                handles.push(tokio::spawn(async move {
+                in_flight.spawn(async move {
                     forward_json(&client, &url, method, has_body.then_some(&body)).await
-                }));
+                });
             }
-            for handle in handles {
-                if let Ok(Some((status, resp))) = handle.await
+            while let Some(joined) = in_flight.join_next().await {
+                if let Ok(Some((status, resp))) = joined
                     && status != reqwest::StatusCode::NOT_FOUND
                 {
                     return OwnerOpOutcome::Applied(status, resp);
@@ -558,12 +571,18 @@ mod tests {
     /// Registry double that can simulate an outage.
     struct MockRegistry {
         plan: MockPlan,
+        /// Reads issued through this double (row lookups + owner lookups).
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[derive(Clone)]
     enum MockPlan {
-        /// Registry row pointing at this node id.
+        /// Registry row pointing at this node id (owner lookups only; the
+        /// full-row lookup still reports "no row").
         Row(String),
+        /// A full row: the row lookup answers too, so a caller needing the
+        /// owner AND the canonical id can be served by a single read.
+        RowInfo(crate::call::runtime::SessionInfo),
         /// No record — the call does not exist per the registry.
         NoRow,
         /// Backend outage.
@@ -572,7 +591,28 @@ mod tests {
 
     impl MockRegistry {
         fn new(plan: MockPlan) -> SessionRegistryRef {
-            std::sync::Arc::new(Self { plan })
+            Self::counted(plan).0
+        }
+
+        /// Same as [`Self::new`], plus a handle on the read counter.
+        fn counted(
+            plan: MockPlan,
+        ) -> (
+            SessionRegistryRef,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                std::sync::Arc::new(Self {
+                    plan,
+                    reads: reads.clone(),
+                }),
+                reads,
+            )
+        }
+
+        fn count_read(&self) {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -604,8 +644,10 @@ mod tests {
             &self,
             _call_id: &str,
         ) -> Result<Option<String>, crate::call::runtime::RegistryError> {
+            self.count_read();
             match &self.plan {
                 MockPlan::Row(node) => Ok(Some(node.clone())),
+                MockPlan::RowInfo(info) => Ok(Some(info.node_id.clone())),
                 MockPlan::NoRow => Ok(None),
                 MockPlan::Down => Err(crate::call::runtime::RegistryError::Unavailable(
                     "db down".to_string(),
@@ -616,7 +658,11 @@ mod tests {
             &self,
             _call_id: &str,
         ) -> Option<crate::call::runtime::SessionInfo> {
-            None
+            self.count_read();
+            match &self.plan {
+                MockPlan::RowInfo(info) => Some(info.clone()),
+                _ => None,
+            }
         }
     }
 
@@ -660,6 +706,56 @@ mod tests {
             .route("/cluster/dispatch_command", post(capture))
             .route("/cluster/session_op", post(capture))
             .with_state((tx, hits.clone(), status));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        (peer("127.0.0.1", port, port), rx, hits)
+    }
+
+    /// Like [`spawn_peer`], but answers after `delay` and tags the body with
+    /// `tag`, so a test can tell peers apart.
+    async fn spawn_delayed_peer(
+        delay: std::time::Duration,
+        tag: &'static str,
+    ) -> (
+        ClusterPeer,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use axum::{Json, Router, extract::State, routing::post};
+
+        type Shared = (
+            tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            std::time::Duration,
+            &'static str,
+        );
+
+        async fn capture(
+            State((tx, hits, delay, tag)): State<Shared>,
+            Json(body): Json<serde_json::Value>,
+        ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(body);
+            (
+                axum::http::StatusCode::OK,
+                Json(serde_json::json!({"peer": tag, "data": {}})),
+            )
+        }
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        let app: Router = Router::new()
+            .route("/cluster/set_userdata", post(capture))
+            .route("/cluster/get_userdata", post(capture))
+            .route("/cluster/set_var", post(capture))
+            .route("/cluster/get_var", post(capture))
+            .route("/cluster/dispatch_command", post(capture))
+            .route("/cluster/session_op", post(capture))
+            .with_state((tx, hits.clone(), delay, tag));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -1159,6 +1255,96 @@ mod tests {
 
         assert!(matches!(outcome, OwnerOpOutcome::ApplyLocally), "{outcome:?}");
         assert_eq!(count(&hits), 0, "must not HTTP to itself");
+    }
+
+    /// The hit path reads the registry ONCE: the owner and the canonical
+    /// session id come from the same row. The userdata path used to read the
+    /// row, keep only the id, and then read the node id again — two round
+    /// trips per request on the hottest cross-node lookup.
+    #[tokio::test]
+    async fn routed_op_reads_the_registry_once_when_the_row_is_found() {
+        let (owner_peer, mut owner_rx, owner_hits) =
+            spawn_peer(axum::http::StatusCode::OK).await;
+        let node_id = format!("{}:{}", owner_peer.addr, owner_peer.sip_port);
+        let (registry, reads) = MockRegistry::counted(MockPlan::RowInfo(
+            crate::call::runtime::SessionInfo::dialog_alias(
+                "dialog-cid",
+                "sess-canonical",
+                node_id.clone(),
+            ),
+        ));
+
+        let outcome = routed_op_on_owner(
+            &registry,
+            &[owner_peer.clone()],
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "dialog-cid",
+            &UserdataOp::Set(serde_json::json!({"crm_id": "C-9"})),
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, OwnerOpOutcome::Applied(status, _) if status == reqwest::StatusCode::OK),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one registry read must serve both the owner and the canonical id"
+        );
+        assert_eq!(count(&owner_hits), 1, "owner must receive exactly one request");
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            owner_rx.recv(),
+        )
+        .await
+        .expect("owner must capture the body")
+        .expect("body");
+        assert_eq!(
+            body["session_id"], "sess-canonical",
+            "the dialog alias is unwrapped from the same single row"
+        );
+    }
+
+    /// Fan-out answers in COMPLETION order: a peer that is still thinking
+    /// must not hold back a result another peer already delivered. The old
+    /// loop awaited the lookups in creation order.
+    #[tokio::test]
+    async fn userdata_op_fanout_returns_the_first_completed_peer() {
+        let (slow_peer, _rx, _slow_hits) =
+            spawn_delayed_peer(std::time::Duration::from_millis(1500), "slow").await;
+        let (fast_peer, _rx, fast_hits) =
+            spawn_delayed_peer(std::time::Duration::ZERO, "fast").await;
+        // The owner is not one of the configured peers, so the targeted
+        // single-cast is skipped and the fan-out runs.
+        let registry = MockRegistry::new(MockPlan::Row("retired-node:5060".to_string()));
+
+        let started = std::time::Instant::now();
+        let outcome = routed_op_on_owner(
+            &registry,
+            &[slow_peer, fast_peer],
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "call-9",
+            &UserdataOp::Set(serde_json::json!({})),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "must not wait for the slow peer"
+        );
+        match outcome {
+            OwnerOpOutcome::Applied(status, body) => {
+                assert_eq!(status, reqwest::StatusCode::OK);
+                assert_eq!(body["peer"], "fast");
+            }
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        assert_eq!(count(&fast_hits), 1);
     }
 
     /// Registry has no record → UnknownCall, zero HTTP (the caller answers a
