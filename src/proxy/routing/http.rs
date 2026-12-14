@@ -321,7 +321,6 @@ impl CallRouter for HttpCallRouter {
             Err(e) => {
                 let elapsed = start.elapsed();
                 let err_str = e.to_string();
-                let is_status_error = err_str.contains("HTTP returned");
                 error!(
                     %call_id,
                     from = %payload.from,
@@ -330,9 +329,9 @@ impl CallRouter for HttpCallRouter {
                     "HTTP router error: {}",
                     err_str
                 );
-                if is_status_error && self.config.fallback_to_static {
+                if self.config.fallback_to_static {
                     return Err(RouteError {
-                        error: anyhow!("HTTP router returned error"),
+                        error: anyhow!("HTTP router failed: {}", err_str),
                         status: None,
                         extensions: None,
                     }

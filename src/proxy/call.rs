@@ -1984,13 +1984,37 @@ impl CallModule {
             )?;
 
         let dialplan = if let Some(resolver) = self.inner.server.call_router.as_ref() {
-            resolver
+            match resolver
                 .resolve(&tx.original, route_invite, caller, &cookie, &self.inner.server)
                 .await
+            {
+                Ok(plan) => plan,
+                Err(err) if err.status.is_none() => {
+                    debug!(
+                        error = %err.error,
+                        "call_router returned non-terminal error (not_handled / fallback_to_static); falling back to default_resolve"
+                    );
+                    let fallback_route_invite = compose_route_invites(
+                        &self.inner.server,
+                        self.inner.routing_state.clone(),
+                    )
+                    .map_err(|e| {
+                        RouteError {
+                            error: e,
+                            status: None,
+                            extensions: None,
+                        }
+                        .with_code(&crate::proxy::error_catalog::CREATE_ROUTE_INVITE_FAILED)
+                    })?;
+                    self.default_resolve(&tx.original, fallback_route_invite, caller, &cookie)
+                        .await?
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             self.default_resolve(&tx.original, route_invite, caller, &cookie)
-                .await
-        }?;
+                .await?
+        };
 
         let mut dialplan = dialplan;
 

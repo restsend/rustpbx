@@ -2882,3 +2882,134 @@ async fn multi_hop_trunk_reentry_adopts_live_root_by_default() {
         "adoption must not depend on whether the prior leg is still live"
     );
 }
+
+#[tokio::test]
+async fn build_dialplan_falls_back_to_static_when_http_router_returns_not_handled() {
+    use axum::{Json, Router, http::StatusCode as HttpStatus, routing::post};
+
+    let app = Router::new()
+        .route(
+            "/not_handled",
+            post(|| async { Json(serde_json::json!({ "action": "not_handled" })) }),
+        )
+        .route(
+            "/upstream_500",
+            post(|| async { (HttpStatus::INTERNAL_SERVER_ERROR, "boom") }),
+        )
+        .route(
+            "/reject_486",
+            post(|| async {
+                Json(serde_json::json!({ "action": "reject", "status": 486, "reason": "Busy Here" }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let make_config = |path: &str, fallback: bool| {
+        let mut cfg = ProxyConfig::default();
+        cfg.http_router = Some(crate::config::HttpRouterConfig {
+            url: format!("http://{addr}{path}"),
+            headers: None,
+            fallback_to_static: fallback,
+            timeout_ms: Some(1000),
+        });
+        cfg.trunks.insert(
+            "wan".to_string(),
+            crate::proxy::routing::TrunkConfig {
+                dest: "sip:198.51.100.20:5060".to_string(),
+                ..Default::default()
+            },
+        );
+        cfg.routes = Some(vec![crate::proxy::routing::RouteRule {
+            name: "outbound-9".to_string(),
+            priority: 10,
+            match_conditions: crate::proxy::routing::MatchConditions {
+                to_user: Some("^9\\d+$".to_string()),
+                ..Default::default()
+            },
+            action: crate::proxy::routing::RouteAction {
+                dest: Some(crate::proxy::routing::DestConfig::Single("wan".to_string())),
+                ..Default::default()
+            },
+            ..Default::default()
+        }]);
+        cfg
+    };
+
+    let make_tx_and_caller = || async {
+        let mut req = crate::proxy::tests::common::create_test_request(
+            rsipstack::sip::Method::Invite,
+            "1001",
+            None,
+            "rustpbx.com",
+            None,
+        );
+        req.uri = "sip:913800138000@rustpbx.com".parse().unwrap();
+        let req_uri = req.uri.clone();
+        replace_to_header(&mut req, req_uri);
+        let (tx, ep) = crate::proxy::tests::common::create_transaction(req).await;
+        let caller = SipUser {
+            username: "1001".to_string(),
+            realm: Some("rustpbx.com".to_string()),
+            ..Default::default()
+        };
+        (tx, ep, caller)
+    };
+
+    // 1. HTTP router returns `not_handled` -> falls back to static route
+    {
+        let cfg = make_config("/not_handled", true);
+        let server = crate::proxy::server::SipServerBuilder::new(Arc::new(cfg.clone()))
+            .with_no_bind(true)
+            .build()
+            .await
+            .expect("build server")
+            .get_inner();
+        let module = CallModule::new(Arc::new(cfg), server);
+        let (mut tx, _ep, caller) = make_tx_and_caller().await;
+        let plan = module
+            .build_dialplan(&mut tx, TransactionCookie::default(), &caller)
+            .await
+            .expect("not_handled must fall back to static route");
+        assert!(!plan.is_empty(), "static fallback route should produce targets");
+    }
+
+    // 2. HTTP router returns HTTP 500 with `fallback_to_static = true` -> falls back to static route
+    {
+        let cfg = make_config("/upstream_500", true);
+        let server = crate::proxy::server::SipServerBuilder::new(Arc::new(cfg.clone()))
+            .with_no_bind(true)
+            .build()
+            .await
+            .expect("build server")
+            .get_inner();
+        let module = CallModule::new(Arc::new(cfg), server);
+        let (mut tx, _ep, caller) = make_tx_and_caller().await;
+        let plan = module
+            .build_dialplan(&mut tx, TransactionCookie::default(), &caller)
+            .await
+            .expect("HTTP 500 with fallback_to_static=true must fall back to static route");
+        assert!(!plan.is_empty(), "static fallback route should produce targets");
+    }
+
+    // 3. HTTP router returns explicit `reject` (486) -> must NOT fall back
+    {
+        let cfg = make_config("/reject_486", true);
+        let server = crate::proxy::server::SipServerBuilder::new(Arc::new(cfg.clone()))
+            .with_no_bind(true)
+            .build()
+            .await
+            .expect("build server")
+            .get_inner();
+        let module = CallModule::new(Arc::new(cfg), server);
+        let (mut tx, _ep, caller) = make_tx_and_caller().await;
+        let err = module
+            .build_dialplan(&mut tx, TransactionCookie::default(), &caller)
+            .await
+            .expect_err("explicit reject must not fall back");
+        assert_eq!(err.status, Some(rsipstack::sip::StatusCode::BusyHere));
+    }
+}
