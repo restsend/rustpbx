@@ -85,6 +85,7 @@ mod controller;
 mod event_loop;
 
 pub mod agent_registry;
+pub mod extension_state;
 pub mod conference;
 pub mod error_catalog;
 pub mod ivr;
