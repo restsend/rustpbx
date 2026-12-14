@@ -1762,7 +1762,7 @@ pub(crate) struct RecordingSourceTargetPayload {
     pub root: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct RecordingPolicyPayload {
     #[serde(default)]
     enabled: Option<bool>,
@@ -1821,6 +1821,23 @@ pub(crate) struct RecordingPolicyPayload {
     /// Per-source S3 bucket overrides keyed by canonical source tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sources: Option<HashMap<String, RecordingSourceTargetPayload>>,
+    /// Per-scope decisions (`[recording.scopes]`, key = scope name, value =
+    /// record / skip). `None` leaves the existing table untouched — the
+    /// console only sends it when the operator edited the scope block, so a
+    /// save from another section never drops operator-written scopes
+    /// (including addon scopes the console does not render). An explicit
+    /// empty map clears them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scopes: Option<HashMap<String, bool>>,
+}
+
+/// A scope key is a lowercase identifier (`whole_call`, `agent_leg`, an
+/// addon's own name). Anything else cannot match a call shape and is
+/// rejected rather than written.
+fn valid_recording_scope_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 #[derive(Debug, Deserialize)]
@@ -2373,6 +2390,11 @@ const RECORDING_POLICY_PAYLOAD_FIELDS: &[&str] = &[
     "endpoint",
     "root",
     "sources",
+    // `scopes` is deliberately absent: it is payload-managed only when the
+    // operator edited the scope block (payload carries `Some(map)` → the
+    // serialized table wins); a payload without it falls through to the
+    // preserve branch below, which copies the existing `[recording.scopes]`
+    // table — including addon scopes the console does not render.
 ];
 
 /// Copy operator-managed keys from the previous `[recording]` table into the
@@ -2651,13 +2673,27 @@ pub(crate) async fn update_storage_settings(
 
     if let Some(policy_opt) = payload.recording_policy {
         match policy_opt {
-            Some(policy_payload) => match serialize_to_item(&policy_payload, "recording_policy") {
-                Ok(mut item) => {
-                    preserve_unmanaged_recording_keys(&doc, &mut item);
-                    doc["recording"] = item;
+            Some(policy_payload) => {
+                if let Some(scopes) = policy_payload.scopes.as_ref()
+                    && let Some(bad) = scopes
+                        .keys()
+                        .find(|key| !valid_recording_scope_key(key))
+                {
+                    return json_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "recording.scopes: invalid scope name {bad:?} (lowercase letters, digits, underscores)"
+                        ),
+                    );
                 }
-                Err(resp) => return resp,
-            },
+                match serialize_to_item(&policy_payload, "recording_policy") {
+                    Ok(mut item) => {
+                        preserve_unmanaged_recording_keys(&doc, &mut item);
+                        doc["recording"] = item;
+                    }
+                    Err(resp) => return resp,
+                }
+            }
             None => {
                 doc.remove("recording");
             }
@@ -5089,6 +5125,82 @@ mod tests {
         app.token().cancel();
     }
 
+    /// `PATCH /settings/config/storage` with `recording_policy.scopes`:
+    /// an invalid scope name is rejected before touching the file; a valid
+    /// save lands in `[recording.scopes]` and hot-applies; a payload without
+    /// `scopes` leaves the table untouched.
+    #[tokio::test]
+    async fn storage_settings_manage_recording_scopes() {
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustpbx.toml");
+        std::fs::write(&path, "[proxy]\naddr = \"0.0.0.0\"\n").unwrap();
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ..Default::default()
+            })
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let state = setup_state().await;
+        state.set_app_state(Some(Arc::downgrade(&app)));
+
+        let save = |body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                update_storage_settings(
+                    State(state),
+                    AuthRequired(superuser()),
+                    Json(serde_json::from_value(body).unwrap()),
+                )
+                .await
+            }
+        };
+
+        // 1. Invalid scope name: 422, nothing written.
+        let resp = save(json!({"recording_policy": {"scopes": {"Agent-Leg": true}}}))
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("scopes"));
+
+        // 2. Valid save lands in the file and hot-applies to the live slot.
+        let resp = save(json!({"recording_policy": {
+            "enabled": true, "auto_start": true, "type": "local",
+            "scopes": {"whole_call": false, "agent_leg": true}
+        }}))
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{:?}", resp.status());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("[recording.scopes]"), "{saved}");
+        let live = app.sip_server().inner.base_recording_policy().expect("policy live");
+        assert_eq!(live.scopes.get("whole_call"), Some(&false));
+        assert_eq!(live.scopes.get("agent_leg"), Some(&true));
+
+        // 3. A later save without `scopes` keeps the table (operator/addon
+        //    scopes are never dropped by an unrelated edit).
+        let resp = save(json!({"recording_policy": {"enabled": true, "auto_start": false, "type": "local"}}))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let live = app.sip_server().inner.base_recording_policy().unwrap();
+        assert_eq!(live.scopes.get("agent_leg"), Some(&true));
+        assert_eq!(live.auto_start, Some(false));
+
+        // 4. An explicit empty map clears the table.
+        let resp = save(json!({"recording_policy": {"enabled": false, "type": "local", "scopes": {}}}))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let live = app.sip_server().inner.base_recording_policy().unwrap();
+        assert!(live.scopes.is_empty());
+
+        app.token().cancel();
+    }
+
     #[tokio::test]
     async fn list_roles_returns_seeded_roles() {
         let state = setup_state().await;
@@ -5380,6 +5492,7 @@ subdir = "daily"
                     root: None,
                 },
             )])),
+            scopes: None,
         };
         let mut item = serialize_to_item(&payload, "recording_policy").expect("serialize");
         preserve_unmanaged_recording_keys(&doc, &mut item);
@@ -5404,6 +5517,96 @@ subdir = "daily"
         assert_eq!(recording["retry_interval_secs"].as_integer(), Some(30));
         assert_eq!(recording["subdir"].as_str(), Some("daily"));
     }
+
+    #[test]
+    fn scope_key_shape() {
+        for ok in ["whole_call", "agent_leg", "extension_to_extension", "x7", "a_1_b"] {
+            assert!(valid_recording_scope_key(ok), "{ok}");
+        }
+        for bad in ["", "Whole_Call", "9lives", "agent-leg", "agent leg", "scope.name", "你好"] {
+            assert!(!valid_recording_scope_key(bad), "{bad:?}");
+        }
+    }
+
+    /// `[recording.scopes]` is payload-managed only when the payload carries
+    /// it: `Some(map)` writes the table (an empty map clears it), `None`
+    /// preserves whatever the operator configured — including addon scopes
+    /// the console never renders.
+    #[tokio::test]
+    async fn console_save_manages_recording_scopes_only_when_sent() {
+        let doc_with_scopes = || -> DocumentMut {
+            r#"
+[proxy]
+addr = "0.0.0.0"
+
+[recording]
+enabled = true
+path = "./rec"
+
+[recording.scopes]
+whole_call = false
+agent_leg = true
+vendor_scope = true
+"#
+            .parse()
+            .expect("parse doc")
+        };
+        let base = RecordingPolicyPayload {
+            enabled: Some(true),
+            path: Some(Some("./rec".into())),
+            ..Default::default()
+        };
+
+        // 1) Payload without `scopes` keeps the existing table verbatim.
+        let mut doc = doc_with_scopes();
+        let mut item = serialize_to_item(&base, "recording_policy").expect("serialize");
+        preserve_unmanaged_recording_keys(&doc, &mut item);
+        doc["recording"] = item;
+        let scopes = &doc["recording"]["scopes"];
+        assert_eq!(scopes["whole_call"].as_bool(), Some(false));
+        assert_eq!(scopes["agent_leg"].as_bool(), Some(true));
+        assert_eq!(scopes["vendor_scope"].as_bool(), Some(true), "addon scope survives");
+
+        // 2) Payload with `scopes` replaces the table with exactly its map.
+        let mut doc = doc_with_scopes();
+        let payload = RecordingPolicyPayload {
+            scopes: Some(HashMap::from([
+                ("whole_call".to_string(), true),
+                ("three_way".to_string(), false),
+            ])),
+            ..Default::default()
+        };
+        let mut item = serialize_to_item(&payload, "recording_policy").expect("serialize");
+        preserve_unmanaged_recording_keys(&doc, &mut item);
+        doc["recording"] = item;
+        let scopes = &doc["recording"]["scopes"];
+        assert_eq!(scopes["whole_call"].as_bool(), Some(true));
+        assert_eq!(scopes["three_way"].as_bool(), Some(false));
+        assert!(scopes.get("agent_leg").is_none(), "map is authoritative when sent");
+        assert!(scopes.get("vendor_scope").is_none());
+
+        // 3) An explicit empty map clears the table.
+        let mut doc = doc_with_scopes();
+        let payload = RecordingPolicyPayload {
+            scopes: Some(HashMap::new()),
+            ..Default::default()
+        };
+        let mut item = serialize_to_item(&payload, "recording_policy").expect("serialize");
+        preserve_unmanaged_recording_keys(&doc, &mut item);
+        doc["recording"] = item;
+        assert!(
+            doc["recording"].get("scopes").is_none()
+                || doc["recording"]["scopes"].as_table().is_some_and(|t| t.is_empty()),
+            "{doc}"
+        );
+        // The cleared document still parses as a configuration.
+        let text = doc.to_string();
+        if let Err(resp) = parse_config_from_str(&text) {
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            panic!("cleared document must parse: {text} ({})", String::from_utf8_lossy(&body));
+        }
+    }
+
 
     #[test]
     fn console_save_without_prior_table_starts_clean() {
@@ -5435,6 +5638,7 @@ subdir = "daily"
             endpoint: None,
             root: None,
             sources: None,
+            scopes: None,
         };
         let mut item = serialize_to_item(&payload, "recording_policy").expect("serialize");
         preserve_unmanaged_recording_keys(&doc, &mut item);
@@ -5479,6 +5683,7 @@ endpoint = "https://v2-isc.example.com"
             endpoint: None,
             root: None,
             sources: None,
+            scopes: None,
         };
 
         // Omitting sources → the override table is removed.

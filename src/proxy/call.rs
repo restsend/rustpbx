@@ -1640,22 +1640,13 @@ impl CallModule {
     }
 
     /// The recording policy in force for a call: the server-wide policy or
-    /// the config-file one, merged with the route's overrides.
+    /// the config-file one, merged with the route's overrides. Delegates to
+    /// the server's single resolver so the plan built here carries exactly
+    /// the policy the session will install under.
     pub(crate) fn recording_policy_for(&self, dialplan: &Dialplan) -> Option<RecordingPolicy> {
-        let base = self
-            .inner
+        self.inner
             .server
-            .recording_policy
-            .load()
-            .as_ref()
-            .clone()
-            .or_else(|| self.inner.server.proxy_config.load().recording.clone());
-        match (base, dialplan.recording_policy.as_ref()) {
-            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
-            (None, Some(overrides)) => Some(overrides.clone()),
-            (Some(base), None) => Some(base),
-            (None, None) => None,
-        }
+            .effective_recording_policy(dialplan.recording_policy.as_ref())
     }
 
     pub(crate) fn apply_recording_policy(&self, dialplan: Dialplan, caller: &SipUser) -> Dialplan {

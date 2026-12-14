@@ -398,6 +398,31 @@ above apply — so a policy without `scopes` behaves exactly as before.
 **Note:** `whole_call = true` is an explicit "record everything". It covers conferences
 too, which then follow the single-file rule above.
 
+### Where the policy comes from (one resolver)
+
+Every consumer — the dialplan builder, the session that installs the
+recorder, the conference scope check, originate ringback, CDR reporting —
+resolves the policy through one function
+(`SipServerInner::effective_recording_policy`), so a call is recorded under
+exactly one policy. Its layers, low to high; a higher layer wins only where
+it is set:
+
+1. the configuration file (`[proxy.recording]`, else top-level `[recording]`);
+2. the console **Storage → recording** settings — these rewrite the live
+   policy and so replace layer 1 as a whole;
+3. the call's route layer — the route rule's / trunk's / queue's
+   `recording` block, merged field by field. `scopes` merge per key, so a
+   route may flip one scope without restating the rest.
+
+Per-call recordings (RWI `record.start`, app recordings, the contact-center
+agent segment) are not layers of this chain: they start their own segments
+on top of whatever it resolves to.
+
+The console renders the five known scopes as three-way switches
+(Record / Skip / Inherit) and keeps any other scope already in the file
+(an addon's own) across a save; a save that does not touch the scope block
+never rewrites `[recording.scopes]`.
+
 ### HTTP Recording Upload
 ```toml
 [recording]

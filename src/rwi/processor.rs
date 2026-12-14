@@ -1252,8 +1252,8 @@ impl RwiCommandProcessor {
         // `record` option required) and the slice is KEPT on answer as a
         // first-class `ringing` segment (own upload target + CDR entry).
         let record_ringing_enabled = {
-            let policy_guard = server.recording_policy.load();
-            originate_ringing_requested(record_on_media.is_some(), policy_guard.as_ref().as_ref())
+            let policy = server.base_recording_policy();
+            originate_ringing_requested(record_on_media.is_some(), policy.as_ref())
         };
         let record_channels = record_on_media
             .as_ref()
@@ -4009,9 +4009,8 @@ fn default_originate_recorder_path(
     call_id: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> String {
-    let policy_guard = server.recording_policy.load();
-    let dir = policy_guard
-        .as_ref()
+    let policy = server.base_recording_policy();
+    let dir = policy
         .as_ref()
         .map(|policy| policy.recording_output_dir(at))
         .unwrap_or_else(|| std::path::PathBuf::from(crate::config::default_config_recorder_path()));

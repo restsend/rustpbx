@@ -2669,6 +2669,52 @@ impl SipServerInner {
         Ok(parts)
     }
 
+    /// The server-wide recording policy in force — the ONE resolver every
+    /// consumer goes through (dialplan builder, session install path,
+    /// conference scope check, originate ringback, CDR reporting).
+    ///
+    /// Source: the live `[recording]` slot. The slot is seeded from the
+    /// config file at boot (`[proxy.recording]`, else top-level
+    /// `[recording]`) and rewritten by the console recording settings and by
+    /// every reload path, so it always holds the policy in force;
+    /// `proxy_config.recording` is the fallback for a server built without
+    /// the slot (tests, embedded callers).
+    pub fn base_recording_policy(&self) -> Option<RecordingPolicy> {
+        self.recording_policy
+            .load()
+            .as_ref()
+            .clone()
+            .or_else(|| self.proxy_config.load().recording.clone())
+    }
+
+    /// The policy a call is recorded under: the server-wide policy with the
+    /// call's route-layer overrides (`[route]` hint / trunk / queue
+    /// `recording` block) merged on top.
+    ///
+    /// Override rules, low → high; a higher layer wins only where it is set:
+    ///
+    /// 1. the config file (`[proxy.recording]`, else `[recording]`);
+    /// 2. the console recording settings — these rewrite the live slot and
+    ///    so replace layer 1 as a whole;
+    /// 3. the call's route layer — [`RecordingPolicy::merge_with`]: every
+    ///    `Some` / non-empty field wins, and `scopes` merge per key, so a
+    ///    route may flip one scope without restating the rest.
+    ///
+    /// Per-call requests (RWI `record.start`, app recordings, the CC agent
+    /// segment) are not layers of this chain: they start their own segments
+    /// on top of whatever this resolves to.
+    pub fn effective_recording_policy(
+        &self,
+        overrides: Option<&RecordingPolicy>,
+    ) -> Option<RecordingPolicy> {
+        match (self.base_recording_policy(), overrides) {
+            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
+            (None, Some(overrides)) => Some(overrides.clone()),
+            (Some(base), None) => Some(base),
+            (None, None) => None,
+        }
+    }
+
     /// Hot-reload recording policy from the on-disk configuration. New calls
     /// will use the updated policy immediately; existing calls are unaffected.
     /// Fails closed if an enabled S3/HTTP upload target cannot be built.

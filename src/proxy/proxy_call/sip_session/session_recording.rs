@@ -12,18 +12,14 @@ use crate::proxy::proxy_call::sip_session::util::format_duration_ms;
 // ===================================================================
 
 impl SipSession {
-    /// Effective recording policy for this call: global `[recording]` policy
-    /// merged with any higher-priority `dialplan.recording_policy` overrides
-    /// (`config -> trunk -> dialplan`).
+    /// Effective recording policy for this call, resolved by the server's
+    /// single resolver: the server-wide `[recording]` policy merged with the
+    /// call's route-layer overrides (`dialplan.recording_policy`). The
+    /// dialplan builder resolves the same way, so the policy stamped on the
+    /// plan for addons and the policy the recorder installs under agree.
     pub(crate) fn resolved_recording_policy(&self) -> Option<crate::config::RecordingPolicy> {
-        let server_guard = self.server.recording_policy.load();
-        let server_policy = server_guard.as_ref().as_ref();
-        match (server_policy, self.context.dialplan.recording_policy.as_ref()) {
-            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
-            (None, Some(overrides)) => Some(overrides.clone()),
-            (Some(base), None) => Some(base.clone()),
-            (None, None) => None,
-        }
+        self.server
+            .effective_recording_policy(self.context.dialplan.recording_policy.as_ref())
     }
 
     /// Video recording configuration for this call, when possible:
@@ -160,8 +156,8 @@ impl SipSession {
     /// Fill missing file options from per-call policy, then server policy.
     /// Explicit RecorderOption values win, including stereo_swap = false.
     pub(crate) fn recorder_option(&self, path: String) -> crate::media::recorder::RecorderOption {
-        let policy_guard = self.server.recording_policy.load();
-        let global = policy_guard.as_ref().as_ref();
+        let server_policy = self.server.base_recording_policy();
+        let global = server_policy.as_ref();
         let local = self.context.dialplan.recording_policy.as_ref();
         let mut option = self
             .context
@@ -226,6 +222,22 @@ impl SipSession {
         }
     }
 
+    /// Whether the auto recorder must stay off for this call: the **merged**
+    /// policy (server-wide + the call's route overrides, resolved by
+    /// `SipServerInner::effective_recording_policy`) exempts the routed
+    /// application. The dialplan builder stamps the same decision on the
+    /// plan (`EffectiveRecordingPolicy.full_call_auto`), so what addons are
+    /// told and what the installer does cannot diverge — including when a
+    /// route overrides `[recording].auto_start_except`.
+    pub(crate) fn auto_recorder_exempted(&self) -> bool {
+        let routed_app = match &self.context.dialplan.flow {
+            crate::call::DialplanFlow::Application { app_name, .. } => Some(app_name.as_str()),
+            _ => None,
+        };
+        self.resolved_recording_policy()
+            .is_some_and(|policy| !policy.auto_start_covers_app(routed_app))
+    }
+
     /// Install the recorder implementation selected for this call. Signaling
     /// call sites decide when automatic installation is allowed.
     pub(crate) async fn set_auto_recorder(&mut self) -> Result<()> {
@@ -242,35 +254,25 @@ impl SipSession {
             crate::call::DialplanFlow::Application { app_name, .. } => Some(app_name.as_str()),
             _ => None,
         };
-        {
-            let policy_guard = self.server.recording_policy.load();
-            let policy = policy_guard.as_ref().as_ref().or(self
-                .context
-                .dialplan
-                .recording_policy
-                .as_ref());
-            if let Some(policy) = policy
-                && !policy.auto_start_covers_app(routed_app)
-            {
-                debug!(
-                    session_id = %self.id,
-                    routed_app = routed_app.unwrap_or("(none)"),
-                    "auto recorder skipped: routed app exempted by [recording].auto_start_except"
-                );
-                self.record_trace(
-                    crate::call_errors::TraceEvent::new(
-                        crate::call_errors::TraceKind::Recording,
-                        format!(
-                            "Auto recording skipped (app '{}' exempted by [recording].auto_start_except)",
-                            routed_app.unwrap_or("(none)")
-                        ),
-                    )
-                    .severity(crate::call_errors::ErrSeverity::Info)
-                    .code(crate::callrecord::recording_upload::recording_trace_codes::AUTOSTART_SKIPPED)
-                    .detail(serde_json::json!({ "routed_app": routed_app })),
-                );
-                return Ok(());
-            }
+        if self.auto_recorder_exempted() {
+            debug!(
+                session_id = %self.id,
+                routed_app = routed_app.unwrap_or("(none)"),
+                "auto recorder skipped: routed app exempted by [recording].auto_start_except"
+            );
+            self.record_trace(
+                crate::call_errors::TraceEvent::new(
+                    crate::call_errors::TraceKind::Recording,
+                    format!(
+                        "Auto recording skipped (app '{}' exempted by [recording].auto_start_except)",
+                        routed_app.unwrap_or("(none)")
+                    ),
+                )
+                .severity(crate::call_errors::ErrSeverity::Info)
+                .code(crate::callrecord::recording_upload::recording_trace_codes::AUTOSTART_SKIPPED)
+                .detail(serde_json::json!({ "routed_app": routed_app })),
+            );
+            return Ok(());
         }
 
         // A session already in a conference whose `three_way` scope rule ends
@@ -379,12 +381,12 @@ impl SipSession {
         // RTP capture stores leg ids per packet; resolving the stereo mode
         // here lets the capture swap them so the external party lands on
         // leg 0 — the left channel of every exported WAV.
-        let policy_guard = self.server.recording_policy.load();
+        let server_policy = self.server.base_recording_policy();
         let mut channel_option = crate::media::recorder::RecorderOption::default();
         self.resolve_stereo_assignment(
             &mut channel_option,
             self.context.dialplan.recording_policy.as_ref(),
-            policy_guard.as_ref().as_ref(),
+            server_policy.as_ref(),
         );
         let recorder = crate::media::media_recorder::SipflowRecorder::new(
             sipflow_backend,
@@ -744,22 +746,9 @@ impl SipSession {
     }
 
     /// The recording policy in force for this session, resolved exactly as
-    /// the dialplan builder resolves it: the server-wide policy or the
-    /// config-file one, merged with the route's overrides.
+    /// the dialplan builder resolves it (the server's single resolver).
     fn conference_scope_policy(&self) -> Option<crate::config::RecordingPolicy> {
-        let base = self
-            .server
-            .recording_policy
-            .load()
-            .as_ref()
-            .clone()
-            .or_else(|| self.server.proxy_config.load().recording.clone());
-        match (base, self.context.dialplan.recording_policy.as_ref()) {
-            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
-            (None, Some(overrides)) => Some(overrides.clone()),
-            (Some(base), None) => Some(base),
-            (None, None) => None,
-        }
+        self.resolved_recording_policy()
     }
 
     /// A leg of this session has joined a conference room: apply the

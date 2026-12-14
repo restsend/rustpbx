@@ -1501,6 +1501,24 @@
                             </div>
                             <p x-show="storageDraft.recording_record_ringing" class="text-[11px] text-slate-400 -mt-2"
                                 x-cloak>{{ "settings_page.record_ringing_desc" | t }}</p>
+                            <div class="rounded-lg border border-slate-200 bg-slate-50/60 p-4 space-y-3">
+                                <div>
+                                    <h4 class="text-sm font-semibold text-slate-700">{{ "settings_page.recording_scopes" | t }}</h4>
+                                    <p class="mt-0.5 text-[11px] text-slate-500">{{ "settings_page.recording_scopes_desc" | t }}</p>
+                                </div>
+                                <template x-for="scope in recordingScopeRows()" :key="scope">
+                                    <div class="flex items-center justify-between gap-3">
+                                        <span class="text-sm text-slate-700"
+                                            x-text="recordingScopeLabel(scope)"></span>
+                                        <select x-model="storageDraft.recording_scopes[scope]" :disabled="storageProcessing"
+                                            class="w-40 rounded-md border-slate-200 py-1.5 pl-3 pr-8 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
+                                            <option value="inherit">{{ "settings_page.recording_scope_inherit" | t }}</option>
+                                            <option value="record">{{ "settings_page.recording_scope_record" | t }}</option>
+                                            <option value="skip">{{ "settings_page.recording_scope_skip" | t }}</option>
+                                        </select>
+                                    </div>
+                                </template>
+                            </div>
                             <div x-show="storageDraft.recording_type === 's3'" x-cloak class="space-y-4 rounded-lg border border-slate-200 bg-slate-50/60 p-4">
                                 <div>
                                     <h4 class="text-sm font-semibold text-slate-700">{{ "settings_page.recording_s3_default" | t }}</h4>
@@ -3436,6 +3454,12 @@
                 callrecord_root: '',
                 recording_enabled: false,
                 recording_auto_start: true,
+                // Per-scope decisions: scope name -> 'inherit' | 'record' | 'skip'.
+                // `recording_scopes_loaded` remembers what the config carried so
+                // an all-inherit draft can still clear a previously set table.
+                recording_scopes: {},
+                recording_scopes_loaded: {},
+                recordingKnownScopes: ['whole_call', 'extension_to_extension', 'three_way', 'cluster_child_leg', 'agent_leg'],
                 recording_force_file: false,
                 recording_type: 'local',
                 recording_record_ringing: false,
@@ -6140,7 +6164,46 @@
                     recording_s3_secret_key: recording?.secret_key || '',
                     recording_s3_root: recording?.root || '',
                     recording_sources: recordingSources,
+                    ...this.initRecordingScopes(recording?.scopes),
                 };
+            },
+            // Known scopes render as fixed rows; any other key already in the
+            // config (an addon's own scope) renders as an extra row so a save
+            // never drops it.
+            recordingScopeRows() {
+                return [...this.recordingKnownScopes, ...Object.keys(this.storageDraft.recording_scopes)
+                    .filter((k) => !this.recordingKnownScopes.includes(k)).sort()];
+            },
+            recordingScopeLabel(scope) {
+                const key = 'settings_page.recording_scope_' + scope;
+                const label = window.t(key);
+                return label === key ? scope : label;
+            },
+            initRecordingScopes(scopes) {
+                const loaded = scopes && typeof scopes === 'object' ? scopes : {};
+                const draft = {};
+                for (const scope of this.recordingKnownScopes) {
+                    draft[scope] = 'inherit';
+                }
+                for (const [key, value] of Object.entries(loaded)) {
+                    draft[key] = value ? 'record' : 'skip';
+                }
+                return { recording_scopes: draft, recording_scopes_loaded: { ...loaded } };
+            },
+            // The `[recording.scopes]` table to send: only decided scopes. Sent
+            // when any scope is decided OR the loaded config had scopes (so
+            // setting everything back to "inherit" clears the table); omitted
+            // otherwise so an untouched block never rewrites operator scopes.
+            recordingScopesPayload() {
+                const scopes = {};
+                for (const [key, value] of Object.entries(this.storageDraft.recording_scopes || {})) {
+                    if (value === 'record') scopes[key] = true;
+                    else if (value === 'skip') scopes[key] = false;
+                }
+                if (Object.keys(scopes).length || Object.keys(this.storageDraft.recording_scopes_loaded || {}).length) {
+                    return scopes;
+                }
+                return undefined;
             },
             addRecordingSourceRow() {
                 this.storageDraft.recording_sources.push({
@@ -6212,6 +6275,10 @@
                     ptime: this.normalizeOptionalNumber(this.storageDraft.recording_ptime),
                     filename_pattern: this.normalizeOptionalString(this.storageDraft.recording_filename_pattern),
                 };
+                const recordingScopes = this.recordingScopesPayload();
+                if (recordingScopes !== undefined) {
+                    recordingPayload.scopes = recordingScopes;
+                }
                 // S3 destination: main bucket fields + per-source overrides.
                 // Fields are always sent (blank → cleared) so the payload is
                 // the authoritative projection of the form.

@@ -329,7 +329,7 @@ impl CallReporter {
 
         if call_was_accepted
             && details.recording_url.is_none()
-            && self.server.recording_policy.load().is_none()
+            && self.server.base_recording_policy().is_none()
             && let sipflow_cfg = self.server.sipflow_config.load()
             && let Some(crate::config::SipFlowConfig::Local {
                 upload:

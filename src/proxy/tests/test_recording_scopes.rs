@@ -476,3 +476,126 @@ async fn the_plan_carries_the_policy_in_force_for_addons() {
     let off = apply(off).await;
     assert!(off.extensions.get::<EffectiveRecordingPolicy>().is_none());
 }
+
+/// The installer's auto-start decision and the plan's `full_call_auto` stamp
+/// come from ONE resolution (the server's `effective_recording_policy`), so a
+/// route that overrides `[recording].auto_start_except` moves both together.
+/// Before this they could disagree: the stamp read the merged policy, the
+/// installer read the server-wide one — addons were told the full-call
+/// recorder would run while the installer skipped it.
+#[tokio::test]
+async fn route_override_of_auto_start_except_moves_stamp_and_installer_together() {
+    use crate::call::EffectiveRecordingPolicy;
+    use crate::proxy::proxy_call::sip_session::{SipSession, SipSessionHandle};
+
+    let (server, config) = server().await;
+    // Server-wide: recording on, auto start on, the queue app exempted.
+    let server_policy = RecordingPolicy {
+        enabled: Some(true),
+        auto_start: Some(true),
+        auto_start_except: vec!["queue".into()],
+        ..Default::default()
+    };
+    server.recording_policy.store(Arc::new(Some(server_policy)));
+
+    let queue_flow = |route: Option<&RecordingPolicy>| {
+        let mut plan = crate::call::Dialplan::new(
+            "auto-start-sync".into(),
+            create_test_request(
+                rsipstack::sip::Method::Invite,
+                "alice",
+                None,
+                REALM,
+                None,
+            ),
+            DialDirection::Internal,
+        );
+        plan.flow = crate::call::DialplanFlow::Application {
+            app_name: "queue".into(),
+            app_params: None,
+            auto_answer: false,
+        };
+        plan.recording_policy = route.cloned();
+        plan
+    };
+
+    // (a) No route override: the queue app is exempt — both agree on "off".
+    let plan = queue_flow(None);
+    let plan = CallModule::new(config.clone(), server.clone())
+        .apply_recording_policy(plan, &caller());
+    let stamp = plan.extensions.get::<EffectiveRecordingPolicy>().unwrap();
+    assert!(!stamp.full_call_auto, "queue is exempt server-wide");
+    let (session, _handle): (SipSession, SipSessionHandle) = session_on(server.clone(), plan).await;
+    assert!(session.auto_recorder_exempted(), "installer: exempt");
+
+    // (b) A route that re-scopes the exemption list to another app: the
+    //     merged policy covers the queue — stamp and installer both flip.
+    let route = RecordingPolicy {
+        auto_start_except: vec!["ivr".into()],
+        ..Default::default()
+    };
+    let plan = queue_flow(Some(&route));
+    let plan = CallModule::new(config.clone(), server.clone())
+        .apply_recording_policy(plan, &caller());
+    let stamp = plan.extensions.get::<EffectiveRecordingPolicy>().unwrap();
+    assert!(stamp.full_call_auto, "the route un-exempts the queue app");
+    let (session, _handle): (SipSession, SipSessionHandle) = session_on(server.clone(), plan).await;
+    assert!(!session.auto_recorder_exempted(), "installer: records");
+
+    // (c) The same route exempting the queue itself — both "off" again.
+    let route = RecordingPolicy {
+        auto_start_except: vec!["queue".into()],
+        ..Default::default()
+    };
+    let plan = queue_flow(Some(&route));
+    let plan = CallModule::new(config.clone(), server.clone())
+        .apply_recording_policy(plan, &caller());
+    let stamp = plan.extensions.get::<EffectiveRecordingPolicy>().unwrap();
+    assert!(!stamp.full_call_auto);
+    let (session, _handle): (SipSession, SipSessionHandle) = session_on(server, plan).await;
+    assert!(session.auto_recorder_exempted());
+}
+
+/// A bare session over `plan` on `server` (no media, no dialog) — enough to
+/// evaluate the installer's policy decision.
+async fn session_on(
+    server: Arc<crate::proxy::server::SipServerInner>,
+    plan: crate::call::Dialplan,
+) -> (crate::proxy::proxy_call::sip_session::SipSession, crate::proxy::proxy_call::sip_session::SipSessionHandle) {
+    use crate::call::TransactionCookie;
+    use crate::proxy::proxy_call::state::CallContext;
+    use crate::proxy::tests::common::{create_transaction, create_test_request};
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "alice",
+        None,
+        "rustpbx.com",
+        None,
+    );
+    let (tx, _rx) = create_transaction(request).await;
+    let (state_tx, _state_rx) = tokio::sync::mpsc::unbounded_channel();
+    let dialog = server
+        .dialog_layer
+        .get_or_create_server_invite(&tx, state_tx, None, None)
+        .expect("server dialog");
+    let context = CallContext {
+        session_id: plan.session_id.clone().unwrap_or_else(|| "auto-start-sync".to_string()),
+        dialplan: Arc::new(plan),
+        cookie: TransactionCookie::default(),
+        start_time: std::time::Instant::now(),
+        original_caller: "sip:alice@rustpbx.com".to_string(),
+        original_callee: "sip:queue@rustpbx.com".to_string(),
+        max_forwards: 70,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        metadata: None,
+    };
+    let (session, handle, _rx) = crate::proxy::proxy_call::sip_session::SipSession::new(
+        server,
+        tokio_util::sync::CancellationToken::new(),
+        None,
+        context,
+        dialog,
+        false,
+    );
+    (session, handle)
+}
