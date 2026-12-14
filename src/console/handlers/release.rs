@@ -54,7 +54,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -1824,7 +1824,9 @@ async fn write_rollout_row(state: &ConsoleState, version: &str, did: &str, code:
         data: Set(None),
         instance_id: Set(Some(did.to_string())),
     };
-    if let Err(e) = model.insert(state.db()).await {
+    // Append-only ledger row: write without the post-insert read-back (see
+    // `runtime_snapshot::append_row`).
+    if let Err(e) = crate::models::runtime_snapshot::append_row(state.db(), model).await {
         tracing::warn!(error = %e, "failed to append rollout ledger row");
     }
 }

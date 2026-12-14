@@ -409,7 +409,11 @@ impl DbLocator {
                     active_model.destination = Set(host.clone());
                     active_model.transport = Set(transport.to_string());
                     active_model.updated_at = Set(chrono::Utc::now());
-                    match active_model.update(conn).await {
+                    // Write-only update: MySQL lacks UPDATE RETURNING and the
+                    // ActiveModelTrait variant would re-select the row after
+                    // the write. RecordNotUpdated on 0 rows keeps the same
+                    // "sibling vanished" meaning as before.
+                    match active_model.update_without_returning(conn).await {
                         Ok(_) => {}
                         // The sibling row vanished between its lookup and
                         // this UPDATE (concurrent unregister/expiry): nothing
@@ -459,6 +463,7 @@ impl DbLocator {
         let row_id = match existing {
             Some(model) => {
                 // Update existing record
+                let row_id = model.id;
                 let mut active_model: ActiveModel = model.into();
                 active_model.expires = Set(expires);
                 active_model.username = Set(username_key.clone());
@@ -472,8 +477,12 @@ impl DbLocator {
                 active_model.user_agent = Set(user_agent.clone());
                 active_model.instance_id = Set(location.instance_id.clone());
 
-                match active_model.update(conn).await {
-                    Ok(updated) => updated.id,
+                // Write-only update: MySQL lacks UPDATE RETURNING and the
+                // ActiveModelTrait variant would re-select the row after the
+                // write; only the id was used and it is already known.
+                // RecordNotUpdated on 0 rows keeps the vanished-row fallback.
+                match active_model.update_without_returning(conn).await {
+                    Ok(_) => row_id,
                     // The row vanished between the lookup and this UPDATE (a
                     // concurrent goodbye/unregister — the same check-then-act
                     // race as the goodbye's lookup→delete, seen from this
@@ -1721,6 +1730,82 @@ mod tests {
             .register("alice", Some("pbx.example.com"), location)
             .await
             .expect("successful insert must complete registration");
+    }
+
+    #[tokio::test]
+    async fn register_refresh_updates_without_readback_on_mysql() {
+        // MySQL has no UPDATE ... RETURNING: `ActiveModelTrait::update`
+        // re-selects the registration row by primary key after the UPDATE.
+        // Registration refreshes are the hottest write in the system, and on
+        // a read/write-split proxy that extra SELECT lands on a lagging
+        // replica (stale read at best, spurious failure at worst). The
+        // contract: a refresh of an existing row is exactly one SELECT
+        // (the existence lookup) plus one UPDATE — nothing else.
+        let existing = Model {
+            id: 11,
+            aor: "sip:alice@client.example.com".to_string(),
+            expires: 60,
+            username: "alice".to_string(),
+            realm: "pbx.example.com".to_string(),
+            destination: "192.0.2.10:5060".to_string(),
+            transport: "UDP".to_string(),
+            last_modified: now_epoch_secs() - 10,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            supports_webrtc: false,
+            user_agent: None,
+            instance_id: None,
+        };
+        let db = MockDatabase::new(DbBackend::MySql)
+            .append_query_results([vec![existing]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 11,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let log_db = db.clone();
+        let locator = DbLocator {
+            mysql_registrations: None,
+            db,
+            realm_checker: Mutex::new(None),
+            event_sender: Mutex::new(None),
+            event_lock: Mutex::new(None),
+        };
+        let location = Location {
+            aor: rsipstack::sip::Uri {
+                scheme: Some(Scheme::Sip),
+                auth: Some(Auth {
+                    user: "alice".to_string(),
+                    password: None,
+                }),
+                host_with_port: HostWithPort::try_from("client.example.com")
+                    .expect("valid aor host"),
+                params: vec![],
+                headers: vec![],
+            },
+            expires: 60,
+            destination: Some(SipAddr {
+                r#type: Some(Transport::Udp),
+                addr: "192.0.2.10:5060".try_into().expect("valid destination"),
+            }),
+            ..Default::default()
+        };
+
+        locator
+            .register("alice", Some("pbx.example.com"), location)
+            .await
+            .expect("refresh of an existing row must complete registration");
+
+        let log = log_db.into_transaction_log();
+        assert_eq!(log.len(), 2, "one SELECT then one UPDATE: {log:?}");
+        assert!(
+            format!("{:?}", log[0]).contains("SELECT"),
+            "expected the existence lookup first, got: {log:?}"
+        );
+        assert!(
+            format!("{:?}", log[1]).contains("UPDATE"),
+            "expected a bare UPDATE with no trailing SELECT, got: {log:?}"
+        );
     }
 
     #[tokio::test]

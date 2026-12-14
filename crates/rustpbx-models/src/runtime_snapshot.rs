@@ -35,6 +35,22 @@ pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
 
+/// Insert one snapshot row without reading it back.
+///
+/// MySQL has no `INSERT ... RETURNING`, so `ActiveModel::insert` re-selects
+/// the row by primary key after the write. Behind read/write-split proxies
+/// that SELECT can land on a lagging replica and turn a committed insert
+/// into a spurious `RecordNotFound` ("Failed to find inserted item") — the
+/// caller then reports a write failure and clients retry (duplicate rows).
+/// Snapshot writers never use the returned model, so write in a single
+/// statement and keep only the affected-row count.
+pub async fn append_row(
+    db: &sea_orm::DatabaseConnection,
+    row: ActiveModel,
+) -> Result<u64, DbErr> {
+    Entity::insert(row).exec_without_returning(db).await
+}
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 

@@ -412,9 +412,11 @@ async fn ingest_row(
         data: sea_orm::Set(Some(data)),
         instance_id: sea_orm::Set(Some(version.to_string())),
     };
-    use sea_orm::ActiveModelTrait;
     let db = state.db();
-    model.insert(db).await.map(|_| ())
+    // Write-only insert (see `runtime_snapshot::append_row`): no read-back.
+    crate::models::runtime_snapshot::append_row(db, model)
+        .await
+        .map(|_| ())
 }
 
 /// Peer IP from the `ConnectInfo` extension when present (real server) —
@@ -1770,6 +1772,43 @@ mod tests {
         let response = upload_report(state).await;
         // Desktop post_gzip treats every 2xx response as success.
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn snapshot_ingest_issues_a_single_insert_without_readback() {
+        // MySQL has no INSERT ... RETURNING: `ActiveModel::insert` re-selects
+        // the row by primary key after the write. Behind a read/write-split
+        // proxy that SELECT lands on a lagging replica and turns a committed
+        // insert into a spurious RecordNotFound, so the client retries and
+        // writes the same report twice. The regression contract: ingest_row
+        // issues exactly one INSERT statement and nothing else.
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::MySql)
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 7,
+                rows_affected: 1,
+                ..Default::default()
+            }])
+            .into_connection();
+        let tmp = tempfile::tempdir().unwrap();
+        let log_db = db.clone();
+        let (state, _app) = report_state(tmp.path(), Some(db), vec![]).await;
+        ingest_row(
+            &state,
+            "media_jitter",
+            "9.9.9",
+            128,
+            true,
+            false,
+            serde_json::json!({"report_id": "fixture"}),
+        )
+        .await
+        .expect("ingest succeeds on a MySQL-shaped backend");
+        let log = log_db.into_transaction_log();
+        assert_eq!(log.len(), 1, "one INSERT and nothing else: {log:?}");
+        assert!(
+            format!("{:?}", log[0]).contains("INSERT INTO"),
+            "expected an INSERT statement, got: {log:?}"
+        );
     }
 
     #[tokio::test]
