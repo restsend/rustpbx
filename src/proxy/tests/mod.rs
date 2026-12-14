@@ -15,6 +15,7 @@ mod test_presence;
 mod test_presence_e2e;
 #[cfg(test)]
 mod test_presence_subscription_leak;
+mod test_dialog_package;
 #[cfg(test)]
 mod test_proxy;
 #[cfg(test)]

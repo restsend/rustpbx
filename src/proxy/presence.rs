@@ -261,6 +261,20 @@ pub struct MwiSubscriber {
     pub expires: std::time::Instant,
 }
 
+/// A SIP subscription record for the DIALOG event package (RFC 4235 — the
+/// busy-lamp-field package). The body is a projection of the watched
+/// identity's call-bound presence state; it reflects call activity only,
+/// never business breaks (those travel in the presence package).
+#[derive(Clone, Debug)]
+pub struct DialogSubscriber {
+    /// Address of the subscriber (used as To: in NOTIFY).
+    pub aor: rsipstack::sip::Uri,
+    pub dialog_id: DialogId,
+    /// URI of the watched identity — the dialog-info `entity` attribute.
+    pub entity_uri: String,
+    pub expires: std::time::Instant,
+}
+
 /// Internal message used to trigger an MWI NOTIFY from the voicemail layer.
 #[derive(Clone, Debug)]
 pub struct MwiTrigger {
@@ -409,6 +423,15 @@ pub struct PresenceManager {
     subscribers: Arc<RwLock<HashMap<String, Vec<Subscriber>>>>,
     /// MWI (RFC 3842) subscriptions keyed by mailbox extension.
     mwi_subscribers: Arc<RwLock<HashMap<String, Vec<MwiSubscriber>>>>,
+    /// DIALOG (RFC 4235, BLF) subscriptions keyed by watched identity.
+    dialog_subscribers: Arc<RwLock<HashMap<String, Vec<DialogSubscriber>>>>,
+    /// Per-identity `version` counter of dialog-info documents (RFC 4235
+    /// §3.2.2: the watcher discards NOTIFYs carrying a version it has seen).
+    dialog_versions: Arc<RwLock<HashMap<String, u32>>>,
+    /// Call sequence per identity: a new opaque dialog id is minted each time
+    /// the identity enters a call-bound state (RFC 4235 §3.7.2 — a new call
+    /// must never reuse the previous call's dialog id).
+    dialog_call_seq: Arc<RwLock<HashMap<String, (u32, bool)>>>,
     database: Option<DatabaseConnection>,
     notify_tx: Arc<RwLock<Option<tokio::sync::mpsc::Sender<String>>>>,
     /// Channel used by the voicemail layer to request MWI NOTIFY delivery.
@@ -433,6 +456,9 @@ impl PresenceManager {
             publication_locks: Arc::new(RwLock::new(HashMap::new())),
             subscribers: Arc::new(RwLock::new(HashMap::new())),
             mwi_subscribers: Arc::new(RwLock::new(HashMap::new())),
+            dialog_subscribers: Arc::new(RwLock::new(HashMap::new())),
+            dialog_versions: Arc::new(RwLock::new(HashMap::new())),
+            dialog_call_seq: Arc::new(RwLock::new(HashMap::new())),
             database,
             notify_tx: Arc::new(RwLock::new(None)),
             mwi_tx: Arc::new(RwLock::new(None)),
@@ -1029,6 +1055,113 @@ impl PresenceManager {
         });
     }
 
+    /// Register a DIALOG (RFC 4235) subscription for `identity`.
+    /// Returns dialog ids replaced by the same watcher AOR.
+    pub fn add_dialog_subscriber(&self, identity: &str, sub: DialogSubscriber) -> Vec<DialogId> {
+        let mut map = self.dialog_subscribers.write();
+        let subs = map.entry(identity.to_string()).or_default();
+        let mut replaced = Vec::new();
+        let sub_key = Self::watcher_key(&sub.aor);
+        subs.retain(|s| {
+            let same_dialog = s.dialog_id == sub.dialog_id;
+            let same_watcher = Self::watcher_key(&s.aor) == sub_key;
+            if same_dialog || same_watcher {
+                if s.dialog_id != sub.dialog_id {
+                    replaced.push(s.dialog_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        subs.push(sub);
+        replaced
+    }
+
+    /// Return all live DIALOG subscribers for `identity`.
+    pub fn get_dialog_subscribers(&self, identity: &str) -> Vec<DialogSubscriber> {
+        let map = self.dialog_subscribers.read();
+        map.get(identity).cloned().unwrap_or_default()
+    }
+
+    /// Remove a DIALOG subscription by dialog id. Returns true if removed.
+    pub fn remove_dialog_subscriber_by_dialog(&self, dialog_id: &DialogId) -> bool {
+        let mut map = self.dialog_subscribers.write();
+        let mut removed = false;
+        map.retain(|_, subs| {
+            let before = subs.len();
+            subs.retain(|s| &s.dialog_id != dialog_id);
+            if subs.len() != before {
+                removed = true;
+            }
+            !subs.is_empty()
+        });
+        removed
+    }
+
+    /// Remove all DIALOG subscriptions whose watcher matches `user`.
+    pub fn remove_dialog_subscribers_for_watcher(&self, user: &str) -> Vec<DialogId> {
+        let user = user.trim().to_ascii_lowercase();
+        if user.is_empty() {
+            return Vec::new();
+        }
+        let mut map = self.dialog_subscribers.write();
+        let mut removed = Vec::new();
+        map.retain(|_, subs| {
+            subs.retain(|s| {
+                let watcher = s
+                    .aor
+                    .user()
+                    .map(|u| u.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if watcher == user {
+                    removed.push(s.dialog_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            !subs.is_empty()
+        });
+        removed
+    }
+
+    /// Remove expired DIALOG subscriptions.
+    pub fn cleanup_expired_dialog(&self) {
+        let mut map = self.dialog_subscribers.write();
+        let now = std::time::Instant::now();
+        map.retain(|_, subs| {
+            subs.retain(|s| s.expires > now);
+            !subs.is_empty()
+        });
+    }
+
+    /// Next dialog-info `version` for `identity` (monotonic per identity).
+    pub fn next_dialog_version(&self, identity: &str) -> u32 {
+        let mut map = self.dialog_versions.write();
+        let version = map.entry(identity.to_string()).or_insert(0);
+        *version = version.wrapping_add(1);
+        *version
+    }
+
+    /// Opaque dialog id for the identity's current call, or `None` when the
+    /// identity is not in a call-bound state. Stable for the duration of a
+    /// call, new for the next one.
+    pub fn dialog_id_for(&self, identity: &str, call_bound: bool) -> Option<String> {
+        let mut map = self.dialog_call_seq.write();
+        // (last sequence, currently inside a call)
+        let entry = map.entry(identity.to_string()).or_insert((0, false));
+        if !call_bound {
+            entry.1 = false;
+            return None;
+        }
+        if !entry.1 {
+            entry.0 += 1;
+            entry.1 = true;
+        }
+        Some(format!("{}-{}", identity, entry.0))
+    }
+
     /// Enqueue an MWI trigger so the SIP layer sends NOTIFY to all subscribers
     /// of `extension`.  This is called from the voicemail notifier.
     pub async fn trigger_mwi(&self, extension: &str, new_messages: u32, old_messages: u32) {
@@ -1333,6 +1466,18 @@ impl ProxyModule for PresenceModule {
                                 );
                             }
                         }
+                        // Busy lamp field (RFC 4235): the same change is
+                        // re-projected into the dialog package for BLF watchers.
+                        let dialog_subs = module_clone.manager.get_dialog_subscribers(&identity);
+                        for sub in dialog_subs {
+                            if let Err(e) = module_clone.send_dialog_notify(&identity, &sub).await {
+                                debug!(
+                                    dialog_id = %sub.dialog_id,
+                                    error = %e,
+                                    "DIALOG NOTIFY failed; subscription pruned"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1419,6 +1564,7 @@ impl ProxyModule for PresenceModule {
                     _ = interval.tick() => {
                         manager_cleanup.cleanup_expired();
                         manager_cleanup.cleanup_expired_mwi();
+                        manager_cleanup.cleanup_expired_dialog();
                         manager_ttl
                             .expire_stale_publishes_via_hub(
                                 ttl_hub.as_deref(),
@@ -1466,6 +1612,8 @@ impl ProxyModule for PresenceModule {
 
                 if event_val.starts_with("message-summary") {
                     self.handle_mwi_subscribe(tx, &cookie).await?;
+                } else if event_val.starts_with("dialog") {
+                    self.handle_dialog_subscribe(tx, &cookie).await?;
                 } else {
                     self.handle_subscribe(tx, &cookie).await?;
                 }
@@ -1480,6 +1628,17 @@ impl ProxyModule for PresenceModule {
     }
 }
 
+/// Which event package a subscription dialog belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionKind {
+    /// `Event: presence` (RFC 3856).
+    Presence,
+    /// `Event: message-summary` (RFC 3842).
+    Mwi,
+    /// `Event: dialog` (RFC 4235).
+    Dialog,
+}
+
 impl PresenceModule {
     /// Watch subscription dialog termination and free both the subscriber
     /// record and the dialog_layer entry (rsipstack requires explicit remove).
@@ -1487,7 +1646,7 @@ impl PresenceModule {
         &self,
         mut state_rx: tokio::sync::mpsc::UnboundedReceiver<DialogState>,
         dialog_id: DialogId,
-        is_mwi: bool,
+        kind: SubscriptionKind,
         dialog_cancel: tokio_util::sync::CancellationToken,
     ) {
         let manager = self.manager.clone();
@@ -1495,10 +1654,16 @@ impl PresenceModule {
         let server_cancel = self.server.cancel_token.child_token();
         crate::utils::spawn(async move {
             let prune = |id: &DialogId| {
-                if is_mwi {
-                    manager.remove_mwi_subscriber_by_dialog(id);
-                } else {
-                    manager.remove_subscriber_by_dialog(id);
+                match kind {
+                    SubscriptionKind::Presence => {
+                        manager.remove_subscriber_by_dialog(id);
+                    }
+                    SubscriptionKind::Mwi => {
+                        manager.remove_mwi_subscriber_by_dialog(id);
+                    }
+                    SubscriptionKind::Dialog => {
+                        manager.remove_dialog_subscriber_by_dialog(id);
+                    }
                 }
                 dialog_layer.remove_dialog(id);
             };
@@ -1515,7 +1680,7 @@ impl PresenceModule {
                                 debug!(
                                     dialog_id = %id,
                                     ?reason,
-                                    is_mwi,
+                                    ?kind,
                                     "Subscription dialog terminated; pruning"
                                 );
                                 prune(&id);
@@ -1601,7 +1766,7 @@ impl PresenceModule {
             self.spawn_subscription_guard(
                 state_rx,
                 dialog_id.clone(),
-                false,
+                SubscriptionKind::Presence,
                 dialog.cancel_token().clone(),
             );
         } else {
@@ -2073,7 +2238,7 @@ impl PresenceModule {
             self.spawn_subscription_guard(
                 state_rx,
                 dialog_id.clone(),
-                true,
+                SubscriptionKind::Mwi,
                 dialog.cancel_token().clone(),
             );
         } else {
@@ -2126,6 +2291,181 @@ impl PresenceModule {
         });
 
         Ok(())
+    }
+
+    /// Handle `SUBSCRIBE Event: dialog` (RFC 4235, busy lamp field).
+    ///
+    /// Mirrors the MWI handler (granted-expiry echo, dialog lifecycle,
+    /// replacement by watcher). The immediate NOTIFY is a full-state document
+    /// carrying the watched identity's call-activity projection.
+    async fn handle_dialog_subscribe(
+        &self,
+        tx: &mut Transaction,
+        _cookie: &TransactionCookie,
+    ) -> Result<()> {
+        let from = tx.original.from_header()?.typed()?;
+        let to = tx.original.to_header()?.typed()?;
+
+        // Identity being watched.
+        let identity = match to.uri.user() {
+            Some(u) => u.to_string(),
+            None => to.uri.host().to_string(),
+        };
+        let domain = to.uri.host().to_string();
+        let entity_uri = format!("sip:{}@{}", identity, domain);
+
+        debug!("Handle DIALOG SUBSCRIBE for identity {}", identity);
+
+        // Same granted-expiry echo as the presence package.
+        let max_expires = self
+            .server
+            .proxy_config
+            .load()
+            .clamped_max_subscription_expires();
+        let expires = tx
+            .original
+            .expires_header()
+            .and_then(|h| h.value().parse::<u32>().ok())
+            .unwrap_or(3600)
+            .min(max_expires);
+
+        let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dialog = self
+            .server
+            .dialog_layer
+            .get_or_create_server_subscription(tx, state_tx, None, None)
+            .map_err(|e| anyhow!("{:?}", e))?;
+
+        let dialog_id = dialog.id().clone();
+        if matches!(dialog.state(), DialogState::Calling(_)) {
+            let expires_header = rsipstack::sip::Header::Expires(expires.into());
+            if let Err(e) = dialog.accept(Some(vec![expires_header]), None) {
+                warn!(error = %e, "Failed to accept DIALOG SUBSCRIBE; falling back to tx.reply");
+                tx.reply_with(
+                    rsipstack::sip::StatusCode::OK,
+                    vec![rsipstack::sip::Header::Expires(expires.into())],
+                    None,
+                )
+                .await
+                .ok();
+            } else {
+                // Drain the accept response before the server transaction drops.
+                tx.receive().await;
+            }
+            // Guard only newly created dialogs (see handle_subscribe).
+            self.spawn_subscription_guard(
+                state_rx,
+                dialog_id.clone(),
+                SubscriptionKind::Dialog,
+                dialog.cancel_token().clone(),
+            );
+        } else {
+            // In-dialog refresh or unsubscribe on the current transaction.
+            tx.reply_with(
+                rsipstack::sip::StatusCode::OK,
+                vec![rsipstack::sip::Header::Expires(expires.into())],
+                None,
+            )
+            .await
+            .ok();
+        }
+
+        if expires == 0 {
+            let removed = self
+                .manager
+                .remove_dialog_subscribers_for_watcher(from.uri.user().unwrap_or_default());
+            for id in removed {
+                self.server.dialog_layer.remove_dialog(&id);
+            }
+            self.manager.remove_dialog_subscriber_by_dialog(&dialog_id);
+            self.server.dialog_layer.remove_dialog(&dialog_id);
+            return Ok(());
+        }
+
+        let sub = DialogSubscriber {
+            aor: from.uri.clone(),
+            dialog_id: dialog_id.clone(),
+            entity_uri,
+            expires: std::time::Instant::now() + std::time::Duration::from_secs(expires as u64),
+        };
+
+        let replaced = self.manager.add_dialog_subscriber(&identity, sub.clone());
+        self.drop_replaced_dialogs(replaced);
+
+        let module = self.clone();
+        crate::utils::spawn(async move {
+            if let Err(e) = module.send_dialog_notify(&identity, &sub).await {
+                debug!(
+                    dialog_id = %sub.dialog_id,
+                    error = %e,
+                    "Initial DIALOG NOTIFY failed; subscription pruned"
+                );
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Build and send a SIP NOTIFY for `Event: dialog` (RFC 4235).
+    ///
+    /// Always a full-state document; the per-identity version counter makes
+    /// stale NOTIFYs discardable by the watcher.
+    async fn send_dialog_notify(&self, identity: &str, sub: &DialogSubscriber) -> Result<()> {
+        let status = self.manager.get_state(identity).status;
+        let call_bound = matches!(status, PresenceStatus::Ringing | PresenceStatus::Busy);
+        let dialog_ref = self.manager.dialog_id_for(identity, call_bound);
+        let version = self.manager.next_dialog_version(identity);
+        let body = build_dialog_info_body(&sub.entity_uri, &status, version, dialog_ref.as_deref());
+
+        let dialog = match self.server.dialog_layer.get_dialog(&sub.dialog_id) {
+            Some(d) if !d.state().is_terminated() => d,
+            _ => {
+                self.manager.remove_dialog_subscriber_by_dialog(&sub.dialog_id);
+                self.server.dialog_layer.remove_dialog(&sub.dialog_id);
+                return Err(anyhow!("DIALOG dialog not found for {}", identity));
+            }
+        };
+
+        let expires_left = sub
+            .expires
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs();
+
+        let headers = vec![
+            rsipstack::sip::Header::Event(rsipstack::sip::headers::Event::new("dialog")),
+            rsipstack::sip::Header::SubscriptionState(
+                rsipstack::sip::headers::SubscriptionState::new(format!(
+                    "active;expires={}",
+                    expires_left
+                )),
+            ),
+            rsipstack::sip::Header::ContentType(rsipstack::sip::headers::ContentType::from(
+                "application/dialog-info+xml",
+            )),
+        ];
+
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dialog.request(
+                rsipstack::sip::Method::Notify,
+                Some(headers),
+                Some(body.into_bytes()),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => {
+                self.manager.remove_dialog_subscriber_by_dialog(&sub.dialog_id);
+                self.server.dialog_layer.remove_dialog(&sub.dialog_id);
+                Err(anyhow!("{:?}", e))
+            }
+            Err(_) => {
+                self.manager.remove_dialog_subscriber_by_dialog(&sub.dialog_id);
+                self.server.dialog_layer.remove_dialog(&sub.dialog_id);
+                Err(anyhow!("DIALOG NOTIFY timed out"))
+            }
+        }
     }
 
     /// Build and send a SIP NOTIFY for `Event: message-summary` (RFC 3842).
@@ -2199,6 +2539,55 @@ impl PresenceModule {
             }
         }
     }
+}
+
+/// Escape the characters that must not appear raw inside XML text or a
+/// double-quoted attribute value.
+fn xml_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Build an `application/dialog-info+xml` body (RFC 4235) from the watched
+/// identity's presence status — a full-state document.
+///
+/// The dialog package reflects **call activity only**: ringing and busy are
+/// dialogs, every other state (idle, break, DND, wrap-up, offline) is "no
+/// dialog". A business break therefore never lights a busy lamp — that
+/// information travels in the presence package.
+pub(crate) fn build_dialog_info_body(
+    entity_uri: &str,
+    status: &PresenceStatus,
+    version: u32,
+    dialog_id: Option<&str>,
+) -> String {
+    let entity = xml_escape(entity_uri);
+    let dialog = match (status, dialog_id) {
+        (PresenceStatus::Ringing, Some(id)) => format!(
+            "  <dialog id=\"{}\" direction=\"recipient\">\n    <state event=\"ringing\">progressing</state>\n  </dialog>\n",
+            xml_escape(id)
+        ),
+        (PresenceStatus::Busy, Some(id)) => format!(
+            "  <dialog id=\"{}\" direction=\"recipient\">\n    <state>confirmed</state>\n  </dialog>\n",
+            xml_escape(id)
+        ),
+        // No dialog: an empty id element is the widely-supported idle marker.
+        _ => "  <dialog id=\"\"/>\n".to_string(),
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<dialog-info xmlns=\"urn:ietf:params:xml:ns:dialog-info\" version=\"{}\" state=\"full\" entity=\"{}\">\n{}</dialog-info>\n",
+        version, entity, dialog
+    )
 }
 
 /// Build a PIDF-XML body (RFC 3863 + RFC 4480 RPID) from a presence state.

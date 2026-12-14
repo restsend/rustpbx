@@ -122,6 +122,10 @@ TEST_SLEEP_BASELINE=(
   # not event waits. Convert to wait_until when the handover harness grows
   # event hooks.
   "tests/rolling_handover.rs"
+  # Absorbed from 0.5.1 (dispatched-leg user_data attribution across nodes):
+  # cluster replication settle pacing in a real two-node flow. Convert to
+  # wait_until when that harness grows event hooks.
+  "tests/proxy_e2e/test_cluster_routing_user_data_e2e.rs"
 )
 
 violations=0

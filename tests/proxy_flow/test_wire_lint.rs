@@ -13,10 +13,8 @@ use anyhow::Result;
 use rustpbx::config::MediaProxyMode;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::sleep;
 
-use crate::common::e2e_test_server::E2eTestServer;
-use crate::common::rtp_utils::RtpReceiver;
+use crate::common::e2e_test_server::E2eTestServer;use crate::common::rtp_utils::RtpReceiver;
 use crate::common::test_helpers::make_sdp;
 use crate::common::test_ua::TestUaEvent;
 
@@ -42,11 +40,11 @@ async fn wire_lint_basic_call_carries_no_custom_headers() -> Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
     let server = Arc::new(E2eTestServer::start_with_mode(MediaProxyMode::All).await?);
     let alice = Arc::new(server.create_ua("alice").await?);
-    let bob = server.create_ua("bob").await?;
-    sleep(Duration::from_millis(200)).await;
+    let bob = Arc::new(server.create_ua("bob").await?);
 
     // REGISTER 200 surface (the phone-auth token injector's X-Agent-Token
-    // lives here when wired; the plain test server has no injector).
+    // lives here when wired; the plain test server has no injector). Awaiting
+    // the 200 OKs also settles both registrations before the call.
     alice.register().await?;
     bob.register().await?;
 
@@ -61,21 +59,22 @@ async fn wire_lint_basic_call_carries_no_custom_headers() -> Result<()> {
         async move { a.make_call("bob", Some(sdp)).await }
     });
 
-    let mut bob_dialog = None;
-    for _ in 0..50 {
-        let events = bob.process_dialog_events().await?;
-        for event in events {
-            if let TestUaEvent::IncomingCall(id, _) = event {
-                bob.answer_call(&id, Some(callee_sdp.clone())).await?;
-                bob_dialog = Some(id);
+    let bob_dialog = crate::common::wait::wait_for_value(Duration::from_secs(10), || {
+        let bob = bob.clone();
+        let sdp = callee_sdp.clone();
+        async move {
+            let events = bob.process_dialog_events().await.ok()?;
+            for event in events {
+                if let TestUaEvent::IncomingCall(id, _) = event {
+                    bob.answer_call(&id, Some(sdp)).await.ok()?;
+                    return Some(id);
+                }
             }
+            None
         }
-        if bob_dialog.is_some() {
-            break;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    let bob_dialog = bob_dialog.expect("Bob should receive the call");
+    })
+    .await
+    .expect("Bob should receive the call");
 
     let alice_id = match tokio::time::timeout(Duration::from_secs(5), caller).await {
         Ok(Ok(Ok(id))) => Some(id),
