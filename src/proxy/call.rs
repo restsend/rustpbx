@@ -718,6 +718,48 @@ impl CallModule {
         }))
     }
 
+    /// Whether the caller is a user of this server.
+    ///
+    /// An authenticated caller is one by construction — it passed digest auth
+    /// against the user backend or rode an active registration — so the
+    /// decision is settled by the user backend rather than by the realm
+    /// string the request happened to carry. That string differs between the
+    /// auth paths (backend record, digest challenge realm, From host of a
+    /// registration-trusted INVITE), and a record realm the server does not
+    /// list made internal agent-dialed calls classify as inbound: the CDR and
+    /// webhook direction flipped and the seat attribution was lost.
+    ///
+    /// Unauthenticated (guest) callers are still classified by realm.
+    pub(crate) async fn caller_belongs_to_this_server(
+        &self,
+        original: &rsipstack::sip::Request,
+        cookie: &TransactionCookie,
+        caller: &SipUser,
+    ) -> bool {
+        if self
+            .inner
+            .server
+            .is_same_realm(caller.realm.as_deref().unwrap_or(""))
+            .await
+        {
+            return true;
+        }
+        if cookie
+            .get_extension::<crate::call::cookie::AuthenticatedSipUser>()
+            .is_none()
+        {
+            return false;
+        }
+        matches!(
+            self.inner
+                .server
+                .user_backend
+                .get_user(&caller.username, caller.realm.as_deref(), Some(original))
+                .await,
+            Ok(Some(user)) if user.enabled
+        )
+    }
+
     /// Root id a CLUSTER PEER declares for a child leg of an existing logical
     /// call: a CC UUI `leg=` intent (`agent` / `consult` / `transfer`) plus
     /// the root id on the `Session-ID` header (UUI data fallback).
@@ -827,9 +869,7 @@ impl CallModule {
             .with_ice_lite(self.inner.server.rtp_config.load().ice_lite || caller.ice_lite);
 
         let caller_is_same_realm = self
-            .inner
-            .server
-            .is_same_realm(caller.realm.as_deref().unwrap_or(""))
+            .caller_belongs_to_this_server(original, &cookie, &caller)
             .await;
         let callee_is_same_realm = self.inner.server.is_same_realm(&callee_realm).await;
 
