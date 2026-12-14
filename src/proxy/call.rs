@@ -2071,10 +2071,20 @@ impl CallModule {
                                 if let Some(dest) = loc.destination.clone() {
                                     debug!(
                                         aor = %target.aor,
+                                        contact = %loc.aor,
                                         destination = %dest,
                                         webrtc = loc.supports_webrtc,
-                                        "resolved target destination via locator"
+                                        "resolved target contact and destination via locator"
                                     );
+                                    // Preserve the logical AoR in `registered_aor` and rewrite
+                                    // `target.aor` to the registered Contact URI so the outbound
+                                    // INVITE Request-URI matches the UA's registered Contact
+                                    // (RFC 3261 §10.2 / §16.5), identical to `default_resolve`.
+                                    target.registered_aor = loc
+                                        .registered_aor
+                                        .clone()
+                                        .or_else(|| Some(target.aor.clone()));
+                                    target.aor = loc.aor.clone();
                                     target.destination = Some(dest);
                                     target.supports_webrtc = loc.supports_webrtc;
                                     if target.transport.is_none() {
@@ -2087,7 +2097,6 @@ impl CallModule {
                                     // directly — a blackhole whenever the
                                     // registration lives on another cluster node
                                     // (2026-12-03 dev finding, F5).
-                                    target.registered_aor = loc.registered_aor.clone();
                                     target.home_proxy = loc.home_proxy.clone();
                                 }
                             }
