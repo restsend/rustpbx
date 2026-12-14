@@ -3173,6 +3173,10 @@ pub(crate) struct RoundTripCipher;
 
 #[async_trait::async_trait]
 impl rustpbx_crypto::FieldCipher for RoundTripCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
     async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
         Ok(values
             .iter()
@@ -3203,6 +3207,10 @@ pub(crate) struct FailingCipher;
 
 #[async_trait::async_trait]
 impl rustpbx_crypto::FieldCipher for FailingCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
     async fn encode_many(&self, _values: &[&str]) -> anyhow::Result<Vec<String>> {
         anyhow::bail!("cipher service unavailable")
     }
@@ -3217,6 +3225,10 @@ pub(crate) struct WideCipher;
 
 #[async_trait::async_trait]
 impl rustpbx_crypto::FieldCipher for WideCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
     async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
         Ok(values
             .iter()
@@ -3290,10 +3302,17 @@ async fn cipher_persist_survives_an_outage_as_plaintext() {
     let mut record = make_record();
     record.call_id = "cipher-outage-1".into();
 
+    // The default policy (`[cipher] on_encode_error = "plaintext"`) is what
+    // the app attaches around the raw cipher: a bare cipher error now
+    // refuses the write (see `fail_closed_policy_refuses_the_cdr_row`).
+    let default_policy = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Plaintext,
+    );
     crate::callrecord::database::persist_call_records_with_cipher(
         &db,
         std::slice::from_ref(&record),
-        &FailingCipher,
+        &default_policy,
     )
     .await
     .unwrap();
@@ -3669,4 +3688,132 @@ async fn test_manager_shutdown_exits_immediately_when_external_senders_dropped()
         started.elapsed() < Duration::from_millis(250),
         "shutdown drain should exit immediately instead of waiting 5s"
     );
+}
+
+/// `[cipher] on_encode_error = "mask"`: an encryption outage or an over-wide
+/// ciphertext stores the display-masked value — the CDR row survives and
+/// the original number never reaches the database.
+#[tokio::test]
+async fn mask_policy_never_stores_the_original_number() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+
+    let outage = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Mask,
+    );
+    let mut record = make_record();
+    record.call_id = "policy-mask-outage".into();
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &outage,
+    )
+    .await
+    .unwrap();
+    let row = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq("policy-mask-outage"))
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("row survives the outage");
+    assert_eq!(row.from_number.as_deref(), Some("123*****90"));
+    assert_eq!(row.to_number.as_deref(), Some("098*****21"));
+    assert_eq!(row.caller_uri.as_deref(), Some("123*****90"));
+
+    let overflow = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(WideCipher),
+        rustpbx_crypto::OnEncodeError::Mask,
+    );
+    let mut wide = make_record();
+    wide.call_id = "policy-mask-overflow".into();
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&wide),
+        &overflow,
+    )
+    .await
+    .unwrap();
+    let row = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq("policy-mask-overflow"))
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("row survives the overflow");
+    // VARCHAR(64) could not hold the ciphertext: masked, not plaintext.
+    assert_eq!(row.from_number.as_deref(), Some("123*****90"));
+    // TEXT columns hold the envelope.
+    assert!(row.caller_uri.as_deref().unwrap().starts_with("e1.cdr."));
+
+    // No stored column carries the original number.
+    assert!(row.to_number.as_deref().is_none_or(|v| !v.contains("0987654321")));
+}
+
+/// `[cipher] on_encode_error = "fail_closed"`: an encryption outage or an
+/// over-wide ciphertext refuses the write; nothing is stored.
+#[tokio::test]
+async fn fail_closed_policy_refuses_the_cdr_row() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+
+    let outage = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::FailClosed,
+    );
+    let mut record = make_record();
+    record.call_id = "policy-fail-outage".into();
+    assert!(
+        crate::callrecord::database::persist_call_records_with_cipher(
+            &db,
+            std::slice::from_ref(&record),
+            &outage,
+        )
+        .await
+        .is_err()
+    );
+
+    let overflow = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(WideCipher),
+        rustpbx_crypto::OnEncodeError::FailClosed,
+    );
+    let mut wide = make_record();
+    wide.call_id = "policy-fail-overflow".into();
+    assert!(
+        crate::callrecord::database::persist_call_records_with_cipher(
+            &db,
+            std::slice::from_ref(&wide),
+            &overflow,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(count_rows(&db, "rustpbx_call_records").await, 0);
+}
+
+/// The CDR JSON file follows the same write policy as the row.
+#[tokio::test]
+async fn cdr_file_follows_the_write_policy() {
+    let record = make_record();
+
+    let fail = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::FailClosed,
+    );
+    assert!(crate::callrecord::format_call_record_ciphered(&record, &fail)
+        .await
+        .is_err());
+
+    let mask = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Mask,
+    );
+    let content = crate::callrecord::format_call_record_ciphered(&record, &mask)
+        .await
+        .unwrap();
+    assert!(content.contains("123*****90"), "{content}");
+    assert!(!content.contains("+1234567890"), "original number leaked: {content}");
 }

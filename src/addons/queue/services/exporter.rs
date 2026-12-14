@@ -55,10 +55,14 @@ impl QueueExporter {
             GeneratedConfigStore::Database {
                 db: self.db.clone(),
                 cipher: None,
+                value_markers: Vec::new(),
             }
         } else {
-            GeneratedConfigStore::FileSystem { root: config.generated_root_dir(),
-                cipher: None }
+            GeneratedConfigStore::FileSystem {
+                root: config.generated_root_dir(),
+                cipher: None,
+                value_markers: Vec::new(),
+            }
         };
 
         store

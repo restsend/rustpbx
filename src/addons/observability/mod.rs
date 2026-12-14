@@ -165,25 +165,32 @@ impl ObservabilityAddon {
         PROMETHEUS_HANDLE.get().map(|h| h.render())
     }
 
-    /// Load configuration from addon-specific config file (async).
-    pub async fn load_config(config_path: &Option<String>) -> Option<MetricsConfig> {
+    /// Load configuration from addon-specific config file (async). Values
+    /// managed by the config cipher (e.g. the scraper `token`) are decrypted
+    /// through the shared addon-TOML reader.
+    pub async fn load_config(
+        config_path: &Option<String>,
+        core: &crate::app::CoreContext,
+    ) -> Option<MetricsConfig> {
         if let Some(path) = config_path {
             let config_dir = std::path::Path::new(path).parent()?;
             let addon_config_path = config_dir.join("observability.toml");
             if addon_config_path.exists() {
-                match tokio::fs::read_to_string(&addon_config_path).await {
-                    Ok(content) => match toml::from_str::<MetricsConfig>(&content) {
-                        Ok(config) => {
-                            tracing::info!(
-                                "Observability config loaded from {}",
-                                addon_config_path.display()
-                            );
-                            return Some(config);
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to parse observability.toml: {}", e);
-                        }
-                    },
+                match crate::config_store::read_addon_toml::<MetricsConfig>(
+                    &addon_config_path,
+                    core.config_cipher().as_deref(),
+                    &core.value_markers(),
+                )
+                .await
+                {
+                    Ok(Some(config)) => {
+                        tracing::info!(
+                            "Observability config loaded from {}",
+                            addon_config_path.display()
+                        );
+                        return Some(config);
+                    }
+                    Ok(None) => {}
                     Err(e) => {
                         tracing::warn!("Failed to read observability.toml: {}", e);
                     }
@@ -269,7 +276,7 @@ impl Addon for ObservabilityAddon {
 
     async fn initialize(&self, state: AppState) -> anyhow::Result<()> {
         // Load config from addon-specific config file
-        let config = Self::load_config(&state.config_path).await;
+        let config = Self::load_config(&state.config_path, &state.core).await;
         {
             let mut guard = self.config.write().await;
             *guard = config;

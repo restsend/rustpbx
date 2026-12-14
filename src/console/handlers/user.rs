@@ -35,13 +35,13 @@ async fn load_mfa_user_or_redirect(
     // Fail-closed: an undecryptable envelope sends the operator back to
     // login (the code cannot verify anyway).
     if let Some(stored) = user.mfa_secret.as_deref()
-        && rustpbx_crypto::is_envelope_for(stored, rustpbx_crypto::CipherScope::Credential)
         && let Some(cipher) = state
             .app_state()
             .map(|app| app.core.cipher.credential.clone())
+        && cipher.is_encoded(stored)
     {
         let decoded = cipher.decode(stored).await.unwrap_or_else(|_| stored.to_string());
-        if rustpbx_crypto::is_envelope_for(&decoded, rustpbx_crypto::CipherScope::Credential) {
+        if cipher.is_encoded(&decoded) {
             return Err(Redirect::to(&state.url_for("/login")).into_response());
         }
         user.mfa_secret = Some(decoded);

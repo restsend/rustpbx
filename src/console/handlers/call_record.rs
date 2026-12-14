@@ -259,7 +259,8 @@ pub async fn export_call_records_csv(
     }
     let cdr_date = filters.date_from.as_deref();
     let cdb = state.cdr_db(cdr_date).await;
-    let condition = build_condition(&Some(filters));
+    let candidates = query_candidates(&state, &Some(filters.clone())).await;
+    let condition = build_condition(&Some(filters), &candidates, cdb.get_database_backend());
 
     let mut csv = String::from(
         "call_id,session_id,direction,status,started_at,ended_at,duration_secs,from_number,to_number,agent_name,queue,department_id,sip_trunk_id,hangup_reason,sip_status_code,recording_url\n",
@@ -1018,10 +1019,24 @@ async fn download_call_record_sip_flow(
     Query(query): Query<SipFlowRequestQuery>,
     State(state): State<Arc<ConsoleState>>,
     AuthRequired(user): AuthRequired,
+    headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = state.require_permission(&user, "cdr", "read").await {
+    // Raw SIP messages carry plaintext numbers: this side door demands the
+    // same dedicated permission as reveal-phone and is audited alike (the
+    // signaling itself is never rewritten — masking raw SIP is unreliable).
+    if let Err(resp) = state.require_permission(&user, "call_records", "reveal_phone").await {
         return resp;
     }
+    let client_ip = client_ip_from(&headers);
+    tracing::info!(
+        target: "audit::reveal_phone",
+        operator_id = user.id,
+        operator_username = %user.username,
+        record_id = %identifier,
+        field = "sip_flow",
+        client_ip = %client_ip,
+        "call-record sip flow downloaded"
+    );
     let db = state.db();
     let record = match resolve_call_record_by_id_or_call_id(db, &identifier).await {
         Ok(model) => model,
@@ -1810,7 +1825,8 @@ async fn query_call_records(
     let cdb = state.cdr_db(cdr_date).await;
 
     let rdb = state.db();
-    let condition = build_condition(&filters);
+    let candidates = query_candidates(&state, &filters).await;
+    let condition = build_condition(&filters, &candidates, cdb.get_database_backend());
 
     let mut selector = CallRecordEntity::find().filter(condition.clone());
 
@@ -1843,6 +1859,11 @@ async fn query_call_records(
                 .into_response();
         }
     };
+
+    // One batched decipher + mask for the whole page before any rendering
+    // (per-row payload builders then see plaintext and skip the cipher).
+    let mut pagination = pagination;
+    decipher_and_mask_record_views(&state, &mut pagination.items).await;
 
     let related = match load_related_context(&rdb, &pagination.items).await {
         Ok(related) => related,
@@ -1879,7 +1900,7 @@ async fn query_call_records(
 
     let mut items: Vec<Value> = Vec::with_capacity(pagination.items.len());
     for (record, inline) in pagination.items.iter().zip(inline_recordings.iter()) {
-        items.push(build_record_payload(record, &related, &state, inline.as_deref()).await);
+        items.push(build_record_payload_prepared(record, &related, &state, inline.as_deref()).await);
     }
 
     // Related-leg counts for the page's logical calls: powers the "N legs"
@@ -2202,7 +2223,96 @@ async fn load_filters(db: &DatabaseConnection) -> Result<Value, DbErr> {
     }))
 }
 
-fn build_condition(filters: &Option<QueryCallRecordFilters>) -> Condition {
+/// Ciphertext candidates for the plaintext query terms, precomputed
+/// asynchronously. Empty vectors (the default for every cipher without
+/// deterministic encryption) keep the original query logic untouched.
+#[derive(Default)]
+struct QueryCandidates {
+    q: Vec<String>,
+    caller: Vec<String>,
+    callee: Vec<String>,
+}
+
+/// Ask the cipher for the ciphertext forms of the active number filters so
+/// exact matches keep working when numbers are stored encrypted
+/// deterministically (key rotation yields several candidates; legacy
+/// plaintext rows are still matched by the literal term).
+async fn query_candidates(
+    state: &ConsoleState,
+    filters: &Option<QueryCallRecordFilters>,
+) -> QueryCandidates {
+    let mut out = QueryCandidates::default();
+    let (Some(filters), Some(app)) = (filters, state.app_state()) else {
+        return out;
+    };
+    let cipher = app.core.cipher.cdr.as_ref();
+    if !cipher.is_enabled() {
+        return out;
+    }
+    let term = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let mut terms = Vec::new();
+    if let Some(q) = term(&filters.q) {
+        terms.push(q);
+    }
+    if let Some(caller) = term(&filters.caller) {
+        terms.push(caller);
+    }
+    if let Some(callee) = term(&filters.callee) {
+        terms.push(callee);
+    }
+    let mut by_term = std::collections::HashMap::new();
+    for value in &terms {
+        let candidates = cipher.encode_for_query(value).await.unwrap_or_default();
+        by_term.insert(value.clone(), candidates);
+    }
+    if let Some(q) = term(&filters.q) {
+        out.q = by_term.remove(&q).unwrap_or_default();
+    }
+    if let Some(caller) = term(&filters.caller) {
+        out.caller = by_term.remove(&caller).unwrap_or_default();
+    }
+    if let Some(callee) = term(&filters.callee) {
+        out.callee = by_term.remove(&callee).unwrap_or_default();
+    }
+    out
+}
+
+/// Exact match against deterministic ciphertext candidates. On MySQL, pair
+/// `col IN (...)` (keeps index usage under `utf8mb4_unicode_ci`) with
+/// `BINARY \`col\` IN (...)` so Base64 case sensitivity is enforced with zero
+/// DDL. SQLite and PostgreSQL compare strings case-sensitively by default.
+fn exact_cipher_match(
+    column: CallRecordColumn,
+    candidates: &[String],
+    backend: sea_orm::DbBackend,
+) -> Condition {
+    use sea_orm::IdenStatic;
+    use sea_orm::sea_query::Expr;
+
+    let index_match = column.is_in(candidates.iter().cloned());
+    if backend != sea_orm::DbBackend::MySql {
+        return Condition::all().add(index_match);
+    }
+    let col_name = column.as_str();
+    let slots = vec!["?"; candidates.len()].join(", ");
+    let values: Vec<sea_orm::Value> = candidates.iter().cloned().map(Into::into).collect();
+    Condition::all().add(index_match).add(Expr::cust_with_values(
+        format!("BINARY `{col_name}` IN ({slots})"),
+        values,
+    ))
+}
+
+fn build_condition(
+    filters: &Option<QueryCallRecordFilters>,
+    candidates: &QueryCandidates,
+    backend: sea_orm::DbBackend,
+) -> Condition {
     use sea_orm::sea_query::{Expr, ExprTrait};
     let mut condition = Condition::all();
 
@@ -2228,6 +2338,18 @@ fn build_condition(filters: &Option<QueryCallRecordFilters>) -> Condition {
                 q_condition = q_condition.add(CallRecordColumn::CallId.eq(trimmed));
                 q_condition = q_condition.add(CallRecordColumn::ToNumber.eq(trimmed));
                 q_condition = q_condition.add(CallRecordColumn::FromNumber.eq(trimmed));
+                if !candidates.q.is_empty() {
+                    q_condition = q_condition.add(exact_cipher_match(
+                        CallRecordColumn::ToNumber,
+                        &candidates.q,
+                        backend,
+                    ));
+                    q_condition = q_condition.add(exact_cipher_match(
+                        CallRecordColumn::FromNumber,
+                        &candidates.q,
+                        backend,
+                    ));
+                }
                 condition = condition.add(q_condition);
             }
         }
@@ -2251,7 +2373,16 @@ fn build_condition(filters: &Option<QueryCallRecordFilters>) -> Condition {
             let caller_trimmed = caller_raw.trim();
             if !caller_trimmed.is_empty() {
                 let pattern = format!("%{}%", caller_trimmed);
-                condition = condition.add(CallRecordColumn::FromNumber.like(pattern));
+                let mut caller_condition = Condition::any();
+                caller_condition = caller_condition.add(CallRecordColumn::FromNumber.like(pattern));
+                if !candidates.caller.is_empty() {
+                    caller_condition = caller_condition.add(exact_cipher_match(
+                        CallRecordColumn::FromNumber,
+                        &candidates.caller,
+                        backend,
+                    ));
+                }
+                condition = condition.add(caller_condition);
             }
         }
 
@@ -2259,7 +2390,16 @@ fn build_condition(filters: &Option<QueryCallRecordFilters>) -> Condition {
             let callee_trimmed = callee_raw.trim();
             if !callee_trimmed.is_empty() {
                 let pattern = format!("%{}%", callee_trimmed);
-                condition = condition.add(CallRecordColumn::ToNumber.like(pattern));
+                let mut callee_condition = Condition::any();
+                callee_condition = callee_condition.add(CallRecordColumn::ToNumber.like(pattern));
+                if !candidates.callee.is_empty() {
+                    callee_condition = callee_condition.add(exact_cipher_match(
+                        CallRecordColumn::ToNumber,
+                        &candidates.callee,
+                        backend,
+                    ));
+                }
+                condition = condition.add(callee_condition);
             }
         }
 
@@ -2463,6 +2603,7 @@ async fn decipher_and_mask_record_views(state: &ConsoleState, records: &mut [Cal
     }
 }
 
+#[cfg(test)]
 async fn build_record_payload(
     record: &CallRecordModel,
     related: &RelatedContext,
@@ -2472,7 +2613,18 @@ async fn build_record_payload(
     // Detail/list views must show plaintext numbers: decipher a local copy
     // (identity cipher → byte-identical clone).
     let record = decipher_and_mask_record_view(state, record).await;
-    let record = &record;
+    build_record_payload_prepared(&record, related, state, inline_recording_url).await
+}
+
+/// Render a record that was already batch-deciphered and masked by the caller
+/// (e.g. `query_call_records` / `build_detail_payload`), avoiding a second
+/// per-row cipher call even when an undecryptable envelope remains encoded.
+async fn build_record_payload_prepared(
+    record: &CallRecordModel,
+    related: &RelatedContext,
+    state: &ConsoleState,
+    inline_recording_url: Option<&str>,
+) -> Value {
     let tags = extract_tags(&record.tags);
     let extension_number = record
         .extension_id
@@ -3363,7 +3515,7 @@ async fn build_detail_payload(
     let inline_recording_url = select_recording_path(record, cdr)
         .map(|_| state.url_for(&format!("/call-records/{}/recording", record.id)));
     let mut record_payload =
-        build_record_payload(record, related, state, inline_recording_url.as_deref()).await;
+        build_record_payload_prepared(record, related, state, inline_recording_url.as_deref()).await;
     // Segmented calls: attach the per-segment playback list so the detail
     // page can offer a segment selector. Single-file calls keep the existing
     // payload shape (no `segments` key).
@@ -3740,7 +3892,9 @@ fn parse_recording_stream_selector(stream: Option<&str>) -> Result<Option<i32>, 
 }
 
 #[cfg(test)]
-mod tests {
+/// `pub(crate)`: sibling handler modules reuse [`cipher_app`] /
+/// [`FakeCipher`] for their credential-write regression tests.
+pub(crate) mod tests {
     use super::*;
     use crate::console::handlers::test_helpers::{superuser, unprivileged_user};
     use crate::media::wav_reader::SampleFormat;
@@ -3753,6 +3907,144 @@ mod tests {
     use chrono::Utc;
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, Database, DatabaseConnection};
     use sea_orm_migration::MigratorTrait;
+
+    /// Configurable field-cipher fake: envelopes are `<prefix><value>`, so
+    /// `is_encoded` is a prefix test and decoding strips it. Counts batch
+    /// calls so tests can assert "one round-trip per page".
+    pub(crate) struct FakeCipher {
+        pub prefix: &'static str,
+        /// `encode_many` fails (cipher service outage).
+        pub fail_encode: bool,
+        /// Candidates returned by `encode_for_query`.
+        pub query: std::sync::Mutex<Vec<String>>,
+        pub encode_calls: std::sync::atomic::AtomicUsize,
+        pub decode_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeCipher {
+        pub(crate) fn new(prefix: &'static str) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                prefix,
+                fail_encode: false,
+                query: std::sync::Mutex::new(Vec::new()),
+                encode_calls: std::sync::atomic::AtomicUsize::new(0),
+                decode_calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        /// A cipher whose `encode_many` always fails (service outage).
+        pub(crate) fn failing(prefix: &'static str) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                prefix,
+                fail_encode: true,
+                query: std::sync::Mutex::new(Vec::new()),
+                encode_calls: std::sync::atomic::AtomicUsize::new(0),
+                decode_calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        pub(crate) fn calls(&self) -> (usize, usize) {
+            use std::sync::atomic::Ordering;
+            (
+                self.encode_calls.load(Ordering::SeqCst),
+                self.decode_calls.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for FakeCipher {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with(self.prefix)
+        }
+
+        async fn encode_many(
+            &self,
+            values: &[&str],
+        ) -> anyhow::Result<Vec<String>> {
+            use std::sync::atomic::Ordering;
+            self.encode_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_encode {
+                anyhow::bail!("cipher service unavailable");
+            }
+            Ok(values
+                .iter()
+                .map(|v| {
+                    if v.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}{v}", self.prefix)
+                    }
+                })
+                .collect())
+        }
+
+        async fn decode_many(
+            &self,
+            values: &[&str],
+        ) -> anyhow::Result<Vec<String>> {
+            use std::sync::atomic::Ordering;
+            self.decode_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix(self.prefix)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+
+        async fn encode_for_query(&self, _plaintext: &str) -> anyhow::Result<Vec<String>> {
+            Ok(self.query.lock().unwrap().clone())
+        }
+    }
+
+    /// A real application state with the given cipher handles and an
+    /// isolated, migrated sqlite database. Keep the returned temp dir alive
+    /// for as long as the app is used.
+    pub(crate) async fn cipher_app(
+        handles: rustpbx_crypto::CipherHandles,
+    ) -> (Arc<crate::app::AppStateInner>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        // Isolated sqlite file: the default URL is a repo-root file shared
+        // by every test and by stale runs.
+        config.database_url =
+            format!("sqlite://{}/app.db?mode=rwc", dir.path().to_string_lossy());
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(config)
+            .with_skip_sip_bind()
+            .with_cipher(handles)
+            .build()
+            .await
+            .unwrap();
+        (app, dir)
+    }
+
+    /// Handles whose CDR scope is `cipher` (other scopes passthrough).
+    pub(crate) fn cdr_handles(
+        cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
+    ) -> rustpbx_crypto::CipherHandles {
+        rustpbx_crypto::CipherHandles {
+            cdr: cipher,
+            ..rustpbx_crypto::CipherHandles::identity()
+        }
+    }
+
+    /// Handles whose credential scope is `cipher` (other scopes passthrough).
+    pub(crate) fn credential_handles(
+        cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
+    ) -> rustpbx_crypto::CipherHandles {
+        rustpbx_crypto::CipherHandles {
+            credential: cipher,
+            ..rustpbx_crypto::CipherHandles::identity()
+        }
+    }
     use std::sync::Arc;
 
     async fn serve_archived_jsonl_flow(
@@ -4344,7 +4636,7 @@ mod tests {
             let response = download_call_record_sip_flow(
                 AxumPath(model.id.to_string()),
                 Query(SipFlowRequestQuery { detail: true, scope: Some(scope.into()), ..Default::default() }),
-                State(state.clone()), AuthRequired(superuser()),
+                State(state.clone()), AuthRequired(superuser()), HeaderMap::new(),
             ).await;
             assert_eq!(response.status(), StatusCode::OK, "{scope}");
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -4385,7 +4677,7 @@ mod tests {
             let response = download_call_record_sip_flow(
                 AxumPath(updated.id.to_string()),
                 Query(SipFlowRequestQuery { detail: true, scope: Some("session".into()), ..Default::default() }),
-                State(state.clone()), AuthRequired(superuser()),
+                State(state.clone()), AuthRequired(superuser()), HeaderMap::new(),
             ).await;
             assert_eq!(response.status(), expected);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -5296,7 +5588,11 @@ mod tests {
 
     fn render_condition_sql(filters: Option<QueryCallRecordFilters>) -> String {
         use sea_orm::sea_query::SqliteQueryBuilder;
-        let condition = build_condition(&filters);
+        let condition = build_condition(
+            &filters,
+            &QueryCandidates::default(),
+            sea_orm::DbBackend::Sqlite,
+        );
         let mut stmt = sea_orm::sea_query::SelectStatement::new();
         stmt.from(CallRecordEntity).cond_where(condition);
         stmt.to_string(SqliteQueryBuilder)
@@ -5780,6 +6076,10 @@ mod cipher_view_tests {
 
     #[async_trait::async_trait]
     impl rustpbx_crypto::FieldCipher for FixtureCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cdr.")
+        }
+
         async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
             Ok(values
                 .iter()
@@ -6066,6 +6366,7 @@ mod cipher_view_tests {
             AxumPath("rv-perm-1".into()),
             State(fixture.state.clone()),
             AuthRequired(unprivileged_user()),
+            HeaderMap::new(),
             Json(RevealPhoneBody { field: RevealField::FromNumber }),
         )
         .await;
@@ -6081,6 +6382,7 @@ mod cipher_view_tests {
             AxumPath("rv-plain-1".into()),
             State(fixture.state.clone()),
             AuthRequired(superuser()),
+            HeaderMap::new(),
             Json(RevealPhoneBody { field: RevealField::FromNumber }),
         )
         .await;
@@ -6121,6 +6423,8 @@ mod cipher_view_tests {
                 enabled: true,
                 reveal_rate_limit_per_min: limit,
             }),
+            value_markers: Vec::new(),
+            on_encode_error: Default::default(),
         });
         let app = AppStateBuilder::new()
             .with_config(config)
@@ -6148,6 +6452,7 @@ mod cipher_view_tests {
                 AxumPath("rv-rate-1".into()),
                 State(fixture.state.clone()),
                 AuthRequired(superuser()),
+            HeaderMap::new(),
                 Json(RevealPhoneBody { field: RevealField::FromNumber }),
             )
             .await;
@@ -6157,6 +6462,7 @@ mod cipher_view_tests {
             AxumPath("rv-rate-1".into()),
             State(fixture.state.clone()),
             AuthRequired(superuser()),
+            HeaderMap::new(),
             Json(RevealPhoneBody { field: RevealField::FromNumber }),
         )
         .await;
@@ -6198,6 +6504,7 @@ mod cipher_view_tests {
             AxumPath("rv-audit-1".into()),
             State(fixture.state.clone()),
             AuthRequired(superuser()),
+            HeaderMap::new(),
             Json(RevealPhoneBody { field: RevealField::FromNumber }),
         )
         .await;
@@ -6311,6 +6618,275 @@ mod cipher_view_tests {
             "envelope must survive the toggle: {edited}"
         );
     }
+
+    // ── Review fixes: audit client_ip, one batch per page, sip-flow gate,
+    //    exact-match query candidates, default write-policy wiring ────────
+
+    /// Review BUG-8: the reveal audit line carries the operator's client IP
+    /// (forwarded headers first) and still never the revealed value.
+    #[tokio::test]
+    async fn reveal_audit_records_the_client_ip() {
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = log.clone();
+        let _interest = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || LogWriter(output.clone()))
+            .finish();
+        let _log_guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        insert_enveloped_row(&db, "rv-ip-1", "+1234567890", "+0987654321").await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 10.0.0.1"),
+        );
+        let response = reveal_call_record_phone(
+            AxumPath("rv-ip-1".into()),
+            State(fixture.state.clone()),
+            AuthRequired(superuser()),
+            headers,
+            Json(RevealPhoneBody {
+                field: RevealField::FromNumber,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["value"], "+1234567890");
+
+        let captured = String::from_utf8_lossy(&log.lock().unwrap().clone()).to_string();
+        assert!(captured.contains("audit::reveal_phone"), "{captured}");
+        assert!(captured.contains("client_ip=203.0.113.9"), "{captured}");
+        assert!(
+            !captured.contains("+1234567890"),
+            "audit must not contain the value: {captured}"
+        );
+    }
+
+    /// Review BUG-8: the paginated list deciphers the whole page with ONE
+    /// batched cipher call and never emits envelopes.
+    #[tokio::test]
+    async fn paginated_list_deciphers_the_page_in_one_batch() {
+        let cipher = FakeCipher::new("e1.cdr.");
+        let (app, _dir) = cipher_app(cdr_handles(cipher.clone())).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+
+        let db = state.db().clone();
+        for n in 1..=4 {
+            call_record::ActiveModel {
+                call_id: Set(format!("page-enc-{n}")),
+                direction: Set("inbound".into()),
+                status: Set("completed".into()),
+                started_at: Set(Utc::now()),
+                duration_secs: Set(5),
+                from_number: Set(Some(format!("e1.cdr.+123456789{n}"))),
+                to_number: Set(Some("e1.cdr.+0987654321".into())),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        let response = query_call_records(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(forms::ListQuery::<QueryCallRecordFilters> {
+                filters: Some(QueryCallRecordFilters {
+                    all_legs: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(!text.contains("e1.cdr."), "envelopes leaked to the list: {text}");
+        assert!(text.contains("+1234567891"));
+        assert_eq!(cipher.calls().1, 1, "one decode batch for the whole page");
+    }
+
+    /// Review BUG-6: the raw SIP flow carries plaintext numbers, so the
+    /// download demands the same dedicated permission as reveal-phone.
+    #[tokio::test]
+    async fn sip_flow_download_requires_the_reveal_permission() {
+        use crate::console::middleware::ApiTokenAuth;
+        use axum::{Extension, body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let fixture = CipheredViewFixture::new().await;
+        let router = urls()
+            .with_state(fixture.state.clone())
+            .layer(Extension(ApiTokenAuth(unprivileged_user())));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/call-records/any-call/sip-flow")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Deterministic encryption: the list filter asks the cipher for the
+    /// ciphertext forms of the number terms and matches them exactly; the
+    /// literal term stays for legacy plaintext rows. On MySQL, `BINARY` is
+    /// added alongside `IN (...)` so `utf8mb4_unicode_ci` stays index-backed
+    /// and case-sensitive. Without candidates the SQL is unchanged.
+    #[tokio::test]
+    async fn build_condition_matches_query_candidates() {
+        let filters = QueryCallRecordFilters {
+            q: Some("13812348000".into()),
+            caller: Some("13812348000".into()),
+            callee: Some("0987654321".into()),
+            ..Default::default()
+        };
+
+        let without = QueryCandidates::default();
+        let sqlite_sql = |candidates: &QueryCandidates| {
+            use sea_orm::sea_query::SqliteQueryBuilder;
+            let condition =
+                build_condition(&Some(filters.clone()), candidates, sea_orm::DbBackend::Sqlite);
+            let mut stmt = sea_orm::sea_query::SelectStatement::new();
+            stmt.from(CallRecordEntity).cond_where(condition);
+            stmt.to_string(SqliteQueryBuilder)
+        };
+        let plain = sqlite_sql(&without);
+        assert!(!plain.contains(" IN ("), "{plain}");
+
+        let candidates = QueryCandidates {
+            q: vec!["e1.cdr.13812348000".into()],
+            caller: vec!["e1.cdr.13812348000".into()],
+            callee: vec!["e1.cdr.0987654321".into()],
+        };
+        let with = sqlite_sql(&candidates);
+        assert!(with.contains("IN ("), "{with}");
+        assert!(with.contains("e1.cdr.13812348000"), "{with}");
+        assert!(with.contains("e1.cdr.0987654321"), "{with}");
+        assert!(
+            !with.contains("BINARY"),
+            "sqlite must not emit MySQL BINARY: {with}"
+        );
+        // The literal terms are kept for plaintext rows.
+        assert!(with.contains("13812348000") && with.contains("0987654321"));
+
+        let mysql_sql = {
+            use sea_orm::sea_query::MysqlQueryBuilder;
+            let condition = build_condition(&Some(filters), &candidates, sea_orm::DbBackend::MySql);
+            let mut stmt = sea_orm::sea_query::SelectStatement::new();
+            stmt.from(CallRecordEntity).cond_where(condition);
+            stmt.to_string(MysqlQueryBuilder)
+        };
+        assert!(mysql_sql.contains("BINARY `from_number` IN ("), "{mysql_sql}");
+        assert!(mysql_sql.contains("BINARY `to_number` IN ("), "{mysql_sql}");
+    }
+
+    /// Custom in-process format (no `e1.` prefix): the whole call-record page
+    /// works end-to-end without any hardcoded `e1.` prefix check.
+    #[tokio::test]
+    async fn custom_non_e1_cipher_format_works_end_to_end() {
+        let cipher = FakeCipher::new("MYKMS:");
+        let (app, _dir) = cipher_app(cdr_handles(cipher.clone())).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+
+        let db = state.db().clone();
+        call_record::ActiveModel {
+            call_id: Set("custom-fmt-1".into()),
+            direction: Set("inbound".into()),
+            status: Set("completed".into()),
+            started_at: Set(Utc::now()),
+            duration_secs: Set(5),
+            from_number: Set(Some("MYKMS:13812348000".into())),
+            to_number: Set(Some("MYKMS:0987654321".into())),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let response = query_call_records(
+            State(state),
+            AuthRequired(superuser()),
+            Json(forms::ListQuery::<QueryCallRecordFilters> {
+                filters: Some(QueryCallRecordFilters {
+                    all_legs: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(!text.contains("MYKMS:"), "custom ciphertext leaked: {text}");
+        assert!(text.contains("13812348000"), "{text}");
+        assert_eq!(cipher.calls().1, 1);
+    }
+
+    /// AppStateBuilder wires the default `Plaintext` write policy onto the
+    /// enabled CDR cipher so an outage still keeps the CDR row instead of
+    /// failing closed.
+    #[tokio::test]
+    async fn app_state_default_write_policy_keeps_cdr_on_outage() {
+        let cipher = FakeCipher::failing("e1.cdr.");
+        let (app, _dir) = cipher_app(cdr_handles(cipher)).await;
+        let out = app
+            .core
+            .cipher
+            .cdr
+            .encode_many(&["13812348000"])
+            .await
+            .expect("default plaintext policy must absorb encode failure");
+        assert_eq!(out, vec!["13812348000".to_string()]);
+    }
 }
 
 }
@@ -6357,6 +6933,21 @@ impl RevealField {
 #[serde(deny_unknown_fields)]
 struct RevealPhoneBody {
     field: RevealField,
+}
+
+/// Client IP for audit lines: forwarded headers first (the console sits
+/// behind the same proxies as the reporting endpoints), `global` when
+/// nothing usable is present.
+fn client_ip_from(headers: &HeaderMap) -> String {
+    for header in ["x-client-ip", "x-forwarded-for", "x-real-ip"] {
+        if let Some(value) = headers.get(header).and_then(|v| v.to_str().ok()) {
+            let first = value.split(',').next().unwrap_or(value).trim();
+            if first.parse::<std::net::IpAddr>().is_ok() {
+                return first.to_string();
+            }
+        }
+    }
+    "global".to_string()
 }
 
 /// Per-operator sliding window (requests in the last 60s) against the
@@ -6406,6 +6997,7 @@ async fn reveal_call_record_phone(
     AxumPath(identifier): AxumPath<String>,
     State(state): State<Arc<ConsoleState>>,
     AuthRequired(user): AuthRequired,
+    headers: HeaderMap,
     Json(body): Json<RevealPhoneBody>,
 ) -> Response {
     if let Err(resp) = state.require_permission(&user, "call_records", "reveal_phone").await {
@@ -6449,6 +7041,7 @@ async fn reveal_call_record_phone(
         .await
         .unwrap_or_else(|_| stored.clone());
     // Audit: the revealed value must never appear here.
+    let client_ip = client_ip_from(&headers);
     tracing::info!(
         target: "audit::reveal_phone",
         operator_id = user.id,
@@ -6456,6 +7049,7 @@ async fn reveal_call_record_phone(
         record_id = record.id,
         call_id = %record.call_id,
         field = body.field.as_str(),
+        client_ip = %client_ip,
         "call-record phone revealed"
     );
     let mut response = (

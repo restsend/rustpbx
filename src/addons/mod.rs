@@ -78,6 +78,8 @@ pub(crate) fn addon_locales_dir(addon_id: &str) -> String {
     }
 }
 
+/// `#[async_trait]` only rewrites the `async fn` items (`proxy_server_hook`);
+/// every other method stays a plain sync method.
 #[async_trait]
 pub trait Addon: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
@@ -280,8 +282,9 @@ pub trait Addon: Send + Sync {
         None
     }
 
-    /// Return a hook for proxy server builder
-    fn proxy_server_hook(
+    /// Return a hook for proxy server builder. Async so addons can decrypt
+    /// their addon config files (e.g. `cc.toml`) through the config cipher.
+    async fn proxy_server_hook(
         &self,
         builder: crate::proxy::server::SipServerBuilder,
         _ctx: Arc<crate::app::CoreContext>,

@@ -5,7 +5,6 @@ use crate::walk::{
     decode_json_values, decode_toml_values, encode_json_values, encode_toml_values,
     is_sensitive_key,
 };
-use crate::CipherScope;
 use crate::FieldCipher;
 
 /// A cipher whose envelopes embed the value so round-trips are assertable:
@@ -14,6 +13,10 @@ pub struct RoundTripCipher;
 
 #[async_trait::async_trait]
 impl FieldCipher for RoundTripCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cfg.")
+    }
+
     async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
         Ok(values
             .iter()
@@ -80,9 +83,8 @@ fn envelope(doc: &toml::Value, path: &[&str]) -> String {
 
 #[tokio::test]
 async fn toml_walk_encrypts_only_sensitive_values() {
-    let scope = CipherScope::Config;
     let mut doc = parse_doc();
-    let changed = encode_toml_values(&RoundTripCipher, scope, &mut doc)
+    let changed = encode_toml_values(&RoundTripCipher, &mut doc, &[])
         .await
         .expect("encode walk");
     assert!(changed);
@@ -100,12 +102,11 @@ async fn toml_walk_encrypts_only_sensitive_values() {
 
 #[tokio::test]
 async fn toml_walk_roundtrip_recovers_the_document() {
-    let scope = CipherScope::Config;
     let mut doc = parse_doc();
-    encode_toml_values(&RoundTripCipher, scope, &mut doc)
+    encode_toml_values(&RoundTripCipher, &mut doc, &[])
         .await
         .expect("encode walk");
-    decode_toml_values(&RoundTripCipher, scope, &mut doc)
+    decode_toml_values(&RoundTripCipher, &[], &mut doc)
         .await
         .expect("decode walk");
     assert_eq!(doc, parse_doc());
@@ -113,19 +114,18 @@ async fn toml_walk_roundtrip_recovers_the_document() {
 
 #[tokio::test]
 async fn toml_encode_is_idempotent_and_decode_of_plaintext_is_unchanged() {
-    let scope = CipherScope::Config;
     let cipher = RoundTripCipher;
 
     // Already-encrypted doc: second encode is a no-op.
     let mut doc = parse_doc();
-    encode_toml_values(&cipher, scope, &mut doc).await.expect("first");
-    assert!(!encode_toml_values(&cipher, scope, &mut doc)
+    encode_toml_values(&cipher, &mut doc, &[]).await.expect("first");
+    assert!(!encode_toml_values(&cipher, &mut doc, &[])
         .await
         .expect("second"));
 
     // Plaintext doc decode: nothing to do, unchanged.
     let mut plain = parse_doc();
-    assert!(!decode_toml_values(&cipher, scope, &mut plain)
+    assert!(!decode_toml_values(&cipher, &[], &mut plain)
         .await
         .expect("decode"));
     assert_eq!(plain, parse_doc());
@@ -133,7 +133,6 @@ async fn toml_encode_is_idempotent_and_decode_of_plaintext_is_unchanged() {
 
 #[tokio::test]
 async fn json_walk_roundtrips_nested_documents() {
-    let scope = CipherScope::Config;
     let cipher = RoundTripCipher;
     let mut doc: serde_json::Value = serde_json::json!({
         "name": "release",
@@ -141,7 +140,7 @@ async fn json_walk_roundtrips_nested_documents() {
         "tokens": ["t0", "t1"],
         "plain": [1, 2]
     });
-    let changed = encode_json_values(&cipher, scope, &mut doc)
+    let changed = encode_json_values(&cipher, &mut doc, &[])
         .await
         .expect("encode walk");
     assert!(changed);
@@ -151,7 +150,7 @@ async fn json_walk_roundtrips_nested_documents() {
     assert_eq!(doc["tokens"][0], "e1.cfg.t0");
     assert_eq!(doc["tokens"][1], "e1.cfg.t1");
 
-    decode_json_values(&cipher, scope, &mut doc)
+    decode_json_values(&cipher, &[], &mut doc)
         .await
         .expect("decode walk");
     assert_eq!(doc["storage"]["access_key"], "AKIA");
@@ -160,9 +159,63 @@ async fn json_walk_roundtrips_nested_documents() {
 
 #[tokio::test]
 async fn empty_and_missing_values_do_not_touch_the_document() {
-    let scope = CipherScope::Config;
     let mut doc: serde_json::Value = serde_json::json!({ "password": "", "name": "x" });
-    assert!(!encode_json_values(&RoundTripCipher, scope, &mut doc)
+    assert!(!encode_json_values(&RoundTripCipher, &mut doc, &[])
         .await
         .expect("encode walk"));
+}
+
+#[test]
+fn dtmf_keys_are_not_credentials() {
+    // voicemail names its DTMF keys `menu_key` / `replay_key` with
+    // values like "1": a bare `key` suffix must never match them.
+    assert!(!is_sensitive_key("menu_key"));
+    assert!(!is_sensitive_key("replay_key"));
+    assert!(is_sensitive_key("secret_key"));
+    assert!(is_sensitive_key("storage_secret_key"));
+    assert!(is_sensitive_key("api_key"));
+}
+
+/// `database_url` is not a sensitive key: once encrypted (whole-value
+/// envelope) it must still be collected on decode, or it would stay
+/// encrypted forever.
+#[tokio::test]
+async fn encoded_values_under_plain_keys_are_decoded() {
+    let mut doc: toml::Value =
+        toml::from_str(r#"database_url = "e1.cfg.mysql://u:p@h/db""#).unwrap();
+    assert!(decode_toml_values(&RoundTripCipher, &[], &mut doc)
+        .await
+        .unwrap());
+    assert_eq!(doc["database_url"].as_str(), Some("mysql://u:p@h/db"));
+}
+
+/// A configured value marker collects the whole value (embedded
+/// placeholder inside a URL), and the stored envelope is collected on
+/// decode even when no marker is configured there.
+#[tokio::test]
+async fn value_markers_collect_whole_values() {
+    let markers = vec!["KMS_SECRET[".to_string()];
+    let mut doc: toml::Value = toml::from_str(
+        r#"
+database_url = "mysql://u:KMS_SECRET[a]@h/db"
+host = "h"
+"#,
+    )
+    .unwrap();
+    assert!(encode_toml_values(&RoundTripCipher, &mut doc, &markers)
+        .await
+        .unwrap());
+    assert_eq!(
+        doc["database_url"].as_str(),
+        Some("e1.cfg.mysql://u:KMS_SECRET[a]@h/db")
+    );
+    assert_eq!(doc["host"].as_str(), Some("h"));
+
+    assert!(decode_toml_values(&RoundTripCipher, &[], &mut doc)
+        .await
+        .unwrap());
+    assert_eq!(
+        doc["database_url"].as_str(),
+        Some("mysql://u:KMS_SECRET[a]@h/db")
+    );
 }

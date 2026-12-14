@@ -9,6 +9,30 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::models::config_entry;
 
+/// Read + parse an addon TOML document (`cc.toml`, `observability.toml`, …),
+/// decrypting cipher-managed values through the config cipher first so
+/// credentials in these files share the main config's handling. `Ok(None)`
+/// when the file does not exist.
+pub async fn read_addon_toml<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    cipher: Option<&dyn rustpbx_crypto::FieldCipher>,
+    value_markers: &[String],
+) -> Result<Option<T>> {
+    let contents = match tokio::fs::read_to_string(path).await {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to read config file {}", path.display()));
+        }
+    };
+    let mut doc: toml::Value = toml::from_str(&contents)
+        .with_context(|| format!("{} is not valid TOML", path.display()))?;
+    if let Some(cipher) = cipher.filter(|cipher| cipher.is_enabled()) {
+        rustpbx_crypto::walk::decode_toml_values(cipher, value_markers, &mut doc).await?;
+    }
+    Ok(Some(doc.try_into()?))
+}
+
 #[derive(Clone)]
 pub enum GeneratedConfigStore {
     FileSystem {
@@ -18,10 +42,14 @@ pub enum GeneratedConfigStore {
         /// only handle categories without credentials (queue / ivr /
         /// cc_transfer today) — see `with_cipher`.
         cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+        /// Substrings marking values as cipher-managed regardless of key
+        /// name (e.g. `KMS_SECRET[` inside a `database_url`).
+        value_markers: Vec<String>,
     },
     Database {
         db: DatabaseConnection,
         cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+        value_markers: Vec<String>,
     },
 }
 
@@ -30,6 +58,7 @@ impl GeneratedConfigStore {
         Self::FileSystem {
             root,
             cipher: None,
+            value_markers: Vec::new(),
         }
     }
 
@@ -37,6 +66,7 @@ impl GeneratedConfigStore {
         Self::Database {
             db,
             cipher: None,
+            value_markers: Vec::new(),
         }
     }
 
@@ -45,18 +75,33 @@ impl GeneratedConfigStore {
             Self::Database {
                 db: db.clone(),
                 cipher: None,
+                value_markers: Vec::new(),
             }
         } else {
             Self::FileSystem {
                 root: config.config_dir(),
                 cipher: None,
+                value_markers: Vec::new(),
             }
         }
+    }
+
+    /// The configured marker substrings for the value-driven rule.
+    fn value_markers(&self) -> Vec<String> {
+        self.value_markers_field().clone()
     }
 
     fn cipher_field(&self) -> Option<Arc<dyn rustpbx_crypto::FieldCipher>> {
         match self {
             Self::FileSystem { cipher, .. } | Self::Database { cipher, .. } => cipher.clone(),
+        }
+    }
+
+    fn value_markers_field(&self) -> Vec<String> {
+        match self {
+            Self::FileSystem { value_markers, .. } | Self::Database { value_markers, .. } => {
+                value_markers.clone()
+            }
         }
     }
 
@@ -81,27 +126,20 @@ impl GeneratedConfigStore {
     async fn decipher_content(
         &self,
         cipher: &Arc<dyn rustpbx_crypto::FieldCipher>,
+        markers: &[String],
         content: String,
     ) -> Result<String> {
         if let Ok(mut doc) = toml::from_str::<toml::Value>(&content) {
-            if rustpbx_crypto::walk::decode_toml_values(
-                cipher.as_ref(),
-                rustpbx_crypto::CipherScope::Config,
-                &mut doc,
-            )
-            .await?
+            if rustpbx_crypto::walk::decode_toml_values(cipher.as_ref(), markers, &mut doc)
+                .await?
             {
                 return Ok(toml::to_string_pretty(&doc)?);
             }
             return Ok(content);
         }
         if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&content) {
-            if rustpbx_crypto::walk::decode_json_values(
-                cipher.as_ref(),
-                rustpbx_crypto::CipherScope::Config,
-                &mut doc,
-            )
-            .await?
+            if rustpbx_crypto::walk::decode_json_values(cipher.as_ref(), markers, &mut doc)
+                .await?
             {
                 return Ok(serde_json::to_string(&doc)?);
             }
@@ -115,27 +153,20 @@ impl GeneratedConfigStore {
     async fn encipher_content(
         &self,
         cipher: &Arc<dyn rustpbx_crypto::FieldCipher>,
+        markers: &[String],
         content: &str,
     ) -> Result<String> {
         if let Ok(mut doc) = toml::from_str::<toml::Value>(content) {
-            if rustpbx_crypto::walk::encode_toml_values(
-                cipher.as_ref(),
-                rustpbx_crypto::CipherScope::Config,
-                &mut doc,
-            )
-            .await?
+            if rustpbx_crypto::walk::encode_toml_values(cipher.as_ref(), &mut doc, markers)
+                .await?
             {
                 return Ok(toml::to_string_pretty(&doc)?);
             }
             return Ok(content.to_string());
         }
         if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(content) {
-            if rustpbx_crypto::walk::encode_json_values(
-                cipher.as_ref(),
-                rustpbx_crypto::CipherScope::Config,
-                &mut doc,
-            )
-            .await?
+            if rustpbx_crypto::walk::encode_json_values(cipher.as_ref(), &mut doc, markers)
+                .await?
             {
                 return Ok(serde_json::to_string(&doc)?);
             }
@@ -182,10 +213,10 @@ impl GeneratedConfigStore {
                 Ok(result.map(|m| m.content))
             }
         }?;
-        let cipher = self.cipher_field();
+        let markers = self.value_markers();
         match content {
-            Some(content) => match cipher {
-                Some(cipher) => Ok(Some(self.decipher_content(&cipher, content).await?)),
+            Some(content) => match self.cipher_field() {
+                Some(cipher) => Ok(Some(self.decipher_content(&cipher, &markers, content).await?)),
                 None => Ok(Some(content)),
             },
             None => Ok(None),
@@ -195,8 +226,9 @@ impl GeneratedConfigStore {
     pub async fn write(&self, category: &str, name: &str, content: &str) -> Result<()> {
         // No cipher attached = passthrough: only credential-free categories
         // and tests are allowed to reach this path (see `with_cipher`).
-        let content = match &self.cipher_field() {
-            Some(cipher) => self.encipher_content(cipher, content).await?,
+        let markers = self.value_markers();
+        let content = match self.cipher_field() {
+            Some(cipher) => self.encipher_content(&cipher, &markers, content).await?,
             None => content.to_string(),
         };
         match self {
@@ -485,7 +517,7 @@ mod tests {
     #[tokio::test]
     async fn db_write_read_roundtrip() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None, value_markers: Vec::new() };
 
         store
             .write("ivr", "test.generated.toml", "some_content")
@@ -533,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn db_exists() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None, value_markers: Vec::new() };
 
         store.write("ivr", "exists_test.toml", "x").await.unwrap();
 
@@ -544,7 +576,7 @@ mod tests {
     #[tokio::test]
     async fn db_list_names() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None, value_markers: Vec::new() };
 
         store.write("ivr", "a.toml", "1").await.unwrap();
         store.write("ivr", "b.toml", "2").await.unwrap();
@@ -560,7 +592,7 @@ mod tests {
     #[tokio::test]
     async fn db_delete() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None, value_markers: Vec::new() };
 
         store.write("ivr", "del_test.toml", "x").await.unwrap();
         assert!(store.exists("ivr", "del_test.toml").await.unwrap());
@@ -572,7 +604,7 @@ mod tests {
     #[tokio::test]
     async fn db_cleanup_category_preserves_non_generated() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None, value_markers: Vec::new() };
 
         store.write("ivr", "a.generated.toml", "x").await.unwrap();
         store.write("ivr", "b.generated.toml", "y").await.unwrap();
@@ -590,7 +622,7 @@ mod tests {
     #[tokio::test]
     async fn db_upsert_overwrites_content() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None, value_markers: Vec::new() };
 
         store.write("ivr", "upsert.toml", "first").await.unwrap();
         store.write("ivr", "upsert.toml", "second").await.unwrap();
@@ -613,7 +645,7 @@ mod tests {
     #[tokio::test]
     async fn db_read_nonexistent_returns_none() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db, cipher: None };
+        let store = GeneratedConfigStore::Database { db, cipher: None, value_markers: Vec::new() };
         let content = store.read("ivr", "nonexistent.toml").await.unwrap();
         assert_eq!(content, None);
     }
@@ -666,6 +698,10 @@ mod cipher_tests {
 
     #[async_trait::async_trait]
     impl rustpbx_crypto::FieldCipher for CfgCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cfg.")
+        }
+
         async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
             Ok(values
                 .iter()
@@ -702,6 +738,10 @@ auth_password = "hunter2"
 
     #[async_trait::async_trait]
     impl rustpbx_crypto::FieldCipher for DeadCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cfg.")
+        }
+
         async fn encode_many(&self, _values: &[&str]) -> anyhow::Result<Vec<String>> {
             anyhow::bail!("cipher service unavailable")
         }
@@ -716,18 +756,18 @@ auth_password = "hunter2"
         let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
         let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
 
-        let stored = store.encipher_content(&cipher, TRUNK_DOC).await.unwrap();
+        let stored = store.encipher_content(&cipher, &[], TRUNK_DOC).await.unwrap();
         // Sensitive keys map to envelopes; structure stays plaintext.
         assert!(stored.contains("auth_password = \"e1.cfg.hunter2\""));
         assert!(stored.contains("host = \"sip.example.com\""));
 
-        let roundtripped = store.decipher_content(&cipher, stored.clone()).await.unwrap();
+        let roundtripped = store.decipher_content(&cipher, &[], stored.clone()).await.unwrap();
         assert!(roundtripped.contains("auth_password = \"hunter2\""));
 
         // Idempotent: re-decrypting the stored doc succeeds, and the
         // deciphered doc is semantically the original (key order may differ
         // after re-serialization).
-        let again = store.decipher_content(&cipher, roundtripped).await.unwrap();
+        let again = store.decipher_content(&cipher, &[], roundtripped).await.unwrap();
         let parsed: toml::Value = toml::from_str(&again).unwrap();
         let original: toml::Value = toml::from_str(TRUNK_DOC).unwrap();
         assert_eq!(parsed, original);
@@ -737,7 +777,7 @@ auth_password = "hunter2"
     async fn decipher_passes_legacy_plaintext_docs_through() {
         let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
         let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
-        let out = store.decipher_content(&cipher, TRUNK_DOC.to_string())
+        let out = store.decipher_content(&cipher, &[], TRUNK_DOC.to_string())
             .await
             .unwrap();
         assert_eq!(out, TRUNK_DOC);
@@ -749,7 +789,7 @@ auth_password = "hunter2"
         let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(DeadCipher);
         // Security-first policy for config docs: an outage must fail the
         // save instead of silently storing plaintext secrets.
-        let result = store.encipher_content(&cipher, TRUNK_DOC).await;
+        let result = store.encipher_content(&cipher, &[], TRUNK_DOC).await;
         assert!(result.is_err(), "doc write must fail closed on crypto outage");
     }
 
@@ -758,10 +798,52 @@ auth_password = "hunter2"
         let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
         let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
         let doc = r#"{"name":"rel","storage":{"access_key":"AKIA","bucket":"cdrs"}}"#;
-        let stored = store.encipher_content(&cipher, doc).await.unwrap();
+        let stored = store.encipher_content(&cipher, &[], doc).await.unwrap();
         assert!(stored.contains("e1.cfg.AKIA"));
         assert!(stored.contains("\"bucket\":\"cdrs\""));
-        let roundtripped = store.decipher_content(&cipher, stored).await.unwrap();
+        let roundtripped = store.decipher_content(&cipher, &[], stored).await.unwrap();
         assert!(roundtripped.contains("AKIA"));
     }
+    #[derive(serde::Deserialize)]
+    struct Addon {
+        token: Option<String>,
+        menu_key: String,
+    }
+
+    /// Addon TOML documents (`cc.toml`, `observability.toml`) share the main
+    /// config's decryption: credentials are decrypted through the config
+    /// cipher, DTMF keys stay readable, a missing file is `None`.
+    #[tokio::test]
+    async fn read_addon_toml_decrypts_credentials_and_leaves_dtmf_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("addon.toml");
+        std::fs::write(&path, "token = \"e1.cfg.tok\"\nmenu_key = \"1\"\n").unwrap();
+        let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
+
+        // Without a cipher the document is parsed as stored.
+        let stored = read_addon_toml::<Addon>(&path, None, &[])
+            .await
+            .unwrap()
+            .expect("file exists");
+        assert_eq!(stored.token.as_deref(), Some("e1.cfg.tok"));
+
+        let decrypted = read_addon_toml::<Addon>(&path, Some(cipher.as_ref()), &[])
+            .await
+            .unwrap()
+            .expect("file exists");
+        assert_eq!(decrypted.token.as_deref(), Some("tok"));
+        assert_eq!(decrypted.menu_key, "1");
+
+        let missing = dir.path().join("missing.toml");
+        assert!(read_addon_toml::<Addon>(&missing, Some(cipher.as_ref()), &[])
+            .await
+            .unwrap()
+            .is_none());
+
+        std::fs::write(&path, "not = [valid").unwrap();
+        assert!(read_addon_toml::<Addon>(&path, Some(cipher.as_ref()), &[])
+            .await
+            .is_err());
+    }
+
 }

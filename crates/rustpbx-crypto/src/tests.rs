@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use crate::http::CipherHttpConfig;
 use crate::walk::encode_many_fitting;
 use crate::{
-    CipherHandles, CipherScope, FieldCipher, IdentityCipher, build_from_config, is_envelope_for,
+    CipherHandles, CipherScope, FieldCipher, IdentityCipher, OnEncodeError,
+    WritePolicyCipher, build_from_config, is_envelope_for,
 };
 
 /// Deterministic fake: `e1.<tag>.<prefix><value>`, passthrough for anything
@@ -30,6 +31,10 @@ impl FakeCipher {
 
 #[async_trait]
 impl FieldCipher for FakeCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
     async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
         self.encode_calls.fetch_add(1, Ordering::SeqCst);
         Ok(values
@@ -127,4 +132,97 @@ fn cipher_http_config_parses_minimal_section() {
     let parsed: CipherHttpConfig =
         toml::from_str("endpoint = \"http://kms/\"").expect("parse");
     assert_eq!(parsed.timeout_ms, 2000);
+}
+
+/// Always fails to encrypt (cipher service outage).
+struct FailingCipher;
+
+#[async_trait]
+impl FieldCipher for FailingCipher {
+    fn is_encoded(&self, _value: &str) -> bool {
+        false
+    }
+
+    async fn encode_many(&self, _values: &[&str]) -> anyhow::Result<Vec<String>> {
+        anyhow::bail!("cipher service unavailable")
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| v.to_string()).collect())
+    }
+}
+
+#[tokio::test]
+async fn identity_cipher_reports_disabled_and_recognizes_nothing() {
+    let cipher = IdentityCipher;
+    assert!(!cipher.is_enabled());
+    assert!(!cipher.is_encoded("e1.cdr.x"));
+    assert_eq!(cipher.on_encode_error(), OnEncodeError::Plaintext);
+}
+
+#[tokio::test]
+async fn write_policy_plaintext_keeps_values_on_encode_failure() {
+    let cipher = WritePolicyCipher::new(Arc::new(FailingCipher), OnEncodeError::Plaintext);
+    assert_eq!(cipher.on_encode_error(), OnEncodeError::Plaintext);
+    assert_eq!(
+        cipher.encode_many(&["13812348000", ""]).await.unwrap(),
+        vec!["13812348000".to_string(), String::new()]
+    );
+}
+
+#[tokio::test]
+async fn write_policy_mask_stores_display_masked_values_on_failure() {
+    let cipher = WritePolicyCipher::new(Arc::new(FailingCipher), OnEncodeError::Mask);
+    assert_eq!(
+        cipher.encode_many(&["13812348000"]).await.unwrap(),
+        vec!["138****8000".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn write_policy_fail_closed_surfaces_the_error() {
+    let cipher = WritePolicyCipher::new(Arc::new(FailingCipher), OnEncodeError::FailClosed);
+    assert!(cipher.encode_many(&["13812348000"]).await.is_err());
+}
+
+#[tokio::test]
+async fn write_policy_delegates_every_other_method() {
+    let inner = FakeCipher::new("p");
+    let cipher = WritePolicyCipher::new(inner, OnEncodeError::Mask);
+    assert!(cipher.is_enabled());
+    assert!(cipher.is_encoded("e1.cdr.x"));
+    assert!(!cipher.is_encoded("1001"));
+    // Successful encodes pass through untouched.
+    assert_eq!(
+        cipher.encode_many(&["1001"]).await.unwrap(),
+        vec!["e1.cdr.p1001".to_string()]
+    );
+    assert_eq!(
+        cipher.decode_many(&["e1.cdr.p1001"]).await.unwrap(),
+        vec!["1001".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn capacity_guard_follows_the_write_policy() {
+    // "e1.cdr.p13812348000" is 19 chars: it does not fit a 10-char column.
+    let values = [("13812348000", 10usize)];
+    let inner = FakeCipher::new("p");
+
+    let mask = WritePolicyCipher::new(inner.clone(), OnEncodeError::Mask);
+    assert_eq!(
+        crate::walk::encode_many_fitting(&mask, &values).await.unwrap(),
+        vec!["138****8000".to_string()]
+    );
+
+    let fail_closed = WritePolicyCipher::new(inner.clone(), OnEncodeError::FailClosed);
+    assert!(crate::walk::encode_many_fitting(&fail_closed, &values).await.is_err());
+
+    let plaintext = WritePolicyCipher::new(inner, OnEncodeError::Plaintext);
+    assert_eq!(
+        crate::walk::encode_many_fitting(&plaintext, &values)
+            .await
+            .unwrap(),
+        vec!["13812348000".to_string()]
+    );
 }

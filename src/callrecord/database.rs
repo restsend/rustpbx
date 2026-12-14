@@ -161,19 +161,14 @@ pub(crate) struct CdrEnciphered {
 const FROM_NUMBER_COLUMN_LEN: usize = 64;
 const REWRITE_COLUMN_LEN: usize = 128;
 
-/// One batched cipher call for the whole persist batch. Never fails: a
-/// crypto outage degrades the batch to plaintext (availability over
-/// confidentiality for the call path), exactly like the width fallback.
+/// One batched cipher call for the whole persist batch. What an encryption
+/// failure or an over-wide ciphertext becomes is the cipher's write policy
+/// (`[cipher] on_encode_error`, attached by the app): plaintext, masked, or
+/// an error that refuses the write.
 async fn encipher_cdr_fields(
     records: &[CallRecord],
     cipher: &dyn FieldCipher,
-) -> Vec<CdrEnciphered> {
-    let identity = || {
-        records
-            .iter()
-            .map(|record| CdrEnciphered::from_record(record))
-            .collect::<Vec<_>>()
-    };
+) -> anyhow::Result<Vec<CdrEnciphered>> {
     // Fixed field order per record: from, to, rewrite_from, rewrite_to,
     // caller_uri, callee_uri. Only `Some` values enter the batch.
     let mut slots: Vec<[Option<String>; 6]> = Vec::with_capacity(records.len());
@@ -211,26 +206,16 @@ async fn encipher_cdr_fields(
         slots.push(slot);
     }
     let refs: Vec<(&str, usize)> = batch.iter().map(|(v, cap)| (v.as_str(), *cap)).collect();
-    let encoded = match rustpbx_crypto::walk::encode_many_fitting(cipher, &refs).await {
-        Ok(encoded) => encoded,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                count = records.len(),
-                "cdr encipher unavailable; storing the batch as plaintext"
-            );
-            return identity();
-        }
-    };
+    let encoded = rustpbx_crypto::walk::encode_many_fitting(cipher, &refs).await?;
     // Redistribute the settled values back into their per-record slots.
     let mut cursor = encoded.into_iter();
-    slots
+    let settled = slots
         .into_iter()
         .map(|slot| {
             let mut enciphered = CdrEnciphered::default();
             for (position, value) in slot.into_iter().enumerate() {
-                // The fallback inside encode_many_fitting may return the
-                // original plaintext; both cases are stored as-is.
+                // The write policy may hand back the original plaintext or a
+                // masked value; both are stored as-is.
                 let settled = value.map(|original| cursor.next().unwrap_or(original));
                 match position {
                     0 => enciphered.from_number = settled,
@@ -243,23 +228,9 @@ async fn encipher_cdr_fields(
             }
             enciphered
         })
-        .collect()
-}
+        .collect();
 
-impl CdrEnciphered {
-    fn from_record(record: &CallRecord) -> Self {
-        let details = &record.details;
-        Self {
-            from_number: details.from_number.clone(),
-            to_number: details.to_number.clone(),
-            rewrite_original_from: (!details.rewrite.caller_original.is_empty())
-                .then(|| details.rewrite.caller_original.clone()),
-            rewrite_original_to: (!details.rewrite.callee_original.is_empty())
-                .then(|| details.rewrite.callee_original.clone()),
-            caller_uri: rustpbx_models::call_record::normalize_endpoint_uri(&record.caller),
-            callee_uri: rustpbx_models::call_record::normalize_endpoint_uri(&record.callee),
-        }
-    }
+    Ok(settled)
 }
 
 /// Retain the canonical root row while storing later, physically disjoint
@@ -635,7 +606,7 @@ async fn persist_records(
     // once the owner's row is there for them to update.
     // One batched cipher call for the whole batch (one round-trip for remote
     // implementations), before any row model is built.
-    let enciphered = encipher_cdr_fields(records, cipher).await;
+    let enciphered = encipher_cdr_fields(records, cipher).await?;
     // Only the row owner inserts. Carrying nodes wait for its row before
     // their completed hooks update recording and signaling fragments.
     let mut owned = Vec::new();

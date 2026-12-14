@@ -204,6 +204,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl rustpbx_crypto::FieldCipher for CredentialEnvelopeCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cred.")
+        }
+
         async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
             Ok(values
                 .iter()
@@ -373,13 +377,30 @@ mod tests {
             .expect("user exists");
         assert!(reloaded.mfa_enabled);
         // Round-2 contract: the secret is stored under the credential
-        // envelope (e1.cred.<base32>); the verification path decodes it.
+        // envelope, wrapping the compact `raw:<base64>` wire form of the key
+        // bytes (the 32-char Base32 text would not leave room for a real
+        // service envelope in the char(64) column); the verification path
+        // decodes both the envelope and the wire form.
         let stored = reloaded.mfa_secret.as_deref().expect("mfa secret stored");
         assert!(
             stored.starts_with("e1.cred."),
             "mfa secret must be credential-enveloped: {stored}"
         );
-        assert!(stored.ends_with(secret.as_str()), "envelope must wrap the base32 secret");
+        let raw = stored
+            .strip_prefix("e1.cred.")
+            .and_then(|wire| wire.strip_prefix("raw:"))
+            .and_then(|b64| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.decode(b64).ok()
+            })
+            .unwrap_or_else(|| panic!("envelope must wrap the raw key wire form: {stored}"));
+        let expected = totp_rs::Secret::Encoded(secret.clone())
+            .to_bytes()
+            .expect("valid base32 enrollment secret");
+        assert_eq!(
+            raw, expected,
+            "envelope must wrap the raw key of the enrollment secret"
+        );
         app.token().cancel();
         std::fs::remove_dir_all(dir).ok();
     }
