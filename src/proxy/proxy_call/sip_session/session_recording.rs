@@ -273,6 +273,36 @@ impl SipSession {
             }
         }
 
+        // A session already in a conference whose `three_way` scope rule ends
+        // its own recording installs no auto recorder. A dial-in session
+        // joins the room right after its answer is initiated, so this can run
+        // after the join: the join stops a recorder that is already running,
+        // this covers the other order.
+        if self.conference.is_some() {
+            let mut shape = self.call_shape();
+            shape.mark_three_way();
+            let ends_own_recording = self.conference_scope_policy().is_some_and(|policy| {
+                policy
+                    .conference_join_stops_session_recording(&shape, self.conference_recording_owner)
+            });
+            if ends_own_recording {
+                debug!(
+                    session_id = %self.id,
+                    "auto recorder skipped: the three_way scope rule ends this session's recording in a conference"
+                );
+                self.record_trace(
+                    crate::call_errors::TraceEvent::new(
+                        crate::call_errors::TraceKind::Recording,
+                        "Auto recording skipped (three_way scope rule ends this session's recording in a conference)",
+                    )
+                    .severity(crate::call_errors::ErrSeverity::Info)
+                    .code(crate::callrecord::recording_upload::recording_trace_codes::AUTOSTART_SKIPPED)
+                    .detail(serde_json::json!({ "scope": "three_way" })),
+                );
+                return Ok(());
+            }
+        }
+
         if recording.uses_file_media() || recording.option.is_some() {
             let path = recording
                 .option
@@ -699,6 +729,73 @@ impl SipSession {
     /// RWI events). Returns the finalized segment path, or `Ok(None)` when
     /// no recorder was armed; each caller keeps its own log/command-result
     /// policy for `Err`.
+    /// The call's recording shape as the live session knows it: the shape
+    /// tagged when the plan was built, plus the conference fact. The plan is
+    /// shared behind an `Arc`, so the three-way fact is not written back
+    /// into it — it is read off the session's own state instead (being
+    /// attached to a PBX conference room; a three-way mixed by the device
+    /// itself is two ordinary two-party calls to the PBX and stays as is).
+    pub(crate) fn call_shape(&self) -> crate::config::CallShape {
+        let mut shape = self.context.dialplan.call_shape();
+        if self.conference.is_some() {
+            shape.mark_three_way();
+        }
+        shape
+    }
+
+    /// The recording policy in force for this session, resolved exactly as
+    /// the dialplan builder resolves it: the server-wide policy or the
+    /// config-file one, merged with the route's overrides.
+    fn conference_scope_policy(&self) -> Option<crate::config::RecordingPolicy> {
+        let base = self
+            .server
+            .recording_policy
+            .load()
+            .as_ref()
+            .clone()
+            .or_else(|| self.server.proxy_config.load().recording.clone());
+        match (base, self.context.dialplan.recording_policy.as_ref()) {
+            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
+            (None, Some(overrides)) => Some(overrides.clone()),
+            (Some(base), None) => Some(base),
+            (None, None) => None,
+        }
+    }
+
+    /// A leg of this session has joined a conference room: apply the
+    /// `three_way` scope rule to this session's own recording (see
+    /// [`RecordingPolicy::conference_join_stops_session_recording`]).
+    /// `owns_room` says whether this session created the conference's
+    /// population. Session recordings started on request (segments) are not
+    /// this session's own auto recording and are left alone.
+    pub(crate) async fn apply_conference_recording_scope(&mut self, owns_room: bool) {
+        let Some(policy) = self.conference_scope_policy() else {
+            return;
+        };
+        let mut shape = self.call_shape();
+        shape.mark_three_way();
+        if !policy.conference_join_stops_session_recording(&shape, owns_room) {
+            return;
+        }
+        // Only the auto recorder installed from the plan's recording config
+        // is this session's own; without one there is nothing to end.
+        if !self.context.dialplan.recording.enabled {
+            return;
+        }
+        info!(
+            session_id = %self.id,
+            owns_room,
+            "three_way scope rule: ending this session's own recording at the conference join"
+        );
+        if let Err(error) = self.stop_and_publish_recording().await {
+            warn!(
+                session_id = %self.id,
+                %error,
+                "three_way scope rule: ending this session's own recording failed"
+            );
+        }
+    }
+
     pub(crate) async fn stop_and_publish_recording(&mut self) -> Result<Option<String>> {
         // Stop feeding video into the task before finalizing the backend.
         self.set_video_capture_enabled(false);

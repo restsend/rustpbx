@@ -1062,6 +1062,31 @@ impl Default for CallRecordingConfig {
     }
 }
 
+/// The recording policy in force for a call, and whether its full-call auto
+/// recorder is configured to run — both as resolved when the plan was built
+/// (server-wide or config-file policy, merged with the route's overrides,
+/// after the scope rules and selectors).
+///
+/// Carried on the plan and on the session so that an addon can decide its
+/// own recording scope for the call synchronously: at the moments addons
+/// decide (an agent connecting, a queue dispatching) the session's command
+/// loop may not be servicing requests, so asking it would time out.
+#[derive(Debug, Clone)]
+pub struct EffectiveRecordingPolicy {
+    pub policy: RecordingPolicy,
+    pub full_call_auto: bool,
+}
+
+impl EffectiveRecordingPolicy {
+    /// The operator's explicit answer for a scope, if any.
+    pub fn scope_decision(
+        &self,
+        scope: &crate::config::RecordingScope,
+    ) -> crate::config::RecordingScopeDecision {
+        self.policy.scope_decision(scope)
+    }
+}
+
 impl CallRecordingConfig {
     pub fn new() -> Self {
         Self {
@@ -1507,6 +1532,17 @@ impl std::fmt::Debug for Dialplan {
 }
 
 impl Dialplan {
+    /// The call's recording shape. The plan's tagged shape as built; the
+    /// live three-way fact is session state (see
+    /// `SipSession::call_shape`), not something written back into the plan,
+    /// which is shared behind an `Arc`.
+    pub fn call_shape(&self) -> crate::config::CallShape {
+        self.extensions
+            .get::<crate::config::CallShape>()
+            .copied()
+            .unwrap_or_else(|| crate::config::CallShape::classify(&self.direction))
+    }
+
     /// Build runtime options for a new routed attempt. The routing service has
     /// already run; its owner and call-lifetime permits stay on the original
     /// plan/session. Policy holds are shared for the normal teardown path.

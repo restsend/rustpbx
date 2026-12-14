@@ -301,6 +301,38 @@ auto_start = true
 
 这些文件录音设置也适用于按需录音，单次通话的设置优先于服务器录音策略。显式设置 `samplerate`（8000–192000 Hz）时，输出重采样后的 16 位 PCM WAV；省略时保留按编码器选择的 WAV 格式。`ptime` 必须大于零，仅控制文件刷新间隔，不改变 RTP 打包间隔。`stereo_mode = "external_left"` 将外部用户放在立体声录音的左声道（`external_right` 为镜像，放在右声道）——按入中继上下文、呼叫方向（由 realm 推导）与外呼拓扑逐通话判定——无法区分（双方均为内部或均为外部）时分别回退主叫在左 / 主叫在右。这些设置不影响 SipFlow 报文采集（sipflow 录音在采集阶段交换 leg 实现 `stereo_mode`，导出结果一致）。
 
+### 按呼叫形状决定（`[recording.scopes]`）
+
+按呼叫类型决定是否录音，可以取代、也可以叠加在 `directions` / `caller_*` / `callee_*`
+选择器之上：
+
+```toml
+[recording]
+enabled = true
+
+[recording.scopes]
+whole_call = false                 # 所有呼叫，不分形状
+extension_to_extension = true      # 两个本地用户之间的呼叫
+three_way = true                   # 发展成会议的呼叫
+cluster_child_leg = false          # 从集群对端收养的腿
+agent_leg = true                   # （呼叫中心）坐席自己的腿
+```
+
+呼叫在建立时分类一次；加入会议时会重新判定。**已设置的最具体的 scope 直接生效**，
+只有没有任何 scope 生效时才轮到上面的选择器——因此不含 `scopes` 的策略行为与从前完全一致。
+
+- `extension_to_extension` 只收窄内部呼叫，对 `whole_call` 的其它呼叫不起作用。
+- `three_way = false`：会议不录音。`three_way = true`：整场会议只录**一份**，由第一个
+  自带录音的加入会话录制；其它参与者加入时结束自己的录音。
+- `cluster_child_leg`：集群中，本节点为另一节点拥有的呼叫而收养的腿。拥有该呼叫的节点
+  已经在录，这个 scope 可以让收养的腿不参与通用录音。
+- `agent_leg`（呼叫中心版本）：坐席的腿是否作为独立段录音。当本呼叫的全程自动录音已配置
+  运行时让位（录音段绝不叠在全程录音之上）；一旦设置，它的优先级高于控制台的录音开关
+  和 `cc.toml` 的默认值。
+
+**注意：** `whole_call = true` 是显式的"全部录制"，它同样覆盖会议——会议随之遵循上面的
+单文件规则。
+
 ### HTTP 录音上传
 
 ```toml

@@ -362,6 +362,42 @@ auto_start = true
 
 File recording settings also apply to on-demand recording. Per-call overrides take precedence over the server recording policy. An explicit `samplerate` (8000–192000 Hz) selects resampled 16-bit PCM WAV; omitting it preserves the codec-based WAV output. `ptime` must be positive and controls file flushing, not RTP packetization. `stereo_mode = "external_left"` places the external party on the left channel of stereo recordings and `stereo_mode = "external_right"` on the right (the mirror) — both resolved per call from the inbound trunk context, the call direction (realm-derived), and the originate topology — falling back to caller-left / caller-right respectively when both sides are internal or both external. These settings do not change SipFlow packet capture (sipflow recordings honour `stereo_mode` by swapping capture legs, so exports inherit it).
 
+### Per-scope decisions (`[recording.scopes]`)
+
+Decide recording per kind of call, instead of — or on top of — the `directions` /
+`caller_*` / `callee_*` selectors:
+
+```toml
+[recording]
+enabled = true
+
+[recording.scopes]
+whole_call = false                 # every call, whatever its shape
+extension_to_extension = true      # calls between two local users
+three_way = true                   # calls that grow into a conference
+cluster_child_leg = false          # legs adopted from a cluster peer
+agent_leg = true                   # (contact center) the agent's own leg
+```
+
+A call is classified once, when it is set up; joining a conference re-checks it. The most
+specific scope that is set decides outright, and only when none is set do the selectors
+above apply — so a policy without `scopes` behaves exactly as before.
+
+- `extension_to_extension` narrows `whole_call` for internal calls only.
+- `three_way = false`: conferences are not recorded. `three_way = true`: the conference is
+  recorded as **one** file, by the first session to join that has a recording of its own;
+  the other participants end their own recordings when they join.
+- `cluster_child_leg`: in a cluster, a leg this node adopted for a call another node owns.
+  The owning node already records the call, so this scope keeps the adopted leg out of the
+  generic recording.
+- `agent_leg` (contact center builds): whether an agent's leg is recorded as its own
+  segment. It yields when the call's full-call auto recorder is configured to run (a
+  segment is never stacked on it), and — once set — it decides over the console recording
+  toggle and the `cc.toml` default.
+
+**Note:** `whole_call = true` is an explicit "record everything". It covers conferences
+too, which then follow the single-file rule above.
+
 ### HTTP Recording Upload
 ```toml
 [recording]

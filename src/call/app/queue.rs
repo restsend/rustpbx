@@ -441,6 +441,9 @@ pub struct QueueLocationEnricherSetup {
     pub skill_group_id: Option<String>,
     pub ivr_node_id: Option<String>,
     pub caller_headers: Vec<rsipstack::sip::Header>,
+    /// The call's recording policy, so every re-resolution of the dial list
+    /// decides recording-related markers exactly like the first one.
+    pub recording: Option<crate::call::EffectiveRecordingPolicy>,
 }
 
 /// Agents resolved for one dial round, with the skill group the round
@@ -1640,6 +1643,7 @@ impl QueueApp {
             skill_group_id: setup.skill_group_id.as_deref(),
             ivr_node_id: setup.ivr_node_id.as_deref(),
             caller_headers: &setup.caller_headers,
+            recording: setup.recording.as_ref(),
         };
         setup.enricher.enrich(locations, &ctx).await
     }

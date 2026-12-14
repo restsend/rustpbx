@@ -631,6 +631,12 @@ impl SipSession {
                 skill_group_id: Some(skill_owned.clone()),
                 ivr_node_id: ivr_owned.clone(),
                 caller_headers: caller_headers.clone(),
+                recording: self
+                    .context
+                    .dialplan
+                    .extensions
+                    .get::<crate::call::EffectiveRecordingPolicy>()
+                    .cloned(),
             });
             enricher
                 .enrich(
@@ -645,6 +651,11 @@ impl SipSession {
                         skill_group_id: Some(&skill_owned),
                         ivr_node_id: ivr_owned.as_deref(),
                         caller_headers: &caller_headers,
+                        recording: self
+                            .context
+                            .dialplan
+                            .extensions
+                            .get::<crate::call::EffectiveRecordingPolicy>(),
                     },
                 )
                 .await

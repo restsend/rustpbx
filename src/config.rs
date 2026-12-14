@@ -244,6 +244,110 @@ impl RecordingDirection {
     }
 }
 
+/// A recording scope — a kind of call a policy can decide on its own.
+///
+/// Core names the scopes it can classify itself. An addon may define its own
+/// scope (the name is the addon's) and decide it through its own hook; the
+/// policy only stores the operator's answer for that name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RecordingScope {
+    /// Every call, whatever its shape.
+    WholeCall,
+    /// A call between two local users.
+    ExtensionToExtension,
+    /// A call that grew into a conference / three-way conversation.
+    ThreeWay,
+    /// A leg this node adopted from a cluster peer for a call another node
+    /// owns — the owner already records the call.
+    ClusterChildLeg,
+    /// A scope an addon defined.
+    Other(String),
+}
+
+impl RecordingScope {
+    /// The policy key naming this scope.
+    pub fn key(&self) -> &str {
+        match self {
+            Self::WholeCall => "whole_call",
+            Self::ExtensionToExtension => "extension_to_extension",
+            Self::ThreeWay => "three_way",
+            Self::ClusterChildLeg => "cluster_child_leg",
+            Self::Other(name) => name,
+        }
+    }
+}
+
+/// What a policy says for a scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingScopeDecision {
+    /// Record — decided by an explicit scope rule.
+    Record,
+    /// Do not record — decided by an explicit scope rule.
+    Skip,
+    /// No scope rule applied; the `directions` / `caller_*` / `callee_*`
+    /// selectors decide.
+    Inherit,
+}
+
+/// The shape of a call as far as recording is concerned.
+///
+/// Classified once, when the dialplan is built, from the settled call
+/// direction; a call that grows into a conference is marked three-way at
+/// that moment. The shape decides which scopes a policy consults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CallShape {
+    pub base: CallBaseShape,
+    pub three_way: bool,
+    /// This leg was adopted from a cluster peer for a call another node owns.
+    pub cluster_child_leg: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallBaseShape {
+    #[default]
+    Inbound,
+    Outbound,
+    /// Both parties are local users.
+    ExtensionToExtension,
+}
+
+impl CallShape {
+    /// The shape of a freshly classified call.
+    pub fn classify(direction: &DialDirection) -> Self {
+        let base = match direction {
+            DialDirection::Inbound => CallBaseShape::Inbound,
+            DialDirection::Outbound => CallBaseShape::Outbound,
+            DialDirection::Internal => CallBaseShape::ExtensionToExtension,
+        };
+        Self {
+            base,
+            three_way: false,
+            cluster_child_leg: false,
+        }
+    }
+
+    /// The call grew into a conference / three-way conversation.
+    pub fn mark_three_way(&mut self) {
+        self.three_way = true;
+    }
+
+    /// Scopes a policy consults for this shape, most specific first.
+    pub fn scope_chain(&self) -> Vec<RecordingScope> {
+        let mut chain = Vec::with_capacity(4);
+        if self.cluster_child_leg {
+            chain.push(RecordingScope::ClusterChildLeg);
+        }
+        if self.three_way {
+            chain.push(RecordingScope::ThreeWay);
+        }
+        if self.base == CallBaseShape::ExtensionToExtension {
+            chain.push(RecordingScope::ExtensionToExtension);
+        }
+        chain.push(RecordingScope::WholeCall);
+        chain
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RecordingType {
@@ -304,6 +408,15 @@ pub struct RecordingPolicy {
     /// `record start` actions, giving separate IVR / agent segments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_start_except: Vec<String>,
+    /// Per-scope decisions, keyed by scope name: `whole_call`,
+    /// `extension_to_extension`, `three_way`, `cluster_child_leg`, or a
+    /// scope an addon defined. A scope present here decides every call of
+    /// that shape outright (the selectors below are not consulted); a scope
+    /// left out inherits from the more general one and, in the end, from the
+    /// `directions` / `caller_*` / `callee_*` selectors — which is the
+    /// behaviour of a policy without `scopes`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub scopes: HashMap<String, bool>,
     /// Delete the recording of a call that was never answered (only early
     /// media was captured) instead of keeping and uploading it. Default false.
     pub discard_unanswered: Option<bool>,
@@ -481,6 +594,53 @@ pub struct RecordingS3Target {
 impl RecordingPolicy {
     /// Effective media destination, applying deprecated `force_file` as a
     /// migration hint (force file media when set true with `type = sipflow`).
+    /// The operator's explicit answer for a scope, if any.
+    pub fn scope_decision(&self, scope: &RecordingScope) -> RecordingScopeDecision {
+        match self.scopes.get(scope.key()) {
+            Some(true) => RecordingScopeDecision::Record,
+            Some(false) => RecordingScopeDecision::Skip,
+            None => RecordingScopeDecision::Inherit,
+        }
+    }
+
+    /// Decision for a call of `shape`: the shape's own scope first, then the
+    /// more general ones. `Inherit` means no scope rule applied and the
+    /// `directions` / `caller_*` / `callee_*` selectors decide.
+    pub fn decision_for_shape(&self, shape: &CallShape) -> RecordingScopeDecision {
+        shape
+            .scope_chain()
+            .into_iter()
+            .find_map(|scope| match self.scope_decision(&scope) {
+                RecordingScopeDecision::Inherit => None,
+                decided => Some(decided),
+            })
+            .unwrap_or(RecordingScopeDecision::Inherit)
+    }
+
+    /// What joining a conference means for a session's own recording.
+    ///
+    /// Returns `true` when the session's own recorder must stop at the join:
+    ///
+    /// - `three_way = false`: conferences are not recorded.
+    /// - `three_way = true`: the conference is recorded as ONE file, by the
+    ///   session that created the room — its recorded leg carries the
+    ///   mixer's output, i.e. everyone else. That session keeps its recorder;
+    ///   any other session stops its own, so one conversation never produces
+    ///   a partial recording per participant.
+    ///
+    /// With no `three_way` rule nothing changes.
+    pub fn conference_join_stops_session_recording(
+        &self,
+        shape: &CallShape,
+        owns_room: bool,
+    ) -> bool {
+        match self.decision_for_shape(shape) {
+            RecordingScopeDecision::Skip => true,
+            RecordingScopeDecision::Record => !owns_room,
+            RecordingScopeDecision::Inherit => false,
+        }
+    }
+
     pub fn effective_recording_type(&self) -> RecordingType {
         let mut ty = self.recording_type.unwrap_or_default();
         if self.force_file == Some(true) && ty == RecordingType::Sipflow {
@@ -563,6 +723,9 @@ impl RecordingPolicy {
         }
         if !overrides.auto_start_except.is_empty() {
             merged.auto_start_except = overrides.auto_start_except.clone();
+        }
+        for (scope, record) in &overrides.scopes {
+            merged.scopes.insert(scope.clone(), *record);
         }
         if overrides.discard_unanswered.is_some() {
             merged.discard_unanswered = overrides.discard_unanswered;

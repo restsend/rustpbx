@@ -1,0 +1,478 @@
+//! Recording scopes: the recording decision is made per call shape.
+//!
+//! A call is classified once, when its dialplan is built, into a shape —
+//! inbound / outbound / extension-to-extension, plus the "three-way" and
+//! "cluster child leg" facts. The policy consults the scopes for that shape,
+//! most specific first: an explicit scope rule decides outright, and only
+//! when none applies do the legacy direction / caller / callee selectors
+//! decide. A policy without `scopes` therefore behaves exactly as before.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_trait::async_trait;
+
+use super::common::{create_test_request, create_test_server_with_config};
+use crate::call::{DialDirection, Location, RouteInvite, SipUser, TransactionCookie};
+use crate::config::{
+    CallBaseShape, CallShape, ProxyConfig, RecordingPolicy, RecordingScope,
+    RecordingScopeDecision,
+};
+use crate::proxy::call::CallModule;
+
+use RecordingScope::{ClusterChildLeg, ExtensionToExtension, ThreeWay, WholeCall};
+use RecordingScopeDecision::{Inherit, Record, Skip};
+
+fn rules(scopes: &[(&str, bool)]) -> RecordingPolicy {
+    RecordingPolicy {
+        enabled: Some(true),
+        scopes: scopes.iter().map(|(key, record)| (key.to_string(), *record)).collect(),
+        ..Default::default()
+    }
+}
+
+fn plain(base: CallBaseShape) -> CallShape {
+    CallShape {
+        base,
+        three_way: false,
+        cluster_child_leg: false,
+    }
+}
+
+fn internal() -> CallShape {
+    plain(CallBaseShape::ExtensionToExtension)
+}
+
+fn decided(policy: &RecordingPolicy, shape: &CallShape) -> RecordingScopeDecision {
+    policy.decision_for_shape(shape)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Shape classification
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn shapes_are_classified_from_the_call_direction() {
+    assert_eq!(CallShape::classify(&DialDirection::Inbound), plain(CallBaseShape::Inbound));
+    assert_eq!(CallShape::classify(&DialDirection::Outbound), plain(CallBaseShape::Outbound));
+    assert_eq!(
+        CallShape::classify(&DialDirection::Internal),
+        internal()
+    );
+}
+
+#[test]
+fn scopes_are_consulted_most_specific_first() {
+    assert_eq!(plain(CallBaseShape::Inbound).scope_chain(), vec![WholeCall]);
+    assert_eq!(plain(CallBaseShape::Outbound).scope_chain(), vec![WholeCall]);
+    assert_eq!(
+        internal().scope_chain(),
+        vec![ExtensionToExtension, WholeCall]
+    );
+
+    let mut three_way = internal();
+    three_way.mark_three_way();
+    assert_eq!(
+        three_way.scope_chain(),
+        vec![ThreeWay, ExtensionToExtension, WholeCall]
+    );
+
+    let mut child = plain(CallBaseShape::Inbound);
+    child.cluster_child_leg = true;
+    assert_eq!(child.scope_chain(), vec![ClusterChildLeg, WholeCall]);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Resolver
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_policy_without_scopes_inherits_for_every_shape() {
+    let policy = rules(&[]);
+    for shape in [
+        plain(CallBaseShape::Inbound),
+        plain(CallBaseShape::Outbound),
+        internal(),
+    ] {
+        assert_eq!(decided(&policy, &shape), Inherit, "{shape:?}");
+    }
+    let mut three_way = internal();
+    three_way.mark_three_way();
+    assert_eq!(decided(&policy, &three_way), Inherit);
+}
+
+#[test]
+fn whole_call_decides_every_shape() {
+    let never = rules(&[("whole_call", false)]);
+    let always = rules(&[("whole_call", true)]);
+    for shape in [
+        plain(CallBaseShape::Inbound),
+        plain(CallBaseShape::Outbound),
+        internal(),
+    ] {
+        assert_eq!(decided(&never, &shape), Skip, "{shape:?}");
+        assert_eq!(decided(&always, &shape), Record, "{shape:?}");
+    }
+}
+
+#[test]
+fn extension_to_extension_narrows_whole_call_for_internal_calls_only() {
+    let no_internal = rules(&[("whole_call", true), ("extension_to_extension", false)]);
+    assert_eq!(decided(&no_internal, &internal()), Skip);
+    assert_eq!(decided(&no_internal, &plain(CallBaseShape::Inbound)), Record);
+    assert_eq!(decided(&no_internal, &plain(CallBaseShape::Outbound)), Record);
+
+    // Without a whole_call rule the other shapes fall through to the selectors.
+    let only_internal = rules(&[("extension_to_extension", true)]);
+    assert_eq!(decided(&only_internal, &internal()), Record);
+    assert_eq!(decided(&only_internal, &plain(CallBaseShape::Inbound)), Inherit);
+}
+
+#[test]
+fn three_way_overrides_the_base_scopes() {
+    let policy = rules(&[
+        ("whole_call", true),
+        ("extension_to_extension", true),
+        ("three_way", false),
+    ]);
+    let mut three_way = internal();
+    three_way.mark_three_way();
+    assert_eq!(decided(&policy, &three_way), Skip);
+    // The same call before it grew into a conference is still recorded.
+    assert_eq!(decided(&policy, &internal()), Record);
+
+    let only_three_way = rules(&[("three_way", true)]);
+    assert_eq!(decided(&only_three_way, &three_way), Record);
+    assert_eq!(decided(&only_three_way, &internal()), Inherit);
+}
+
+/// The node that owns a cluster call already records it; an adopted child
+/// leg can be kept out of the generic recording without touching the rules
+/// for calls this node owns.
+#[test]
+fn a_cluster_child_leg_can_be_excluded_from_the_generic_recording() {
+    let policy = rules(&[("whole_call", true), ("cluster_child_leg", false)]);
+    let mut child = plain(CallBaseShape::Inbound);
+    child.cluster_child_leg = true;
+    assert_eq!(decided(&policy, &child), Skip);
+    assert_eq!(decided(&policy, &plain(CallBaseShape::Inbound)), Record);
+
+    let inverted = rules(&[("whole_call", false), ("cluster_child_leg", true)]);
+    assert_eq!(decided(&inverted, &child), Record);
+    assert_eq!(decided(&inverted, &plain(CallBaseShape::Inbound)), Skip);
+}
+
+#[test]
+fn an_addon_scope_is_stored_by_name() {
+    let policy: RecordingPolicy = toml::from_str(
+        "enabled = true\n\n[scopes]\nagent_leg = true\nthree_way = false\n",
+    )
+    .expect("policy with an addon scope");
+    assert_eq!(
+        policy.scope_decision(&RecordingScope::Other("agent_leg".into())),
+        Record
+    );
+    let mut three_way = plain(CallBaseShape::Outbound);
+    three_way.mark_three_way();
+    assert_eq!(decided(&policy, &three_way), Skip);
+    // Core scopes the operator did not name stay untouched.
+    assert_eq!(policy.scope_decision(&WholeCall), Inherit);
+}
+
+#[test]
+fn merging_a_policy_overrides_scopes_per_key() {
+    let base = rules(&[("whole_call", true), ("extension_to_extension", false)]);
+    let override_ = rules(&[("extension_to_extension", true), ("three_way", false)]);
+    let merged = base.merge_with(&override_);
+    assert_eq!(merged.scope_decision(&WholeCall), Record);
+    assert_eq!(merged.scope_decision(&ExtensionToExtension), Record);
+    assert_eq!(merged.scope_decision(&ThreeWay), Skip);
+}
+
+#[test]
+fn a_policy_without_scopes_serializes_as_before() {
+    let json = serde_json::to_string(&RecordingPolicy::default()).unwrap();
+    assert!(!json.contains("scopes"), "{json}");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Through the dialplan: tagging and the policy application
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct PolicyRouteInvite(Option<RecordingPolicy>);
+
+#[async_trait]
+impl RouteInvite for PolicyRouteInvite {
+    async fn route_invite(
+        &self,
+        option: rsipstack::dialog::invitation::InviteOption,
+        _origin: &rsipstack::sip::Request,
+        _direction: &DialDirection,
+        _cookie: &TransactionCookie,
+    ) -> Result<crate::config::RouteResult> {
+        let mut hints = crate::config::DialplanHints::default();
+        hints.recording = self.0.clone();
+        Ok(crate::config::RouteResult::Forward(vec![
+            crate::config::RouteTarget::new(option, Some(hints)),
+        ]))
+    }
+}
+
+const REALM: &str = "rustpbx.com";
+
+async fn server() -> (Arc<crate::proxy::server::SipServerInner>, Arc<ProxyConfig>) {
+    let (server, config) = create_test_server_with_config(ProxyConfig::default()).await;
+    // A registered local user, so a call to it classifies as internal.
+    server
+        .locator
+        .register(
+            "bob",
+            Some(REALM),
+            Location {
+                aor: "sip:bob@phone.invalid".parse().unwrap(),
+                registered_aor: Some(format!("sip:bob@{REALM}").parse().unwrap()),
+                destination: Some(rsipstack::transport::SipAddr {
+                    r#type: Some(rsipstack::sip::Transport::Udp),
+                    addr: rsipstack::sip::HostWithPort {
+                        host: "127.0.0.1".parse().unwrap(),
+                        port: Some(40000.into()),
+                    },
+                }),
+                expires: 3600,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("callee registration");
+    (server, config)
+}
+
+fn caller() -> SipUser {
+    SipUser {
+        username: "alice".to_string(),
+        realm: Some(REALM.to_string()),
+        ..Default::default()
+    }
+}
+
+/// Build the plan for alice → `callee` with `hint` as the route's recording
+/// policy (`None` = the route carries none), the policy not yet applied.
+async fn plan_with(
+    server: &Arc<crate::proxy::server::SipServerInner>,
+    config: &Arc<ProxyConfig>,
+    hint: Option<&RecordingPolicy>,
+    callee: &str,
+    callee_realm: &str,
+) -> crate::call::Dialplan {
+    let module = CallModule::new(config.clone(), server.clone());
+    let mut request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "alice",
+        None,
+        REALM,
+        None,
+    );
+    request.uri = format!("sip:{callee}@{callee_realm}").parse().unwrap();
+    request
+        .headers
+        .retain(|header| !matches!(header, rsipstack::sip::Header::To(_)));
+    request.headers.push(
+        rsipstack::sip::typed::To {
+            display_name: None,
+            uri: format!("sip:{callee}@{callee_realm}").parse().unwrap(),
+            params: vec![],
+        }
+        .into(),
+    );
+    module
+        .default_resolve(
+            &request,
+            Box::new(PolicyRouteInvite(hint.cloned())),
+            &caller(),
+            &TransactionCookie::default(),
+        )
+        .await
+        .expect("the plan must be built")
+}
+
+/// Build the plan for alice → `callee` under `policy`, the policy not yet
+/// applied.
+async fn plan(
+    server: &Arc<crate::proxy::server::SipServerInner>,
+    config: &Arc<ProxyConfig>,
+    policy: &RecordingPolicy,
+    callee: &str,
+    callee_realm: &str,
+) -> crate::call::Dialplan {
+    plan_with(server, config, Some(policy), callee, callee_realm).await
+}
+
+async fn records(plan: crate::call::Dialplan, server: &Arc<crate::proxy::server::SipServerInner>, config: &Arc<ProxyConfig>) -> bool {
+    CallModule::new(config.clone(), server.clone())
+        .apply_recording_policy(plan, &caller())
+        .recording
+        .enabled
+}
+
+#[tokio::test]
+async fn the_shape_is_tagged_when_the_plan_is_built() {
+    let (server, config) = server().await;
+    let policy = rules(&[]);
+    let internal_plan = plan(&server, &config, &policy, "bob", REALM).await;
+    assert_eq!(internal_plan.direction, DialDirection::Internal);
+    assert_eq!(internal_plan.call_shape(), internal());
+
+    let external = plan(&server, &config, &policy, "12025550100", "example.net").await;
+    assert_eq!(external.direction, DialDirection::Outbound);
+    assert_eq!(external.call_shape(), plain(CallBaseShape::Outbound));
+}
+
+#[tokio::test]
+async fn internal_calls_follow_the_extension_to_extension_scope() {
+    let (server, config) = server().await;
+
+    // Today's behaviour: an enabled policy with no selectors records.
+    let plain_policy = rules(&[]);
+    assert!(records(plan(&server, &config, &plain_policy, "bob", REALM).await, &server, &config).await);
+
+    let off = rules(&[("extension_to_extension", false)]);
+    assert!(!records(plan(&server, &config, &off, "bob", REALM).await, &server, &config).await);
+
+    let on = rules(&[("extension_to_extension", true)]);
+    assert!(records(plan(&server, &config, &on, "bob", REALM).await, &server, &config).await);
+}
+
+#[tokio::test]
+async fn other_calls_are_not_affected_by_the_extension_to_extension_scope() {
+    let (server, config) = server().await;
+
+    let no_internal = rules(&[("extension_to_extension", false)]);
+    assert!(records(plan(&server, &config, &no_internal, "12025550100", "example.net").await, &server, &config).await);
+
+    let nothing = rules(&[("whole_call", false)]);
+    assert!(!records(plan(&server, &config, &nothing, "12025550100", "example.net").await, &server, &config).await);
+}
+
+/// The selectors are evaluated on the path where the policy is not carried
+/// by the route (here: the server-wide policy) — a route hint and the
+/// config-file policy pre-enable recording on the plan, which skips them.
+#[tokio::test]
+async fn a_scope_rule_decides_over_the_selectors() {
+    use crate::config::RecordingDirection;
+    let (server, config) = server().await;
+
+    // The direction selector would exclude the internal call; the scope rule
+    // records it anyway.
+    let mut record_internal = rules(&[("extension_to_extension", true)]);
+    record_internal.directions = vec![RecordingDirection::Outbound];
+    server
+        .recording_policy
+        .store(Arc::new(Some(record_internal)));
+    let internal_call = plan_with(&server, &config, None, "bob", REALM).await;
+    assert!(records(internal_call, &server, &config).await);
+
+    // ... and the other way round.
+    let mut skip_internal = rules(&[("extension_to_extension", false)]);
+    skip_internal.directions = vec![RecordingDirection::Internal];
+    server
+        .recording_policy
+        .store(Arc::new(Some(skip_internal)));
+    let internal_call = plan_with(&server, &config, None, "bob", REALM).await;
+    assert!(!records(internal_call, &server, &config).await);
+
+    // Without scope rules the selector decides.
+    let mut only_outbound = rules(&[]);
+    only_outbound.directions = vec![RecordingDirection::Outbound];
+    server
+        .recording_policy
+        .store(Arc::new(Some(only_outbound)));
+    let internal_call = plan_with(&server, &config, None, "bob", REALM).await;
+    assert!(!records(internal_call, &server, &config).await);
+}
+
+/// Joining a conference applies the `three_way` rule to a session's own
+/// recording: `false` ends it for everyone, `true` keeps exactly the file of
+/// the session that created the room, no rule changes nothing.
+#[test]
+fn a_conference_join_ends_the_own_recording_per_the_three_way_rule() {
+    let mut conference = internal();
+    conference.mark_three_way();
+
+    let untouched = rules(&[]);
+    assert!(!untouched.conference_join_stops_session_recording(&conference, true));
+    assert!(!untouched.conference_join_stops_session_recording(&conference, false));
+
+    let never = rules(&[("three_way", false)]);
+    assert!(never.conference_join_stops_session_recording(&conference, true));
+    assert!(never.conference_join_stops_session_recording(&conference, false));
+
+    let single_file = rules(&[("three_way", true)]);
+    assert!(!single_file.conference_join_stops_session_recording(&conference, true));
+    assert!(single_file.conference_join_stops_session_recording(&conference, false));
+
+    // A whole_call refusal covers conferences too. A whole_call record rule
+    // means the conference is recorded — again as the owner's single file,
+    // so it does end the other participants' recordings.
+    let all_off = rules(&[("whole_call", false)]);
+    assert!(all_off.conference_join_stops_session_recording(&conference, true));
+    let all_on = rules(&[("whole_call", true)]);
+    assert!(!all_on.conference_join_stops_session_recording(&conference, true));
+    assert!(all_on.conference_join_stops_session_recording(&conference, false));
+
+    // The rule is about conferences: the same two-party call is untouched.
+    assert!(!never.conference_join_stops_session_recording(&internal(), false));
+}
+
+/// `apply_recording_policy` leaves the policy in force on the plan for
+/// addons deciding their own recording scopes — also when a scope rule
+/// refused the call (the addon's scope may still be set), but not when
+/// recording is disabled altogether.
+#[tokio::test]
+async fn the_plan_carries_the_policy_in_force_for_addons() {
+    use crate::call::EffectiveRecordingPolicy;
+    let (server, config) = server().await;
+    let apply = |plan: crate::call::Dialplan| {
+        let server = server.clone();
+        let config = config.clone();
+        async move {
+            CallModule::new(config, server)
+                .apply_recording_policy(plan, &caller())
+        }
+    };
+
+    // Recorded: the full-call auto recorder is configured to run.
+    let recorded = plan(&server, &config, &rules(&[("extension_to_extension", true)]), "bob", REALM).await;
+    let recorded = apply(recorded).await;
+    let stamp = recorded
+        .extensions
+        .get::<EffectiveRecordingPolicy>()
+        .expect("the policy is stamped");
+    assert_eq!(stamp.scope_decision(&ExtensionToExtension), Record);
+    assert!(stamp.full_call_auto);
+
+    // Refused by a scope rule: the policy stays visible, no full-call recorder.
+    let refused = plan(&server, &config, &rules(&[("extension_to_extension", false)]), "bob", REALM).await;
+    let refused = apply(refused).await;
+    let stamp = refused
+        .extensions
+        .get::<EffectiveRecordingPolicy>()
+        .expect("the policy is stamped");
+    assert_eq!(stamp.scope_decision(&ExtensionToExtension), Skip);
+    assert!(!stamp.full_call_auto);
+
+    // An addon scope the operator named is readable as it was written.
+    let with_addon = plan(&server, &config, &rules(&[("agent_leg", true)]), "bob", REALM).await;
+    let with_addon = apply(with_addon).await;
+    let stamp = with_addon.extensions.get::<EffectiveRecordingPolicy>().unwrap();
+    assert_eq!(
+        stamp.scope_decision(&RecordingScope::Other("agent_leg".into())),
+        Record
+    );
+
+    // Recording disabled altogether: nothing is stamped.
+    let mut disabled = rules(&[]);
+    disabled.enabled = Some(false);
+    let off = plan(&server, &config, &disabled, "bob", REALM).await;
+    let off = apply(off).await;
+    assert!(off.extensions.get::<EffectiveRecordingPolicy>().is_none());
+}

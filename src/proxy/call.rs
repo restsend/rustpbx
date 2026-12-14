@@ -4,7 +4,7 @@ use crate::call::{
     Location, ReferReplacesContext, RouteInvite, RoutingState, SipUser,
     TransactionCookie, TrunkContext,
 };
-use crate::config::{ProxyConfig, RecordingPolicy, RouteResult};
+use crate::config::{CallShape, ProxyConfig, RecordingPolicy, RecordingScopeDecision, RouteResult};
 use crate::media::recorder::RecorderOption;
 use crate::proxy::active_call_registry::ActiveProxyCallStatus;
 use crate::proxy::data::ProxyDataContext;
@@ -227,6 +227,9 @@ pub struct QueueEnrichContext<'a> {
     pub ivr_node_id: Option<&'a str>,
     /// Raw SIP headers from the *caller's* INVITE (e.g. `X-CRM-*`).
     pub caller_headers: &'a [rsipstack::sip::Header],
+    /// The recording policy in force for the call, for enrichers that mark
+    /// the dispatched legs according to it (see `EffectiveRecordingPolicy`).
+    pub recording: Option<&'a crate::call::EffectiveRecordingPolicy>,
 }
 
 /// Resolves CC quick-route feature codes (`*81<skill-group-id>` /
@@ -1440,6 +1443,16 @@ impl CallModule {
             dialplan.extensions.insert(crate::call::cookie::ClusterChildLeg);
         }
 
+        // Recording shape: classified once, here, from the settled direction
+        // (and the cluster-child fact above). Every later recording decision
+        // for the call reads this marker instead of re-deriving one.
+        let mut shape = CallShape::classify(&direction);
+        shape.cluster_child_leg = dialplan
+            .extensions
+            .get::<crate::call::cookie::ClusterChildLeg>()
+            .is_some();
+        dialplan.extensions.insert(shape);
+
         // `with_media` already seeded `caller_media_network` from the global /
         // default-profile baseline; apply explicit inbound-trunk overrides on top
         // before destination hints modify `dialplan.media` for the callee leg.
@@ -1626,8 +1639,10 @@ impl CallModule {
         Ok(dialplan)
     }
 
-    pub(crate) fn apply_recording_policy(&self, mut dialplan: Dialplan, caller: &SipUser) -> Dialplan {
-        let base_policy = self
+    /// The recording policy in force for a call: the server-wide policy or
+    /// the config-file one, merged with the route's overrides.
+    pub(crate) fn recording_policy_for(&self, dialplan: &Dialplan) -> Option<RecordingPolicy> {
+        let base = self
             .inner
             .server
             .recording_policy
@@ -1635,21 +1650,71 @@ impl CallModule {
             .as_ref()
             .clone()
             .or_else(|| self.inner.server.proxy_config.load().recording.clone());
-        let policy = match (base_policy, dialplan.recording_policy.as_ref()) {
-            (Some(base), Some(overrides)) => base.merge_with(overrides),
-            (None, Some(overrides)) => overrides.clone(),
-            (Some(base), None) => base,
-            (None, None) => return dialplan,
-        };
-        if !policy.enabled.unwrap_or(false) {
-            return dialplan;
+        match (base, dialplan.recording_policy.as_ref()) {
+            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
+            (None, Some(overrides)) => Some(overrides.clone()),
+            (Some(base), None) => Some(base),
+            (None, None) => None,
         }
+    }
+
+    pub(crate) fn apply_recording_policy(&self, dialplan: Dialplan, caller: &SipUser) -> Dialplan {
+        let policy = self
+            .recording_policy_for(&dialplan)
+            .filter(|policy| policy.enabled.unwrap_or(false));
+        let mut dialplan = self.apply_recording_policy_inner(dialplan, caller, policy.as_ref());
+        if let Some(policy) = policy {
+            // Leave the policy in force on the plan for addons deciding their
+            // own recording scopes (see `EffectiveRecordingPolicy`). The
+            // full-call recorder is "configured to run" once recording is on
+            // for the call, auto start is on, and the routed app is not
+            // exempted — whether the session then manages to install it is
+            // not knowable here.
+            let routed_app = match &dialplan.flow {
+                crate::call::DialplanFlow::Application { app_name, .. } => Some(app_name.as_str()),
+                _ => None,
+            };
+            let full_call_auto = dialplan.recording.enabled
+                && dialplan.recording.auto_start
+                && policy.auto_start_covers_app(routed_app);
+            dialplan
+                .extensions
+                .insert(crate::call::EffectiveRecordingPolicy { policy, full_call_auto });
+        }
+        dialplan
+    }
+
+    fn apply_recording_policy_inner(
+        &self,
+        mut dialplan: Dialplan,
+        caller: &SipUser,
+        policy: Option<&RecordingPolicy>,
+    ) -> Dialplan {
+        let policy = match policy {
+            Some(policy) => policy,
+            None => return dialplan,
+        };
 
         if dialplan.recording.enabled && dialplan.recording.option.is_some() {
             return dialplan;
         }
 
-        if !dialplan.recording.enabled {
+        // The call's shape picks the scope rules to consult, most specific
+        // first. This gate comes before anything that pre-enabled recording
+        // on the plan (a route hint and the config-file policy both do), so
+        // a scope rule that refuses the call is honoured on every path. A
+        // scope rule that asks for the call is explicit and the selectors
+        // are not consulted.
+        let inherit = match policy.decision_for_shape(&dialplan.call_shape()) {
+            RecordingScopeDecision::Skip => {
+                dialplan.recording.enabled = false;
+                return dialplan;
+            }
+            RecordingScopeDecision::Record => false,
+            RecordingScopeDecision::Inherit => true,
+        };
+
+        if !dialplan.recording.enabled && inherit {
             if !policy.directions.is_empty()
                 && !policy
                     .directions

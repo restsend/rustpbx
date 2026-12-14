@@ -490,6 +490,11 @@ pub struct SipSession {
     /// UPDATE is answered: a refusal closes that promise (the join itself is
     /// consumed by the report, so cleanup cannot do it).
     reported_retained_commit: Option<(LegId, RoutedConsultationDataJoin)>,
+    /// This session is the one whose recording stands for the conference
+    /// room it is attached to (the first to join with a recording of its
+    /// own — see `apply_conference_recording_scope`). Set on each join of
+    /// this session, read by the auto-recorder installer.
+    pub(super) conference_recording_owner: bool,
     /// Inbound: this agent-home child leg is the peer dialog of a data-join
     /// consultation — its answered / hangup / retained events carry the
     /// consult ids so the dispatcher can correlate the outcome.
@@ -1798,6 +1803,16 @@ impl SipSession {
                 .and_then(|m| m.get("route_name").cloned()),
         };
         let session_extensions = crate::proxy::proxy_call::session_hooks::SessionExtensions::new();
+        // The recording policy in force for the call travels from the plan
+        // to the session so that addons can decide their own recording
+        // scopes from the session context (see `EffectiveRecordingPolicy`).
+        if let Some(recording) = context
+            .dialplan
+            .extensions
+            .get::<crate::call::EffectiveRecordingPolicy>()
+        {
+            session_extensions.write().insert(recording.clone());
+        }
         let split_peer_delivery = peer_dispatch_id.is_some();
         let routing_session_id = Self::routing_session_id(
             &context,
@@ -2042,6 +2057,7 @@ impl SipSession {
             routed_consultation_origin: None,
             routed_consultation_data_join: None,
             reported_retained_commit: None,
+            conference_recording_owner: false,
             consultation_peer_dialog_id,
             pending_relayed_refer: None,
             registry_instance: sip_handle.instance_token(),

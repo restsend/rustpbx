@@ -17,6 +17,7 @@ mod test_presence_e2e;
 mod test_presence_subscription_leak;
 mod test_dialog_package;
 mod test_direction_classification;
+mod test_recording_scopes;
 #[cfg(test)]
 mod test_proxy;
 #[cfg(test)]

@@ -99,6 +99,11 @@ pub struct ConferenceRoom {
     pub max_participants_seen: usize,
     /// Last add/remove transition (lone-member grace anchor).
     pub last_participant_change: std::time::Instant,
+    /// The session whose recording stands for the whole conference: the
+    /// first session to join that has a recording of its own (see
+    /// `RecordingPolicy::conference_join_stops_session_recording`). `None`
+    /// until one joins.
+    pub recording_session: Option<String>,
 }
 
 impl ConferenceRoom {
@@ -113,6 +118,7 @@ impl ConferenceRoom {
             max_participants,
             max_participants_seen: 0,
             last_participant_change: std::time::Instant::now(),
+            recording_session: None,
         }
     }
 
@@ -401,6 +407,22 @@ impl ConferenceManager {
                 }
             }
         });
+    }
+
+    /// Make `session_id` the session whose recording stands for the
+    /// conference. The first caller wins; later callers get `false` — except
+    /// the owner itself joining with another leg, which gets `true` again.
+    pub fn claim_recording_session(&self, id: &ConferenceId, session_id: &str) -> bool {
+        let Some(mut state) = self.conferences.get_mut(id) else {
+            return false;
+        };
+        match state.room.recording_session.as_deref() {
+            Some(owner) => owner == session_id,
+            None => {
+                state.room.recording_session = Some(session_id.to_string());
+                true
+            }
+        }
     }
 
     pub fn set_focus(&self, id: &ConferenceId, uri: String) -> Result<()> {
