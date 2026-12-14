@@ -1489,6 +1489,94 @@ async fn test_jwt_auth_backend_valid_token() {
     assert!(user.enabled);
 }
 
+/// The standard carrier: `Authorization: Bearer <token>` on a REGISTER.
+#[tokio::test]
+async fn test_jwt_auth_backend_authorization_bearer_carrier() {
+    let config = make_jwt_config();
+    let validator = JwtValidator::new(&config);
+    let backend = JwtAuthBackend::new(validator, None, config.sip_header_name.clone());
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = generate_hs256_jwt(
+        &serde_json::json!({"userId": "bearer-alice", "exp": now + 3600}),
+        "test-jwt-secret",
+    );
+
+    let mut request = super::common::create_test_request(
+        rsipstack::sip::Method::Register,
+        "bearer-alice",
+        None,
+        "rustpbx.com",
+        Some(300),
+    );
+    request
+        .headers
+        .push(Header::Authorization(rsipstack::sip::headers::Authorization::new(
+            format!("Bearer {token}"),
+        )));
+
+    let cookie = TransactionCookie::default();
+    let user = backend
+        .authenticate(&request, &cookie)
+        .await
+        .unwrap()
+        .expect("Bearer carrier authenticates");
+    assert_eq!(user.username, "bearer-alice");
+}
+
+/// Bearer wins over the legacy header when both are present, the digest
+/// scheme on Authorization is NOT consumed as a Bearer token, and a Bearer
+/// header with a garbage token falls through exactly like the legacy one.
+#[tokio::test]
+async fn test_jwt_bearer_extraction_priority_and_scheme_guard() {
+    use crate::auth::jwt_auth_backend::extract_sip_jwt;
+
+    // The legacy carrier name rides the configured `sip_header_name` (the
+    // built-in default), so the tests reference the same default constant
+    // instead of a literal.
+    let legacy_header_name = crate::config::default_jwt_sip_header();
+    let legacy = |token: &str| {
+        Header::Other(legacy_header_name.clone(), token.to_string())
+    };
+    let bearer = |token: &str| {
+        Header::Authorization(rsipstack::sip::headers::Authorization::new(format!(
+            "Bearer {token}"
+        )))
+    };
+
+    // Bearer wins when both carriers are present.
+    let (jwt, carrier) = extract_sip_jwt(
+        &[legacy("legacy-token"), bearer("bearer-token")],
+        &legacy_header_name,
+    )
+    .expect("extract");
+    assert_eq!(jwt, "bearer-token");
+    assert_eq!(carrier, "authorization-bearer");
+
+    // The digest scheme is not consumed (challenge/response untouched).
+    let digest = Header::Authorization(rsipstack::sip::headers::Authorization::new(
+        r#"Digest username="alice",realm="rustpbx.com",nonce="abc",uri="sip:pbx",response="deadbeef""#,
+    ));
+    let extracted = extract_sip_jwt(&[digest, legacy("legacy-token")], &legacy_header_name);
+    assert_eq!(extracted.unwrap().0, "legacy-token");
+
+    // No carrier at all -> None (next auth backend proceeds).
+    assert!(extract_sip_jwt(&[], &legacy_header_name).is_none());
+
+    // Case-insensitive scheme, trimmed token.
+    let (jwt, _) = extract_sip_jwt(
+        &[Header::Authorization(rsipstack::sip::headers::Authorization::new(
+            "bearer  spaced-token  ".to_string(),
+        ))],
+        &legacy_header_name,
+    )
+    .unwrap();
+    assert_eq!(jwt, "spaced-token");
+}
+
 #[tokio::test]
 async fn test_jwt_auth_backend_invalid_token_falls_through() {
     let config = make_jwt_config();

@@ -53,7 +53,7 @@ BASELINE=(
   "X-Enrich|1"
   "X-Forwarded-For|3"
   "X-GSession-ID|17"
-  "X-Hold-Music|6"
+  "X-Hold-Music|2"
   "X-Ignored|1"
   "X-Inert-Copied-Header|1"
   "X-Loc|1"

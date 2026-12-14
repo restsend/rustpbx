@@ -5,9 +5,39 @@
 // hold direction evaluation, hold propagation, re-INVITE send,
 // hold transition hooks).
 // ===================================================================
+//
+// Hold-music selection carrier (the C1 standardization): a per-call
+// hold-music choice rides RFC 7433 User-to-User as a `hold-music=` parameter
+// — the same UUI channel the CC flows already use (`consult-parent=`,
+// `commit-root=`, `reentry-root=`). The header alternatives were evaluated
+// and rejected on RFC semantics:
+// - `Alert-Info` (RFC 3261 §20.2) tells the *UA* which alternative ring tone
+//   to play when *alerting*, in provisional responses — wrong direction
+//   (UA-side alerting, not PBX playback to a held party) and wrong dialog
+//   event (1xx, not re-INVITE);
+// - `Call-Info` (RFC 3261 §20.7) describes the call to humans (icon / card /
+//   info); its registered purposes carry no playback control.
+// No RFC defines hold-music selection, so per the protocol red line the
+// standard-protocol escape hatch is UUI. The legacy `X-Hold-Music` header and
+// the legacy `X-Hold-Music` extension key are dual-read (with a warning) for
+// one release window and then removed.
 
 use super::prelude::*;
 use super::session::{DialogSide, SipSession};
+
+/// RFC 7433 UUI parameter carrying the hold-music selection (`hold-music=`).
+pub(crate) const HOLD_MUSIC_UUI_PARAM: &str = "hold-music";
+
+/// Legacy wire header (dual-read window; removal planned).
+pub(crate) const LEGACY_HOLD_MUSIC_HEADER: &str = "X-Hold-Music";
+
+/// Session-extension key for the hold-music selection (internal, non-wire).
+/// The CC addon injects the skill group's `metadata.hold_music` under this
+/// key; the legacy `X-Hold-Music` key is dual-read for one window.
+pub const HOLD_MUSIC_EXTENSION_KEY: &str = "hold_music";
+
+/// Legacy extension key (dual-read window; removal planned).
+pub(crate) const LEGACY_HOLD_MUSIC_EXTENSION_KEY: &str = "X-Hold-Music";
 
 impl SipSession {
     /// Propagate hold to the selected peer: updates leg state, sends a hold re-INVITE
@@ -301,32 +331,52 @@ impl SipSession {
     }
 
     /// Resolve hold music source by priority:
-    /// 1. X-Hold-Music header in the re-INVITE request
-    /// 2. X-Hold-Music in session extensions (from initial INVITE / CC addon,
-    ///    e.g. skill-group `metadata.hold_music` injected by the CC hook)
-    /// 3. PBX default from ProxyConfig (`[proxy].hold_music`)
-    /// 4. Built-in default hold audio (sounds/phone-calling.wav)
+    /// 1. RFC 7433 UUI `hold-music=` parameter in the re-INVITE (see the
+    ///    module doc for why the standard carrier is UUI)
+    /// 2. Legacy `X-Hold-Music` header in the re-INVITE (dual-read window;
+    ///    warns)
+    /// 3. `hold_music` session extension (set by the CC addon's skill-group
+    ///    `metadata.hold_music` injection)
+    /// 4. Legacy `X-Hold-Music` extension key (dual-read window; warns)
+    /// 5. PBX default from ProxyConfig (`[proxy].hold_music`)
+    /// 6. Built-in default hold audio (sounds/phone-calling.wav)
     pub(crate) fn resolve_hold_music(
         &self,
         request_headers: &[rsipstack::sip::Header],
     ) -> Option<crate::call::domain::MediaSource> {
-        // 1. re-INVITE X-Hold-Music header
-        if let Some(val) = request_headers
-            .iter()
-            .find(|h| h.name().eq_ignore_ascii_case("X-Hold-Music"))
-            .map(|h| h.value().to_string())
+        // 1. re-INVITE UUI `hold-music=` parameter (standard carrier).
+        if let Some(val) =
+            crate::call::uui::uui_param_from_headers(request_headers, HOLD_MUSIC_UUI_PARAM)
         {
             return Some(Self::parse_hold_music_value(&val));
         }
-        // 2. Session extensions (set by CC addon or from initial INVITE metadata)
-        if let Some(val) = self.session_ext_get("X-Hold-Music") {
+        // 2. Legacy X-Hold-Music header (one release window, then removed).
+        if let Some(val) = request_headers
+            .iter()
+            .find(|h| h.name().eq_ignore_ascii_case(LEGACY_HOLD_MUSIC_HEADER))
+            .map(|h| h.value().to_string())
+        {
+            tracing::warn!(
+                "Legacy X-Hold-Music header received; send RFC 7433 UUI hold-music= instead (removal planned)"
+            );
             return Some(Self::parse_hold_music_value(&val));
         }
-        // 3. PBX default
+        // 3. Session extension under the standard (non-X) key.
+        if let Some(val) = self.session_ext_get(HOLD_MUSIC_EXTENSION_KEY) {
+            return Some(Self::parse_hold_music_value(&val));
+        }
+        // 4. Legacy extension key (mixed-version cluster window).
+        if let Some(val) = self.session_ext_get(LEGACY_HOLD_MUSIC_EXTENSION_KEY) {
+            tracing::warn!(
+                "Legacy X-Hold-Music extension key read; the CC addon now injects hold_music (removal planned)"
+            );
+            return Some(Self::parse_hold_music_value(&val));
+        }
+        // 5. PBX default
         if let Some(path) = &self.server.proxy_config.load().hold_music {
             return Some(crate::call::domain::MediaSource::File { path: path.clone() });
         }
-        // 4. Built-in default so the held party always hears hold audio
+        // 6. Built-in default so the held party always hears hold audio
         Some(crate::call::domain::MediaSource::File {
             path: crate::call::DEFAULT_HOLD_AUDIO.to_string(),
         })

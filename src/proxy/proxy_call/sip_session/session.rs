@@ -2172,11 +2172,13 @@ impl SipSession {
     /// agent for direct softphone outbound INVITEs (UAS path; the RWI
     /// originate path seeds its own meta in `rwi/processor.rs`).
     ///
-    /// Resolution prefers the **authenticated** user (proxy auth validated the
-    /// INVITE's `X-Auth-Token` → `cookie.get_user()`; survives hotline-style
-    /// From overrides), then the From user part, then the Contact user part
-    /// (non-JWT deployments). Registry-confirmed only — every candidate must
-    /// resolve to a registered agent before anything is attributed.
+    /// Resolution prefers the **authenticated** user (proxy auth validated
+    /// the INVITE's `Authorization: Bearer` JWT — legacy `X-Auth-Token`
+    /// header during the transition window — → `cookie.get_user()`; survives
+    /// hotline-style From overrides), then the From user part, then the
+    /// Contact user part (non-JWT deployments). Registry-confirmed only —
+    /// every candidate must resolve to a registered agent before anything
+    /// is attributed.
     ///
     /// Guards keep the previous behaviour for every non-agent-dial path:
     /// outbound direction only (inbound trunk/customer calls unaffected) and
@@ -2327,9 +2329,10 @@ impl SipSession {
         let original_caller = context.original_caller.clone();
         let original_callee = context.original_callee.clone();
         // Authenticated caller identity (proxy auth validated the INVITE's
-        // `X-Auth-Token` and stamped the cookie; non-JWT deployments carry a
-        // From-derived fallback here). Consumed by the originating-agent
-        // attribution seed below.
+        // `Authorization: Bearer` JWT — legacy `X-Auth-Token` header during
+        // the transition window — and stamped the cookie; non-JWT deployments
+        // carry a From-derived fallback here). Consumed by the
+        // originating-agent attribution seed below.
         let auth_user = context
             .cookie
             .get_user()

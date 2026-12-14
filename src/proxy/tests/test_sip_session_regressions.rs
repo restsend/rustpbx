@@ -5928,12 +5928,16 @@ fn expect_hold_music_file(resolved: Option<crate::call::domain::MediaSource>) ->
     }
 }
 
+use crate::proxy::proxy_call::sip_session::session_hold::{
+    LEGACY_HOLD_MUSIC_EXTENSION_KEY, LEGACY_HOLD_MUSIC_HEADER,
+};
+
 /// The chain resolves: re-INVITE header > session extension > [proxy]
 /// config > built-in default. Every agent hold (REST/console/supervisor)
 /// goes through it, so the held party always hears hold audio.
 #[tokio::test]
 async fn test_resolve_hold_music_priority_chain() {
-    // 4. Built-in default: no header, no extension, no config.
+    // 6. Built-in default: no header, no extension, no config.
     let dialplan = build_dialplan_with_mode(MediaProxyMode::Auto);
     let session = build_session(dialplan).await;
     assert_eq!(
@@ -5942,7 +5946,7 @@ async fn test_resolve_hold_music_priority_chain() {
         "empty chain must fall back to the built-in hold music (not the agent ringback)"
     );
 
-    // 3. [proxy].hold_music config.
+    // 5. [proxy].hold_music config.
     let mut config = ProxyConfig::default();
     config.hold_music = Some("sounds/from-config.wav".to_string());
     let session =
@@ -5952,12 +5956,12 @@ async fn test_resolve_hold_music_priority_chain() {
         "sounds/from-config.wav"
     );
 
-    // 2. Session extension (CC addon injects skill-group metadata.hold_music
-    //    here as "X-Hold-Music").
+    // 4. Session extension under the standard `hold_music` key (the CC addon
+    //    injects skill-group metadata.hold_music here).
     {
         let mut ext = session.extensions.write();
         ext.insert(HashMap::from([(
-            "X-Hold-Music".to_string(),
+            "hold_music".to_string(),
             "sounds/from-extension.wav".to_string(),
         )]));
     }
@@ -5967,21 +5971,83 @@ async fn test_resolve_hold_music_priority_chain() {
         "extension must win over the [proxy] config"
     );
 
-    // 1. re-INVITE X-Hold-Music header beats everything.
+    // 4b. When both keys exist the standard `hold_music` key wins over the
+    //     legacy `X-Hold-Music` key (dual-read window for mixed-version
+    //     clusters).
+    {
+        let mut ext = session.extensions.write();
+        ext.insert(HashMap::from([
+            (
+                "hold_music".to_string(),
+                "sounds/from-extension.wav".to_string(),
+            ),
+            (
+                LEGACY_HOLD_MUSIC_EXTENSION_KEY.to_string(),
+                "sounds/from-legacy-extension.wav".to_string(),
+            ),
+        ]));
+    }
+    assert_eq!(
+        expect_hold_music_file(session.resolve_hold_music(&[])),
+        "sounds/from-extension.wav",
+        "the standard extension key must win over the legacy key"
+    );
+
+    // 4c. Only the legacy key present (older CC build in a rolling window).
+    {
+        let mut ext = session.extensions.write();
+        ext.insert(HashMap::from([(
+            LEGACY_HOLD_MUSIC_EXTENSION_KEY.to_string(),
+            "sounds/from-legacy-extension.wav".to_string(),
+        )]));
+    }
+    assert_eq!(
+        expect_hold_music_file(session.resolve_hold_music(&[])),
+        "sounds/from-legacy-extension.wav",
+        "legacy extension key resolves when the standard key is absent"
+    );
+
+    // 3/2. re-INVITE carriers beat extensions: the RFC 7433 UUI `hold-music=`
+    //      parameter first, then the legacy X-Hold-Music header.
+    let uui_headers = [rsipstack::sip::Header::Other(
+        "User-to-User".to_string(),
+        "00;encoding=hex;purpose=call-center;hold-music=sounds%2Ffrom-uui.wav".to_string(),
+    )];
+    assert_eq!(
+        expect_hold_music_file(session.resolve_hold_music(&uui_headers)),
+        "sounds/from-uui.wav",
+        "UUI hold-music parameter must win over extensions and config"
+    );
     let headers = [rsipstack::sip::Header::Other(
-        "X-Hold-Music".to_string(),
+        LEGACY_HOLD_MUSIC_HEADER.to_string(),
         "sounds/from-header.wav".to_string(),
     )];
     assert_eq!(
         expect_hold_music_file(session.resolve_hold_music(&headers)),
         "sounds/from-header.wav",
-        "re-INVITE header must win over extension and config"
+        "legacy re-INVITE header must win over extension and config"
+    );
+    // The standard carrier wins over the legacy header when both appear.
+    let both = [
+        rsipstack::sip::Header::Other(
+            "User-to-User".to_string(),
+            "00;encoding=hex;hold-music=sounds%2Ffrom-uui.wav".to_string(),
+        ),
+        rsipstack::sip::Header::Other(
+            LEGACY_HOLD_MUSIC_HEADER.to_string(),
+            "sounds/from-header.wav".to_string(),
+        ),
+    ];
+    assert_eq!(
+        expect_hold_music_file(session.resolve_hold_music(&both)),
+        "sounds/from-uui.wav",
+        "UUI hold-music parameter must win over the legacy header"
     );
 
-    // http(s) values resolve to the Url variant.
+    // http(s) values resolve to the Url variant (UUI value is URL-encoded).
     let url_headers = [rsipstack::sip::Header::Other(
-        "X-Hold-Music".to_string(),
-        "https://cdn.example.com/moh.mp3".to_string(),
+        "User-to-User".to_string(),
+        "00;encoding=hex;hold-music=https%3A%2F%2Fcdn.example.com%2Fmoh.mp3".to_string(),
     )];
     assert!(matches!(
         session.resolve_hold_music(&url_headers),

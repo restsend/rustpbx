@@ -2032,7 +2032,7 @@ pub struct JwtAuthConfig {
 fn default_jwt_user_id_claim() -> String {
     "userId".to_string()
 }
-fn default_jwt_sip_header() -> String {
+pub(crate) fn default_jwt_sip_header() -> String {
     "X-Auth-Token".to_string()
 }
 fn default_jwt_ws_token_param() -> String {

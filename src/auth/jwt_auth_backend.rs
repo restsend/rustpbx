@@ -1,13 +1,22 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use rsipstack::sip::Header;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::call::{TransactionCookie, user::SipUser};
 use crate::proxy::auth::{AuthBackend, AuthError};
 use crate::proxy::user::UserBackend;
 
 use super::jwt_validator::JwtValidator;
+
+/// The standard SIP carrier for the JWT: `Authorization: Bearer <token>`
+/// (RFC 6750 scheme on the SIP `Authorization` header field). SIP has no
+/// standard JWT auth scheme, so the Bearer scheme on the standard
+/// Authorization field is the protocol-red-line-approved carrier; the
+/// legacy `X-Auth-Token` header (name operator-configurable via
+/// `[proxy.jwt_auth].sip_header_name`) is dual-read with a warning for one
+/// release window and then removed.
+pub(crate) const JWT_BEARER_PREFIX: &str = "bearer ";
 
 pub struct JwtAuthBackend {
     validator: JwtValidator,
@@ -29,6 +38,48 @@ impl JwtAuthBackend {
     }
 }
 
+/// Extract the JWT from a request: the standard `Authorization: Bearer`
+/// scheme first (several SIP stacks allow multiple Authorization headers and
+/// the digest challenge/response rides the same field — only the Bearer
+/// scheme is consumed here), then the legacy configured header (warns).
+pub(crate) fn extract_sip_jwt(
+    headers: &[Header],
+    legacy_header_name: &str,
+) -> Option<(String, &'static str)> {
+    // 1. Standard: `Authorization: Bearer <token>`.
+    for header in headers {
+        let value = match header {
+            Header::Authorization(auth) => auth.value(),
+            Header::Other(name, value) if name.eq_ignore_ascii_case("Authorization") => value,
+            _ => continue,
+        };
+        if value.len() > JWT_BEARER_PREFIX.len()
+            && value[..JWT_BEARER_PREFIX.len()].eq_ignore_ascii_case(JWT_BEARER_PREFIX)
+        {
+            return Some((
+                value[JWT_BEARER_PREFIX.len()..].trim().to_string(),
+                "authorization-bearer",
+            ));
+        }
+    }
+    // 2. Legacy configured header (one release window, then removed).
+    let legacy = headers.iter().find_map(|h| {
+        if let Header::Other(name, val) = h {
+            name.eq_ignore_ascii_case(legacy_header_name)
+                .then(|| val.clone())
+        } else {
+            None
+        }
+    });
+    legacy.map(|token| {
+        warn!(
+            header = %legacy_header_name,
+            "Legacy JWT SIP header received; send Authorization: Bearer instead (removal planned)"
+        );
+        (token, "legacy-header")
+    })
+}
+
 #[async_trait]
 impl AuthBackend for JwtAuthBackend {
     async fn authenticate(
@@ -36,24 +87,15 @@ impl AuthBackend for JwtAuthBackend {
         original: &rsipstack::sip::Request,
         _cookie: &TransactionCookie,
     ) -> Result<Option<SipUser>, AuthError> {
-        let jwt = original.headers.iter().find_map(|h| {
-            if let Header::Other(name, val) = h {
-                if name.eq_ignore_ascii_case(&self.sip_header_name) {
-                    return Some(val.clone());
-                }
-            }
-            None
-        });
-
-        let jwt = match jwt {
-            Some(j) => j,
-            None => return Ok(None),
+        let headers: Vec<Header> = original.headers.iter().cloned().collect();
+        let Some((jwt, carrier)) = extract_sip_jwt(&headers, &self.sip_header_name) else {
+            return Ok(None);
         };
 
         let claims = match self.validator.validate(jwt.trim()) {
             Ok(c) => c,
             Err(e) => {
-                info!(error = %e, "JWT validation failed, falling back to next auth backend");
+                info!(error = %e, carrier, "JWT validation failed, falling back to next auth backend");
                 return Ok(None);
             }
         };
@@ -61,7 +103,7 @@ impl AuthBackend for JwtAuthBackend {
         let user_id = match self.validator.extract_user_id(&claims) {
             Some(id) => id,
             None => {
-                info!("JWT valid but missing user_id claim, falling back");
+                info!(carrier, "JWT valid but missing user_id claim, falling back");
                 return Ok(None);
             }
         };

@@ -284,12 +284,14 @@ media_proxy = "auto"
 # session_expires = 600
 
 # Default hold music played to the held party when an agent puts a call on
-# hold. Resolution order: explicit hold command -> per-call X-Hold-Music SIP
-# header -> skill-group metadata.hold_music (CC addon) -> this setting ->
-# built-in default (sounds/phone-calling.wav). Accepts a file path under
-# config/sounds (e.g. "sounds/phone-calling.wav") or an http(s) URL.
-# Hot-reloadable. Note: queue wait music while callers wait in a dialplan
-# queue is configured separately per queue ([queue.hold] in config/queue/*.toml).
+# hold. Resolution order: explicit hold command -> per-call RFC 7433 UUI
+# `hold-music=` parameter (legacy X-Hold-Music SIP header still accepted
+# during the transition window) -> skill-group metadata.hold_music (CC
+# addon) -> this setting -> built-in default (sounds/phone-calling.wav).
+# Accepts a file path under config/sounds (e.g. "sounds/phone-calling.wav")
+# or an http(s) URL. Hot-reloadable. Note: queue wait music while callers
+# wait in a dialplan queue is configured separately per queue ([queue.hold]
+# in config/queue/*.toml).
 # hold_music = "sounds/phone-calling.wav"
 
 # Blind transfer signalling mode. false (default) = B2BUA: the PBX dials the
@@ -357,6 +359,10 @@ type = "extension"
 # secret = "your-shared-hs256-secret"
 # user_id_claim = "userId"
 # check_local_user = false
+# SIP token carrier: `Authorization: Bearer <token>` on REGISTER/INVITE is
+# the standard carrier; the legacy custom header (name configurable via
+# sip_header_name, default "X-Auth-Token") is still accepted during the
+# transition window with a warning. WS tokens ride ?token= on the URL.
 # Enable dev-console JWT/PhoneAuth token mint endpoints (POST /api/cc/dev/*).
 # Defaults to false — production should keep this off.
 # dev_mint_enabled = true
@@ -407,7 +413,8 @@ type = "extension"
 #
 # Tip: enable [proxy.jwt_auth] above with the SAME secret so the SIP/WS
 # chain accepts SSO tokens without extra plumbing:
-#   X-Auth-Token on REGISTER, ?token= on the WebSocket URL.
+#   Authorization: Bearer on REGISTER, ?token= on the WebSocket URL
+#   (legacy X-Auth-Token header accepted during the transition window).
 
 # Audio codec allowlist (e.g. PCMU, PCMA, G722, OPUS, G729).
 #

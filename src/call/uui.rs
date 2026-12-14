@@ -311,6 +311,18 @@ pub fn uui_param_present(headers: &[Header], keys: &[&str]) -> bool {
         .any(|h| keys.iter().any(|k| uui_param(&h.value(), k).is_some()))
 }
 
+/// Read one parameter from the first `User-to-User` header carrying it.
+/// Generalization of [`uui_param_present`] for consumers that need the value
+/// (e.g. the hold-music selection, `hold-music=`).
+pub fn uui_param_from_headers(headers: &[Header], key: &str) -> Option<String> {
+    headers.iter().find_map(|h| {
+        h.name()
+            .eq_ignore_ascii_case(UUI_HEADER_NAME)
+            .then(|| uui_param(&h.value(), key))
+            .flatten()
+    })
+}
+
 /// Drop the named parameters from every UUI header carrying them (in place).
 pub fn remove_uui_params(headers: &mut Vec<Header>, keys: &[&str]) {
     for header in headers.iter_mut() {
