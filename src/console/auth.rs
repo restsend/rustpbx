@@ -34,6 +34,26 @@ pub struct RegistrationPolicy {
     pub first_user: bool,
 }
 
+/// `rustpbx_users.mfa_secret` column width (MySQL `char(64)`).
+const MFA_SECRET_COLUMN_LEN: usize = 64;
+
+/// Wire form of a stored raw MFA key: `raw:` + standard base64 of the key
+/// bytes. The tag makes the dual-read unambiguous (Base32 text has no `:`).
+fn encode_mfa_raw_wire(raw: &[u8]) -> String {
+    use base64::Engine as _;
+    format!("raw:{}", base64::engine::general_purpose::STANDARD.encode(raw))
+}
+
+/// Key bytes of a stored (already decrypted, if it was encrypted) MFA
+/// secret: the `raw:<base64>` wire form, or legacy plaintext Base32.
+fn mfa_secret_bytes(stored: &str) -> Option<Vec<u8>> {
+    if let Some(b64) = stored.strip_prefix("raw:") {
+        use base64::Engine as _;
+        return base64::engine::general_purpose::STANDARD.decode(b64).ok();
+    }
+    totp_rs::Secret::Encoded(stored.to_string()).to_bytes().ok()
+}
+
 impl ConsoleState {
     fn sign(&self, payload: &str) -> Option<String> {
         let mut mac = HmacSha256::new_from_slice(self.session_key.as_slice()).ok()?;
@@ -439,11 +459,27 @@ impl ConsoleState {
             return Ok(secret.to_string());
         };
         let cipher = app.core.cipher.credential.as_ref();
-        let enciphered = cipher.encode(secret).await?;
-        if rustpbx_crypto::is_envelope_for(
-            &enciphered,
-            rustpbx_crypto::CipherScope::Credential,
-        ) {
+        // Disabled posture: store the secret as-is (legacy Base32 form).
+        if !cipher.is_enabled() {
+            return Ok(secret.to_string());
+        }
+        // Store the RAW key, not its Base32 text: 20 bytes -> 28 base64
+        // chars on the wire, so the service envelope fits the char(64)
+        // column where the 32-char Base32 form could not (zero-DDL).
+        let raw = totp_rs::Secret::Encoded(secret.to_string())
+            .to_bytes()
+            .map_err(|e| anyhow::anyhow!("invalid MFA secret: {e}"))?;
+        let wire = encode_mfa_raw_wire(&raw);
+        let enciphered = cipher.encode(&wire).await?;
+        if cipher.is_encoded(&enciphered) {
+            if enciphered.chars().count() > MFA_SECRET_COLUMN_LEN {
+                anyhow::bail!(
+                    "encrypted MFA secret is {} chars; the column holds {} \
+                     (the cipher service must use a compact envelope for this field)",
+                    enciphered.chars().count(),
+                    MFA_SECRET_COLUMN_LEN
+                );
+            }
             Ok(enciphered)
         } else {
             Err(anyhow::anyhow!(
@@ -503,16 +539,16 @@ impl ConsoleState {
 
     /// Verify an MFA code for a user
     pub fn verify_mfa_code(user: &UserModel, code: &str) -> bool {
-        use totp_rs::{Algorithm, Secret, TOTP};
+        use totp_rs::{Algorithm, TOTP};
 
         let secret = match &user.mfa_secret {
             Some(s) => s,
             None => return false,
         };
 
-        let secret_bytes = match Secret::Encoded(secret.to_string()).to_bytes() {
-            Ok(s) => s,
-            Err(_) => return false,
+        let secret_bytes = match mfa_secret_bytes(secret) {
+            Some(bytes) => bytes,
+            None => return false,
         };
 
         let totp = match TOTP::new(
@@ -615,4 +651,95 @@ mod tests {
         assert!(!second.is_superuser);
         assert!(!second.is_staff);
     }
+    // ── MFA secret at rest (review BUG-1 / BUG-2) ──────────────────────────
+
+    use crate::console::handlers::call_record::tests::{cipher_app, credential_handles};
+
+    /// A fresh TOTP key: its Base32 text (what enrollment receives) and the
+    /// raw key bytes.
+    fn new_base32_secret() -> (String, Vec<u8>) {
+        let secret = totp_rs::Secret::generate_secret();
+        let raw = secret.to_bytes().unwrap();
+        let base32 = match secret.to_encoded() {
+            totp_rs::Secret::Encoded(text) => text,
+            _ => unreachable!("to_encoded yields the Encoded form"),
+        };
+        (base32, raw)
+    }
+
+    async fn state_with(
+        handles: rustpbx_crypto::CipherHandles,
+    ) -> (Arc<ConsoleState>, tempfile::TempDir) {
+        let (app, dir) = cipher_app(handles).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            crate::config::ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        (state, dir)
+    }
+
+    /// Review BUG-1: enabling MFA with encryption DISABLED but a real
+    /// AppState attached must keep the Base32 secret unchanged.
+    #[tokio::test]
+    async fn identity_cipher_keeps_the_base32_mfa_secret() {
+        let (state, _dir) = state_with(rustpbx_crypto::CipherHandles::identity()).await;
+        let (base32, raw) = new_base32_secret();
+        let stored = state
+            .encipher_mfa_secret_for_storage(&base32)
+            .await
+            .expect("disabled posture must keep the secret");
+        assert_eq!(stored, base32);
+        assert_eq!(mfa_secret_bytes(&stored).as_deref(), Some(raw.as_slice()));
+    }
+
+    /// Review BUG-2: the encrypted form stores the RAW key (not the 32-char
+    /// Base32 text), round-trips to the same key bytes, is checked against
+    /// the column width, and legacy plaintext Base32 still verifies.
+    #[tokio::test]
+    async fn encrypted_mfa_secret_round_trips_the_raw_key_and_reads_legacy() {
+        use crate::console::handlers::call_record::tests::FakeCipher;
+
+        let cipher = FakeCipher::new("e1.cred.");
+        let (state, _dir) = state_with(credential_handles(cipher)).await;
+        let (base32, raw) = new_base32_secret();
+
+        let stored = state
+            .encipher_mfa_secret_for_storage(&base32)
+            .await
+            .expect("encrypted storage");
+        assert!(stored.starts_with("e1.cred.raw:"), "raw-key wire form: {stored}");
+        assert!(stored.chars().count() <= MFA_SECRET_COLUMN_LEN);
+
+        // Column value -> decrypt -> key bytes identical to the Base32 secret.
+        let wire = stored.strip_prefix("e1.cred.").unwrap();
+        assert_eq!(mfa_secret_bytes(wire).as_deref(), Some(raw.as_slice()));
+        // Legacy plaintext Base32 dual-read.
+        assert_eq!(mfa_secret_bytes(&base32).as_deref(), Some(raw.as_slice()));
+        // And the stored wire form is NOT the Base32 text (32 chars): the
+        // raw-key form leaves room for the cipher's envelope overhead.
+        assert!(!wire.contains(&base32));
+    }
+
+    /// An envelope wider than the column is refused at enrollment with a
+    /// clear error instead of failing on the DB write (or overflowing).
+    #[tokio::test]
+    async fn oversized_mfa_envelope_is_refused_at_enrollment() {
+        use crate::console::handlers::call_record::tests::FakeCipher;
+
+        let prefix: &'static str =
+            Box::leak(format!("e1.cred.{}", "x".repeat(80)).into_boxed_str());
+        let cipher = FakeCipher::new(prefix);
+        let (state, _dir) = state_with(credential_handles(cipher)).await;
+        let (base32, _raw) = new_base32_secret();
+        let error = state
+            .encipher_mfa_secret_for_storage(&base32)
+            .await
+            .expect_err("must refuse an envelope that cannot fit the column");
+        assert!(error.to_string().contains("column"), "{error}");
+    }
+
 }

@@ -110,8 +110,24 @@ impl HttpFieldCipher {
     }
 }
 
+impl HttpFieldCipher {
+    /// Values produced by this handle carry `e1.<tag>.`.
+    pub fn is_encoded_for(&self, value: &str) -> bool {
+        crate::is_envelope_for(value, self.scope)
+    }
+}
+
 #[async_trait]
 impl FieldCipher for HttpFieldCipher {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn is_encoded(&self, value: &str) -> bool {
+        crate::is_envelope_for(value, self.scope)
+    }
+
+
     async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
         // Empty strings stay "": Option<String> columns must round-trip
         // exactly and there is nothing to protect in them.

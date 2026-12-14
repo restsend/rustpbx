@@ -678,6 +678,7 @@ const CDR_JSON_CIPHER_KEYS: &[&str] = &["caller", "callee", "fromNumber", "toNum
 /// the file, which has no SQL consumers.
 async fn collect_record_json_values(
     value: &serde_json::Value,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
     encode: bool,
 ) -> Result<Vec<(String, String)>> {
     let mut batch: Vec<(String, String)> = Vec::new();
@@ -707,9 +708,7 @@ async fn collect_record_json_values(
             }
         }
         // Decode direction: a previously enveloped blob comes back as string.
-        Some(serde_json::Value::String(text))
-            if rustpbx_crypto::is_envelope_for(text, rustpbx_crypto::CipherScope::Cdr) =>
-        {
+        Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
             batch.push(("metadata".to_string(), text.clone()));
         }
         _ => {}
@@ -758,7 +757,7 @@ async fn transform_record_json_values(
     cipher: &dyn rustpbx_crypto::FieldCipher,
     encode: bool,
 ) -> Result<()> {
-    let batch = collect_record_json_values(value, encode).await?;
+    let batch = collect_record_json_values(value, cipher, encode).await?;
     if batch.is_empty() {
         return Ok(());
     }
@@ -767,9 +766,7 @@ async fn transform_record_json_values(
         // the cipher (idempotent re-saves).
         let fresh: Vec<&(String, String)> = batch
             .iter()
-            .filter(|(_, text)| {
-                !rustpbx_crypto::is_envelope_for(text, rustpbx_crypto::CipherScope::Cdr)
-            })
+            .filter(|(_, text)| !cipher.is_encoded(text))
             .collect();
         if fresh.is_empty() {
             return Ok(());
@@ -794,25 +791,16 @@ async fn transform_record_json_values(
 }
 
 /// Serialize a CDR record with its sensitive fields enveloped by `cipher`.
-/// Encryption failures degrade to the plaintext serialization — a CDR file
-/// is never lost to a crypto outage.
+/// Encryption failures follow the cipher's write policy
+/// (`[cipher] on_encode_error`): plaintext / masked values, or an error
+/// that refuses the file.
 pub async fn format_call_record_ciphered(
     record: &CallRecord,
     cipher: &dyn rustpbx_crypto::FieldCipher,
 ) -> Result<String> {
-    match async {
-        let mut value = serde_json::to_value(record)?;
-        transform_record_json_values(&mut value, cipher, true).await?;
-        Ok::<_, anyhow::Error>(serde_json::to_string(&value)?)
-    }
-    .await
-    {
-        Ok(content) => Ok(content),
-        Err(error) => {
-            tracing::warn!(%error, "cdr file encipher failed; storing plaintext");
-            format_call_record(record)
-        }
-    }
+    let mut value = serde_json::to_value(record)?;
+    transform_record_json_values(&mut value, cipher, true).await?;
+    Ok(serde_json::to_string(&value)?)
 }
 
 /// Parse a stored CDR JSON file, reversing [`format_call_record_ciphered`].
@@ -852,7 +840,7 @@ pub async fn decipher_call_record_models(
         .enumerate()
         {
             if let Some(text) = value {
-                if !text.is_empty() {
+                if !text.is_empty() && cipher.is_encoded(&text) {
                     batch.push(text);
                     slot[position] = Some(String::new());
                 }

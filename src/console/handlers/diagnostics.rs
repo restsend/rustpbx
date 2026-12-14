@@ -653,7 +653,7 @@ async fn decrypt_trunk_credentials_for_diagnostics(
 ) {
     for slot in [&mut model.auth_username, &mut model.auth_password] {
         if let Some(value) = slot.as_deref() {
-            if rustpbx_crypto::is_envelope_for(value, rustpbx_crypto::CipherScope::Credential) {
+            if cipher.is_encoded(value) {
                 let decoded = cipher.decode(value).await.unwrap_or_else(|_| value.to_string());
                 *slot = Some(decoded);
             }

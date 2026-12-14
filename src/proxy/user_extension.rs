@@ -127,10 +127,7 @@ impl UserBackend for ExtensionUserBackend {
             // credential ever reaches the registrar).
             if let Some(cipher) = self.credential_cipher.as_ref() {
                 if let Some(stored) = model.sip_password.as_deref() {
-                    if rustpbx_crypto::is_envelope_for(
-                        stored,
-                        rustpbx_crypto::CipherScope::Credential,
-                    ) {
+                    if cipher.is_encoded(stored) {
                         let plain = cipher
                             .decode(stored)
                             .await
@@ -139,10 +136,7 @@ impl UserBackend for ExtensionUserBackend {
                                     "sip_password decrypt failed: {err}"
                                 ))
                             })?;
-                        if rustpbx_crypto::is_envelope_for(
-                            &plain,
-                            rustpbx_crypto::CipherScope::Credential,
-                        ) {
+                        if cipher.is_encoded(&plain) {
                             return Err(AuthError::Other(anyhow::anyhow!(
                                 "sip_password could not be decrypted by the cipher service"
                             )));

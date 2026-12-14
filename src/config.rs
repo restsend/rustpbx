@@ -753,6 +753,34 @@ pub struct CipherConfig {
     /// masks plaintext deployments. See `MaskingConfig`.
     #[serde(default)]
     pub masking: Option<MaskingConfig>,
+    /// Substrings marking config string values as cipher-managed regardless
+    /// of their key name (`[cipher] value_markers`). A value containing any
+    /// marker is sent for decryption at load / encryption on save — covers
+    /// keys like `database_url` whose values embed credentials via
+    /// placeholders (`mysql://user:KMS_SECRET[...]@host`).
+    #[serde(default)]
+    pub value_markers: Vec<String>,
+    /// What a CDR-scope write does when a value cannot be encrypted or its
+    /// ciphertext does not fit the column: `plaintext` (default — the
+    /// call's record is never lost), `mask` (store the display-masked
+    /// value), or `fail_closed` (refuse the write). Credential and config
+    /// writes are always fail-closed regardless of this setting.
+    #[serde(default)]
+    pub on_encode_error: rustpbx_crypto::OnEncodeError,
+}
+
+impl CipherConfig {
+    /// The section to run with when a reload tries to disable a cipher that
+    /// is already active: the previously effective http endpoint is kept,
+    /// while masking / markers / write policy come from the freshly loaded
+    /// document (they must never be silently reset).
+    pub fn retaining_active_http(
+        active_http: Option<&rustpbx_crypto::http::CipherHttpConfig>,
+        fresh: Option<CipherConfig>,
+    ) -> Option<CipherConfig> {
+        let http = active_http.cloned();
+        fresh.map(|fresh| CipherConfig { http, ..fresh })
+    }
 }
 
 /// `[cipher.masking]` section: bulk/default console reads surface masked
@@ -2777,17 +2805,48 @@ impl Config {
     /// material lives on the remote service, so there is no bootstrap
     /// problem: the section itself stays plaintext.
     pub async fn from_document_async(contents: &str) -> Result<Self, Error> {
-        let mut doc: toml::Value = toml::from_str(contents)?;
-        let section: Option<CipherConfig> = doc
+        let section: Option<CipherConfig> = toml::from_str::<toml::Value>(contents)?
             .get("cipher")
             .cloned()
             .and_then(|value| value.try_into().ok());
         let handles = rustpbx_crypto::build_from_config(section.as_ref().and_then(|c| c.http.as_ref()))
             .map_err(|e| anyhow::anyhow!("cipher init failed: {e}"))?;
-        if section.as_ref().and_then(|c| c.http.as_ref()).is_some() {
+        let markers = section
+            .as_ref()
+            .map(|c| c.value_markers.clone())
+            .unwrap_or_default();
+        Self::from_document_async_with(contents, handles.config, markers)
+            .await
+    }
+
+    /// [`Self::load_async`] with a caller-built config cipher (see
+    /// [`Self::from_document_async_with`]).
+    pub async fn load_async_with_cipher(
+        path: &str,
+        config_cipher: std::sync::Arc<dyn rustpbx_crypto::FieldCipher>,
+        value_markers: Vec<String>,
+    ) -> Result<Self, Error> {
+        let contents = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}: {}", e, path))?;
+        Self::from_document_async_with(&contents, config_cipher, value_markers).await
+    }
+
+    /// [`Self::from_document_async`] with a caller-built config cipher.
+    /// Embedders supplying an in-process implementation (dynamic key
+    /// fetch + local crypto) call this instead of relying on
+    /// `[cipher.http]`; the same handles are then passed to
+    /// [`crate::app::AppStateBuilder::with_cipher`].
+    pub async fn from_document_async_with(
+        contents: &str,
+        config_cipher: std::sync::Arc<dyn rustpbx_crypto::FieldCipher>,
+        value_markers: Vec<String>,
+    ) -> Result<Self, Error> {
+        let mut doc: toml::Value = toml::from_str(contents)?;
+        if config_cipher.is_enabled() {
             rustpbx_crypto::walk::decode_toml_values(
-                handles.config.as_ref(),
-                rustpbx_crypto::CipherScope::Config,
+                config_cipher.as_ref(),
+                &value_markers,
                 &mut doc,
             )
             .await
@@ -4254,4 +4313,115 @@ root = "flows"
             Some("+dOIp7n9DHzIT8uNfVz8tNFZoLs=")
         );
     }
+    /// Config-scope in-process fake: `e1.cfg.<value>`.
+    struct InjectedCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for InjectedCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cfg.")
+        }
+
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values.iter().map(|v| format!("e1.cfg.{v}")).collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| v.strip_prefix("e1.cfg.").map(str::to_string).unwrap_or_else(|| v.to_string()))
+                .collect())
+        }
+    }
+
+    /// Embedders supply their own (in-process) cipher: no `[cipher.http]` is
+    /// needed, and a value under a plain key (`database_url`) that carries
+    /// the cipher's form is decrypted as well.
+    #[tokio::test]
+    async fn from_document_async_with_decrypts_via_an_injected_cipher() {
+        let doc = r#"
+database_url = "e1.cfg.mysql://u:p@h/db"
+
+[proxy]
+addr = "127.0.0.1"
+
+[console]
+session_secret = "e1.cfg.sk-real"
+"#;
+        let config =
+            Config::from_document_async_with(doc, std::sync::Arc::new(InjectedCipher), Vec::new())
+                .await
+                .expect("decrypt with the injected cipher");
+        assert_eq!(config.console.as_ref().unwrap().session_secret, "sk-real");
+        assert_eq!(config.database_url, "mysql://u:p@h/db");
+        assert!(config.cipher.is_none(), "no [cipher] section is required");
+    }
+
+    #[tokio::test]
+    async fn load_async_with_cipher_reads_and_decrypts_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[proxy]\naddr = \"127.0.0.1\"\n\n[console]\nsession_secret = \"e1.cfg.sk-file\"\n",
+        )
+        .unwrap();
+        let config = Config::load_async_with_cipher(
+            path.to_str().unwrap(),
+            std::sync::Arc::new(InjectedCipher),
+            Vec::new(),
+        )
+        .await
+        .expect("load with the injected cipher");
+        assert_eq!(config.console.as_ref().unwrap().session_secret, "sk-file");
+    }
+
+    #[test]
+    fn on_encode_error_parses_from_the_cipher_section() {
+        let config: Config = toml::from_str(
+            "[proxy]\naddr = \"::\"\n\n[cipher]\non_encode_error = \"fail_closed\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.cipher.unwrap().on_encode_error,
+            rustpbx_crypto::OnEncodeError::FailClosed
+        );
+        let default: Config = toml::from_str("[proxy]\naddr = \"::\"\n\n[cipher]\n").unwrap();
+        assert_eq!(
+            default.cipher.unwrap().on_encode_error,
+            rustpbx_crypto::OnEncodeError::Plaintext
+        );
+    }
+
+    /// Review BUG-7: when a reload refuses to disable an active cipher, the
+    /// freshly loaded masking / markers / write policy are kept — only the
+    /// http endpoint is pinned to the active one.
+    #[test]
+    fn retaining_active_http_keeps_the_fresh_masking_and_policy() {
+        let active = rustpbx_crypto::http::CipherHttpConfig {
+            endpoint: "http://old/".into(),
+            token: None,
+            timeout_ms: 2000,
+        };
+        let fresh = CipherConfig {
+            http: None,
+            masking: Some(MaskingConfig {
+                enabled: true,
+                reveal_rate_limit_per_min: 7,
+            }),
+            value_markers: vec!["KMS_SECRET[".into()],
+            on_encode_error: rustpbx_crypto::OnEncodeError::Mask,
+        };
+        let retained =
+            CipherConfig::retaining_active_http(Some(&active), Some(fresh)).unwrap();
+        assert_eq!(retained.http.as_ref().unwrap().endpoint, "http://old/");
+        let masking = retained.masking.as_ref().unwrap();
+        assert!(masking.enabled);
+        assert_eq!(masking.reveal_rate_limit_per_min, 7);
+        assert_eq!(retained.value_markers, vec!["KMS_SECRET[".to_string()]);
+        assert_eq!(retained.on_encode_error, rustpbx_crypto::OnEncodeError::Mask);
+        // No freshly loaded section at all → nothing to run with.
+        assert!(CipherConfig::retaining_active_http(Some(&active), None).is_none());
+    }
+
 }

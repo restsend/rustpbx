@@ -105,6 +105,24 @@ pub struct AppStateInner {
     pub outbound_limiter: Option<Arc<tokio::sync::Semaphore>>,
 }
 
+impl CoreContext {
+    /// Config-scope cipher for config documents; `None` when encryption is
+    /// off, so callers skip the decrypt step entirely.
+    pub fn config_cipher(&self) -> Option<Arc<dyn rustpbx_crypto::FieldCipher>> {
+        let cipher = self.cipher.config.clone();
+        cipher.is_enabled().then_some(cipher)
+    }
+
+    /// `[cipher] value_markers`.
+    pub fn value_markers(&self) -> Vec<String> {
+        self.config
+            .cipher
+            .as_ref()
+            .map(|cipher| cipher.value_markers.clone())
+            .unwrap_or_default()
+    }
+}
+
 pub type AppState = Arc<AppStateInner>;
 
 pub struct AppStateBuilder {
@@ -176,6 +194,7 @@ impl AppStateInner {
     pub fn db(&self) -> &DatabaseConnection {
         &self.core.db
     }
+
 
     pub fn token(&self) -> &CancellationToken {
         &self.core.token
@@ -309,12 +328,28 @@ impl AppStateBuilder {
         let config: Arc<Config> = Arc::new(self.config.unwrap_or_default());
         // Cipher resolution: embedder injection wins; otherwise the built-in
         // HTTP backend from `[cipher.http]`; absent section → identity.
-        let cipher = match self.cipher {
+        let mut cipher = match self.cipher {
             Some(handles) => handles,
             None => rustpbx_crypto::build_from_config(
                 config.cipher.as_ref().and_then(|c| c.http.as_ref()),
             )?,
         };
+        // `[cipher] on_encode_error` governs the CDR scope only (CDR rows,
+        // CDR files, cc_calls): credential and config writes fail closed.
+        // Wrap unconditionally when the CDR cipher is enabled (including the
+        // default `Plaintext` policy) so a cipher outage follows the policy
+        // instead of surfacing a raw encode error.
+        let on_encode_error = config
+            .cipher
+            .as_ref()
+            .map(|c| c.on_encode_error)
+            .unwrap_or_else(|| cipher.cdr.on_encode_error());
+        if cipher.cdr.is_enabled() {
+            cipher.cdr = Arc::new(rustpbx_crypto::WritePolicyCipher::new(
+                cipher.cdr.clone(),
+                on_encode_error,
+            ));
+        }
         let masking = config
             .cipher
             .as_ref()
@@ -597,7 +632,7 @@ impl AppStateBuilder {
                 }
 
                 // Apply addon proxy server hooks (including CC addon's AgentRegistry registration)
-                builder = addon_registry.apply_proxy_server_hooks(builder, core.clone());
+                builder = addon_registry.apply_proxy_server_hooks(builder, core.clone()).await;
 
                 // Register emergency routing inspector (core feature)
                 if let Some(ref emg) = config.proxy.emergency {
@@ -809,15 +844,17 @@ impl AppStateBuilder {
         }
 
         // ── Runtime snapshots (locator / capacity watermarks) ────────────
-        // 60s samples into rustpbx_runtime_snapshots power the locator and
-        // capacity trend charts; rows older than 30 days are pruned.
+        // 120s samples into rustpbx_runtime_snapshots power the locator and
+        // capacity trend charts (the smallest chart bucket is an hour and
+        // queries aggregate with AVG per bucket); rows older than 30 days
+        // are pruned.
         {
             use crate::models::runtime_snapshot;
             let snap_app = app_state.clone();
             let snap_db = app_state.db().clone();
             let snap_cancel = core.token.child_token();
             crate::utils::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(120));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut last_prune = Option::<std::time::Instant>::None;
                 loop {
@@ -865,7 +902,7 @@ impl AppStateBuilder {
                             )),
                             instance_id: sea_orm::Set(instance.clone()),
                         };
-                        if let Err(e) = sea_orm::ActiveModelTrait::insert(model, &snap_db).await {
+                        if let Err(e) = runtime_snapshot::append_row(&snap_db, model).await {
                             tracing::debug!(error = %e, "locator snapshot insert failed");
                         }
                     }
@@ -883,7 +920,7 @@ impl AppStateBuilder {
                         data: sea_orm::Set(None),
                         instance_id: sea_orm::Set(instance),
                     };
-                    if let Err(e) = sea_orm::ActiveModelTrait::insert(model, &snap_db).await {
+                    if let Err(e) = runtime_snapshot::append_row(&snap_db, model).await {
                         tracing::debug!(error = %e, "capacity snapshot insert failed");
                     }
                 }

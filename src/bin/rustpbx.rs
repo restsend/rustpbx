@@ -345,9 +345,19 @@ fn main() -> Result<()> {
 
     // ---- Handle one-shot commands before starting the server ----------------
     if let Some(Commands::Dump { database_url }) = &cli.command {
-        let url = database_url.clone().unwrap_or(config.database_url.clone());
         let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(dump_ddl(&url))?;
+        // `database_url` may be stored encrypted: resolve it through the
+        // decrypting async loader inside the runtime this command owns.
+        rt.block_on(async {
+            let url = match database_url {
+                Some(url) => url.clone(),
+                None => match config_path.as_deref() {
+                    Some(path) => Config::load_async(path).await?.database_url.clone(),
+                    None => config.database_url.clone(),
+                },
+            };
+            dump_ddl(&url).await
+        })?;
         return Ok(());
     }
 
@@ -409,6 +419,24 @@ fn main() -> Result<()> {
     let _result = sip_runtime.block_on(async move {
         // Everything that follows is the original async main body,
         // running inside the SIP-dedicated runtime.
+        // One-shot commands below need decrypted values (an encrypted
+        // `database_url` cannot connect or validate): reload through the
+        // async loader now that a runtime exists.
+        let config = if cli.command.is_some() || cli.super_username.is_some() {
+            match config_path.as_deref() {
+                Some(path) => match Config::load_async(path).await {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        eprintln!("Failed to load configuration '{}': {err}", path);
+                        std::process::exit(1);
+                    }
+                },
+                None => config,
+            }
+        } else {
+            config
+        };
+
         if matches!(cli.command, Some(Commands::CheckConfig)) {
         match preflight::validate_start(&config).await {
             Ok(_) => {
@@ -660,9 +688,12 @@ fn main() -> Result<()> {
                 "[cipher.http] cannot be disabled via reload; \
                  keeping the previous cipher (restart required to disable)"
             );
-            config.cipher = active_cipher_section
-                .clone()
-                .map(|http| rustpbx::config::CipherConfig { http: Some(http), masking: None });
+            // Keep the freshly loaded masking / marker rules; only the
+            // http endpoint is pinned to the previously effective one.
+            config.cipher = rustpbx::config::CipherConfig::retaining_active_http(
+                active_cipher_section.as_ref(),
+                config.cipher.take(),
+            );
         } else {
             active_cipher_section = new_cipher_section;
         }

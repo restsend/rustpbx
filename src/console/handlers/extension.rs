@@ -427,6 +427,17 @@ async fn page_extension_create(
     )
 }
 
+
+/// Encrypt `sip_password` on an incoming extension payload before it reaches
+/// the DB (see [`encipher_credential_fields`]: credential scope, fail-closed;
+/// disabled posture stores the value as it arrives).
+async fn encipher_extension_password(
+    state: &ConsoleState,
+    sip_password: &mut Option<String>,
+) -> Result<(), Response> {
+    super::sip_trunk::encipher_credential_fields(state, &mut [sip_password]).await
+}
+
 async fn create_extension(
     State(state): State<Arc<ConsoleState>>,
     AuthRequired(user): AuthRequired,
@@ -434,6 +445,10 @@ async fn create_extension(
 ) -> Response {
     if let Err(resp) = state.require_permission(&user, "extensions", "write").await {
         return resp;
+    }
+    let mut payload = payload;
+    if let Err(response) = encipher_extension_password(&state, &mut payload.sip_password).await {
+        return response;
     }
     let db = state.db();
     let extension = match payload.extension {
@@ -692,6 +707,10 @@ async fn update_extension(
     // Capture the original extension before model is consumed.
     let current_ext = model.extension.clone();
 
+    let mut payload = payload;
+    if let Err(response) = encipher_extension_password(&state, &mut payload.sip_password).await {
+        return response;
+    }
     let mut active: ExtensionActiveModel = model.into();
     if let Some(ref extension) = payload.extension {
         active.extension = Set(extension.clone());
@@ -881,7 +900,28 @@ pub async fn csv_import_extensions(
     let mut skipped = 0u32;
     let mut errors: Vec<String> = Vec::new();
 
-    for (i, row) in payload.extensions.iter().enumerate() {
+    // One batched credential encryption for the whole import (fail-closed:
+    // an encryption failure rejects the import instead of storing plaintext).
+    let mut enciphered: Vec<Option<String>> = payload
+        .extensions
+        .iter()
+        .map(|row| row.sip_password.clone())
+        .collect();
+    {
+        let mut fields: Vec<&mut Option<String>> = enciphered.iter_mut().collect();
+        if let Err(response) =
+            super::sip_trunk::encipher_credential_fields(&state, &mut fields).await
+        {
+            return response;
+        }
+    }
+
+    for (i, (row, sip_password_enciphered)) in payload
+        .extensions
+        .iter()
+        .zip(enciphered.iter())
+        .enumerate()
+    {
         let ext_number = row.extension.trim().to_string();
 
         if ext_number.is_empty() {
@@ -982,7 +1022,7 @@ pub async fn csv_import_extensions(
 
         let display_name = row.display_name.clone().filter(|s| !s.is_empty());
         let email = row.email.clone().filter(|s| !s.is_empty());
-        let sip_password = row.sip_password.clone().filter(|s| !s.is_empty());
+        let sip_password = sip_password_enciphered.clone().filter(|s| !s.is_empty());
         let call_forwarding_mode = row.call_forwarding_mode.clone().filter(|s| !s.is_empty());
         let call_forwarding_destination = row
             .call_forwarding_destination
@@ -1431,4 +1471,196 @@ mod tests {
                 .contains("invalid login_disabled")
         );
     }
+    // ── Credential encryption at the extension write paths (review BUG-3) ──
+
+    use crate::console::handlers::call_record::tests::{
+        FakeCipher, cipher_app, credential_handles,
+    };
+
+    async fn console_with(
+        handles: rustpbx_crypto::CipherHandles,
+    ) -> (Arc<ConsoleState>, tempfile::TempDir) {
+        let (app, dir) = cipher_app(handles).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            crate::config::ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        (state, dir)
+    }
+
+    async fn extension_row(
+        db: &sea_orm::DatabaseConnection,
+        extension: &str,
+    ) -> Option<ExtensionModel> {
+        use sea_orm::{ColumnTrait, EntityTrait};
+        ExtensionEntity::find()
+            .filter(crate::models::extension::Column::Extension.eq(extension))
+            .one(db)
+            .await
+            .unwrap()
+    }
+
+    async fn stored_password(
+        db: &sea_orm::DatabaseConnection,
+        extension: &str,
+    ) -> Option<String> {
+        extension_row(db, extension)
+            .await
+            .expect("extension row")
+            .sip_password
+    }
+
+    fn csv_row(extension: &str, sip_password: &str) -> CsvExtensionRow {
+        CsvExtensionRow {
+            extension: extension.into(),
+            display_name: Some("Test".into()),
+            email: Some(String::new()),
+            sip_password: Some(sip_password.into()),
+            login_disabled: Some("false".into()),
+            voicemail_disabled: Some("false".into()),
+            allow_guest_calls: Some("false".into()),
+            call_forwarding_mode: Some(String::new()),
+            call_forwarding_destination: Some(String::new()),
+            call_forwarding_timeout: Some(String::new()),
+            notes: Some(String::new()),
+            departments: Some(String::new()),
+        }
+    }
+
+    /// Review BUG-3: create and update envelope `sip_password` (credential
+    /// scope) when a cipher is configured.
+    #[tokio::test]
+    async fn extension_create_and_update_encrypt_sip_password() {
+        let cipher = FakeCipher::new("e1.cred.");
+        let (state, _dir) = console_with(credential_handles(cipher.clone())).await;
+        let user = superuser();
+
+        let payload = ExtensionPayload {
+            extension: Some("3101".into()),
+            sip_password: Some("secret-a".into()),
+            ..Default::default()
+        };
+        let resp = create_extension(State(state.clone()), AuthRequired(user.clone()), Json(payload))
+            .await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(
+            stored_password(state.db(), "3101").await.as_deref(),
+            Some("e1.cred.secret-a")
+        );
+
+        let payload = ExtensionPayload {
+            extension: Some("3101".into()),
+            sip_password: Some("secret-b".into()),
+            ..Default::default()
+        };
+        let id = extension_row(state.db(), "3101").await.expect("row").id;
+        let resp = update_extension(
+            AxumPath(id),
+            State(state.clone()),
+            AuthRequired(user),
+            Json(payload),
+        )
+        .await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(
+            stored_password(state.db(), "3101").await.as_deref(),
+            Some("e1.cred.secret-b")
+        );
+    }
+
+    /// Review BUG-1 class: the disabled posture (IdentityCipher on a real
+    /// AppState) stores the password unchanged — create and update still work.
+    #[tokio::test]
+    async fn extension_create_and_update_keep_plaintext_when_disabled() {
+        let (state, _dir) = console_with(rustpbx_crypto::CipherHandles::identity()).await;
+        let user = superuser();
+
+        let payload = ExtensionPayload {
+            extension: Some("3102".into()),
+            sip_password: Some("secret-a".into()),
+            ..Default::default()
+        };
+        let resp = create_extension(State(state.clone()), AuthRequired(user.clone()), Json(payload))
+            .await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(
+            stored_password(state.db(), "3102").await.as_deref(),
+            Some("secret-a")
+        );
+
+        let payload = ExtensionPayload {
+            extension: Some("3102".into()),
+            sip_password: Some("secret-b".into()),
+            ..Default::default()
+        };
+        let id = extension_row(state.db(), "3102").await.expect("row").id;
+        let resp = update_extension(
+            AxumPath(id),
+            State(state.clone()),
+            AuthRequired(user),
+            Json(payload),
+        )
+        .await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(
+            stored_password(state.db(), "3102").await.as_deref(),
+            Some("secret-b")
+        );
+    }
+
+    /// CSV import: every password is enveloped with ONE batched cipher call
+    /// for the whole import; rows without a password stay empty.
+    #[tokio::test]
+    async fn csv_import_encrypts_every_password_in_one_batch() {
+        let cipher = FakeCipher::new("e1.cred.");
+        let (state, _dir) = console_with(credential_handles(cipher.clone())).await;
+        let payload = CsvExtensionImportPayload {
+            extensions: vec![
+                csv_row("3201", "pw-one"),
+                csv_row("3202", "pw-two"),
+                csv_row("3203", ""),
+            ],
+        };
+        let resp =
+            csv_import_extensions(State(state.clone()), AuthRequired(superuser()), Json(payload))
+                .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            stored_password(state.db(), "3201").await.as_deref(),
+            Some("e1.cred.pw-one")
+        );
+        assert_eq!(
+            stored_password(state.db(), "3202").await.as_deref(),
+            Some("e1.cred.pw-two")
+        );
+        assert_eq!(stored_password(state.db(), "3203").await, None);
+        assert_eq!(cipher.calls().0, 1, "one batched call for the whole import");
+    }
+
+    /// CSV import is fail-closed: an encryption failure rejects the import
+    /// and writes no extension.
+    #[tokio::test]
+    async fn csv_import_fails_closed_when_encryption_fails() {
+        let cipher = FakeCipher::failing("e1.cred.");
+        let (state, _dir) = console_with(credential_handles(cipher)).await;
+        let payload = CsvExtensionImportPayload {
+            extensions: vec![csv_row("3301", "pw-one")],
+        };
+        let resp =
+            csv_import_extensions(State(state.clone()), AuthRequired(superuser()), Json(payload))
+                .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        use sea_orm::{ColumnTrait, EntityTrait};
+        let rows = ExtensionEntity::find()
+            .filter(crate::models::extension::Column::Extension.eq("3301"))
+            .all(state.db())
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "no plaintext row may be written");
+    }
+
 }
