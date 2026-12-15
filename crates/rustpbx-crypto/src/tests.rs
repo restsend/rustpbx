@@ -226,3 +226,44 @@ async fn capacity_guard_follows_the_write_policy() {
         vec!["13812348000".to_string()]
     );
 }
+
+/// Contract-violating cipher: every batch comes back one item short
+/// (`values[i]` must map to `results[i]`).
+pub(crate) struct ShortCipher;
+
+#[async_trait]
+impl FieldCipher for ShortCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .take(values.len().saturating_sub(1))
+            .map(|v| format!("e1.cdr.{v}"))
+            .collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .take(values.len().saturating_sub(1))
+            .map(|v| v.strip_prefix("e1.cdr.").unwrap_or(v).to_string())
+            .collect())
+    }
+}
+
+/// The trait contract is `values[i]` maps to `results[i]`. A batch that
+/// comes back short is refused by the single-value helpers (they used to
+/// panic on `remove(0)`) and by the capacity guard (which used to hand
+/// back fewer values than columns).
+#[tokio::test]
+async fn short_batches_are_refused_by_the_helpers() {
+    let cipher = ShortCipher;
+    assert!(cipher.encode("1001").await.is_err());
+    assert!(cipher.decode("e1.cdr.1001").await.is_err());
+    assert!(encode_many_fitting(&cipher, &[("1001", 64usize)])
+        .await
+        .is_err());
+}

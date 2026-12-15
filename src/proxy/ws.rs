@@ -63,7 +63,8 @@ impl Drop for WsChannelCleanupGuard {
 }
 
 /// Record a frame's wire Call-ID on this connection for the drain-time
-/// eviction. Every parsed frame in BOTH directions is attributed: WSS UAs
+/// eviction. Every frame that can ride an INVITE dialog is attributed, in
+/// BOTH directions: WSS UAs
 /// put a random domain in Contact (RFC 7118 §5.2), so frame sniffing is
 /// the only way to tell which connection carries a dialog — a missed
 /// attribution makes a call-carrying connection look idle and evictable.
@@ -73,10 +74,39 @@ fn note_call_owner(
     sip_msg: &SipMessage,
 ) {
     if let (Some(drain), Some(conn_id)) = (drain, conn_id)
+        && rides_invite_dialog(sip_msg)
         && let Some(call_id) = sip_msg.call_id_header().ok().map(|c| c.value().to_string())
     {
         drain.note_call(&call_id, conn_id);
     }
+}
+
+/// Whether a frame can carry an INVITE dialog: its CSeq method (the
+/// request line's method, or a response's) is one of the methods that ride
+/// such a dialog. Only these frames are attributed for the drain-time
+/// eviction: the live set holds INVITE-dialog Call-IDs, and REGISTER
+/// refreshes, OPTIONS keepalives or presence traffic never name one —
+/// noting them only let their churn push the entries of silent live calls
+/// out of the bounded owner table.
+fn rides_invite_dialog(sip_msg: &SipMessage) -> bool {
+    use rsipstack::sip::Method;
+    sip_msg
+        .cseq_header()
+        .ok()
+        .and_then(|cseq| cseq.value().split_whitespace().next_back())
+        .and_then(|method| method.parse::<Method>().ok())
+        .is_some_and(|method| {
+            matches!(
+                method,
+                Method::Invite
+                    | Method::Ack
+                    | Method::Bye
+                    | Method::Update
+                    | Method::Info
+                    | Method::PRack
+                    | Method::Refer
+            )
+        })
 }
 
 /// The axum GET handler for the SIP WebSocket route (shared by the app's
@@ -604,6 +634,109 @@ mod channel_cleanup_tests {
         assert!(
             ws_token.is_cancelled(),
             "guard must still cancel the per-session token"
+        );
+    }
+}
+
+#[cfg(test)]
+mod call_attribution_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn frame(start_line: &str, cseq_method: &str, call_id: &str) -> SipMessage {
+        SipMessage::try_from(
+            format!(
+                "{start_line}\r\n\
+                 Via: SIP/2.0/WS 127.0.0.1:9999;branch=z9hG4bK-attrib\r\n\
+                 From: <sip:alice@127.0.0.1>;tag=attrib\r\n\
+                 To: <sip:bob@127.0.0.1>\r\n\
+                 Call-ID: {call_id}\r\n\
+                 CSeq: 1 {cseq_method}\r\n\
+                 Content-Length: 0\r\n\r\n"
+            )
+            .as_str(),
+        )
+        .expect("parse frame")
+    }
+
+    fn request(method: &str, call_id: &str) -> SipMessage {
+        frame(
+            &format!("{method} sip:bob@127.0.0.1 SIP/2.0"),
+            method,
+            call_id,
+        )
+    }
+
+    /// Only frames that can ride an INVITE dialog are attributed: the live
+    /// set holds INVITE-dialog Call-IDs, and REGISTER refreshes, OPTIONS
+    /// keepalives or presence traffic never name one — they only push live
+    /// calls out of the bounded owner table (review 2026-12-14 #3).
+    #[test]
+    fn only_invite_dialog_frames_are_attributed() {
+        let drain = Arc::new(DrainConns::new());
+        let conn_id = drain.register(CancellationToken::new());
+
+        for method in ["INVITE", "ACK", "BYE", "UPDATE", "INFO", "PRACK", "REFER"] {
+            let call_id = format!("dialog-{method}");
+            note_call_owner(Some(&drain), Some(conn_id), &request(method, &call_id));
+            assert_eq!(drain.owner_of(&call_id), Some(conn_id), "{method} rides the dialog");
+        }
+        note_call_owner(
+            Some(&drain),
+            Some(conn_id),
+            &frame("SIP/2.0 200 OK", "INVITE", "dialog-200"),
+        );
+        assert_eq!(
+            drain.owner_of("dialog-200"),
+            Some(conn_id),
+            "a dialog response rides it too"
+        );
+
+        for method in ["REGISTER", "OPTIONS", "NOTIFY", "SUBSCRIBE", "PUBLISH", "MESSAGE"] {
+            let call_id = format!("churn-{method}");
+            note_call_owner(Some(&drain), Some(conn_id), &request(method, &call_id));
+            assert_eq!(
+                drain.owner_of(&call_id),
+                None,
+                "{method} is not dialog traffic"
+            );
+        }
+        note_call_owner(
+            Some(&drain),
+            Some(conn_id),
+            &frame("SIP/2.0 200 OK", "REGISTER", "churn-200"),
+        );
+        assert_eq!(drain.owner_of("churn-200"), None);
+    }
+
+    /// Ordinary signaling churn must not cost a live call its attribution:
+    /// more non-dialog frames than the whole owner table holds, and the
+    /// call's connection is still not evictable while the drain waits on
+    /// it (review 2026-12-14 #3).
+    #[test]
+    fn signaling_churn_cannot_evict_a_live_call_attribution() {
+        let drain = Arc::new(DrainConns::new());
+        let call_conn = drain.register(CancellationToken::new());
+        let chatter_conn = drain.register(CancellationToken::new());
+        let live_call = "a859f71f1a805afa-r2";
+        note_call_owner(Some(&drain), Some(call_conn), &request("INVITE", live_call));
+        for seq in 0..(crate::proxy::drain::OWNERS_CAPACITY + 64) {
+            note_call_owner(
+                Some(&drain),
+                Some(chatter_conn),
+                &request("REGISTER", &format!("refresh-{seq}")),
+            );
+        }
+
+        let live: HashSet<String> = [live_call.to_string()].into_iter().collect();
+        assert_eq!(drain.owner_of(live_call), Some(call_conn));
+        assert!(
+            !drain.evict_one(call_conn, &live, false),
+            "a live call's connection must not be evicted"
+        );
+        assert!(
+            drain.evict_one(chatter_conn, &live, false),
+            "the churning connection carries no live call"
         );
     }
 }

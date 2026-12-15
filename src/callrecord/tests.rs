@@ -3389,3 +3389,152 @@ async fn cdr_file_follows_the_write_policy() {
     assert!(!content.contains("+1234567890"), "original number leaked: {content}");
 }
 
+/// A CDR that carries a metadata bag — the shape production writes on
+/// every call (agent_id, hangup_by, ...).
+fn make_record_with_metadata() -> CallRecord {
+    let mut record = make_record();
+    record.details.metadata = Some(HashMap::from([
+        ("agent_id".to_string(), serde_json::json!("agent-1001")),
+        ("callback".to_string(), serde_json::json!("13812348000")),
+    ]));
+    record
+}
+
+/// Disabled posture (no `[cipher.http]`): the CDR file writer must leave
+/// the document exactly as the legacy writer does. The metadata bag used
+/// to be stringified with nothing to encrypt, and the file then no longer
+/// parsed as a `CallRecord` (review 2026-12-14 #4).
+#[tokio::test]
+async fn disabled_cipher_keeps_the_cdr_file_metadata_an_object() {
+    let record = make_record_with_metadata();
+    let content = crate::callrecord::format_call_record_ciphered(
+        &record,
+        &rustpbx_crypto::IdentityCipher,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        content,
+        crate::callrecord::format_call_record(&record).unwrap()
+    );
+    let parsed = crate::callrecord::parse_call_record_ciphered(
+        &content,
+        &rustpbx_crypto::IdentityCipher,
+    )
+    .await
+    .unwrap();
+    assert_eq!(parsed.details.metadata, record.details.metadata);
+}
+
+/// Degraded writes (`on_encode_error` plaintext / mask during a cipher
+/// outage) must leave a file that still parses as a `CallRecord`: the
+/// metadata bag stays an object, and the mask policy also masks the
+/// number-shaped strings inside it (review 2026-12-14 #4).
+#[tokio::test]
+async fn degraded_cdr_file_keeps_metadata_parseable() {
+    let record = make_record_with_metadata();
+
+    let plaintext = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Plaintext,
+    );
+    let content = crate::callrecord::format_call_record_ciphered(&record, &plaintext)
+        .await
+        .unwrap();
+    let parsed = crate::callrecord::parse_call_record_ciphered(&content, &plaintext)
+        .await
+        .unwrap();
+    assert_eq!(parsed.details.metadata, record.details.metadata);
+    assert_eq!(parsed.caller, record.caller);
+
+    let mask = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Mask,
+    );
+    let content = crate::callrecord::format_call_record_ciphered(&record, &mask)
+        .await
+        .unwrap();
+    let parsed = crate::callrecord::parse_call_record_ciphered(&content, &mask)
+        .await
+        .unwrap();
+    let metadata = parsed.details.metadata.expect("metadata stays an object");
+    assert_eq!(
+        metadata.get("agent_id"),
+        Some(&serde_json::json!("agent-1001"))
+    );
+    assert_eq!(
+        metadata.get("callback"),
+        Some(&serde_json::json!("138****8000"))
+    );
+    assert!(
+        !content.contains("13812348000"),
+        "original number leaked into the file: {content}"
+    );
+}
+
+/// Contract-violating cipher: every batch comes back one item short.
+struct ShortCipher;
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for ShortCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .take(values.len().saturating_sub(1))
+            .map(|v| format!("e1.cdr.{v}"))
+            .collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .take(values.len().saturating_sub(1))
+            .map(|v| v.strip_prefix("e1.cdr.").unwrap_or(v).to_string())
+            .collect())
+    }
+}
+
+/// `values[i]` maps to `results[i]` is a contract. A short batch is refused
+/// on every CDR path instead of storing the unencoded tail or blanking a
+/// column (review 2026-12-14 #10).
+#[tokio::test]
+async fn short_cipher_batches_are_refused_on_the_cdr_paths() {
+    let record = make_record();
+    // File encode: the tail used to stay plaintext in the file.
+    assert!(
+        crate::callrecord::format_call_record_ciphered(&record, &ShortCipher)
+            .await
+            .is_err()
+    );
+    // File decode: the tail used to stay enveloped while the call succeeded.
+    let enveloped = crate::callrecord::format_call_record_ciphered(&record, &RoundTripCipher)
+        .await
+        .unwrap();
+    assert!(
+        crate::callrecord::parse_call_record_ciphered(&enveloped, &ShortCipher)
+            .await
+            .is_err()
+    );
+
+    // Row view: the last column used to be blanked by a short batch.
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &RoundTripCipher,
+    )
+    .await
+    .unwrap();
+    let mut rows = CallRecordEntity::find().all(&db).await.unwrap();
+    let stored = rows[0].clone();
+    crate::callrecord::decipher_call_record_models(&mut rows, &ShortCipher).await;
+    assert_eq!(rows[0], stored, "rows are returned exactly as stored");
+}
+

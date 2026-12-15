@@ -444,9 +444,16 @@ impl ProxyDataContext {
         }
         let store = self.config_store();
         if store.is_db() {
-            // In DB mode, load generated trunks directly from the config store
+            // In DB mode, load generated trunks directly from the config store.
+            // The store is a passthrough: the document carries envelopes and
+            // is deciphered by the same reader the file mode uses.
             if let Ok(Some(content)) = store.read("trunks", "trunks.generated.toml").await {
-                let data: TrunkIncludeFile = match toml::from_str(&content) {
+                let data: TrunkIncludeFile = match parse_trunk_include_file(
+                    &content,
+                    self.credential_cipher.as_deref(),
+                )
+                .await
+                {
                     Ok(d) => d,
                     Err(e) => {
                         warn!("failed to parse trunks from db config: {}", e);
@@ -957,7 +964,11 @@ impl ProxyDataContext {
             let trunks =
                 load_trunks_from_db(db, self.credential_cipher.as_deref()).await?;
             entries = trunks.len();
-            let toml = serialize_trunks_toml(&trunks)?;
+            // Same stored form as the file mode: `load_trunks_from_db`
+            // hands back DECRYPTED credentials, and this store is a
+            // passthrough — writing them raw left plaintext copies in
+            // `config_entries` (review 2026-12-14 #1).
+            let toml = enciphered_trunks_toml(&trunks, self.credential_cipher.as_deref()).await?;
             store
                 .write("trunks", "trunks.generated.toml", &toml)
                 .await?;
@@ -976,8 +987,8 @@ impl ProxyDataContext {
             let trunks =
                 load_trunks_from_db(db, self.credential_cipher.as_deref()).await?;
             entries = trunks.len();
-            let backup = backup_existing_file(&target_path).await?;
-            write_trunks_file(&target_path, &trunks, self.credential_cipher.as_deref()).await?;
+            let toml = enciphered_trunks_toml(&trunks, self.credential_cipher.as_deref()).await?;
+            let backup = write_trunks_file(&target_path, toml).await?;
             info!(path = %target_path.display(), entries, "generated trunks file from database");
             Ok(Some(GeneratedFileMetrics {
                 entries,
@@ -1229,13 +1240,7 @@ async fn ensure_parent_dir(path: &Path) -> Result<()> {
 }
 
 async fn backup_existing_file(path: &Path) -> Result<Option<PathBuf>> {
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config".to_string());
-    let timestamp = Utc::now().format("%Y%m%d%H%M%S%f");
-    let backup_name = format!("{}.{}.bak", file_name, timestamp);
-    let backup_path = path.with_file_name(backup_name);
+    let backup_path = timestamped_sibling(path, "bak");
     match tokio::fs::rename(path, &backup_path).await {
         Ok(_) => Ok(Some(backup_path)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1249,6 +1254,17 @@ async fn backup_existing_file(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
+/// `path`'s neighbor named `{file}.{timestamp}.{suffix}`: the `.bak` a
+/// generated file is rotated to before a new one takes its place.
+fn timestamped_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    let timestamp = Utc::now().format("%Y%m%d%H%M%S%f");
+    path.with_file_name(format!("{file_name}.{timestamp}.{suffix}"))
+}
+
 fn serialize_trunks_toml(trunks: &HashMap<String, TrunkConfig>) -> Result<String> {
     let data = TrunkIncludeFile {
         trunks: trunks
@@ -1259,25 +1275,98 @@ fn serialize_trunks_toml(trunks: &HashMap<String, TrunkConfig>) -> Result<String
     toml::to_string_pretty(&data).with_context(|| "failed to serialize trunks toml".to_string())
 }
 
-/// Write the generated trunks file. With a credential cipher configured the
-/// document is encrypted before it lands on disk (fail-closed: an encryption
-/// failure aborts the export instead of writing plaintext credentials).
-async fn write_trunks_file(
-    path: &Path,
+/// Stored form of the generated trunks document, shared by the database
+/// and the file mode. The trunk credentials (`username` AND `password`)
+/// are enveloped explicitly — the generic sensitive-key walk does not know
+/// `username` is a credential — and the walk then covers any other
+/// sensitive key. Fail-closed: a cipher failure aborts the export with
+/// nothing written (review 2026-12-14 #1, #5).
+async fn enciphered_trunks_toml(
     trunks: &HashMap<String, TrunkConfig>,
     credential_cipher: Option<&dyn rustpbx_crypto::FieldCipher>,
+) -> Result<String> {
+    let Some(cipher) = credential_cipher.filter(|cipher| cipher.is_enabled()) else {
+        return serialize_trunks_toml(trunks);
+    };
+    let mut stored = trunks.clone();
+    encipher_trunk_credentials(&mut stored, cipher).await?;
+    let mut doc: toml::Value = toml::from_str(&serialize_trunks_toml(&stored)?)?;
+    rustpbx_crypto::walk::encode_toml_values(cipher, &mut doc, &[]).await?;
+    Ok(toml::to_string_pretty(&doc)?)
+}
+
+/// Envelop every plaintext trunk credential in one batched cipher call.
+/// Values that already carry an envelope are left alone (an idempotent
+/// re-export); a cipher error, or a value that comes back without an
+/// envelope, fails the export.
+async fn encipher_trunk_credentials(
+    trunks: &mut HashMap<String, TrunkConfig>,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
 ) -> Result<()> {
-    ensure_parent_dir(path).await?;
-    let mut toml = serialize_trunks_toml(trunks)?;
-    if let Some(cipher) = credential_cipher.filter(|cipher| cipher.is_enabled()) {
-        let mut doc: toml::Value = toml::from_str(&toml)?;
-        rustpbx_crypto::walk::encode_toml_values(cipher, &mut doc, &[]).await?;
-        toml = toml::to_string_pretty(&doc)?;
+    let is_plain = |slot: &Option<String>| {
+        slot.as_deref()
+            .is_some_and(|value| !value.is_empty() && !cipher.is_encoded(value))
+    };
+    let plaintexts: Vec<&str> = trunks
+        .values()
+        .flat_map(|trunk| [&trunk.username, &trunk.password])
+        .filter(|slot| is_plain(slot))
+        .filter_map(|slot| slot.as_deref())
+        .collect();
+    if plaintexts.is_empty() {
+        return Ok(());
     }
-    tokio::fs::write(path, toml)
-        .await
-        .with_context(|| format!("failed to write trunks file {}", path.display()))?;
+    let encoded = cipher.encode_many(&plaintexts).await?;
+    anyhow::ensure!(
+        encoded.len() == plaintexts.len(),
+        "cipher returned {} values for {} trunk credentials",
+        encoded.len(),
+        plaintexts.len()
+    );
+    anyhow::ensure!(
+        encoded.iter().all(|value| cipher.is_encoded(value)),
+        "cipher returned a trunk credential without an envelope"
+    );
+    let mut encoded = encoded.into_iter();
+    for trunk in trunks.values_mut() {
+        for slot in [&mut trunk.username, &mut trunk.password] {
+            if is_plain(slot) {
+                *slot = encoded.next();
+            }
+        }
+    }
     Ok(())
+}
+
+/// Replace the generated trunks file atomically. The (already enciphered)
+/// document is written to a unique temporary sibling first; the previous
+/// file is then moved to a `.bak` backup and the temporary file is renamed
+/// into place back to back — a concurrent reader never finds the target
+/// missing for longer than those two renames, and a failed write leaves
+/// the previous file where it was instead of a half-written document.
+async fn write_trunks_file(path: &Path, content: String) -> Result<Option<PathBuf>> {
+    ensure_parent_dir(path).await?;
+    let target = path.to_path_buf();
+    let backup_path = timestamped_sibling(path, "bak");
+    tokio::task::spawn_blocking(move || {
+        let dir = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // Dropped (and so removed) on every path but a successful persist.
+        let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut temporary, content.as_bytes())?;
+        let backup = match std::fs::rename(&target, &backup_path) {
+            Ok(()) => Some(backup_path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        temporary.persist(&target).map_err(|error| error.error)?;
+        Ok(backup)
+    })
+    .await
+    .context("replacing the trunks file panicked")?
+    .with_context(|| format!("failed to write trunks file {}", path.display()))
 }
 
 fn serialize_routes_toml(routes: &[RouteRule]) -> Result<String> {
@@ -2967,6 +3056,64 @@ mod credential_tests {
         }
     }
 
+    /// Credential fake whose encode can be switched off at runtime, to
+    /// model a cipher service outage between two reloads.
+    struct SwitchableCredCipher(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for SwitchableCredCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cred.")
+        }
+
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("cipher service unavailable");
+            }
+            FakeCredCipher.encode_many(values).await
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            FakeCredCipher.decode_many(values).await
+        }
+    }
+
+    async fn config_entries_table(db: &DatabaseConnection) {
+        use sea_orm::{ConnectionTrait, Schema, sea_query::SqliteQueryBuilder};
+        let schema = Schema::new(db.get_database_backend());
+        let sql = schema
+            .create_table_from_entity(crate::models::config_entry::Entity)
+            .to_string(SqliteQueryBuilder);
+        db.execute_unprepared(&sql).await.expect("config_entries");
+        db.execute_unprepared(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_config_entries_category_name \
+             ON config_entries (category, entry_name)",
+        )
+        .await
+        .expect("config_entries index");
+    }
+
+    async fn stored_trunks_doc(db: &DatabaseConnection) -> String {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        crate::models::config_entry::Entity::find()
+            .filter(crate::models::config_entry::Column::Category.eq("trunks"))
+            .filter(
+                crate::models::config_entry::Column::EntryName.eq("trunks.generated.toml"),
+            )
+            .one(db)
+            .await
+            .expect("query config_entries")
+            .expect("the generated document is stored")
+            .content
+    }
+
+    fn file_config(dir: &std::path::Path) -> ProxyConfig {
+        let mut config = ProxyConfig::default();
+        config.acl_rules = None;
+        config.generated_dir = dir.to_string_lossy().to_string();
+        config
+    }
+
     async fn trunk_db() -> DatabaseConnection {
         let db = Database::connect("sqlite::memory:").await.expect("connect");
         let manager = SchemaManager::new(&db);
@@ -3095,6 +3242,159 @@ mod credential_tests {
         let trunk = trunks.get("file-trunk").expect("file trunk loads");
         assert_eq!(trunk.username.as_deref(), Some("file-user"));
         assert_eq!(trunk.password.as_deref(), Some("file-secret"));
+        // `auth_username` is a credential column too: its envelope, never
+        // the plaintext, is what the generated file carries.
+        assert!(
+            on_disk.contains("username = \"e1.cred.file-user\""),
+            "{on_disk}"
+        );
+        assert!(
+            !on_disk.contains("\"file-user\""),
+            "plaintext username on disk: {on_disk}"
+        );
+    }
+
+    /// DB mode stores the generated trunks document in `config_entries`:
+    /// it must carry the same envelopes as the file mode (review 2026-12-14
+    /// #1 — the decrypted credentials used to be written back there as
+    /// plaintext), and the reload must read the envelopes back.
+    #[tokio::test]
+    async fn generated_trunks_in_db_mode_are_encrypted_at_rest_and_load_back() {
+        let db = trunk_db().await;
+        config_entries_table(&db).await;
+        insert_trunk(&db, "db-trunk", "db-user", "db-secret").await;
+
+        let generated_dir = tempfile::tempdir().unwrap();
+        let mut config = file_config(generated_dir.path());
+        config.generated_db = true;
+        let context = ProxyDataContext::new(
+            Arc::new(config),
+            Some(db.clone()),
+            Some(Arc::new(FakeCredCipher) as Arc<dyn rustpbx_crypto::FieldCipher>),
+        )
+        .await
+        .unwrap();
+
+        let stored = stored_trunks_doc(&db).await;
+        assert!(
+            stored.contains("username = \"e1.cred.db-user\""),
+            "{stored}"
+        );
+        assert!(
+            stored.contains("password = \"e1.cred.db-secret\""),
+            "{stored}"
+        );
+        assert!(
+            !stored.contains("\"db-user\""),
+            "plaintext username in config_entries: {stored}"
+        );
+        assert!(
+            !stored.contains("\"db-secret\""),
+            "plaintext password in config_entries: {stored}"
+        );
+
+        // The reload reads the envelopes back through the same cipher.
+        context.reload_trunks(true, None).await.unwrap();
+        let trunks = context.trunks_snapshot();
+        let trunk = trunks.get("db-trunk").expect("db trunk loads");
+        assert_eq!(trunk.username.as_deref(), Some("db-user"));
+        assert_eq!(trunk.password.as_deref(), Some("db-secret"));
+    }
+
+    /// A document an older node wrote in plaintext keeps loading after the
+    /// envelopes land (mixed-version window of a rolling upgrade).
+    #[tokio::test]
+    async fn generated_trunks_in_db_mode_still_load_a_plaintext_document() {
+        let db = trunk_db().await;
+        config_entries_table(&db).await;
+        let generated_dir = tempfile::tempdir().unwrap();
+        let mut config = file_config(generated_dir.path());
+        config.generated_db = true;
+        let context = ProxyDataContext::new(
+            Arc::new(config),
+            Some(db.clone()),
+            Some(Arc::new(FakeCredCipher) as Arc<dyn rustpbx_crypto::FieldCipher>),
+        )
+        .await
+        .unwrap();
+        let store = GeneratedConfigStore::Database {
+            db: db.clone(),
+            cipher: None,
+            value_markers: Vec::new(),
+        };
+        store
+            .write(
+                "trunks",
+                "trunks.generated.toml",
+                "[trunks.legacy-doc]\n\
+                 dest = \"sip.example.com\"\n\
+                 username = \"legacy-user\"\n\
+                 password = \"legacy-secret\"\n",
+            )
+            .await
+            .unwrap();
+
+        context.reload_trunks(false, None).await.unwrap();
+        let trunks = context.trunks_snapshot();
+        let trunk = trunks
+            .get("legacy-doc")
+            .expect("a plaintext document still loads");
+        assert_eq!(trunk.username.as_deref(), Some("legacy-user"));
+        assert_eq!(trunk.password.as_deref(), Some("legacy-secret"));
+    }
+
+    /// The file mode survives a failed export untouched (review 2026-12-14
+    /// #5): the document is enciphered BEFORE anything on disk moves, so a
+    /// cipher outage leaves the previous file exactly where it was.
+    #[tokio::test]
+    async fn generated_trunks_file_survives_an_encryption_failure() {
+        let db = trunk_db().await;
+        insert_trunk(&db, "file-trunk", "file-user", "file-secret").await;
+
+        let cipher = Arc::new(SwitchableCredCipher(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
+        let generated_dir = tempfile::tempdir().unwrap();
+        let context = ProxyDataContext::new(
+            Arc::new(file_config(generated_dir.path())),
+            Some(db),
+            Some(cipher.clone() as Arc<dyn rustpbx_crypto::FieldCipher>),
+        )
+        .await
+        .unwrap();
+        let path = generated_dir.path().join("trunks/trunks.generated.toml");
+        let before = std::fs::read(&path).unwrap();
+
+        cipher.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = context
+            .reload_trunks(true, None)
+            .await
+            .expect_err("a failed encryption must fail the reload");
+        assert!(
+            error.to_string().contains("cipher service unavailable"),
+            "{error:#}"
+        );
+
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the previous file must stay in place"
+        );
+        let entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["trunks.generated.toml".to_string()],
+            "a failed export must leave no backup or temporary file"
+        );
+        let trunks = context.trunks_snapshot();
+        assert_eq!(
+            trunks.get("file-trunk").unwrap().password.as_deref(),
+            Some("file-secret"),
+            "a failed reload must not replace the running trunk table"
+        );
     }
 
     /// File mode without a cipher: the generated file stays plaintext and

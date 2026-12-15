@@ -1000,21 +1000,38 @@ async fn download_call_record_sip_flow(
     if let Err(resp) = state.require_permission(&user, "call_records", "reveal_phone").await {
         return resp;
     }
-    let client_ip = client_ip_from(&headers);
-    tracing::info!(
-        target: "audit::reveal_phone",
-        operator_id = user.id,
-        operator_username = %user.username,
-        record_id = %identifier,
-        field = "sip_flow",
-        client_ip = %client_ip,
-        "call-record sip flow downloaded"
-    );
-    let db = state.db();
-    let record = match resolve_call_record_by_id_or_call_id(db, &identifier).await {
+    let record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
         Ok(model) => model,
         Err(resp) => return resp,
     };
+    let response = sip_flow_response(&state, &record, &query).await;
+    // Audit: only a flow that was actually returned is a download. An
+    // unknown record or a record without a flow source answers 404 — an
+    // attempt, not a download — and the line names the resolved record.
+    if response.status().is_success() {
+        let client_ip = client_ip_from(&headers);
+        tracing::info!(
+            target: "audit::reveal_phone",
+            operator_id = user.id,
+            operator_username = %user.username,
+            record_id = record.id,
+            call_id = %record.call_id,
+            field = "sip_flow",
+            client_ip = %client_ip,
+            "call-record sip flow downloaded"
+        );
+    }
+    response
+}
+
+/// The SIP flow of one CDR record: the archived artifact the record names,
+/// else the live sipflow backend.
+async fn sip_flow_response(
+    state: &Arc<ConsoleState>,
+    record: &CallRecordModel,
+    query: &SipFlowRequestQuery,
+) -> Response {
+    let db = state.db();
 
     // Session scope aggregates every CDR leg of the logical call.
     let session_scope = query.session_scope();
@@ -1136,7 +1153,7 @@ async fn download_call_record_sip_flow(
     let mut malformed_lines = 0;
     if session_scope && query.detail {
         // Completed signaling is shared in archives; instance-local stores are not shared.
-        for leg in std::iter::once(&record).chain(session_legs.iter().filter(|leg| leg.id != record.id)) {
+        for leg in std::iter::once(record).chain(session_legs.iter().filter(|leg| leg.id != record.id)) {
             if let Some(archived) = read_record_archived_flow(&state, leg, true).await {
                 let mut archived = match archived {
                     Ok(flow) => flow,
@@ -1180,7 +1197,7 @@ async fn download_call_record_sip_flow(
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    warn!(identifier = %identifier, call_id = %cid, "failed to query sip flow for leg: {}", err);
+                    warn!(record_id = record.id, call_id = %cid, "failed to query sip flow for leg: {}", err);
                     leg_error = Some(msg);
                 }
             }
@@ -1220,7 +1237,7 @@ async fn download_call_record_sip_flow(
             }
             Err(err) => {
                 let msg = err.to_string();
-                warn!(identifier = %identifier, call_id = %cid, "failed to query media stats for leg: {}", err);
+                warn!(record_id = record.id, call_id = %cid, "failed to query media stats for leg: {}", err);
                 leg_error = Some(msg);
             }
         }
@@ -2222,17 +2239,28 @@ async fn query_candidates(
     }
     let mut by_term = std::collections::HashMap::new();
     for value in &terms {
-        let candidates = cipher.encode_for_query(value).await.unwrap_or_default();
+        if by_term.contains_key(value) {
+            continue;
+        }
+        // A failing cipher leaves the plaintext match only: reads never
+        // break because of crypto (the query also serves call-id terms).
+        let candidates = cipher.encode_for_query(value).await.unwrap_or_else(|error| {
+            warn!(%error, term = %value, "cipher could not encode a query term; matching plaintext rows only");
+            Vec::new()
+        });
         by_term.insert(value.clone(), candidates);
     }
+    // The same number may sit in several filters: each keeps a copy of the
+    // candidates (a `remove` handed them to the first filter and left the
+    // others with the plaintext match alone).
     if let Some(q) = term(&filters.q) {
-        out.q = by_term.remove(&q).unwrap_or_default();
+        out.q = by_term.get(&q).cloned().unwrap_or_default();
     }
     if let Some(caller) = term(&filters.caller) {
-        out.caller = by_term.remove(&caller).unwrap_or_default();
+        out.caller = by_term.get(&caller).cloned().unwrap_or_default();
     }
     if let Some(callee) = term(&filters.callee) {
-        out.callee = by_term.remove(&callee).unwrap_or_default();
+        out.callee = by_term.get(&callee).cloned().unwrap_or_default();
     }
     out
 }
@@ -3820,6 +3848,12 @@ pub(crate) mod tests {
         // by every test and by stale runs.
         config.database_url =
             format!("sqlite://{}/app.db?mode=rwc", dir.path().to_string_lossy());
+        // Isolated generated-config directory for the same reason: every
+        // app exports its trunks document there on boot, and concurrent
+        // exports to the shared default rotate each other's file away
+        // between the write and the read-back.
+        config.proxy.generated_dir =
+            dir.path().join("config").to_string_lossy().into_owned();
         let app = crate::app::AppStateBuilder::new()
             .with_config(config)
             .with_skip_sip_bind()
@@ -5967,6 +6001,9 @@ mod cipher_view_tests {
             // file that parallel tests and stale runs would share.
             config.database_url =
                 format!("sqlite://{}/console.db?mode=rwc", dir.path().to_string_lossy());
+            // Isolated generated-config directory: see `tests::cipher_app`.
+            config.proxy.generated_dir =
+                dir.path().join("config").to_string_lossy().into_owned();
             config.callrecord = Some(crate::config::CallRecordConfig {
                 channel_capacity: 16,
                 batch_size: 8,
@@ -6458,10 +6495,15 @@ mod cipher_view_tests {
     // ── Review fixes: audit client_ip, one batch per page, sip-flow gate,
     //    exact-match query candidates, default write-policy wiring ────────
 
-    /// Review BUG-8: the reveal audit line carries the operator's client IP
-    /// (forwarded headers first) and still never the revealed value.
-    #[tokio::test]
-    async fn reveal_audit_records_the_client_ip() {
+    /// Capture INFO logs into a shared buffer for the returned guards'
+    /// lifetimes. The live `NoSubscriber` dispatch keeps the callsite
+    /// interest cache re-evaluated while the capturing subscriber is the
+    /// thread default.
+    fn audit_log_sink() -> (
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        tracing::Dispatch,
+        tracing::subscriber::DefaultGuard,
+    ) {
         struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for LogWriter {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -6474,15 +6516,27 @@ mod cipher_view_tests {
         }
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let output = log.clone();
-        let _interest = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let interest = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || LogWriter(output.clone()))
             .finish();
-        let _log_guard = tracing::subscriber::set_default(subscriber);
+        let guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
+        (log, interest, guard)
+    }
+
+    fn captured_log(log: &Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+        String::from_utf8_lossy(&log.lock().unwrap()).to_string()
+    }
+
+    /// Review BUG-8: the reveal audit line carries the operator's client IP
+    /// (forwarded headers first) and still never the revealed value.
+    #[tokio::test]
+    async fn reveal_audit_records_the_client_ip() {
+        let (log, _interest, _log_guard) = audit_log_sink();
 
         let fixture = CipheredViewFixture::new().await;
         let db = fixture.state.db().clone();
@@ -6510,13 +6564,78 @@ mod cipher_view_tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["value"], "+1234567890");
 
-        let captured = String::from_utf8_lossy(&log.lock().unwrap().clone()).to_string();
+        let captured = captured_log(&log);
         assert!(captured.contains("audit::reveal_phone"), "{captured}");
         assert!(captured.contains("client_ip=203.0.113.9"), "{captured}");
         assert!(
             !captured.contains("+1234567890"),
             "audit must not contain the value: {captured}"
         );
+    }
+
+    /// The sip-flow audit line is written when a flow is actually returned
+    /// (review 2026-12-14 #11): an unknown record or a record without a
+    /// flow source answers 404 — an attempt, not a download — and the line
+    /// names the resolved record, not the path argument.
+    #[tokio::test]
+    async fn sip_flow_download_is_audited_only_when_the_flow_is_returned() {
+        let (log, _interest, _log_guard) = audit_log_sink();
+
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        // A record with no flow source (no archived artifact, no SIP
+        // server in this fixture).
+        insert_enveloped_row(&db, "sf-noflow", "1001", "2002").await;
+        // A record whose flow is an archived JSONL file on disk.
+        let flow_path = fixture._dir.path().join("flow.jsonl");
+        std::fs::write(
+            &flow_path,
+            "{\"timestamp\":1,\"payload\":\"INVITE sip:bob@pbx SIP/2.0\\r\\n\"}\n",
+        )
+        .unwrap();
+        let mut with_flow = insert_enveloped_row(&db, "sf-audit-ok", "1001", "2002").await;
+        let mut active: call_record::ActiveModel = with_flow.clone().into();
+        active.metadata = Set(Some(json!({"sipflow_jsonl": flow_path.to_string_lossy()})));
+        active.updated_at = Set(Utc::now());
+        with_flow = active.update(&db).await.unwrap();
+
+        async fn status_of(state: &Arc<ConsoleState>, identifier: &str) -> StatusCode {
+            download_call_record_sip_flow(
+                AxumPath(identifier.to_string()),
+                Query(SipFlowRequestQuery::default()),
+                State(state.clone()),
+                AuthRequired(superuser()),
+                HeaderMap::new(),
+            )
+            .await
+            .status()
+        }
+        assert_eq!(
+            status_of(&fixture.state, "sf-missing").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_of(&fixture.state, "sf-noflow").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_of(&fixture.state, "sf-audit-ok").await,
+            StatusCode::OK
+        );
+
+        let captured = captured_log(&log);
+        let downloads: Vec<&str> = captured
+            .lines()
+            .filter(|line| line.contains("call-record sip flow downloaded"))
+            .collect();
+        assert_eq!(downloads.len(), 1, "{captured}");
+        let line = downloads[0];
+        assert!(
+            line.contains(&format!("record_id={}", with_flow.id)),
+            "the audit names the resolved record: {line}"
+        );
+        assert!(line.contains("call_id=sf-audit-ok"), "{line}");
+        assert!(!line.contains("sf-noflow") && !line.contains("sf-missing"), "{line}");
     }
 
     /// Review BUG-8: the paginated list deciphers the whole page with ONE
@@ -6705,6 +6824,119 @@ mod cipher_view_tests {
         assert!(!text.contains("MYKMS:"), "custom ciphertext leaked: {text}");
         assert!(text.contains("13812348000"), "{text}");
         assert_eq!(cipher.calls().1, 1);
+    }
+
+    /// Deterministic cipher with an OPAQUE envelope (the value is reversed
+    /// into it): a plaintext `LIKE` must not be able to match the stored
+    /// form — that is what tells the candidate match apart from luck. An
+    /// envelope that embeds its plaintext would match `LIKE '%N%'` by
+    /// itself and hide the defect this fixture exists to expose.
+    struct OpaqueCipher;
+
+    impl OpaqueCipher {
+        fn envelop(value: &str) -> String {
+            if value.is_empty() {
+                String::new()
+            } else {
+                format!("e1.cdr.{}", value.chars().rev().collect::<String>())
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for OpaqueCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cdr.")
+        }
+
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values.iter().map(|v| Self::envelop(v)).collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix("e1.cdr.")
+                        .map(|payload| payload.chars().rev().collect())
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+
+        async fn encode_for_query(&self, plaintext: &str) -> anyhow::Result<Vec<String>> {
+            Ok(vec![Self::envelop(plaintext)])
+        }
+    }
+
+    /// The same number in two filters: each filter must keep its own
+    /// ciphertext candidates. `q=N&caller=N` used to hand the candidates
+    /// to `q` and leave `caller` with the plaintext `LIKE` alone, which
+    /// filtered every encrypted row out (review 2026-12-14 #6).
+    #[tokio::test]
+    async fn same_number_in_two_filters_still_matches_encrypted_rows() {
+        let (app, _dir) = cipher_app(cdr_handles(Arc::new(OpaqueCipher))).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        let db = state.db().clone();
+        let stored = |plain: &str| Some(OpaqueCipher::envelop(plain));
+        call_record::ActiveModel {
+            call_id: Set("cv-dup-term".into()),
+            direction: Set("inbound".into()),
+            status: Set("completed".into()),
+            started_at: Set(Utc::now()),
+            duration_secs: Set(10),
+            from_number: Set(stored("13812348000")),
+            to_number: Set(stored("0987654321")),
+            caller_uri: Set(stored("13812348000")),
+            callee_uri: Set(stored("0987654321")),
+            rewrite_original_from: Set(stored("13812348000")),
+            rewrite_original_to: Set(stored("0987654321")),
+            has_transcript: Set(false),
+            transcript_status: Set("pending".into()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("insert the encrypted row");
+        assert!(
+            !OpaqueCipher::envelop("13812348000").contains("13812348000"),
+            "the fixture envelope must not embed its plaintext"
+        );
+
+        let response = query_call_records(
+            State(state),
+            AuthRequired(superuser()),
+            Json(forms::ListQuery::<QueryCallRecordFilters> {
+                filters: Some(QueryCallRecordFilters {
+                    q: Some("13812348000".into()),
+                    caller: Some("13812348000".into()),
+                    all_legs: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(
+            text.contains("cv-dup-term"),
+            "the encrypted row must match both filters: {text}"
+        );
+        assert!(text.contains("13812348000"), "the row is deciphered: {text}");
+        assert!(!text.contains("e1.cdr."), "no envelope may leak: {text}");
     }
 
     /// AppStateBuilder wires the default `Plaintext` write policy onto the

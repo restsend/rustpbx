@@ -722,6 +722,7 @@ async fn apply_record_json_values(
     batch: &[&(String, String)],
     settled: Vec<String>,
     encode: bool,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
 ) {
     for ((path, _), applied) in batch.iter().zip(settled) {
         let slot = if let Some(rest) = path.strip_prefix("rewrite.") {
@@ -736,8 +737,16 @@ async fn apply_record_json_values(
         // wrong target type for the metadata blob deserialization.
         match (path.as_str(), slot) {
             ("metadata", Some(slot)) if encode && slot.is_object() => {
-                // The blob round-trips as a single envelope string.
-                *slot = serde_json::Value::String(applied);
+                // The blob round-trips as a single envelope string. A
+                // degraded write (write policy plaintext / mask during an
+                // outage) produced no envelope: the object must STAY an
+                // object, or the file no longer parses as a `CallRecord`.
+                // Under the mask policy its string leaves are masked.
+                if cipher.is_encoded(&applied) {
+                    *slot = serde_json::Value::String(applied);
+                } else if cipher.on_encode_error() == rustpbx_crypto::OnEncodeError::Mask {
+                    mask_string_leaves(slot, &rustpbx_crypto::masking::DefaultMasker);
+                }
             }
             ("metadata", Some(slot)) if !encode && slot.is_string() => {
                 // Reverse direction: envelope string back into a JSON object.
@@ -749,6 +758,29 @@ async fn apply_record_json_values(
             (_, Some(slot)) if slot.is_string() => *slot = serde_json::Value::String(applied),
             _ => tracing::warn!(path, "cipher result skipped: document shape changed"),
         }
+    }
+}
+
+/// Mask every string leaf of a JSON value in place — the `mask` write
+/// policy applied to a metadata bag that could not be enveloped. Numbers
+/// and the structure are left alone: only strings are display values.
+fn mask_string_leaves(
+    value: &mut serde_json::Value,
+    masker: &rustpbx_crypto::masking::DefaultMasker,
+) {
+    match value {
+        serde_json::Value::String(text) => *text = masker.mask(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                mask_string_leaves(item, masker);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                mask_string_leaves(item, masker);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -776,7 +808,15 @@ async fn transform_record_json_values(
             .encode_many(&plaintexts)
             .await
             .map_err(|e| anyhow::anyhow!("cdr encipher failed: {e}"))?;
-        apply_record_json_values(value, &fresh, settled, true).await;
+        // A short batch would zip onto the head and leave the tail values
+        // unencoded in a file believed to be encrypted.
+        anyhow::ensure!(
+            settled.len() == fresh.len(),
+            "cdr encipher returned {} values for {} fields",
+            settled.len(),
+            fresh.len()
+        );
+        apply_record_json_values(value, &fresh, settled, true, cipher).await;
     } else {
         let plaintexts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
         // Infallible contract: undecryptable values pass through unchanged.
@@ -784,8 +824,14 @@ async fn transform_record_json_values(
             .decode_many(&plaintexts)
             .await
             .map_err(|e| anyhow::anyhow!("cdr decipher failed: {e}"))?;
+        anyhow::ensure!(
+            settled.len() == batch.len(),
+            "cdr decipher returned {} values for {} fields",
+            settled.len(),
+            batch.len()
+        );
         let refs: Vec<&(String, String)> = batch.iter().collect();
-        apply_record_json_values(value, &refs, settled, false).await;
+        apply_record_json_values(value, &refs, settled, false, cipher).await;
     }
     Ok(())
 }
@@ -793,11 +839,15 @@ async fn transform_record_json_values(
 /// Serialize a CDR record with its sensitive fields enveloped by `cipher`.
 /// Encryption failures follow the cipher's write policy
 /// (`[cipher] on_encode_error`): plaintext / masked values, or an error
-/// that refuses the file.
+/// that refuses the file. With encryption disabled the document is the
+/// legacy one, byte for byte.
 pub async fn format_call_record_ciphered(
     record: &CallRecord,
     cipher: &dyn rustpbx_crypto::FieldCipher,
 ) -> Result<String> {
+    if !cipher.is_enabled() {
+        return format_call_record(record);
+    }
     let mut value = serde_json::to_value(record)?;
     transform_record_json_values(&mut value, cipher, true).await?;
     Ok(serde_json::to_string(&value)?)
@@ -854,7 +904,16 @@ pub async fn decipher_call_record_models(
     let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
     // Infallible contract: undecryptable values pass through unchanged.
     let settled = match cipher.decode_many(&refs).await {
-        Ok(settled) => settled,
+        // A short batch would run out of results and blank the last columns.
+        Ok(settled) if settled.len() == batch.len() => settled,
+        Ok(settled) => {
+            tracing::warn!(
+                expected = batch.len(),
+                got = settled.len(),
+                "cdr decipher returned a mismatched batch; rows returned as stored"
+            );
+            return;
+        }
         Err(error) => {
             tracing::warn!(%error, "cdr decipher failed; rows returned as stored");
             return;

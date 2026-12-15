@@ -205,6 +205,15 @@ async fn apply(
         }
         let selected: Vec<&str> = fresh.iter().map(|&i| plaintexts[i].as_str()).collect();
         let items = cipher.encode_many(&selected).await?;
+        // `values[i]` maps to `results[i]`: a short batch is refused, or
+        // zipping it would leave the tail values plaintext in a document
+        // believed to be encrypted.
+        anyhow::ensure!(
+            items.len() == fresh.len(),
+            "cipher returned {} values for {} inputs",
+            items.len(),
+            fresh.len()
+        );
         let mut result = plaintexts.clone();
         for (item, position) in items.into_iter().zip(fresh) {
             result[position] = item;
@@ -216,6 +225,12 @@ async fn apply(
         // byte-identical at that spot.
         let refs: Vec<&str> = plaintexts.iter().map(String::as_str).collect();
         let decoded = cipher.decode_many(&refs).await?;
+        anyhow::ensure!(
+            decoded.len() == plaintexts.len(),
+            "cipher returned {} values for {} inputs",
+            decoded.len(),
+            plaintexts.len()
+        );
         let changed = decoded.iter().zip(&plaintexts).any(|(out, input)| out != input);
         if !changed {
             return Ok(false);
@@ -335,6 +350,14 @@ pub async fn encode_many_fitting(
     }
     let plaintexts: Vec<&str> = values.iter().map(|(value, _)| *value).collect();
     let encoded = cipher.encode_many(&plaintexts).await?;
+    // `values[i]` maps to `results[i]`: a short batch is refused, or the
+    // caller would zip fewer values than columns onto its row.
+    anyhow::ensure!(
+        encoded.len() == values.len(),
+        "cipher returned {} values for {} inputs",
+        encoded.len(),
+        values.len()
+    );
     let mut result = Vec::with_capacity(values.len());
     for ((original, max_len), ciphertext) in values.iter().zip(encoded) {
         if ciphertext.chars().count() <= *max_len || ciphertext == *original {

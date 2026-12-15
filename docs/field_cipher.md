@@ -101,10 +101,28 @@ Service-side requirements for `HttpFieldCipher`:
   `GeneratedConfigStore` carries the config-scoped cipher and `value_markers`
   (threaded from `core.cipher`); reads decrypt, writes encrypt.
   `trunks.generated.toml` is encrypted on write and decrypted on read in both
-  DB mode and filesystem mode. Categories without credentials today (queue /
-  ivr / cc_transfer / forwarding / acd policies) stay passthrough.
+  DB mode (`config_entries`) and filesystem mode, through the same
+  credential-scoped code path: the trunk `username` and `password` are
+  enveloped explicitly (the generic sensitive-key walk does not know
+  `username` is a credential), and the filesystem export enciphers the
+  document before anything on disk moves and then renames a temporary
+  sibling into place — a failed encryption leaves the previous file as it
+  was. A document an older node wrote in plaintext still loads. The
+   reverse does not hold: a node still on the previous version reads an
+   enveloped document as literal credentials. In filesystem mode each node
+   writes its own file, so only that node is affected. In DB mode
+   (`generated_db = true`) the document is shared through `config_entries`:
+   the first upgraded node to export it breaks trunk authentication on
+   every node not yet upgraded, so upgrade all nodes together, never one at
+   a time. Categories
+  without credentials today (queue / ivr / cc_transfer / forwarding / acd
+  policies) stay passthrough.
 - **CDR rows and files**: encrypted on every write, decrypted in one batch per
-  page on console/CC reads.
+  page on console/CC reads. With encryption disabled the CDR JSON file is
+  byte-identical to the pre-encryption format. A degraded write
+  (`on_encode_error` = `plaintext` / `mask` during an outage) leaves the
+  file's `metadata` an object, so it still parses as a `CallRecord`; under
+  `mask` the number-shaped strings inside `metadata` are masked as well.
 
 ### Per-value gate (`FieldCipher::is_enabled` and `FieldCipher::is_encoded`)
 
@@ -267,6 +285,13 @@ let app = AppStateBuilder::new()
 
 Injected handles are never replaced by reload. Trait details live in the
 `rustpbx_crypto` crate documentation.
+
+**Batch contract**: `encode_many` / `decode_many` must return exactly one
+result per input value (`values[i]` maps to `results[i]`). A batch that
+comes back short is refused by every consumer — the config walk, the CDR
+file and row paths, the capacity guard and the credential writes — instead
+of being zipped onto the values (which would store an unencoded tail or
+blank a column).
 
 ## Display masking and the reveal-phone exit
 
