@@ -83,7 +83,7 @@ impl SipSession {
         }
     }
 
-    /// Common body for listen/whisper: ensure conference, bridge both legs,
+    /// Common body for listen/whisper: ensure conference, bridge legs,
     /// store conf_id and update supervisor leg state.
     async fn start_supervisor_bridge_pair(
         &mut self,
@@ -94,14 +94,53 @@ impl SipSession {
         let conf_id = format!("supervisor-{}-{}", self.id.0, kind);
         self.ensure_conference(&conf_id, Some(3)).await?;
 
-        self.try_start_and_store_bridge(&conf_id, target_leg, "supervisor conference media bridge")
+        if kind == "listen" {
+            // Mirror barge: bridge every active media leg so unbridging the
+            // P2P MediaBridge does not orphan the peer leg.
+            let mut leg_ids: Vec<LegId> = self
+                .legs
+                .iter()
+                .filter(|(id, leg)| {
+                    *id != supervisor_leg
+                        && leg.state != LegState::Ended
+                        && self.media_leg(id).is_some()
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if leg_ids.is_empty() {
+                leg_ids.push(target_leg.clone());
+            }
+            for leg_id in &leg_ids {
+                self.try_start_and_store_bridge(
+                    &conf_id,
+                    leg_id,
+                    "supervisor conference media bridge",
+                )
+                .await?;
+            }
+        } else {
+            self.try_start_and_store_bridge(
+                &conf_id,
+                target_leg,
+                "supervisor conference media bridge",
+            )
             .await?;
+        }
         self.try_start_and_store_bridge(
             &conf_id,
             supervisor_leg,
             "supervisor conference media bridge",
         )
         .await?;
+        if kind == "listen" {
+            let conf_id_obj = crate::call::runtime::ConferenceId::from(conf_id.as_str());
+            let sup_participant = self.participant_leg(supervisor_leg);
+            self.server
+                .conference_server
+                .manager_raw()
+                .mute_participant(&conf_id_obj, &sup_participant)
+                .await?;
+        }
 
         self.update_leg_state(supervisor_leg, LegState::Connected);
         Ok(())
@@ -150,17 +189,33 @@ impl SipSession {
         let conf_id = format!("supervisor-{}-{}", self.id.0, supervisor_session_id);
         self.ensure_conference(&conf_id, Some(3)).await?;
 
-        self.try_start_and_store_bridge(
-            &conf_id,
-            &resolved_target_leg,
-            "supervisor conference media bridge",
-        )
-        .await?;
+        // Mirror barge: bridge EVERY active media leg of the target session
+        // into the supervisor mixer. Bridging only one leg unbridges the
+        // session's P2P MediaBridge, orphaning the other leg (breaking call
+        // audio) and starving the mixer of that leg's uplink.
+        let mut leg_ids: Vec<LegId> = self
+            .legs
+            .iter()
+            .filter(|(id, leg)| leg.state != LegState::Ended && self.media_leg(id).is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if leg_ids.is_empty() {
+            leg_ids.push(resolved_target_leg);
+        }
+        for leg_id in &leg_ids {
+            self.try_start_and_store_bridge(
+                &conf_id,
+                leg_id,
+                "supervisor conference media bridge",
+            )
+            .await?;
+        }
 
         self.forward_command(
             supervisor_session_id,
             CallCommand::JoinMixer {
                 mixer_id: conf_id.clone(),
+                muted: true,
             },
             "notify supervisor session",
         )?;

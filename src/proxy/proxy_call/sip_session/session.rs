@@ -14572,8 +14572,8 @@ impl SipSession {
                 CommandResult::success()
             }
 
-            CallCommand::JoinMixer { mixer_id } => {
-                Self::ok_or_failure(self.handle_join_mixer(mixer_id).await)
+            CallCommand::JoinMixer { mixer_id, muted } => {
+                Self::ok_or_failure(self.handle_join_mixer(mixer_id, muted).await)
             }
 
             CallCommand::JoinMixerLeg { mixer_id, leg_id } => {

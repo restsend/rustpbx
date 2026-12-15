@@ -194,8 +194,8 @@ impl SipSession {
         }
     }
 
-    pub(super) async fn handle_join_mixer(&mut self, mixer_id: String) -> Result<()> {
-        info!(session_id = %self.id, %mixer_id, "Joining mixer/conference");
+    pub(super) async fn handle_join_mixer(&mut self, mixer_id: String, muted: bool) -> Result<()> {
+        info!(session_id = %self.id, %mixer_id, muted, "Joining mixer/conference");
 
         let conf_id_obj = crate::call::runtime::ConferenceId::from(mixer_id.as_str());
 
@@ -209,13 +209,29 @@ impl SipSession {
             return Err(anyhow!("Conference {} not found", mixer_id));
         }
 
-        let participant_leg = LegId::new(format!("{}-callee", self.id.0));
+        // Prefer `"callee"` when present with a live media endpoint (2-leg bridged
+        // session), otherwise fall back to `"caller"` (single-leg inbound `app=rwi`
+        // or RWI `call.originate` supervisor session).
+        let local_leg = if self.media_leg(&LegId::from("callee")).is_some() {
+            LegId::from("callee")
+        } else {
+            LegId::from("caller")
+        };
+        let participant_leg = self.participant_leg(&local_leg);
         self.try_start_and_store_bridge(
             &mixer_id,
             &participant_leg,
             "supervisor conference media bridge",
         )
-        .await
+        .await?;
+        if muted {
+            self.server
+                .conference_server
+                .manager_raw()
+                .mute_participant(&conf_id_obj, &participant_leg)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Join a specific leg of this session into a conference mixer.
