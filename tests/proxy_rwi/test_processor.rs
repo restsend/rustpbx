@@ -1570,7 +1570,8 @@ async fn test_bridge_emits_event_to_gateway() {
         let identity = rustpbx::rwi::auth::RwiIdentity {
             token: "t".into(),
             scopes: vec![],
-        };
+            description: None,
+            };
         let session = gw.create_session(identity);
         let sid = session.read().id.clone();
         gw.set_session_event_sender(&sid, event_tx);
@@ -1726,7 +1727,8 @@ async fn test_unbridge_emits_call_unbridged_event_to_gateway() {
         let identity = rustpbx::rwi::auth::RwiIdentity {
             token: "t2".into(),
             scopes: vec![],
-        };
+            description: None,
+            };
         let session = gw.create_session(identity);
         let sid = session.read().id.clone();
         gw.set_session_event_sender(&sid, event_tx);

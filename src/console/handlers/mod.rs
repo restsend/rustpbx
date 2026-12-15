@@ -5,6 +5,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 pub mod addons;
+pub mod audit;
 pub mod call_control;
 pub mod call_record;
 pub mod dashboard;

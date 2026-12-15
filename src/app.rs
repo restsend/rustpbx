@@ -122,6 +122,9 @@ pub struct AppStateInner {
     /// `pub` (not pub(crate)): the rustpbx-cc/wholesale crates re-assemble
     /// `AppStateInner` from a built instance in their test fixtures.
     pub callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Audit trail writer: entries for mutating console/API requests and for
+    /// AMI/RWI actions. Synchronous, bounded, never blocks the caller.
+    pub audit: crate::audit::AuditWriter,
 }
 
 pub type AppState = Arc<AppStateInner>;
@@ -852,6 +855,14 @@ impl AppStateBuilder {
                 .filter(|c| c.enabled)
                 .map(|c| Arc::new(tokio::sync::Semaphore::new(c.max_concurrent.max(1)))),
             callrecord_handle: tokio::sync::Mutex::new(None),
+            audit: crate::audit::AuditWriter::spawn(
+                db_conn.clone(),
+                config
+                    .audit
+                    .as_ref()
+                    .map(|cfg| cfg.retention_days)
+                    .unwrap_or(90),
+            ),
         });
 
         // Register SIP TLS reloader if TLS is enabled
@@ -1725,6 +1736,7 @@ pub fn create_router_with_access_log(
         let rwi_call_registry = call_registry.clone();
         let rwi_sip_server: Option<crate::proxy::server::SipServerRef> =
             Some(state.sip_server().get_inner());
+        let rwi_audit = state.audit.clone();
         router = router.route(
             &rwi_path,
             axum::routing::get(
@@ -1746,6 +1758,7 @@ pub fn create_router_with_access_log(
                         Extension(rwi_call_registry),
                         Extension(rwi_sip_server),
                         headers,
+                        rwi_audit,
                     )
                     .await
                 },
@@ -1952,6 +1965,7 @@ mod cors_tests {
                 api_tokens: vec![crate::config::ApiTokenConfig {
                     token: "test-cors-token".to_string(),
                     scopes: vec![],
+                    description: None,
                 }],
                 ..Default::default()
             });

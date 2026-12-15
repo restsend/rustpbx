@@ -1477,6 +1477,7 @@ mod tests {
         RwiIdentity {
             token: "t".into(),
             scopes: vec![],
+            description: None,
         }
     }
 

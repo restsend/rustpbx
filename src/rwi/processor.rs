@@ -95,6 +95,13 @@ pub struct RwiCommandProcessor {
     // queue behind a pending writer).
     transfer_controller: Arc<RwLock<TransferController>>,
     command_dedup_cache: CommandDeduplicationCache,
+    /// Audit trail for operator actions taken through this processor
+    /// (supervisor listen/whisper/barge/takeover/stop). Disabled by default;
+    /// production entry points chain `with_audit`.
+    audit: crate::audit::AuditWriter,
+    /// The audited principal for this processor's actions (the RWI token's
+    /// configured description, when set).
+    audit_actor: Option<String>,
 }
 
 /// Removes a REFER NOTIFY subscription from the server-wide subscriber list
@@ -137,7 +144,17 @@ impl RwiCommandProcessor {
             conference_manager,
             transfer_controller,
             command_dedup_cache: CommandDeduplicationCache::with_default_ttl(),
+            audit: crate::audit::AuditWriter::disabled(),
+            audit_actor: None,
         }
+    }
+
+    /// Audit operator actions taken through this processor on behalf of
+    /// `actor` (e.g. the RWI token's description).
+    pub fn with_audit(mut self, audit: crate::audit::AuditWriter, actor: Option<String>) -> Self {
+        self.audit = audit;
+        self.audit_actor = actor;
+        self
     }
 
     pub fn with_sip_server(mut self, server: SipServerRef) -> Self {
@@ -3787,6 +3804,21 @@ impl RwiCommandProcessor {
             result = "success",
             "Supervisor {} mode started", action
         );
+        self.audit.submit(crate::audit::AuditEvent {
+            actor: self.audit_actor.clone(),
+            action: format!("supervisor.{}", action),
+            resource: "call".into(),
+            resource_id: Some(target_call_id.to_string()),
+            method: None,
+            path: None,
+            status: None,
+            source_ip: None,
+            before: None,
+            after: Some(serde_json::json!({
+                "supervisor_call_id": supervisor_call_id,
+                "agent_leg": agent_leg,
+            })),
+        });
 
         self.gateway
             .read()
@@ -3920,6 +3952,20 @@ impl RwiCommandProcessor {
             result = "success",
             "Supervisor mode stopped"
         );
+        self.audit.submit(crate::audit::AuditEvent {
+            actor: self.audit_actor.clone(),
+            action: "supervisor.stop".into(),
+            resource: "call".into(),
+            resource_id: Some(target_call_id.to_string()),
+            method: None,
+            path: None,
+            status: None,
+            source_ip: None,
+            before: None,
+            after: Some(serde_json::json!({
+                "supervisor_call_id": supervisor_call_id,
+            })),
+        });
 
         let event = crate::rwi::SupervisorModeStopped {
             supervisor_call_id: supervisor_call_id.to_string(),

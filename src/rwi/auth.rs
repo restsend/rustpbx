@@ -8,6 +8,10 @@ use tokio::sync::RwLock;
 pub struct RwiTokenConfig {
     pub token: String,
     pub scopes: Vec<String>,
+    /// What the token is for. Surfaced as the audit actor for actions taken
+    /// over this token's RWI connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +66,8 @@ impl RwiConfig {
 pub struct RwiIdentity {
     pub token: String,
     pub scopes: Vec<String>,
+    /// The token's configured description, when set.
+    pub description: Option<String>,
 }
 
 pub struct RwiAuth {
@@ -83,6 +89,7 @@ impl RwiAuth {
         self.tokens.get(token).map(|t| RwiIdentity {
             token: t.token.clone(),
             scopes: t.scopes.clone(),
+            description: t.description.clone(),
         })
     }
 }
@@ -116,10 +123,12 @@ mod tests {
                 RwiTokenConfig {
                     token: "token1".to_string(),
                     scopes: vec!["call.control".to_string()],
+                    description: None,
                 },
                 RwiTokenConfig {
                     token: "token2".to_string(),
                     scopes: vec!["call.control".to_string(), "supervisor.control".to_string()],
+                    description: Some("ops console".into()),
                 },
             ],
         }
@@ -135,6 +144,19 @@ mod tests {
         let identity = identity.unwrap();
         assert_eq!(identity.token, "token1");
         assert_eq!(identity.scopes, vec!["call.control"]);
+        assert_eq!(identity.description, None);
+    }
+
+    #[test]
+    fn token_description_carries_into_the_identity() {
+        let config = create_test_config();
+        let auth = RwiAuth::new(&config);
+        let identity = auth.validate_token("token2").expect("token2 validates");
+        assert_eq!(
+            identity.description.as_deref(),
+            Some("ops console"),
+            "the token description becomes the audit actor"
+        );
     }
 
     #[test]

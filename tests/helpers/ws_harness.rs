@@ -38,7 +38,8 @@ pub fn make_auth() -> RwiAuthRef {
         tokens: vec![RwiTokenConfig {
             token: TEST_TOKEN.to_string(),
             scopes: vec!["call.control".to_string()],
-        }],
+            description: None,
+            }],
         ..Default::default()
     };
     Arc::new(tokio::sync::RwLock::new(RwiAuth::new(&config)))
@@ -75,6 +76,7 @@ pub async fn start_test_server() -> (String, RwiGatewayRef, Arc<ActiveProxyCallR
                         Extension(r),
                         Extension(None::<rustpbx::proxy::server::SipServerRef>),
                         headers,
+                        rustpbx::audit::AuditWriter::disabled(),
                     )
                     .await
                 }

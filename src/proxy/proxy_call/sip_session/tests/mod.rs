@@ -13335,6 +13335,7 @@ async fn rwi_manual_parallel_retry_and_leg_cleanup_body() {
             .create_session(crate::rwi::RwiIdentity {
                 token: "test".into(),
                 scopes: vec!["call.control".into()],
+                        description: None,
             })
             .read()
             .id
@@ -14304,6 +14305,7 @@ async fn rwi_route_app_waits_and_announces_to_configured_context() {
             let session = gw.create_session(crate::rwi::auth::RwiIdentity {
                 token: context.into(),
                 scopes: vec![],
+                        description: None,
             });
             let id = session.read().id.clone();
             gw.set_session_event_sender(&id, tx);

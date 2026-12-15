@@ -2524,9 +2524,38 @@ pub async fn reload_addons_with_sync(
     })
 }
 
+/// Audit one forwarded call command. The AMI plane has no per-request
+/// principal; the allowlisted source address is the recorded actor.
+#[cfg(feature = "commerce")]
+fn submit_call_command_audit(
+    state: &AppState,
+    actor_ip: &str,
+    action: &str,
+    session_id: &str,
+    outcome: &str,
+    message: Option<String>,
+) {
+    state.audit.submit(crate::audit::AuditEvent {
+        actor: Some(actor_ip.to_string()),
+        action: format!("call_command.{action}"),
+        resource: "call".into(),
+        resource_id: Some(session_id.to_string()),
+        method: None,
+        path: None,
+        status: None,
+        source_ip: Some(actor_ip.to_string()),
+        before: None,
+        after: Some(serde_json::json!({
+            "outcome": outcome,
+            "message": message,
+        })),
+    });
+}
+
 #[cfg(feature = "commerce")]
 async fn cluster_dispatch_command_handler(
     State(state): State<AppState>,
+    client: crate::handler::middleware::clientaddr::ClientAddr,
     Json(req): Json<serde_json::Value>,
 ) -> Response {
     let session_id = match req.get("session_id").and_then(|v| v.as_str()) {
@@ -2581,6 +2610,7 @@ async fn cluster_dispatch_command_handler(
             result = "not_found",
             "Call not found on this node"
         );
+        submit_call_command_audit(&state, &client.ip().to_string(), &action, &session_id, "not_found", None);
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "message": "Call not found" })),
@@ -2601,6 +2631,7 @@ async fn cluster_dispatch_command_handler(
                     result = "success",
                     "Command dispatched locally from cluster forward"
                 );
+                submit_call_command_audit(&state, &client.ip().to_string(), &action, &session_id, "success", None);
                 let mut resp = serde_json::json!({ "message": "Command dispatched" });
                 if let Some(data) = result.data {
                     resp.as_object_mut().unwrap().insert("data".into(), data);
@@ -2615,6 +2646,14 @@ async fn cluster_dispatch_command_handler(
                     result = "failure",
                     message = %result.message.as_deref().unwrap_or(""),
                     "Cluster forwarded command failed"
+                );
+                submit_call_command_audit(
+                    &state,
+                    &client.ip().to_string(),
+                    &action,
+                    &session_id,
+                    "failure",
+                    result.message.clone(),
                 );
                 (
                     StatusCode::BAD_REQUEST,
@@ -2632,6 +2671,14 @@ async fn cluster_dispatch_command_handler(
                 result = "failure",
                 message = %e,
                 "Cluster forwarded command delivery failed"
+            );
+            submit_call_command_audit(
+                &state,
+                &client.ip().to_string(),
+                &action,
+                &session_id,
+                "delivery_failed",
+                Some(format!("{e}")),
             );
             (
                 StatusCode::CONFLICT,
@@ -3233,7 +3280,8 @@ async fn cluster_session_op(
         gateway.clone(),
         server.inner.conference_manager.clone(),
     )
-    .with_sip_server(server.inner.clone());
+    .with_sip_server(server.inner.clone())
+    .with_audit(state.audit.clone(), None);
     match crate::rwi::processor::execute_session_op_local(
         &processor,
         &body.session_id,

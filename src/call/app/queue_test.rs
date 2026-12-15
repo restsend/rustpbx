@@ -2753,6 +2753,7 @@ mod tests {
             .create_session(RwiIdentity {
                 token: "t".into(),
                 scopes: vec![],
+                        description: None,
             })
             .read()
             .id
@@ -3430,6 +3431,7 @@ mod tests {
             .create_session(RwiIdentity {
                 token: "t".into(),
                 scopes: vec![],
+                        description: None,
             })
             .read()
             .id
@@ -3532,6 +3534,7 @@ mod tests {
             .create_session(RwiIdentity {
                 token: "t".into(),
                 scopes: vec![],
+                        description: None,
             })
             .read()
             .id
@@ -4390,6 +4393,7 @@ mod tests {
             .create_session(RwiIdentity {
                 token: "t".into(),
                 scopes: vec![],
+                        description: None,
             })
             .read()
             .id
@@ -4510,6 +4514,7 @@ mod tests {
             .create_session(RwiIdentity {
                 token: "t".into(),
                 scopes: vec![],
+                        description: None,
             })
             .read()
             .id
@@ -4657,6 +4662,7 @@ mod tests {
             .create_session(RwiIdentity {
                 token: "t".into(),
                 scopes: vec![],
+                        description: None,
             })
             .read()
             .id
@@ -5131,6 +5137,7 @@ mod tests {
                 .create_session(RwiIdentity {
                     token: "t".into(),
                     scopes: vec![],
+                                description: None,
                 })
                 .read()
                 .id

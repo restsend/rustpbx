@@ -483,6 +483,7 @@ async fn incoming_call_created_reaches_context_subscribers_before_attach() {
                 .create_session(RwiIdentity {
                     token: "test".into(),
                     scopes: vec!["call.control".into()],
+                                description: None,
                 })
                 .read()
                 .id
@@ -5608,6 +5609,7 @@ async fn test_pinned_agent_rides_leg_and_session_call_ringing() {
             .create_session(crate::rwi::RwiIdentity {
                 token: "test".into(),
                 scopes: vec!["call.control".into()],
+                        description: None,
             })
             .read()
             .id
@@ -5743,6 +5745,7 @@ async fn test_pinned_agent_survives_slow_session_hooks() {
                 .create_session(crate::rwi::RwiIdentity {
                     token: "test".into(),
                     scopes: vec!["call.control".into()],
+                                description: None,
                 })
                 .read()
                 .id
@@ -5824,6 +5827,7 @@ async fn test_leg_ringing_without_pin_carries_no_agent() {
             .create_session(crate::rwi::RwiIdentity {
                 token: "test".into(),
                 scopes: vec!["call.control".into()],
+                        description: None,
             })
             .read()
             .id

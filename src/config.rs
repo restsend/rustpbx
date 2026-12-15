@@ -141,6 +141,26 @@ pub(crate) fn default_config_recorder_path() -> String {
 fn default_config_http_addr() -> String {
     "0.0.0.0:8080".to_string()
 }
+/// `[audit]` — audit-trail settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditConfig {
+    /// Entries older than this are swept periodically. 0 = keep forever.
+    #[serde(default = "default_audit_retention_days")]
+    pub retention_days: u32,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: default_audit_retention_days(),
+        }
+    }
+}
+
+fn default_audit_retention_days() -> u32 {
+    90
+}
+
 fn default_ami_config() -> Option<AmiConfig> {
     Some(AmiConfig::default())
 }
@@ -975,6 +995,10 @@ pub struct Config {
     pub media: Option<MediaSection>,
     #[serde(default = "default_ami_config")]
     pub ami: Option<AmiConfig>,
+    /// Audit-trail settings (`[audit]`). Default: rows are kept for 90 days;
+    /// `retention_days = 0` keeps them forever.
+    #[serde(default)]
+    pub audit: Option<AuditConfig>,
     #[cfg(feature = "console")]
     pub console: Option<ConsoleConfig>,
     #[serde(default = "default_database_url")]
@@ -1404,6 +1428,10 @@ pub struct ApiTokenConfig {
     pub token: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// What the token is for. Surfaced in audit entries written for this
+    /// token ("actor"), so operators can tell deployments' API keys apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl Default for ConsoleConfig {
@@ -3356,6 +3384,7 @@ impl Default for CallRecordConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            audit: None,
             http_addr: default_config_http_addr(),
             http_gzip: false,
             trust_forward_headers: false,

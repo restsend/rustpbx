@@ -846,6 +846,7 @@ mod tests {
         RwiIdentity {
             token: "test-token".to_string(),
             scopes: vec!["call.control".to_string()],
+            description: None,
         }
     }
 

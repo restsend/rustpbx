@@ -5,6 +5,7 @@ pub mod addons;
 extern crate self as rustpbx;
 #[cfg(feature = "console")]
 pub mod api;
+pub mod audit;
 pub mod app;
 pub mod auth;
 pub mod auto_external_ip;

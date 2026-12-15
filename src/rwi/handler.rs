@@ -27,6 +27,7 @@ pub async fn rwi_ws_handler(
     Extension(call_registry): Extension<Arc<ActiveProxyCallRegistry>>,
     Extension(sip_server): Extension<Option<SipServerRef>>,
     headers: HeaderMap,
+    audit: crate::audit::AuditWriter,
 ) -> impl IntoResponse {
     let token = extract_token(&headers, &params);
 
@@ -54,7 +55,7 @@ pub async fn rwi_ws_handler(
 
     ws.protocols(["rwi-v1"])
         .on_upgrade(async move |socket| {
-            handle_websocket(socket, identity, gateway, call_registry, sip_server).await;
+            handle_websocket(socket, identity, gateway, call_registry, sip_server, audit).await;
         })
         .into_response()
 }
@@ -126,6 +127,7 @@ async fn handle_websocket(
     gateway: RwiGatewayRef,
     call_registry: Arc<ActiveProxyCallRegistry>,
     sip_server: Option<SipServerRef>,
+    audit: crate::audit::AuditWriter,
 ) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
@@ -136,7 +138,8 @@ async fn handle_websocket(
             .as_ref()
             .map(|s| s.conference_manager.clone())
             .unwrap_or_else(|| Arc::new(crate::call::runtime::ConferenceManager::new()));
-        let p = RwiCommandProcessor::new(call_registry, gateway.clone(), conference_manager);
+        let p = RwiCommandProcessor::new(call_registry, gateway.clone(), conference_manager)
+            .with_audit(audit, identity.description.clone());
         let p = if let Some(server) = sip_server {
             p.with_sip_server(server)
         } else {

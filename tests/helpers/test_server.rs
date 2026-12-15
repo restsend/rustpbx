@@ -169,7 +169,8 @@ impl TestPbx {
             tokens: vec![RwiTokenConfig {
                 token: TEST_TOKEN.to_string(),
                 scopes: vec!["call.control".to_string()],
-            }],
+                description: None,
+                }],
             ..Default::default()
         };
         let auth: RwiAuthRef = Arc::new(tokio::sync::RwLock::new(RwiAuth::new(&rwi_config)));
@@ -202,6 +203,7 @@ impl TestPbx {
                             Extension(r),
                             Extension(s),
                             headers,
+                            rustpbx::audit::AuditWriter::disabled(),
                         )
                         .await
                     }
