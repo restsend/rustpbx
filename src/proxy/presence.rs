@@ -471,6 +471,21 @@ impl PresenceManager {
         self
     }
 
+    /// Report every user currently in DND to the dialog event package, so
+    /// BLF keys show them busy right after a start or config reload.
+    pub fn sync_dnd_dialogs(&self) {
+        let users: Vec<String> = self
+            .states
+            .read()
+            .iter()
+            .filter(|(_, state)| state.status == PresenceStatus::Dnd)
+            .map(|(identity, _)| identity.clone())
+            .collect();
+        for user in users {
+            self.dialog_events.report_dnd(&user, true);
+        }
+    }
+
     /// Register an addon hook for raw SIP PUBLISH bodies. Hooks run in
     /// registration order before presence admission/persistence.
     pub fn add_publish_hook(&self, hook: Arc<dyn PresencePublishHook>) {
@@ -672,6 +687,14 @@ impl PresenceManager {
             }
             map.insert(identity.to_string(), state.clone())
         };
+
+        let was_dnd = old_state
+            .as_ref()
+            .is_some_and(|old| old.status == PresenceStatus::Dnd);
+        let is_dnd = state.status == PresenceStatus::Dnd;
+        if was_dnd != is_dnd {
+            self.dialog_events.report_dnd(identity, is_dnd);
+        }
 
         if source.is_local() {
             if let Some(old) = &old_state {
@@ -1316,6 +1339,11 @@ impl PresenceModule {
         // while the module is loaded and `[proxy] dialog_events` is set.
         manager.dialog_events().set_configured(config.dialog_events);
         manager.dialog_events().set_module_active(true);
+        // `dnd_action = "busy"` shows users in DND busy on BLF keys too.
+        manager
+            .dialog_events()
+            .set_dnd_busy(config.dnd_action == crate::config::DndAction::Busy);
+        manager.sync_dnd_dialogs();
         Ok(Box::new(PresenceModule { manager, server }))
     }
 }
@@ -2740,6 +2768,63 @@ mod tests {
             .handle_locator_event(LocatorEvent::Registered(loc), &EventSource::Local)
             .await;
         assert_eq!(manager.get_state(ext).status, PresenceStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn dnd_presence_drives_the_busy_blf_dialog() {
+        use crate::proxy::dialog_event::{DialogInfoState, DialogSubscriber};
+        let manager = PresenceManager::new(None);
+        let events = manager.dialog_events().clone();
+        events.set_configured(true);
+        events.set_module_active(true);
+        events.set_dnd_busy(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        events.add_subscriber(
+            "1002",
+            DialogSubscriber {
+                aor: Uri::try_from("sip:1001@localhost").unwrap(),
+                dialog_id: DialogId {
+                    call_id: "blf".to_string(),
+                    local_tag: "l".to_string(),
+                    remote_tag: "r".to_string(),
+                },
+                expires: std::time::Instant::now() + std::time::Duration::from_secs(600),
+                queue: tx,
+            },
+        );
+        assert!(rx.try_recv().unwrap().dialogs.is_empty());
+
+        let state = |status| PresenceState {
+            status,
+            ..Default::default()
+        };
+        manager
+            .update_state("1002", state(PresenceStatus::Dnd), &EventSource::Local)
+            .await;
+        let notify = rx.try_recv().unwrap();
+        assert_eq!(notify.dialogs.len(), 1);
+        assert_eq!(notify.dialogs[0].dialog.state, DialogInfoState::Confirmed);
+
+        // Staying in DND sends nothing new.
+        manager
+            .update_state("1002", state(PresenceStatus::Dnd), &EventSource::Local)
+            .await;
+        assert!(rx.try_recv().is_err());
+
+        manager
+            .update_state("1002", state(PresenceStatus::Idle), &EventSource::Local)
+            .await;
+        let notify = rx.try_recv().unwrap();
+        assert_eq!(notify.dialogs[0].dialog.state, DialogInfoState::Terminated);
+        assert!(events.dialogs_of("1002").is_empty());
+
+        // A restart reports users already in DND.
+        manager
+            .states
+            .write()
+            .insert("1003".to_string(), state(PresenceStatus::Dnd));
+        manager.sync_dnd_dialogs();
+        assert_eq!(events.dialogs_of("1003").len(), 1);
     }
 
     /// Regression guard for the parking_lot migration: a panic while holding

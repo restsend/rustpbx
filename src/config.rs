@@ -1766,7 +1766,8 @@ pub enum DndAction {
     #[default]
     Ignore,
     /// Fail the dial with `486 Busy Here` without ringing the phone, so
-    /// call-forward-on-busy and the voicemail fallback apply.
+    /// call-forward-on-busy and the voicemail fallback apply. With
+    /// `dialog_events`, BLF keys show the extension busy while DND is on.
     Busy,
 }
 
