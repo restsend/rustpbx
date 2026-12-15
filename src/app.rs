@@ -120,6 +120,10 @@ pub struct AppStateInner {
     /// `pub` (not pub(crate)): the rustpbx-cc/wholesale crates re-assemble
     /// `AppStateInner` from a built instance in their test fixtures.
     pub callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Keeps the per-test isolated `proxy.generated_dir` alive for the
+    /// lifetime of this `AppState`. Compiled in unit tests only.
+    #[cfg(test)]
+    _test_generated_dir: Option<tempfile::TempDir>,
 }
 
 pub type AppState = Arc<AppStateInner>;
@@ -326,7 +330,27 @@ impl AppStateBuilder {
     }
 
     pub async fn build(self) -> Result<AppState> {
+        // Unit tests using `with_skip_sip_bind()` with the default `generated_dir`
+        // would otherwise race on the workspace-shared `config/trunks/trunks.generated.toml`
+        // under parallel `cargo test --lib`. Isolate each test `AppState` into its own
+        // temp directory unless the test explicitly configured a custom `generated_dir`.
+        #[cfg(not(test))]
         let config: Arc<Config> = Arc::new(self.config.unwrap_or_default());
+        #[cfg(test)]
+        let (config, test_generated_dir) = {
+            let mut raw_config = self.config.unwrap_or_default();
+            let dir = if self.skip_sip_bind
+                && raw_config.proxy.generated_dir
+                    == crate::config::ProxyConfig::default().generated_dir
+            {
+                let dir = tempfile::tempdir()?;
+                raw_config.proxy.generated_dir = dir.path().to_string_lossy().into_owned();
+                Some(dir)
+            } else {
+                None
+            };
+            (Arc::new(raw_config), dir)
+        };
         // Process-global drain policy: the SIP request loop and the sessions
         // consult it on every request that arrives while draining. Wired here
         // (the AppStateBuilder path embedders use) as well as in the
@@ -786,6 +810,8 @@ impl AppStateBuilder {
                 .filter(|c| c.enabled)
                 .map(|c| Arc::new(tokio::sync::Semaphore::new(c.max_concurrent.max(1)))),
             callrecord_handle: tokio::sync::Mutex::new(None),
+            #[cfg(test)]
+            _test_generated_dir: test_generated_dir,
         });
 
         // Register SIP TLS reloader if TLS is enabled
