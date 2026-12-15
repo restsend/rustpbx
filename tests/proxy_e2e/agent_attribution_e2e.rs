@@ -220,6 +220,7 @@ async fn start_server_with_carrier(
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "test-external-outbound".to_string(),
         match_conditions: MatchConditions {
             to_user: Some("^913".to_string()),

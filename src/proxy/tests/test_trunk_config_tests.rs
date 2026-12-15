@@ -37,6 +37,7 @@ fn trunk_test_proxy_config() -> ProxyConfig {
     );
 
     let mut routes = vec![RouteRule {
+        direction: Default::default(),
         name: "route_national_via_provider_a".to_string(),
         description: Some("Route national calls via provider_a".to_string()),
         priority: 1,
@@ -53,6 +54,7 @@ fn trunk_test_proxy_config() -> ProxyConfig {
     }];
 
     routes.push(RouteRule {
+        direction: Default::default(),
         name: "route_international_via_provider_b".to_string(),
         description: Some("Route international calls via provider_b".to_string()),
         priority: 10,
@@ -208,6 +210,7 @@ mod tests {
 
         // Add a route with multiple destinations
         config.routes.as_mut().unwrap().push(RouteRule {
+            direction: Default::default(),
             name: "route_premium_load_balanced".to_string(),
             description: Some("Premium route load balanced across providers".to_string()),
             priority: 5,

@@ -521,6 +521,7 @@ impl GatewayHarness {
             },
         );
         proxy_cfg.routes = Some(vec![RouteRule {
+            direction: Default::default(),
             name: "inbound-to-carrier".to_string(),
             source_trunks: vec!["inbound_customer".to_string()],
             action: RouteAction {

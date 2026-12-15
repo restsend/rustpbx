@@ -511,6 +511,38 @@ async fn a_scope_rule_decides_over_the_selectors() {
     assert!(!records(internal_call, &server, &config).await);
 }
 
+/// A route hint (like the config-file policy) pre-enables recording on the
+/// plan. The direction and allow/deny selectors must still refuse calls the
+/// operator excluded — the historical gate (`!enabled`) let preset plans
+/// bypass them and record everything.
+#[tokio::test]
+async fn selectors_apply_to_a_preset_plan() {
+    use crate::config::RecordingDirection;
+    let (server, config) = server().await;
+
+    let mut outbound_only = rules(&[]);
+    outbound_only.directions = vec![RecordingDirection::Outbound];
+    let preset = plan(&server, &config, &outbound_only, "bob", REALM).await;
+    assert!(
+        preset.recording.enabled && preset.recording.option.is_none(),
+        "the hint pre-enabled recording on the plan"
+    );
+    assert!(
+        !records(preset, &server, &config).await,
+        "an internal call excluded by the direction selector must not record"
+    );
+
+    // The same preset plan without a restriction records.
+    let preset = plan(&server, &config, &rules(&[]), "bob", REALM).await;
+    assert!(records(preset, &server, &config).await);
+
+    // caller_deny refuses a pre-enabled plan the same way.
+    let mut deny_caller = rules(&[]);
+    deny_caller.caller_deny = vec!["*".to_string()];
+    let preset = plan(&server, &config, &deny_caller, "bob", REALM).await;
+    assert!(!records(preset, &server, &config).await);
+}
+
 /// Joining a conference applies the `three_way` rule to a session's own
 /// recording: `false` ends it for everyone, `true` keeps exactly the file of
 /// the session that created the room, no rule changes nothing.

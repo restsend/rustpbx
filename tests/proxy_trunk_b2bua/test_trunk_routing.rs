@@ -30,6 +30,7 @@ async fn test_cdr_carries_matched_route_info() -> Result<()> {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_carrier".to_string(),
         id: Some(42),
         priority: 1,
@@ -143,6 +144,7 @@ async fn test_outbound_via_trunk_route_establishes() -> Result<()> {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_carrier".to_string(),
         priority: 1,
         match_conditions: MatchConditions {

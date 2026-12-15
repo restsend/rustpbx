@@ -52,22 +52,34 @@ use rsipstack::sip::{Header, HeadersExt, Request};
 /// and custom `X-*` headers are not allowed on the wire (protocol red line);
 /// the RFC 7433 UUI segment cannot carry this (256-octet cap vs 3.5 KB).
 pub(super) const DISPATCH_USER_DATA_REASON_PROTOCOL: &str = "RustPBX-Dispatch-UserData";
-/// Keep the dispatch INVITE datagram well below fragmentation scale. Session
-/// user data is node-local and is never replicated to peers, so an over-cap
-/// snapshot is simply not carried: the receiving node resolves the call
-/// without it (own → routing → root, all local).
-pub(crate) const DISPATCH_USER_DATA_MAX_BYTES: usize = 3500;
+/// Total carry cap for the dispatch user_data snapshot. A snapshot at or
+/// below this size rides the dispatch INVITE as one or more RFC 3326 `Reason`
+/// headers (see [`DISPATCH_USER_DATA_CHUNK_BYTES`]); anything larger is
+/// simply not carried — the receiving node then resolves the call locally
+/// (own → routing → root). 32 KB bounds the retransmission amplification of
+/// a UDP dispatch INVITE while covering realistic screen-pop payloads
+/// (the historical 3.5 KB cap dropped real CRM snapshots).
+pub(crate) const DISPATCH_USER_DATA_MAX_BYTES: usize = 32_000;
+/// Binary payload per `Reason` header. One ~2.4 KB header line stays within
+/// the per-header limits of typical intermediary proxies; a single 32 KB
+/// header line would not.
+pub(crate) const DISPATCH_USER_DATA_CHUNK_BYTES: usize = 1800;
 
 /// Freeze a dispatching session's resolved user_data into the dispatch
-/// INVITE. `None` when the object is empty or over the size cap (the receiver
-/// then keeps its own resolution order — own → routing → root).
-pub(crate) fn dispatch_user_data_reason_header(
+/// INVITE. Snapshots up to [`DISPATCH_USER_DATA_MAX_BYTES`] are carried:
+/// within one chunk the header is exactly the historical single-header form
+/// (no `part` parameter, so pre-chunking receivers still read it), larger
+/// snapshots are split across several `Reason` headers carrying
+/// `part=N/total` parameters. `None` when the object is empty or over the
+/// size cap (the receiver then keeps its own resolution order — own →
+/// routing → root).
+pub(crate) fn dispatch_user_data_reason_headers(
     data: &serde_json::Map<String, serde_json::Value>,
-) -> Option<Header> {
+) -> Vec<Header> {
     use base64::Engine as _;
 
     if data.is_empty() {
-        return None;
+        return Vec::new();
     }
     let body = serde_json::Value::Object(data.clone()).to_string();
     if body.len() > DISPATCH_USER_DATA_MAX_BYTES {
@@ -83,45 +95,110 @@ pub(crate) fn dispatch_user_data_reason_header(
             cap = DISPATCH_USER_DATA_MAX_BYTES,
             "dispatch user_data over carry cap — not carried; the agent node resolves the call without it"
         );
-        return None;
+        return Vec::new();
     }
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body.as_bytes());
-    Some(Header::Reason(rsipstack::sip::Reason::new(format!(
-        "{DISPATCH_USER_DATA_REASON_PROTOCOL};text=\"{encoded}\""
-    ))))
+    if encoded.len() <= DISPATCH_USER_DATA_CHUNK_BYTES {
+        return vec![Header::Reason(rsipstack::sip::Reason::new(format!(
+            "{DISPATCH_USER_DATA_REASON_PROTOCOL};text=\"{encoded}\""
+        )))];
+    }
+    let total = encoded.len().div_ceil(DISPATCH_USER_DATA_CHUNK_BYTES);
+    (0..total)
+        .map(|part| {
+            let slice = &encoded[part * DISPATCH_USER_DATA_CHUNK_BYTES
+                ..((part + 1) * DISPATCH_USER_DATA_CHUNK_BYTES).min(encoded.len())];
+            Header::Reason(rsipstack::sip::Reason::new(format!(
+                "{DISPATCH_USER_DATA_REASON_PROTOCOL};part={}/{total};text=\"{slice}\"",
+                part + 1
+            )))
+        })
+        .collect()
+}
+
+/// One carried chunk: its `part=N/total` position (1-based) and the base64url
+/// text. `None` for the part pair on the single-header form (no parameters).
+fn carried_dispatch_chunk(reason: &rsipstack::sip::Reason) -> Option<(Option<(usize, usize)>, String)> {
+    let value = reason.value().trim_start();
+    let text = value
+        .split_once("text=\"")
+        .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?
+        .trim()
+        .to_string();
+    let part = value.split(';').find_map(|param| {
+        let (key, rest) = param.trim().split_once('=')?;
+        if !key.eq_ignore_ascii_case("part") {
+            return None;
+        }
+        let (current, total) = rest.split_once('/')?;
+        Some((current.trim().parse::<usize>().ok()?, total.trim().parse::<usize>().ok()?))
+    });
+    Some((part, text))
 }
 
 /// Parse the carried user_data back out of a dispatch INVITE's `Reason`
-/// headers: exactly one header with our protocol token and a well-formed
-/// payload, else `None` — the receiver keeps its existing resolution order
-/// (own → routing → root).
+/// headers: chunks of our protocol token reassembled in `part` order, else
+/// `None` — the receiver keeps its existing resolution order (own → routing
+/// → root). A single header without a `part` parameter is the historical
+/// pre-chunking form and is accepted as-is.
 pub(crate) fn carried_dispatch_user_data(
     headers: &rsipstack::sip::Headers,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     use base64::Engine as _;
 
-    let mut facts = headers.iter().filter_map(|header| match header {
-        Header::Reason(reason)
-            if reason.value().trim_start().starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL) =>
-        {
-            let text = reason
-                .value()
-                .split_once("text=\"")
-                .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?;
-            Some(text.trim().to_string())
+    let mut chunks: Vec<(usize, usize, String)> = Vec::new();
+    for header in headers.iter() {
+        let Header::Reason(reason) = header else {
+            continue;
+        };
+        if !reason.value().trim_start().starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL) {
+            continue;
         }
-        _ => None,
-    });
-    let encoded = facts.next()?;
-    if facts.next().is_some() {
+        let (part, text) = carried_dispatch_chunk(reason)?;
+        match part {
+            None => {
+                // The single-header form: it must be the only chunk of ours.
+                if !chunks.is_empty() {
+                    return None;
+                }
+                chunks.push((1, 1, text));
+            }
+            Some((current, total)) => {
+                if total == 0 || current == 0 || current > total {
+                    return None;
+                }
+                chunks.push((current, total, text));
+            }
+        }
+    }
+    if chunks.is_empty() {
         return None;
     }
-    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(encoded)
-        .ok()?;
-    let parsed: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    // Every chunk must agree on the total and cover 1..=total exactly once.
+    let total = chunks[0].1;
+    if chunks.len() != total || chunks.iter().any(|(_, chunk_total, _)| *chunk_total != total) {
+        return None;
+    }
+    chunks.sort_by_key(|(current, _, _)| *current);
+    for (position, (current, _, _)) in chunks.iter().enumerate() {
+        if *current != position + 1 {
+            return None;
+        }
+    }
+    let mut body: Vec<u8> = Vec::with_capacity(total * DISPATCH_USER_DATA_CHUNK_BYTES);
+    for (_, _, text) in &chunks {
+        body.extend_from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(text)
+                .ok()?,
+        );
+    }
+    if body.len() > DISPATCH_USER_DATA_MAX_BYTES {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&body).ok()?;
     let obj = parsed.as_object()?.clone();
-    if obj.is_empty() || serde_json::to_vec(&obj).ok()?.len() > DISPATCH_USER_DATA_MAX_BYTES {
+    if obj.is_empty() {
         return None;
     }
     Some(obj)
@@ -1417,31 +1494,92 @@ mod tests {
         let mut data = serde_json::Map::new();
         data.insert("kz_GVPID".into(), serde_json::json!("s_1700000634"));
         data.insert("kz_connid".into(), serde_json::json!("conn-1"));
-        let header = dispatch_user_data_reason_header(&data).expect("small object carries");
+        let headers = dispatch_user_data_reason_headers(&data);
+        assert_eq!(headers.len(), 1, "a small snapshot is a single header");
         // RFC 3326 Reason header with our protocol token (no custom X-*).
-        let rsipstack::sip::Header::Reason(reason) = &header else {
+        let rsipstack::sip::Header::Reason(reason) = &headers[0] else {
             panic!("dispatch carry must be a Reason header");
         };
         assert!(reason
             .value()
             .starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL));
-        let headers = rsipstack::sip::Headers::from(vec![header]);
-        let carried = carried_dispatch_user_data(&headers).expect("roundtrip");
+        // No `part` parameter on the single-header form: pre-chunking
+        // receivers keep reading it unchanged (mixed-version safety).
+        assert!(!reason.value().contains("part="));
+        let carried = carried_dispatch_user_data(&rsipstack::sip::Headers::from(
+            headers.clone(),
+        ))
+        .expect("roundtrip");
         assert_eq!(&carried, &data);
 
         // Empty object: nothing to carry.
-        assert!(dispatch_user_data_reason_header(&serde_json::Map::new()).is_none());
+        assert!(dispatch_user_data_reason_headers(&serde_json::Map::new()).is_empty());
 
-        // Over the carry cap: fall back to cluster replication (no header).
+        // Over the carry cap: not carried (the metric counts it).
         let mut huge = serde_json::Map::new();
         huge.insert(
             "blob".into(),
             serde_json::json!("x".repeat(DISPATCH_USER_DATA_MAX_BYTES)),
         );
-        assert!(dispatch_user_data_reason_header(&huge).is_none());
+        assert!(dispatch_user_data_reason_headers(&huge).is_empty());
         assert!(
             carried_dispatch_user_data(&rsipstack::sip::Headers::from(vec![])).is_none(),
             "no carry header = no user data"
+        );
+    }
+
+    /// A snapshot between the old 3.5 KB cap and the new one is split across
+    /// `part=N/total` Reason headers and reassembled in order.
+    #[test]
+    fn oversize_dispatch_user_data_carries_in_chunks() {
+        let mut data = serde_json::Map::new();
+        data.insert(
+            "blob".into(),
+            serde_json::json!("x".repeat(12_000)),
+        );
+        let headers = dispatch_user_data_reason_headers(&data);
+        assert!(
+            headers.len() > 1,
+            "a 12 KB snapshot must not fit one chunk header"
+        );
+        for (position, header) in headers.iter().enumerate() {
+            let rsipstack::sip::Header::Reason(reason) = header else {
+                panic!("chunks are Reason headers");
+            };
+            let expected = format!("part={}/{}", position + 1, headers.len());
+            assert!(
+                reason.value().contains(&expected),
+                "chunk {} carries its position: {}",
+                position + 1,
+                reason.value()
+            );
+        }
+        let carried = carried_dispatch_user_data(&rsipstack::sip::Headers::from(headers))
+            .expect("chunked roundtrip");
+        assert_eq!(&carried, &data);
+    }
+
+    /// A dropped chunk leaves the reassembly incomplete: the receiver refuses
+    /// the whole snapshot rather than installing a truncated one.
+    #[test]
+    fn an_incomplete_chunk_set_is_refused() {
+        let mut data = serde_json::Map::new();
+        data.insert("blob".into(), serde_json::json!("y".repeat(8_000)));
+        let headers = dispatch_user_data_reason_headers(&data);
+        assert!(headers.len() > 2);
+        // Drop the middle chunk.
+        let mut broken: Vec<rsipstack::sip::Header> = headers.clone();
+        broken.remove(1);
+        assert!(carried_dispatch_user_data(&rsipstack::sip::Headers::from(broken)).is_none());
+        // Duplicate the first chunk (wrong count and duplicated position).
+        let duplicated: Vec<rsipstack::sip::Header> = vec![
+            headers[0].clone(),
+            headers[0].clone(),
+            headers[headers.len() - 1].clone(),
+        ];
+        assert!(
+            carried_dispatch_user_data(&rsipstack::sip::Headers::from(duplicated)).is_none(),
+            "duplicated chunks are not a reassembly"
         );
     }
 }

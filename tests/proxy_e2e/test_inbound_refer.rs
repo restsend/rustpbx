@@ -419,6 +419,7 @@ async fn test_inbound_refer_to_queue_route() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "refer_to_queue".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -890,6 +891,7 @@ key = "2"
 action = { type = "transfer", target = "charlie" }
 "#).unwrap();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "refer_ivr".to_string(),
         match_conditions: MatchConditions { to_user: Some("888".to_string()), ..Default::default() },
         action: RouteAction {
@@ -1225,6 +1227,7 @@ action = {{ type = "hangup", prompt = "fixtures/sample.wav" }}
         )
         .unwrap();
         let route = RouteRule {
+            direction: Default::default(),
             name: "handoff-menu".to_string(),
             match_conditions: MatchConditions {
                 to_user: Some("888".to_string()),

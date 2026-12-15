@@ -851,6 +851,7 @@ async fn test_originate_routes_when_enabled_and_reject_aborts() {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = false;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "reject-9".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -916,6 +917,7 @@ async fn test_originate_explicit_trunk_skips_route() {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = true;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "reject-9".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -991,6 +993,7 @@ async fn test_originate_route_table_stamps_trunk_correlation_header() {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = true;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "outbound-g".to_string(),
         priority: 100,
         match_conditions: MatchConditions {

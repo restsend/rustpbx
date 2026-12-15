@@ -1659,6 +1659,12 @@ async fn convert_route(
     }
     finalize_match_conditions(&mut match_conditions);
 
+    let direction = match model.direction {
+        crate::models::routing::RoutingDirection::Any => crate::proxy::routing::RouteDirection::Any,
+        crate::models::routing::RoutingDirection::Inbound => crate::proxy::routing::RouteDirection::Inbound,
+        crate::models::routing::RoutingDirection::Outbound => crate::proxy::routing::RouteDirection::Outbound,
+    };
+
     let rewrite_rules = model
         .rewrite_rules
         .clone()
@@ -1714,6 +1720,7 @@ async fn convert_route(
     }
 
     let route = RouteRule {
+        direction,
         id: Some(model.id),
         name: model.name,
         description: model.description,
@@ -2123,21 +2130,25 @@ mod tests {
         let mut config = ProxyConfig::default();
         config.routes = Some(vec![
             RouteRule {
+                direction: Default::default(),
                 name: "low".to_string(),
                 priority: 1,
                 ..Default::default()
             },
             RouteRule {
+                direction: Default::default(),
                 name: "high-first".to_string(),
                 priority: 10,
                 ..Default::default()
             },
             RouteRule {
+                direction: Default::default(),
                 name: "high-second".to_string(),
                 priority: 10,
                 ..Default::default()
             },
             RouteRule {
+                direction: Default::default(),
                 name: "middle".to_string(),
                 priority: 5,
                 ..Default::default()
@@ -2193,6 +2204,35 @@ mod tests {
             .expect("route produced");
         assert_eq!(route.id, Some(42));
         assert_eq!(route.name, "us-outbound");
+        assert_eq!(
+            route.direction,
+            crate::proxy::routing::RouteDirection::Outbound,
+            "the stored direction rides into the runtime rule"
+        );
+
+        let mut model = route_model_fixture(7, "inbound-only", 100, true);
+        model.direction = routing::RoutingDirection::Inbound;
+        let route = convert_route(model, &trunk_lookup, None, None)
+            .await
+            .expect("convert route")
+            .expect("route produced");
+        assert_eq!(
+            route.direction,
+            crate::proxy::routing::RouteDirection::Inbound,
+        );
+
+        let mut model = route_model_fixture(8, "unrestricted", 100, true);
+        model.direction = routing::RoutingDirection::Any;
+        let route = convert_route(model, &trunk_lookup, None, None)
+            .await
+            .expect("convert route")
+            .expect("route produced");
+        assert_eq!(route.direction, crate::proxy::routing::RouteDirection::Any);
+        let toml = toml::to_string(&route).expect("serialize");
+        assert!(
+            !toml.contains("direction"),
+            "`any` is the default and is not written into the rule document"
+        );
     }
 
     fn route_model_fixture(id: i64, name: &str, priority: i32, is_active: bool) -> routing::Model {

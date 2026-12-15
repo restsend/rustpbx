@@ -1980,6 +1980,7 @@ async fn ivr_exec_route_point_resolves_application_route_and_preserves_identity(
 
     let mut config = crate::config::ProxyConfig::default();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "routed-ivr".to_string(),
         priority: 2000,
         match_conditions: MatchConditions {
@@ -2077,6 +2078,7 @@ async fn ivr_exec_does_not_trust_inherited_route_dispatch_header() {
 
     let mut config = crate::config::ProxyConfig::default();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route-without-dispatch-header".to_string(),
         priority: 2000,
         match_conditions: MatchConditions {
@@ -5858,6 +5860,7 @@ async fn test_blind_transfer_bare_number_routes_to_queue() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ivr-entry".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -5995,6 +5998,7 @@ async fn test_customer_blind_transfer_route_to_queue() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ivr-entry".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -7035,6 +7039,7 @@ async fn test_customer_blind_transfer_dynamic_agent_leg_resolves_customer() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ivr-entry".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -7215,6 +7220,7 @@ async fn assert_customer_blind_transfer_route(
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ivr-entry".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -10139,6 +10145,7 @@ fn test_forward_route_config() -> crate::config::ProxyConfig {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = true;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "outbound-gw".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -10172,6 +10179,7 @@ fn test_application_route_config() -> crate::config::ProxyConfig {
 
     let mut config = ProxyConfig::default();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "alfred-route-point".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -18646,6 +18654,7 @@ async fn inbound_media_network_survives_outbound_profiles_and_retry() {
             ..Default::default()
         });
         proxy.routes = Some(vec![RouteRule {
+            direction: Default::default(),
             name: "two-networks".into(),
             source_trunks: vec!["inbound".into()],
             action: RouteAction {
@@ -18797,6 +18806,7 @@ async fn inbound_media_network_survives_outbound_profiles_and_retry() {
             },
         );
         proxy.routes = Some(vec![RouteRule {
+            direction: Default::default(),
             name: "lan-to-itsp".into(),
             action: RouteAction {
                 dest: Some(DestConfig::Single("itsp".into())),
@@ -18929,6 +18939,7 @@ async fn inbound_media_network_survives_outbound_profiles_and_retry() {
             },
         );
         proxy.routes = Some(vec![RouteRule {
+            direction: Default::default(),
             name: "itsp-to-lan-ext".into(),
             source_trunks: vec!["itsp-in".into()],
             action: RouteAction {
@@ -19051,6 +19062,7 @@ async fn per_leg_network_profile_drives_both_sip_contact_and_rtp() {
         },
     );
     proxy.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ims-to-lan".into(),
         source_trunks: vec!["ims-in".into()],
         action: RouteAction {

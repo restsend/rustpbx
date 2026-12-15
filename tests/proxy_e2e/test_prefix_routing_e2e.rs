@@ -11,7 +11,7 @@ use crate::common::wait::wait_for_value;
 use anyhow::Result;
 use rustpbx::config::{MediaProxyMode, ProxyConfig};
 use rustpbx::proxy::routing::{
-    DestConfig, MatchConditions, RewriteRules, RouteAction, RouteRule, TrunkConfig,
+    DestConfig, MatchConditions, RewriteRules, RouteAction, RouteDirection, RouteRule, TrunkConfig,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +51,17 @@ struct Rig {
 
 impl Rig {
     async fn start() -> Result<Self> {
+        Self::start_with_routes(vec![
+            prefix_rule("mobile-138", 100, "138", CARRIER_A, None),
+            prefix_rule("outside-line", 100, "0", CARRIER_A, Some("{1}")),
+            prefix_rule("mobile-1380", 100, "1380", CARRIER_B, None),
+            prefix_rule("service-95", 50, "95", CARRIER_B, None),
+            prefix_rule("service-9", 200, "9", CARRIER_A, None),
+        ])
+        .await
+    }
+
+    async fn start_with_routes(routes: Vec<RouteRule>) -> Result<Self> {
         let port_a = portpicker::pick_unused_port().expect("free port");
         let port_b = portpicker::pick_unused_port().expect("free port");
         let mut config = ProxyConfig {
@@ -79,15 +90,7 @@ impl Rig {
                 ..Default::default()
             },
         );
-        // Written so that file order would get every case wrong: the shorter
-        // prefix first, the overridden rule last. The engine's order decides.
-        config.routes = Some(vec![
-            prefix_rule("mobile-138", 100, "138", CARRIER_A, None),
-            prefix_rule("outside-line", 100, "0", CARRIER_A, Some("{1}")),
-            prefix_rule("mobile-1380", 100, "1380", CARRIER_B, None),
-            prefix_rule("service-95", 50, "95", CARRIER_B, None),
-            prefix_rule("service-9", 200, "9", CARRIER_A, None),
-        ]);
+        config.routes = Some(routes);
         let server = Arc::new(E2eTestServer::start_with_config(config).await?);
 
         let carrier = |port, name: &str| TestUa::new(TestUaConfig {
@@ -223,6 +226,29 @@ async fn prefix_is_stripped_through_the_ordinary_rewrite_rules() -> Result<()> {
         to_user(&to),
         "8613800000001",
         "the remainder is capture group 1"
+    );
+
+    rig.server.stop();
+    Ok(())
+}
+
+/// The engine enforces the console's `direction` column: a rule restricted
+/// to `inbound` never takes an outbound call over the wire (before this was
+/// enforced, the column was purely decorative).
+#[tokio::test]
+async fn direction_restricted_route_does_not_take_outbound_calls() -> Result<()> {
+    let rule = RouteRule {
+        direction: RouteDirection::Inbound,
+        ..prefix_rule("mobile-138", 100, "138", CARRIER_A, None)
+    };
+    let rig = Rig::start_with_routes(vec![rule]).await?;
+
+    let dialed = rig
+        .dial("13801234567")
+        .await;
+    assert!(
+        dialed.is_err(),
+        "an inbound-only rule must not route an outbound call"
     );
 
     rig.server.stop();

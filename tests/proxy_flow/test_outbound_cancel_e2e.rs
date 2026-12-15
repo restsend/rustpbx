@@ -79,6 +79,7 @@ async fn test_caller_cancel_reaches_invites_outbound_proxy() -> Result<()> {
         ..Default::default()
     };
     let route = RouteRule {
+        direction: Default::default(),
         name: "to_carrier".into(),
         match_conditions: MatchConditions {
             to_user: Some("^5100$".into()),
@@ -210,6 +211,7 @@ async fn test_caller_cancel_during_udp_callee_ack_still_sends_bye() -> Result<()
         ..Default::default()
     };
     let route = RouteRule {
+        direction: Default::default(),
         name: "to_carrier".into(),
         match_conditions: MatchConditions {
             to_user: Some("^5100$".into()),

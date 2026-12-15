@@ -79,6 +79,7 @@ impl Harness {
             },
         );
         config.routes = Some(vec![RouteRule {
+            direction: Default::default(),
             name: "to-carrier".to_string(),
             match_conditions: MatchConditions {
                 to_user: Some("^913".to_string()),

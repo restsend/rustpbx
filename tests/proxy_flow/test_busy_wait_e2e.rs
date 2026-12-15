@@ -25,6 +25,7 @@ fn proxy_config_with_busy_wait(max_wait_secs: u64, retry_interval_secs: u64) -> 
         ..Default::default()
     };
     proxy_config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "busy-wait-bob".to_string(),
         priority: 10,
         match_conditions: MatchConditions {

@@ -132,6 +132,7 @@ retry_interval_secs = 3
     );
 
     let without = RouteRule {
+        direction: Default::default(),
         name: "no-busy-wait".to_string(),
         ..Default::default()
     };

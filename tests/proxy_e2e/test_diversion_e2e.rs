@@ -63,6 +63,7 @@ async fn call_through_carrier(policy: Policy) -> Result<(Option<String>, Option<
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "to-carrier".to_string(),
         match_conditions: MatchConditions {
             to_user: Some("^913".to_string()),

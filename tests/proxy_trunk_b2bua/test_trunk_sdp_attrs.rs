@@ -93,6 +93,7 @@ async fn run_trunk_call(
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_carrier".to_string(),
         priority: 1,
         match_conditions: MatchConditions {

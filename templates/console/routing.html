@@ -1427,6 +1427,7 @@
                                     <span class="text-xs font-semibold text-slate-500">{{ "routing_quick.quick_direction" | t }}</span>
                                     <select x-model="quickDraft.direction"
                                         class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
+                                        <option value="any">{{ "routing.any" | t }}</option>
                                         <option value="outbound">{{ "routing.outbound" | t }}</option>
                                         <option value="inbound">{{ "routing.inbound" | t }}</option>
                                     </select>
@@ -1568,7 +1569,7 @@
                 newPrefix: '',
                 prependDigits: '',
                 name: '',
-                direction: 'outbound',
+                direction: 'any',
                 priority: 100,
                 select: 'rr',
                 trunks: [],
@@ -1893,7 +1894,7 @@
                     this.routes = items.map((item) => ({
                         ...item,
                         disabled: Boolean(item?.disabled),
-                        direction: item?.direction || 'outbound',
+                        direction: item?.direction || 'any',
                         action: item?.action || {},
                         notes: Array.isArray(item?.notes) ? item.notes : [],
                         toggle_url: item?.toggle_url,
@@ -2795,7 +2796,7 @@
                     name,
                     description: null,
                     owner: null,
-                    direction: this.quickDraft.direction === 'inbound' ? 'inbound' : 'outbound',
+                    direction: this.quickDraft.direction,
                     priority,
                     disabled: false,
                     match,

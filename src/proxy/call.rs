@@ -1741,33 +1741,44 @@ impl CallModule {
             RecordingScopeDecision::Inherit => true,
         };
 
-        if !dialplan.recording.enabled && inherit {
+        // The direction and allow/deny selectors decide every path where the
+        // per-request recorder option has not already been fixed (per-request
+        // recordings carry their own option). Config-file policies and route
+        // hints pre-enable recording on the plan — gating these selectors on
+        // `!enabled` (the historical behaviour) let a preset plan skip them
+        // entirely, so calls the operator excluded were still recorded.
+        if inherit && dialplan.recording.option.is_none() {
             if !policy.directions.is_empty()
                 && !policy
                     .directions
                     .iter()
                     .any(|direction| direction.matches(&dialplan.direction))
             {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
 
             let caller_identity = Self::caller_identity(caller);
             if Self::matches_any_pattern(&caller_identity, &policy.caller_deny) {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
             if !policy.caller_allow.is_empty()
                 && !Self::matches_any_pattern(&caller_identity, &policy.caller_allow)
             {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
 
             let callee_identity = Self::callee_identity(&dialplan).unwrap_or_default();
             if Self::matches_any_pattern(&callee_identity, &policy.callee_deny) {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
             if !policy.callee_allow.is_empty()
                 && !Self::matches_any_pattern(&callee_identity, &policy.callee_allow)
             {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
         }

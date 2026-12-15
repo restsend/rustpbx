@@ -362,9 +362,10 @@ pub(super) fn apply_row(
     // Enumerations and numbers have no "empty": an empty cell leaves them.
     match cell(row, "direction").to_ascii_lowercase().as_str() {
         "" => {}
+        "any" => doc.direction = RoutingDirection::Any,
         "inbound" => doc.direction = RoutingDirection::Inbound,
         "outbound" => doc.direction = RoutingDirection::Outbound,
-        other => return Err(format!("direction \"{other}\" is not inbound or outbound")),
+        other => return Err(format!("direction \"{other}\" is not any, inbound or outbound")),
     }
     let priority = cell(row, "priority");
     if !priority.is_empty() {
@@ -742,7 +743,9 @@ mod tests {
             &row(&[("name", "mobile"), ("to_user_prefix", "138"), ("trunks", "carrier-a|carrier-b:30|carrier-a")]),
         )
         .unwrap();
-        assert_eq!(after.direction, RoutingDirection::Outbound);
+        // A minimal row is unrestricted — `any` is the stored default since
+        // the direction column started being enforced.
+        assert_eq!(after.direction, RoutingDirection::Any);
         assert_eq!(after.priority, 100);
         assert!(!after.disabled);
         assert!(matches!(after.action.target_type, RouteTargetKind::SipTrunk));
@@ -783,6 +786,17 @@ mod tests {
         assert!(after.disabled);
         assert_eq!(after.direction, RoutingDirection::Inbound);
         assert_eq!(after.priority, 0);
+
+        let after = apply_row(
+            RouteDocument::default(),
+            &row(&[("name", "x"), ("direction", "any"), ("priority", "0")]),
+        )
+        .unwrap();
+        assert_eq!(
+            after.direction,
+            RoutingDirection::Any,
+            "\"any\" is accepted (rows upgraded by the route_direction_any migration)"
+        );
     }
 
     #[test]
@@ -810,7 +824,7 @@ mod tests {
             (vec![("priority", "high")], "priority \"high\" is not a whole number"),
             (vec![("priority", "10001")], "priority 10001 is not between 0 and 10000"),
             (vec![("priority", "-1")], "priority -1 is not between 0 and 10000"),
-            (vec![("direction", "any")], "direction \"any\" is not inbound or outbound"),
+            (vec![("direction", "sideways")], "direction \"sideways\" is not any, inbound or outbound"),
             (vec![("active", "maybe")], "active \"maybe\" is not true or false"),
             (vec![("select", "random")], "select \"random\" is not roundrobin, weighted or hash"),
             (vec![("target_type", "fax")], "target_type \"fax\" is not one of"),

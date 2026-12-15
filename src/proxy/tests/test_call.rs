@@ -1600,6 +1600,7 @@ async fn recognized_trunk_resolves_inbound_regardless_of_uri_realms() {
         ..Default::default()
     });
     proxy_config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "trunk-to-trunk".to_string(),
         source_trunks: vec!["inbound-trunk".to_string()],
         action: RouteAction {
@@ -1683,6 +1684,7 @@ async fn default_route_uses_acl_context_for_source_trunk() {
     );
     proxy_config.routes = Some(vec![
         RouteRule {
+            direction: Default::default(),
             name: "wrong-via-source".to_string(),
             priority: 0,
             source_trunks: vec!["via_source".to_string()],
@@ -1696,6 +1698,7 @@ async fn default_route_uses_acl_context_for_source_trunk() {
             ..Default::default()
         },
         RouteRule {
+            direction: Default::default(),
             name: "right-real-source".to_string(),
             priority: 10,
             source_trunks: vec!["real_source".to_string()],

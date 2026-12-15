@@ -116,6 +116,7 @@ async fn call_through_carrier_with_twins(
         );
     }
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "to-carrier".to_string(),
         match_conditions: MatchConditions {
             to_user: Some("^913".to_string()),

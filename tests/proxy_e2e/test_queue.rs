@@ -55,6 +55,7 @@ fn create_queue_proxy_config(port: u16) -> ProxyConfig {
     // 2. Define routing rule
     // When to_user is "support", route to "support" queue
     let route = RouteRule {
+        direction: Default::default(),
         name: "route_to_support".to_string(),
         priority: 10,
         match_conditions: MatchConditions {

@@ -8,7 +8,7 @@ use crate::models::{
     },
     sip_trunk::{Column as SipTrunkColumn, Entity as SipTrunkEntity, Model as SipTrunkModel},
 };
-use crate::proxy::routing::{
+use crate::proxy::routing::{RouteDirection, 
     ConfigOrigin, MatchConditions, PrefixContainment, PrefixRelation, PrefixRuleFacts,
     prefix_containment,
 };
@@ -39,7 +39,11 @@ use tracing::warn;
 
 const DEFAULT_PRIORITY: i32 = 100;
 const MAX_PRIORITY: i32 = 10_000;
-const DEFAULT_DIRECTION: RoutingDirection = RoutingDirection::Outbound;
+/// New routes are unrestricted until the operator picks a direction —
+    /// the stored historical default (`outbound`) was never enforced and
+    /// carried no intent.
+    #[allow(dead_code)]
+const DEFAULT_DIRECTION: RoutingDirection = RoutingDirection::Any;
 const DEFAULT_SELECTION: RoutingSelectionStrategy = RoutingSelectionStrategy::RoundRobin;
 
 mod csv;
@@ -142,6 +146,7 @@ fn prefix_facts(docs: &[RouteDocument]) -> Vec<PrefixRuleFacts> {
                 name: doc.name.clone(),
                 priority: doc.priority,
                 prefix,
+                direction: doc.direction.into(),
                 has_other_conditions: doc.source_trunk.is_some()
                     || doc.matchers.iter().any(|(key, value)| {
                         canonical_route_key(key) != "to.user.prefix"
@@ -2164,6 +2169,7 @@ pub async fn get_routing_containment(
             name: String::new(),
             priority: query.priority.unwrap_or(DEFAULT_PRIORITY),
             prefix: prefix.to_string(),
+            direction: RouteDirection::Any,
             has_other_conditions: false,
         });
     }

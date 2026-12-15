@@ -259,6 +259,14 @@ async fn match_invite_impl(
             continue;
         }
 
+        // A rule restricted to one call direction never matches the others
+        // (an internal call only matches `Any` rules). This is the engine
+        // finally enforcing the `direction` column the console has always
+        // shown.
+        if !rule.direction.matches(direction) {
+            continue;
+        }
+
         if !rule.source_trunks.is_empty() {
             match source_trunk {
                 Some(trunk)

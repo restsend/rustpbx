@@ -61,6 +61,7 @@ async fn sipp_two_legs_media_network() {
             ..Default::default()
         });
         config.routes = Some(vec![RouteRule {
+            direction: Default::default(),
             name: "sipp-two-legs".into(),
             source_trunks: if has_inbound_trunk { vec!["inbound".into()] } else { Vec::new() },
             action: RouteAction { dest: Some(DestConfig::Single("outbound".into())), ..Default::default() },

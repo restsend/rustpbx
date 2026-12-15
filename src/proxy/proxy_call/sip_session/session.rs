@@ -17670,8 +17670,8 @@ impl SipSession {
                 // races immediate cross-node dispatch (production
                 // 2026-12-11: callbacks with an EMPTY kz_GVPID).
                 let snapshot = gateway.read().get_user_data(&self.context.session_id);
-                if let Some(header) =
-                    crate::call::session_id::dispatch_user_data_reason_header(&snapshot)
+                for header in
+                    crate::call::session_id::dispatch_user_data_reason_headers(&snapshot)
                 {
                     headers.push(header);
                 }

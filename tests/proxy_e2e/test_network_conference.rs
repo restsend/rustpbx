@@ -501,6 +501,7 @@ max_retries = 10
 timeout_action = { type = "repeat" }
 "#).unwrap();
     config.routes = Some(vec![rustpbx::proxy::routing::RouteRule {
+        direction: Default::default(),
         name: "attended_refer_ivr".to_string(),
         match_conditions: rustpbx::proxy::routing::MatchConditions {
             to_user: Some("888".to_string()),

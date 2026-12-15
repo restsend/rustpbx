@@ -234,6 +234,7 @@ async fn start_harness_with_trunk(
         );
     }
     proxy_config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_step_ivr_trace".to_string(),
         priority: 10,
         match_conditions: MatchConditions {

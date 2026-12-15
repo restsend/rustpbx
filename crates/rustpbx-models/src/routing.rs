@@ -13,16 +13,24 @@ use serde::{Deserialize, Serialize};
 #[sea_orm(rs_type = "String", db_type = "Text")]
 #[derive(Default)]
 pub enum RoutingDirection {
+    /// The rule matches regardless of the call's direction. This is the
+    /// stored default: the `direction` column predates its enforcement, so
+    /// pre-existing rows were upgraded to `any` (see the
+    /// `route_direction_any` migration) rather than being taken at face
+    /// value.
+    #[sea_orm(string_value = "any")]
+    #[default]
+    Any,
     #[sea_orm(string_value = "inbound")]
     Inbound,
     #[sea_orm(string_value = "outbound")]
-    #[default]
     Outbound,
 }
 
 impl RoutingDirection {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Any => "any",
             Self::Inbound => "inbound",
             Self::Outbound => "outbound",
         }

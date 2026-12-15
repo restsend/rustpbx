@@ -48,6 +48,7 @@ async fn attended_refer_from_queue_agent_preserves_existing_dialogs() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "support".into(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -196,6 +197,7 @@ async fn attended_transfer_hold_reaches_customer_via_partner_session() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "support".into(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -403,6 +405,7 @@ async fn attended_transfer_relayed_via_refer_replaces_without_room() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "support".into(),
         priority: 10,
         match_conditions: MatchConditions {

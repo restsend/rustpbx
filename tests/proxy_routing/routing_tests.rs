@@ -11,7 +11,8 @@ use rustpbx::proxy::routing::matcher::{RouteResourceLookup, match_invite};
 use rustpbx::proxy::routing::{
     DestConfig, MatchConditions, MediaMode, QueueDialMode, RejectConfig, RewriteRules, RouteAction,
     RouteQueueConfig, RouteQueueFallbackConfig, RouteQueueHoldConfig, RouteQueueStrategyConfig,
-    RouteQueueTargetConfig, RouteRule, SourceTrunk, TrunkConfig, TrunkDirection, VideoPolicy,
+    RouteQueueTargetConfig, RouteDirection, RouteRule, SourceTrunk, TrunkConfig, TrunkDirection,
+    VideoPolicy,
     candidate_matches_ip,
 };
 use std::num::NonZeroU32;
@@ -134,6 +135,7 @@ async fn test_selected_trunk_codecs_override_source_trunk_codecs() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "forward_to_outbound".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -197,6 +199,7 @@ async fn test_matched_route_context_attached_on_forward() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "carrier-us".to_string(),
         id: Some(42),
         priority: 100,
@@ -257,6 +260,7 @@ async fn test_matched_route_context_config_file_rule_has_no_id() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "toml-only-route".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -373,6 +377,7 @@ async fn test_match_invite_inbound_respects_source_trunk() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "inbound-route".to_string(),
         priority: 10,
         source_trunks: vec!["ingress".to_string()],
@@ -435,6 +440,7 @@ async fn test_source_trunks_must_match_inbound() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "inbound-route".to_string(),
         priority: 10,
         source_trunks: vec!["ingress".to_string()],
@@ -503,6 +509,7 @@ async fn test_match_invite_exact_match() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "test_rule".to_string(),
         description: None,
         priority: 100,
@@ -597,6 +604,7 @@ async fn test_match_invite_skips_disabled_route() {
 
     let routes = vec![
         RouteRule {
+            direction: Default::default(),
             name: "paused_rule".to_string(),
             priority: 100,
             match_conditions: MatchConditions {
@@ -612,6 +620,7 @@ async fn test_match_invite_skips_disabled_route() {
             ..Default::default()
         },
         RouteRule {
+            direction: Default::default(),
             name: "fallback_rule".to_string(),
             priority: 10,
             match_conditions: MatchConditions {
@@ -686,6 +695,7 @@ async fn test_trunk_external_ip_propagates_to_hints() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "overlay_rule".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -754,6 +764,7 @@ async fn test_route_codecs_override_selected_trunk_codecs() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "route_codec_rule".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -824,6 +835,7 @@ async fn test_match_invite_regex_match() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "mobile_rule".to_string(),
         description: None,
         priority: 100,
@@ -915,6 +927,7 @@ async fn test_match_invite_queue_action_builds_hold_and_fallback() {
     lookup.add_queue(queue_path, queue_cfg.clone());
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "support-queue".to_string(),
         priority: 50,
         match_conditions: MatchConditions {
@@ -984,6 +997,7 @@ async fn test_rule_without_source_trunks_matches_any_source() {
     let routing_state = Arc::new(RoutingState::new());
     let trunks = HashMap::new();
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "catch-all".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -1046,6 +1060,7 @@ async fn test_source_trunks_filters_by_trunk_name() {
     let routing_state = Arc::new(RoutingState::new());
     let trunks = HashMap::new();
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "specific-trunk-rule".to_string(),
         priority: 100,
         source_trunks: vec!["carrier-a".to_string()],
@@ -1294,6 +1309,7 @@ fn test_queue_strategy_builds_skill_group_targets() {
 async fn test_match_invite_reject_rule() {
     let routing_state = Arc::new(RoutingState::new());
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "emergency_reject".to_string(),
         description: None,
         priority: 100,
@@ -1368,6 +1384,7 @@ async fn test_match_invite_rewrite_rules() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "rewrite_rule".to_string(),
         description: None,
         priority: 100,
@@ -1455,6 +1472,7 @@ async fn test_match_invite_load_balancing() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "load_balance_rule".to_string(),
         description: None,
         priority: 100,
@@ -1535,6 +1553,7 @@ async fn test_match_invite_header_matching() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "vip_rule".to_string(),
         description: None,
         priority: 100,
@@ -1614,6 +1633,7 @@ async fn test_match_invite_default_route() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "non_matching_rule".to_string(),
         description: None,
         priority: 100,
@@ -1684,6 +1704,7 @@ async fn test_match_invite_advanced_rewrite_patterns() {
 
     // Test case 1: US number format +1(5551234567) -> 001{1}
     let routes_config_us = vec![RouteRule {
+        direction: Default::default(),
         name: "us_rewrite_rule".to_string(),
         description: None,
         priority: 100,
@@ -1746,6 +1767,7 @@ async fn test_match_invite_advanced_rewrite_patterns() {
 
     // Test case 2: Simple digit extraction 12345 -> prefix{1}suffix
     let routes_config_digits = vec![RouteRule {
+        direction: Default::default(),
         name: "digit_rewrite_rule".to_string(),
         description: None,
         priority: 100,
@@ -1822,6 +1844,7 @@ async fn test_match_invite_rewrite_from_host_uses_match_capture() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "host_rewrite_rule".to_string(),
         description: None,
         priority: 100,
@@ -2046,10 +2069,55 @@ fn create_test_request() -> rsipstack::sip::Request {
     )
 }
 
+/// The engine enforces the console's `direction` column: a rule restricted
+/// to one direction never takes calls of the other, and an internal call
+/// only matches `Any` rules.
+#[tokio::test]
+async fn test_direction_restricted_route_only_matches_its_direction() {
+    async fn matches_outbound(direction: RouteDirection) -> bool {
+        let routes = vec![RouteRule {
+            name: "restricted".into(),
+            priority: 100,
+            direction,
+            match_conditions: MatchConditions {
+                to_user: Some("1001".into()),
+                ..Default::default()
+            },
+            action: RouteAction {
+                dest: Some(DestConfig::Single("outbound-trunk".into())),
+                select: "rr".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let result = match_invite(
+            Some(&HashMap::new()),
+            Some(&routes),
+            None,
+            create_test_invite_option(),
+            &create_test_request(),
+            None,
+            Arc::new(RoutingState::new()),
+            &DialDirection::Outbound,
+        )
+        .await
+        .unwrap();
+        matches!(result, RouteResult::Forward(_))
+    }
+
+    assert!(matches_outbound(RouteDirection::Any).await);
+    assert!(matches_outbound(RouteDirection::Outbound).await);
+    assert!(
+        !matches_outbound(RouteDirection::Inbound).await,
+        "an inbound-only rule must not take an outbound call"
+    );
+}
+
 #[tokio::test]
 async fn test_match_invite_application_action() {
     let routing_state = Arc::new(RoutingState::new());
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "voicemail_route".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -2111,6 +2179,7 @@ async fn test_match_invite_application_action() {
 async fn test_match_invite_application_inferred_from_app_field() {
     let routing_state = Arc::new(RoutingState::new());
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "implicit_app_route".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -2160,6 +2229,7 @@ async fn test_match_invite_application_inferred_from_app_field() {
 async fn test_match_invite_application_auto_answer_false() {
     let routing_state = Arc::new(RoutingState::new());
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "custom_app_route".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -2216,6 +2286,7 @@ async fn test_match_invite_application_auto_answer_false() {
 async fn test_match_invite_application_with_rewrite_headers() {
     let routing_state = Arc::new(RoutingState::new());
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "app_with_headers".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -2443,6 +2514,7 @@ async fn test_match_invite_queue_with_trunk_rewrites_callee() {
     // Note: when queue has explicit targets, trunk config is NOT applied
     // When queue has NO targets (dial_strategy is None), trunk config IS applied
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "wholesale_route".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -2548,6 +2620,7 @@ async fn test_match_invite_forward_with_trunk_rewrites_callee() {
     );
 
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_carrier".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -3042,6 +3115,7 @@ fn make_trunks_with_limits(
 /// Helper: a simple forward rule matching any callee to `outbound`.
 fn forward_route(outbound: &str) -> Vec<RouteRule> {
     vec![RouteRule {
+        direction: Default::default(),
         name: "forward".to_string(),
         priority: 100,
         match_conditions: MatchConditions::default(),
@@ -3179,6 +3253,7 @@ async fn test_source_trunk_concurrent_releases_on_reject_action() {
     let trunks = make_trunks_with_limits("in", (Some(1), None), "out", (None, None));
     let routing_state = Arc::new(RoutingState::new());
     let routes = vec![RouteRule {
+        direction: Default::default(),
         name: "reject_all".to_string(),
         priority: 100,
         match_conditions: MatchConditions::default(),

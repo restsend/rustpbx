@@ -56,6 +56,7 @@ async fn start_server(transfer_action: &str) -> Result<E2eTestServer> {
     E2eTestServer::start_with_config(ProxyConfig {
         ivr_dir: Some(ivr_dir.to_string_lossy().to_string()),
         routes: Some(vec![RouteRule {
+            direction: Default::default(),
             name: "ivr-handoff".to_string(),
             priority: 10,
             match_conditions: MatchConditions {

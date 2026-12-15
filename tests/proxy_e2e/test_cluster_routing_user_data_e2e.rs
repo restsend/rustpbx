@@ -81,6 +81,7 @@ async fn start_server(
         ensure_user: Some(false),
         routes: Some(vec![
             RouteRule {
+                direction: Default::default(),
                 name: IVR_ROUTE.to_string(),
                 priority: 10,
                 source_trunks: vec!["g-sbc".to_string()],
@@ -96,6 +97,7 @@ async fn start_server(
                 ..Default::default()
             },
             RouteRule {
+                direction: Default::default(),
                 name: INBOUND_ROUTE.to_string(),
                 source_trunks: vec!["g-sbc".to_string()],
                 ..Default::default()

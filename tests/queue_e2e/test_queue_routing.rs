@@ -42,6 +42,7 @@ fn create_queue_proxy_config(port: u16) -> ProxyConfig {
     config.queues.insert("support".to_string(), queue_config);
 
     let route = RouteRule {
+        direction: Default::default(),
         name: "route_to_support".to_string(),
         priority: 10,
         match_conditions: MatchConditions {

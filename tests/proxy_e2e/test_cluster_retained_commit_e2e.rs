@@ -89,6 +89,7 @@ async fn start_node(
         // is disabled; the relayed form replaces the room entirely.
         refer_replaces_relay: false,
         routes: Some(vec![RouteRule {
+            direction: Default::default(),
             name: "to_consult_queue".to_string(),
             priority: 10,
             match_conditions: MatchConditions {

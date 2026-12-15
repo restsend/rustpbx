@@ -782,6 +782,12 @@ pub enum DestConfig {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RouteRule {
     pub name: String,
+    /// Which call direction the rule applies to. `Any` (the default) keeps
+    /// the pre-enforcement behaviour of matching every direction; `Inbound`
+    /// / `Outbound` restrict the rule to the classified call direction —
+    /// an internal (extension-to-extension) call matches only `Any` rules.
+    #[serde(default, skip_serializing_if = "RouteDirection::is_any")]
+    pub direction: RouteDirection,
     /// Database id (`rustpbx_routes.id`) when the rule was loaded from the
     /// routing table; `None` for config-file/embedded rules. Propagated into
     /// CDRs so calls can be attributed to the matched route.
@@ -886,6 +892,11 @@ pub struct PrefixRuleFacts {
     /// every call of the rules nested under it; one with other conditions
     /// takes only the calls on which they hold.
     pub has_other_conditions: bool,
+    /// Which call direction the rule is restricted to. Two rules restricted
+    /// to different directions never match the same call, so neither can
+    /// shadow the other.
+    #[serde(default, skip_serializing_if = "RouteDirection::is_any")]
+    pub direction: RouteDirection,
 }
 
 /// How two nested destination prefixes stand to each other.
@@ -961,14 +972,33 @@ pub fn prefix_containment(rules: &[PrefixRuleFacts]) -> Vec<PrefixContainment> {
     let mut found: Vec<(usize, usize)> = Vec::new();
     for (index, rule) in rules.iter().enumerate() {
         // Every proper prefix of this rule's prefix is a wider rule; rules
-        // with the very same prefix are reported once, from the first of them.
+        // with the very same prefix are reported once, from the first of
+        // them. Rules restricted to different call directions never match
+        // the same call, so they stand in no containment relation.
+        let directions_overlap = |other: &PrefixRuleFacts| {
+            rule.direction == RouteDirection::Any
+                || other.direction == RouteDirection::Any
+                || rule.direction == other.direction
+        };
         for boundary in rule.prefix.char_indices().skip(1).map(|(at, _)| at) {
             if let Some(others) = by_prefix.get(&rule.prefix[..boundary]) {
-                found.extend(others.iter().map(|&other| (other, index)));
+                found.extend(
+                    others
+                        .iter()
+                        .copied()
+                        .filter(|&other| directions_overlap(&rules[other]))
+                        .map(|other| (other, index)),
+                );
             }
         }
         if let Some(others) = by_prefix.get(rule.prefix.as_str()) {
-            found.extend(others.iter().filter(|&&other| other < index).map(|&other| (other, index)));
+            found.extend(
+                others
+                    .iter()
+                    .copied()
+                    .filter(|&other| other < index && directions_overlap(&rules[other]))
+                    .map(|other| (other, index)),
+            );
         }
     }
     if found.is_empty() {
@@ -1007,6 +1037,7 @@ pub fn prefix_containment(rules: &[PrefixRuleFacts]) -> Vec<PrefixContainment> {
 impl Default for RouteRule {
     fn default() -> Self {
         Self {
+            direction: RouteDirection::Any,
             name: String::new(),
             id: None,
             description: None,
@@ -1036,7 +1067,22 @@ pub enum RouteDirection {
     Outbound,
 }
 
+impl From<crate::models::routing::RoutingDirection> for RouteDirection {
+    fn from(direction: crate::models::routing::RoutingDirection) -> Self {
+        match direction {
+            crate::models::routing::RoutingDirection::Any => RouteDirection::Any,
+            crate::models::routing::RoutingDirection::Inbound => RouteDirection::Inbound,
+            crate::models::routing::RoutingDirection::Outbound => RouteDirection::Outbound,
+        }
+    }
+}
+
 impl RouteDirection {
+    /// Serde skip helper: `Any` is the default and is not written out.
+    pub fn is_any(direction: &RouteDirection) -> bool {
+        matches!(direction, RouteDirection::Any)
+    }
+
     pub fn matches(&self, direction: &DialDirection) -> bool {
         match self {
             RouteDirection::Any => true,
@@ -2081,7 +2127,7 @@ priority = 100
 
 #[cfg(test)]
 mod prefix_containment_tests {
-    use super::{
+    use super::{RouteDirection, 
         PrefixContainment, PrefixRelation, PrefixRuleFacts, prefix_containment,
     };
 
@@ -2091,8 +2137,31 @@ mod prefix_containment_tests {
             name: name.into(),
             priority,
             prefix: prefix.into(),
+            direction: RouteDirection::Any,
             has_other_conditions: false,
         }
+    }
+
+    #[test]
+    fn rules_restricted_to_different_directions_never_shadow_each_other() {
+        let mut inbound = rule("inbound-138", 100, "138");
+        inbound.direction = RouteDirection::Inbound;
+        let mut outbound = rule("outbound-1380", 100, "1380");
+        outbound.direction = RouteDirection::Outbound;
+        // Same prefix, disjoint directions: no relation in either order.
+        let mut other_inbound = rule("inbound-1380-nested", 50, "1380");
+        other_inbound.direction = RouteDirection::Inbound;
+
+        let relations = prefix_containment(&[inbound, outbound, other_inbound]);
+        // 1380-nested sits under inbound-138 (same direction); nothing
+        // relates to the outbound rule.
+        assert_eq!(
+            relations.len(),
+            1,
+            "rules on disjoint directions stand in no relation"
+        );
+        assert_eq!(relations[0].wider.name, "inbound-138");
+        assert_eq!(relations[0].narrower.name, "inbound-1380-nested");
     }
 
     fn names(relations: &[PrefixContainment]) -> Vec<String> {

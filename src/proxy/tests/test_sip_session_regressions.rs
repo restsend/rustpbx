@@ -6255,6 +6255,7 @@ fn route_point_config(action: crate::proxy::routing::RouteAction) -> ProxyConfig
 
     let mut config = ProxyConfig::default();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route-point".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
