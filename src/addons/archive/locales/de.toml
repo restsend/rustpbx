@@ -1,0 +1,63 @@
+[archive]
+# Sidebar
+sidebar_name = "Archiv"
+
+# Page titles & headings
+title = "Archiv"
+subtitle = "Addon"
+subtitle_desc = "Archivierung und Aufbewahrung von Anrufprotokollen verwalten."
+
+# Configuration form
+section_config = "Konfiguration"
+section_config_desc = "Zeitplan und Aufbewahrung der Archivierung konfigurieren."
+enable_label = "Archivierung aktivieren"
+field_archive_time = "Archivierungszeit (HH:MM)"
+field_timezone = "Zeitzone"
+field_timezone_hint = "IANA-Format, z. B. Europe/Berlin, America/New_York, UTC"
+field_retention_days = "Aufbewahrungsdauer (Tage)"
+field_archive_after_days = "Archivieren nach (Tagen)"
+field_archive_after_days_hint = "Protokolle archivieren, die älter als diese Anzahl Tage sind. Bei 0 werden die Protokolle von gestern archiviert."
+field_archive_dir = "Archivverzeichnis"
+field_archive_dir_hint = "Leer lassen für Standard:"
+btn_save = "Konfiguration speichern"
+btn_saving = "Wird gespeichert..."
+save_success = "Konfiguration erfolgreich gespeichert."
+
+# Archive files
+section_files = "Archivdateien"
+section_files_desc = "Liste der komprimierten Archive der Anrufprotokolle."
+btn_refresh = "Aktualisieren"
+col_filename = "Dateiname"
+col_date = "Datum"
+col_size = "Größe"
+col_records = "Einträge"
+col_actions = "Aktionen"
+no_archives = "Keine Archive gefunden"
+btn_delete = "Löschen"
+
+# Manual archive
+section_manual = "Manuelle Archivierung"
+section_manual_desc = "Zeitraum auswählen, um Anrufprotokolle sofort zu archivieren."
+field_start_date = "Startdatum"
+field_end_date = "Enddatum"
+field_end_date_suffix = "(ausschließlich)"
+btn_calculate = "Berechnen"
+btn_calculating = "Wird gezählt..."
+btn_archive = "Archivieren"
+records_found = " Einträge im gewählten Zeitraum gefunden."
+
+# Confirm dialogs
+delete_confirm_title = "Archiv löschen"
+delete_confirm_label = "Löschen"
+manual_confirm_title = "Manuelle Archivierung"
+manual_confirm_label = "Archivieren"
+
+# JS messages
+save_failed = "Speichern fehlgeschlagen: "
+save_error = "Konfiguration konnte nicht gespeichert werden."
+delete_failed = "Löschen fehlgeschlagen: "
+delete_error = "Archiv konnte nicht gelöscht werden."
+count_failed = "Zählen fehlgeschlagen: "
+count_error = "Einträge konnten nicht gezählt werden."
+archive_start_error = "Archivierung konnte nicht gestartet werden."
+manual_starting = "Wird gestartet..."

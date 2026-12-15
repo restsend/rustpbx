@@ -1,0 +1,57 @@
+[transcript]
+# Sidebar
+sidebar_name = "Anruftranskription"
+
+# Page titles & headings
+title = "Transkriptions-Einstellungen"
+subtitle = "Addon"
+subtitle_desc = "Konfiguration der Anruftranskription mit SenseVoice."
+
+# Configuration form
+section_config = "Konfiguration"
+section_config_desc = "Ausführungsparameter von SenseVoice konfigurieren."
+btn_save = "Änderungen speichern"
+btn_saving = "Wird gespeichert..."
+
+# Fields
+field_command = "Befehl"
+field_command_hint = "Pfad zur ausführbaren Datei sensevoice-cli."
+field_command_placeholder = "sensevoice-cli"
+field_models_path = "Modellpfad"
+field_models_path_hint = "Verzeichnis mit den SenseVoice-Modellen."
+field_models_path_placeholder = "/path/to/models"
+field_default_language = "Standardsprache"
+field_timeout = "Zeitlimit (Sekunden)"
+field_hf_endpoint = "HuggingFace-Endpunkt"
+field_hf_endpoint_hint = "Optionaler Mirror für Modell-Downloads (z. B. https://hf-mirror.com)."
+field_hf_endpoint_placeholder = "https://hf-mirror.com"
+
+# Language options
+lang_auto = "Automatisch erkennen"
+lang_zh = "Chinesisch"
+lang_en = "Englisch"
+lang_ja = "Japanisch"
+lang_ko = "Koreanisch"
+lang_yue = "Kantonesisch"
+
+# Model status section
+section_model_status = "Modellstatus"
+model_available = "Modell vorhanden"
+model_missing = "Modell fehlt"
+model_available_desc = "Das SenseVoice-Modell ist installiert und einsatzbereit."
+model_missing_desc = "Im konfigurierten Pfad wurden keine Modelldateien gefunden."
+btn_download = "Modell herunterladen"
+btn_redownload = "Erneut herunterladen"
+btn_downloading = "Wird heruntergeladen..."
+
+# Download confirm dialog
+download_confirm_title = "Modell herunterladen"
+download_confirm_message = "Es werden ca. 500 MB Modelldateien heruntergeladen. Fortfahren?"
+download_confirm_label = "Herunterladen"
+
+# JS messages
+save_success = "Einstellungen erfolgreich gespeichert."
+save_failed = "Einstellungen konnten nicht gespeichert werden"
+download_starting = "Download wird gestartet... das kann eine Weile dauern."
+download_success = "Modell erfolgreich heruntergeladen."
+download_failed = "Download fehlgeschlagen"
