@@ -6971,4 +6971,71 @@ mod tests {
         assert_eq!(cb.dtmf_key, "2", "default DTMF key");
     }
 
+
+    // ── Opening hours (`[schedule]` on the route queue) ──
+
+    fn never_open_schedule() -> crate::call::app::schedule::Schedule {
+        // No windows: a schedule that never opens (the shared model's rule).
+        crate::call::app::schedule::Schedule::default()
+    }
+
+    #[test]
+    fn closed_by_schedule_follows_the_shared_weekly_model() {
+        use crate::call::app::queue::closed_by_schedule_at;
+        use crate::call::app::schedule::{Schedule, WindowSpec};
+        use chrono::TimeZone;
+
+        let utc = chrono::Utc.with_ymd_and_hms(2030, 6, 17, 12, 0, 0).unwrap(); // a Monday
+        // No schedule = always open.
+        assert!(!closed_by_schedule_at(None, utc));
+        // A schedule without windows never opens.
+        assert!(closed_by_schedule_at(Some(&Schedule::default()), utc));
+        // Mon–Fri 09:00–18:00 UTC: Monday noon open, Saturday noon closed,
+        // Monday 20:00 closed.
+        let (mut schedule, ok) = Schedule::in_timezone("UTC");
+        assert!(ok);
+        let days: Vec<String> = ["mon", "tue", "wed", "thu", "fri"].iter().map(|d| d.to_string()).collect();
+        schedule.push_window(WindowSpec { days: &days, start: "09:00", end: "18:00" }).unwrap();
+        assert!(!closed_by_schedule_at(Some(&schedule), utc));
+        let saturday = chrono::Utc.with_ymd_and_hms(2030, 6, 22, 12, 0, 0).unwrap();
+        assert!(closed_by_schedule_at(Some(&schedule), saturday));
+        let evening = chrono::Utc.with_ymd_and_hms(2030, 6, 17, 20, 0, 0).unwrap();
+        assert!(closed_by_schedule_at(Some(&schedule), evening));
+    }
+
+    /// A call arriving outside the opening hours is handled as "queue
+    /// unavailable" right at entry — the fallback runs without waiting for
+    /// the agents (which are configured and would otherwise be dialled).
+    #[tokio::test]
+    async fn test_queue_closed_by_schedule_runs_fallback_at_entry() {
+        let plan = build_simple_queue(); // agents configured
+        let mut config = build_simple_queue_config();
+        config.schedule = Some(never_open_schedule());
+
+        let mut stack = MockCallStack::run(Box::new(QueueApp::new(plan, config)), "caller", "1000");
+        // The default fallback hangs up; no agent is ever dialled.
+        stack
+            .assert_cmd(2000, "Hangup", |c| matches!(c, CallCommand::Hangup(_)))
+            .await;
+    }
+
+    /// Inside the opening hours the queue behaves exactly as before.
+    #[tokio::test]
+    async fn test_queue_open_by_schedule_dials_agents() {
+        use crate::call::app::schedule::{Schedule, WindowSpec};
+        let (mut schedule, ok) = Schedule::in_timezone("UTC");
+        assert!(ok);
+        // Every day, the whole day except the last minute.
+        let days: Vec<String> = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].iter().map(|d| d.to_string()).collect();
+        schedule.push_window(WindowSpec { days: &days, start: "00:00", end: "23:58" }).unwrap();
+        let plan = build_simple_queue();
+        let mut config = build_simple_queue_config();
+        config.schedule = Some(schedule);
+
+        let mut stack = MockCallStack::run(Box::new(QueueApp::new(plan, config)), "caller", "1000");
+        // Open: the normal entry — answer, then dial an agent.
+        stack
+            .assert_cmd(2000, "AcceptCall", |c| matches!(c, CallCommand::Answer { .. }))
+            .await;
+    }
 }

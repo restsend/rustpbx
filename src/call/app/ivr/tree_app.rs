@@ -233,59 +233,11 @@ impl IvrApp {
         );
     }
 
-    /// Check if the current time falls within business hours.
+    /// Check if the current time falls within business hours (see
+    /// [`BusinessHours::is_open_at`]; a definition without `schedules` is
+    /// always open).
     fn is_within_business_hours(&self, bh: &super::config::BusinessHours) -> bool {
-        use chrono::{Datelike, Utc};
-
-        let tz: chrono_tz::Tz = match bh.timezone.parse() {
-            Ok(tz) => tz,
-            Err(_) => {
-                warn!(
-                    ivr = %self.definition.name,
-                    timezone = %bh.timezone,
-                    "Invalid timezone, defaulting to UTC"
-                );
-                chrono_tz::UTC
-            }
-        };
-
-        let now = Utc::now().with_timezone(&tz);
-        let weekday = match now.weekday() {
-            chrono::Weekday::Mon => "mon",
-            chrono::Weekday::Tue => "tue",
-            chrono::Weekday::Wed => "wed",
-            chrono::Weekday::Thu => "thu",
-            chrono::Weekday::Fri => "fri",
-            chrono::Weekday::Sat => "sat",
-            chrono::Weekday::Sun => "sun",
-        };
-
-        for schedule in &bh.schedules {
-            if !schedule
-                .days
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(weekday))
-            {
-                continue;
-            }
-
-            let start = match chrono::NaiveTime::parse_from_str(&schedule.start, "%H:%M") {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            let end = match chrono::NaiveTime::parse_from_str(&schedule.end, "%H:%M") {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-
-            let current_time = now.time();
-            if current_time >= start && current_time <= end {
-                return true;
-            }
-        }
-
-        // If no schedules defined, always open
-        bh.schedules.is_empty()
+        bh.is_open_now(&self.definition.name)
     }
 
     /// Get the current menu key (top of stack).

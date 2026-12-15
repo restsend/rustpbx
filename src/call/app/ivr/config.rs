@@ -44,6 +44,55 @@ fn default_timezone() -> String {
     "UTC".to_string()
 }
 
+impl BusinessHours {
+    /// Whether `now` (UTC) falls inside the business hours.
+    ///
+    /// Evaluated by the shared weekly [`Schedule`](crate::call::app::schedule)
+    /// — the same model the contact-center ACD uses. A definition without
+    /// any `schedules` is always open: the IVR editor stores weekday
+    /// windows in `work_days` / `work_start` / `work_end` and converts them
+    /// into `schedules` when it builds the project. An unparsable timezone
+    /// falls back to UTC and an unparsable window is skipped, both with a
+    /// warning naming `ivr_name` — neither fails the call.
+    pub fn is_open_at(&self, now: chrono::DateTime<chrono::Utc>, ivr_name: &str) -> bool {
+        use crate::call::app::schedule::{Schedule, WindowSpec};
+
+        if self.schedules.is_empty() {
+            return true;
+        }
+        let (mut schedule, tz_ok) = Schedule::in_timezone(&self.timezone);
+        if !tz_ok {
+            tracing::warn!(
+                ivr = ivr_name,
+                timezone = %self.timezone,
+                "Invalid timezone, defaulting to UTC"
+            );
+        }
+        for window in &self.schedules {
+            if let Err(error) = schedule.push_window(WindowSpec {
+                days: &window.days,
+                start: &window.start,
+                end: &window.end,
+            }) {
+                tracing::warn!(
+                    ivr = ivr_name,
+                    days = ?error.days,
+                    start = %error.start,
+                    end = %error.end,
+                    reason = error.reason,
+                    "Business-hours window ignored"
+                );
+            }
+        }
+        schedule.contains_utc(now)
+    }
+
+    /// [`Self::is_open_at`] at the current instant.
+    pub fn is_open_now(&self, ivr_name: &str) -> bool {
+        self.is_open_at(chrono::Utc::now(), ivr_name)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct IvrDefinition {
     pub name: String,
@@ -1673,5 +1722,101 @@ action = { type = "prompt", file = "hello.wav" }
             return_target: None,
         };
         assert_eq!(transfer.delay_after_ms(), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod business_hours_tests {
+    use super::{BusinessHours, BusinessHoursSchedule};
+    use chrono::{DateTime, Datelike, TimeZone, Utc};
+
+    fn window(days: &[&str], start: &str, end: &str) -> BusinessHoursSchedule {
+        BusinessHoursSchedule {
+            days: days.iter().map(|d| d.to_string()).collect(),
+            start: start.to_string(),
+            end: end.to_string(),
+        }
+    }
+
+    fn hours(tz: &str, schedules: Vec<BusinessHoursSchedule>) -> BusinessHours {
+        BusinessHours {
+            timezone: tz.to_string(),
+            schedules,
+            ..Default::default()
+        }
+    }
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
+    }
+
+    #[test]
+    fn no_schedules_is_always_open() {
+        let bh = hours("UTC", Vec::new());
+        // A definition that only carries the editor's work_days form (no
+        // schedules yet) stays open around the clock.
+        for (d, h) in [(16, 3), (17, 12), (21, 23)] {
+            assert!(bh.is_open_at(utc(2030, 6, d, h, 0, 0), "ivr-test"));
+        }
+    }
+
+    #[test]
+    fn weekday_windows_are_inclusive_and_evaluated_in_the_configured_timezone() {
+        // Mon–Fri 09:00–18:00 in Shanghai.
+        let bh = hours("Asia/Shanghai", vec![window(&["mon", "fri"], "09:00", "18:00")]);
+        // 2030-06-17 is a Monday.
+        // 01:30 UTC = 09:30 Shanghai → open. 01:00 UTC = 09:00 → open (inclusive).
+        assert!(bh.is_open_at(utc(2030, 6, 17, 1, 30, 0), "ivr-test"));
+        assert!(bh.is_open_at(utc(2030, 6, 17, 1, 0, 0), "ivr-test"));
+        // 10:00 UTC = 18:00 Shanghai → the end instant is inside; 10:00:01 outside.
+        assert!(bh.is_open_at(utc(2030, 6, 17, 10, 0, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 10, 0, 1), "ivr-test"));
+        // 00:30 UTC = 08:30 Shanghai → closed. Saturday → closed.
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 0, 30, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 22, 4, 0, 0), "ivr-test"), "2030-06-22 is a Saturday");
+        // The same wall-clock time is open in Shanghai and closed in UTC.
+        let utc_bh = hours("UTC", vec![window(&["mon", "fri"], "09:00", "18:00")]);
+        assert!(!utc_bh.is_open_at(utc(2030, 6, 17, 1, 30, 0), "ivr-test"));
+    }
+
+    #[test]
+    fn several_windows_union_and_bad_entries_are_skipped_with_a_warning() {
+        // Morning and afternoon windows with a lunch gap, plus one broken entry.
+        let bh = hours(
+            "UTC",
+            vec![
+                window(&["mon"], "09:00", "12:00"),
+                window(&["mon"], "13:00", "17:00"),
+                window(&["mon"], "nine", "10:00"), // unparsable start → ignored
+                window(&["mon"], "10:00", "5pm"),  // unparsable end → ignored
+            ],
+        );
+        assert!(bh.is_open_at(utc(2030, 6, 17, 10, 0, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 12, 30, 0), "ivr-test"), "lunch gap");
+        assert!(bh.is_open_at(utc(2030, 6, 17, 15, 0, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 17, 0, 1), "ivr-test"));
+    }
+
+    #[test]
+    fn invalid_timezone_falls_back_to_utc_and_unknown_day_never_matches() {
+        let bh = hours("Mars/Olympus", vec![window(&["mon"], "09:00", "17:00")]);
+        // Evaluated as UTC.
+        assert!(bh.is_open_at(utc(2030, 6, 17, 12, 0, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 20, 0, 0), "ivr-test"));
+        // A window whose day list is unknown matches no day.
+        let bh = hours("UTC", vec![window(&["funday"], "00:00", "23:59")]);
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 12, 0, 0), "ivr-test"));
+    }
+
+    #[test]
+    fn full_day_names_now_match_where_they_never_did_before() {
+        // The IVR editor only ever writes the three-letter form; a hand-written
+        // project using "Monday" used to be silently always closed.
+        let bh = hours("UTC", vec![window(&["Monday", "SUNDAY"], "00:00", "23:59")]);
+        assert!(bh.is_open_at(utc(2030, 6, 17, 12, 0, 0), "ivr-test"), "Monday");
+        assert!(bh.is_open_at(utc(2030, 6, 23, 12, 0, 0), "ivr-test"), "Sunday");
+        assert!(!bh.is_open_at(utc(2030, 6, 18, 12, 0, 0), "ivr-test"), "Tuesday");
+        assert_eq!(utc(2030, 6, 17, 0, 0, 0).weekday(), chrono::Weekday::Mon);
     }
 }

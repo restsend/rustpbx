@@ -95,6 +95,8 @@ pub struct QueueConfig {
     pub routing_strategy: RoutingStrategy,
     /// Fallback skill group.
     pub fallback_skill_group: Option<String>,
+    /// Opening hours; `None` = always open. See [`QueuePlan::schedule`].
+    pub schedule: Option<crate::call::app::schedule::Schedule>,
     /// Enable SLA monitoring.
     pub sla_monitoring: bool,
     /// Enable metrics collection.
@@ -202,6 +204,7 @@ impl Default for QueueConfig {
             autonomous_routing: false,
             routing_strategy: RoutingStrategy::LongestIdle,
             fallback_skill_group: None,            sla_monitoring: false,
+            schedule: None,
             metrics_enabled: false,
             voice_prompts: None,
             escalation_mode: EscalationMode::Replace,
@@ -211,6 +214,15 @@ impl Default for QueueConfig {
             callback: QueueCallbackConfig::default(),
         }
     }
+}
+
+/// Whether a queue with `schedule` is closed at `now` (UTC). `None` =
+/// always open; a schedule without windows never opens.
+pub(crate) fn closed_by_schedule_at(
+    schedule: Option<&crate::call::app::schedule::Schedule>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    schedule.is_some_and(|schedule| !schedule.contains_utc(now))
 }
 
 impl QueueConfig {
@@ -227,6 +239,7 @@ impl QueueConfig {
             voice_prompts: self.voice_prompts.clone(),
             queue_name: self.name.clone(),
             priority: self.priority,
+            schedule: self.schedule.clone(),
             callback: if self.callback.enabled {
                 Some(self.callback.clone())
             } else {
@@ -1448,6 +1461,11 @@ impl QueueApp {
     }
 
     /// Get the next action based on fallback configuration.
+    /// Whether the queue is closed at `now` by its `[schedule]`.
+    fn closed_by_schedule(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        closed_by_schedule_at(self.config.schedule.as_ref(), now)
+    }
+
     async fn execute_fallback(&mut self, ctrl: &mut CallController) -> anyhow::Result<AppAction> {
         self.state = QueueState::ExecutingFallback;
         self.fallback_executed = true;
@@ -3212,6 +3230,23 @@ impl CallApp for QueueApp {
                 );
                 self.record_attempted_agent(agent_id);
             }
+        }
+
+        // Opening hours: a call arriving outside the queue's `[schedule]`
+        // is handled as "queue unavailable" — the caller hears the
+        // unavailable prompt and the fallback runs — without waiting for an
+        // agent or the max wait. Reported under its own code so the two
+        // causes stay apart in CDR traces and the console.
+        if self.closed_by_schedule(chrono::Utc::now()) {
+            info!(call_id = %self.call_id, queue = %self.config.name, "Queue: closed by schedule");
+            ctrl.report_call_error(
+                "queue",
+                &crate::proxy::proxy_call::error_catalog::QUEUE_CLOSED,
+                Some(serde_json::json!({ "queue": self.config.name })),
+            );
+            return self
+                .play_unavailable_prompt_and_then_fallback(ctrl, AgentUnavailableReason::Busy)
+                .await;
         }
 
         // Check if we have agents configured

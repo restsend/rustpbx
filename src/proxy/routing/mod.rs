@@ -1101,8 +1101,83 @@ pub struct RouteQueueConfig {
     /// spec) = disabled — the queue behaves exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback: Option<RouteQueueCallbackConfig>,
+    /// Opening hours. Absent (the default) = always open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<RouteQueueScheduleConfig>,
     #[serde(skip)]
     pub origin: ConfigOrigin,
+}
+
+/// Route-queue spec section for opening hours: the PBX-wide weekly schedule
+/// (`mon` … `sun` day names, `HH:MM` windows that may wrap midnight), so a
+/// static queue and a contact-center policy read the same way. A call
+/// arriving outside every window is handled as "queue unavailable".
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+pub struct RouteQueueScheduleConfig {
+    /// IANA timezone the windows are read in (default `UTC`).
+    #[serde(default = "default_queue_schedule_timezone")]
+    pub timezone: String,
+    /// Weekly windows; at least one is required for the schedule to mean
+    /// anything (an empty list never opens).
+    #[serde(default)]
+    pub windows: Vec<RouteQueueWindowConfig>,
+}
+
+fn default_queue_schedule_timezone() -> String {
+    "UTC".to_string()
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+pub struct RouteQueueWindowConfig {
+    /// Weekdays (`mon` … `sun`); empty = every day.
+    #[serde(default)]
+    pub days: Vec<String>,
+    pub start: String,
+    pub end: String,
+}
+
+impl RouteQueueScheduleConfig {
+    /// Build the runtime schedule. Unlike the IVR and ACD — which skip bad
+    /// entries so a typo never fails a live call — a route table is
+    /// validated when it loads, so an unparsable timezone, day or time is
+    /// an error here.
+    pub fn to_schedule(&self) -> Result<crate::call::app::schedule::Schedule, String> {
+        use crate::call::app::schedule::{Schedule, WindowSpec, parse_weekday};
+
+        let (mut schedule, tz_ok) = Schedule::in_timezone(&self.timezone);
+        if !tz_ok {
+            return Err(format!("queue schedule: unknown timezone {:?}", self.timezone));
+        }
+        if self.windows.is_empty() {
+            return Err("queue schedule: at least one window is required".to_string());
+        }
+        for (index, window) in self.windows.iter().enumerate() {
+            let unknown: Vec<&str> = window
+                .days
+                .iter()
+                .map(String::as_str)
+                .filter(|day| parse_weekday(day).is_none())
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "queue schedule window {index}: unknown weekday(s) {unknown:?} (use mon..sun)"
+                ));
+            }
+            schedule
+                .push_window(WindowSpec {
+                    days: &window.days,
+                    start: &window.start,
+                    end: &window.end,
+                })
+                .map_err(|error| {
+                    format!(
+                        "queue schedule window {index}: {} ({}–{})",
+                        error.reason, error.start, error.end
+                    )
+                })?;
+        }
+        Ok(schedule)
+    }
 }
 
 /// Route-queue spec section for the wait-for-callback option. Only a spec
@@ -1203,6 +1278,9 @@ impl RouteQueueConfig {
         }
         if let Some(fallback) = &self.fallback {
             plan.fallback = Some(fallback.to_action()?);
+        }
+        if let Some(schedule) = &self.schedule {
+            plan.schedule = Some(schedule.to_schedule().map_err(anyhow::Error::msg)?);
         }
         if let Some(strategy) = self.build_dial_strategy()? {
             plan.dial_strategy = Some(strategy);
@@ -1620,5 +1698,81 @@ mod trunk_dest_tests {
         assert_eq!(trunk_dest_host_port("https://user@voip.example.com"), None);
         assert_eq!(trunk_dest_host_port("voip.example.com:70000"), None);
         assert_eq!(trunk_dest_host_port("   "), None);
+    }
+}
+
+
+#[cfg(test)]
+mod queue_schedule_tests {
+    use super::{RouteQueueScheduleConfig, RouteQueueWindowConfig};
+
+    fn spec(tz: &str, windows: Vec<(&[&str], &str, &str)>) -> RouteQueueScheduleConfig {
+        RouteQueueScheduleConfig {
+            timezone: tz.to_string(),
+            windows: windows
+                .into_iter()
+                .map(|(days, start, end)| RouteQueueWindowConfig {
+                    days: days.iter().map(|d| d.to_string()).collect(),
+                    start: start.to_string(),
+                    end: end.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn valid_schedule_builds_the_shared_weekly_model() {
+        let schedule = spec(
+            "Asia/Shanghai",
+            vec![(&["mon", "fri"], "09:00", "18:00"), (&["sat"], "22:00", "02:00")],
+        )
+        .to_schedule()
+        .expect("valid schedule");
+        assert_eq!(schedule.timezone, chrono_tz::Asia::Shanghai);
+        assert_eq!(schedule.windows.len(), 2);
+    }
+
+    /// A route table is validated when it loads — a typo is an error here,
+    /// where the IVR and ACD would only skip the bad entry.
+    #[test]
+    fn schedule_errors_name_the_offending_window() {
+        assert!(spec("Mars/Olympus", vec![(&["mon"], "09:00", "18:00")])
+            .to_schedule()
+            .unwrap_err()
+            .contains("unknown timezone"));
+        assert!(spec("UTC", vec![]).to_schedule().unwrap_err().contains("at least one window"));
+        let err = spec("UTC", vec![(&["mon", "funday"], "09:00", "18:00")])
+            .to_schedule()
+            .unwrap_err();
+        assert!(err.contains("window 0") && err.contains("funday"), "{err}");
+        let err = spec("UTC", vec![(&["mon"], "09:00", "18:00"), (&["tue"], "9am", "18:00")])
+            .to_schedule()
+            .unwrap_err();
+        assert!(err.contains("window 1") && err.contains("start is not HH:MM"), "{err}");
+    }
+
+    #[test]
+    fn schedule_section_is_optional_and_defaults_to_utc() {
+        let queue: super::RouteQueueConfig = toml::from_str(
+            "name = \"q\"\naccept_immediately = true\n",
+        )
+        .unwrap();
+        assert!(queue.schedule.is_none(), "absent section = always open");
+        let queue: super::RouteQueueConfig = toml::from_str(
+            r#"
+name = "q"
+accept_immediately = true
+[schedule]
+[[schedule.windows]]
+days = ["mon", "tue"]
+start = "09:00"
+end = "17:00"
+"#,
+        )
+        .unwrap();
+        assert!(queue.schedule.is_some(), "section parsed: {queue:?}");
+        let schedule = queue.schedule.unwrap();
+        assert_eq!(schedule.timezone, "UTC", "timezone defaults to UTC");
+        assert_eq!(schedule.windows[0].days, vec!["mon", "tue"]);
     }
 }

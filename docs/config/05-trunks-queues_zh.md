@@ -255,6 +255,34 @@ redirect = "sip:voicemail@local" # or a queue URI, e.g. "queue:overflow?overflow
 | `fallback` | table | 无 | 无坐席接听时的回退 |
 | `voice_prompts` | table | 无 | 等待期间的语音公告 |
 
+### 队列营业时间（`[schedule]`）
+
+静态队列可以配置营业时间。落在所有窗口之外的来电按**队列不可用**处理：主叫听到
+不可用提示音，随即执行队列的 `fallback`——不拨任何坐席，也不适用最长等待。轨迹里
+记 `queue.closed`（与 `queue.no_agents` 区分）。不配置该段 = 永远营业。
+
+```toml
+[proxy.queues.support]
+name = "support"
+accept_immediately = true
+# ... strategy / hold / fallback ...
+
+[proxy.queues.support.schedule]
+timezone = "Asia/Shanghai"           # IANA 名称；默认 UTC
+[[proxy.queues.support.schedule.windows]]
+days = ["mon", "tue", "wed", "thu", "fri"]   # mon..sun；留空 = 每天
+start = "09:00"
+end = "18:00"
+[[proxy.queues.support.schedule.windows]]
+days = ["sat"]
+start = "22:00"                     # 窗口可以跨午夜：
+end = "02:00"                       # 周六 22:00 – 周日 02:00
+```
+
+与 IVR 营业时间、呼叫中心 ACD 时段是同一套周时段模型：`HH:MM` 窗口两端闭区间、
+日名 `mon` … `sun`。不同的是——那两处会跳过写坏的条目（不让一通呼叫因笔误失败），
+而路由表在加载时校验：未知的时区、星期或时间是配置错误，并指明是哪个窗口。
+
 ### 队列转接查询参数
 
 通过 `queue:<name>` 将通话转入队列时，可附加查询参数，在运行时覆盖队列配置。

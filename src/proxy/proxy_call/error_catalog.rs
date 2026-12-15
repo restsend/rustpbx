@@ -28,6 +28,19 @@ pub const QUEUE_ALL_AGENTS_UNAVAILABLE: CallErrInfo = CallErrInfo {
     remediation_key: Some("errors.queue.all_agents_unavailable.remedy"),
 };
 
+/// The static queue was outside its `[schedule]` windows when the call
+/// entered; the caller got the unavailable prompt and the queue's fallback.
+pub const QUEUE_CLOSED: CallErrInfo = CallErrInfo {
+    app: "queue",
+    code: "queue.closed",
+    message: "Queue closed by schedule",
+    sip_status: Some(480),
+    hangup_reason: CallRecordHangupReason::NoAnswer,
+    severity: ErrSeverity::Warn,
+    locale_key: "errors.queue.closed",
+    remediation_key: Some("errors.queue.closed.remedy"),
+};
+
 pub const QUEUE_NO_AGENTS: CallErrInfo = CallErrInfo {
     app: "queue",
     code: "queue.no_agents",
@@ -408,6 +421,7 @@ pub const CATALOG: &[CallErrInfo] = &[
     QUEUE_ABANDONED,
     QUEUE_ALL_AGENTS_UNAVAILABLE,
     QUEUE_NO_AGENTS,
+    QUEUE_CLOSED,
     QUEUE_NO_AGENTS_SKILL,
     QUEUE_START_FAILED,
     QUEUE_NOT_FOUND,

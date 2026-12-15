@@ -829,6 +829,11 @@ pub struct QueuePlan {
     /// (`None` = not enabled — the overwhelming default; existing specs have
     /// no callback section at all).
     pub callback: Option<QueueCallbackConfig>,
+    /// Opening hours (`[schedule]` on the route queue). A call arriving
+    /// outside them is handled as "queue unavailable": the caller hears the
+    /// unavailable prompt and the queue's fallback runs at once. `None` =
+    /// always open.
+    pub schedule: Option<crate::call::app::schedule::Schedule>,
 }
 
 impl Default for QueuePlan {
@@ -857,6 +862,7 @@ impl Default for QueuePlan {
             queue_name: String::new(),
             priority: 0,
             callback: None,
+            schedule: None,
         }
     }
 }

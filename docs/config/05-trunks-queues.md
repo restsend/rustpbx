@@ -254,6 +254,38 @@ redirect = "sip:voicemail@local" # or a queue URI, e.g. "queue:overflow?overflow
 | `fallback` | table | none | Fallback when no agent answers |
 | `voice_prompts` | table | none | Voice announcements during wait |
 
+### Queue Opening Hours (`[schedule]`)
+
+A static queue may keep opening hours. A call arriving outside every window
+is handled as **queue unavailable**: the caller hears the unavailable prompt
+and the queue's `fallback` runs at once — no agent is dialled and the max
+wait does not apply. The trace carries `queue.closed` (distinct from
+`queue.no_agents`). Without the section the queue is always open.
+
+```toml
+[proxy.queues.support]
+name = "support"
+accept_immediately = true
+# ... strategy / hold / fallback ...
+
+[proxy.queues.support.schedule]
+timezone = "Asia/Shanghai"           # IANA name; default UTC
+[[proxy.queues.support.schedule.windows]]
+days = ["mon", "tue", "wed", "thu", "fri"]   # mon..sun; empty = every day
+start = "09:00"
+end = "18:00"
+[[proxy.queues.support.schedule.windows]]
+days = ["sat"]
+start = "22:00"                     # a window may wrap midnight:
+end = "02:00"                       # Saturday 22:00 – Sunday 02:00
+```
+
+The same weekly model as the IVR business hours and the contact-center ACD
+schedule: `HH:MM` windows inclusive on both ends, day names `mon` … `sun`.
+Unlike those — which skip a malformed entry so a typo never fails a live
+call — the route table is validated when it loads: an unknown timezone,
+weekday or time is a configuration error naming the window.
+
 ### Queue Transfer Query Parameters
 
 When transferring a call to a queue via `queue:<name>`, you can append query parameters to override queue configuration at runtime.
