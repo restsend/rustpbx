@@ -18,10 +18,13 @@
 //! Rows are append-only (`audit_log` in the models crate).
 
 use crate::models::audit_log::{ActiveModel, Entity};
+#[cfg(feature = "console")]
 use axum::extract::Request;
+#[cfg(feature = "console")]
 use axum::http::Method;
 use sea_orm::{DatabaseConnection, EntityTrait};
 use serde_json::Value;
+#[cfg(feature = "console")]
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +58,7 @@ const BATCH_MAX: usize = 64;
 const FLUSH_INTERVAL_MS: u64 = 200;
 /// Request bodies are captured into the `after` column up to this size;
 /// larger requests (uploads) are audited without their body.
+#[cfg(feature = "console")]
 const BODY_CAPTURE_LIMIT: usize = 64 * 1024;
 /// How often the retention sweep runs against the table.
 const RETENTION_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
@@ -236,6 +240,7 @@ async fn insert_batch(db: &DatabaseConnection, node: &str, batch: &[AuditEvent])
 /// The request body is captured into `after` only when its declared size
 /// fits the capture limit (uploads are audited without their body, and the
 /// request is passed on untouched).
+#[cfg(feature = "console")]
 pub async fn audit_console_writes(
     axum::extract::State(state): axum::extract::State<Arc<crate::console::ConsoleState>>,
     request: Request,
@@ -445,243 +450,256 @@ mod tests {
         let writer = AuditWriter::disabled();
         writer.submit(event("put routing"));
         assert!(writer.dropped.load(Ordering::Relaxed) == 0, "disabled drops are not counted");
+
     }
+    #[tokio::test]
+        async fn retention_sweep_deletes_only_stale_rows() {
+            let db = test_db().await;
+            // Seed one stale row (beyond any plausible retention) and one fresh.
+            let stale = ActiveModel {
+                id: sea_orm::ActiveValue::NotSet,
+                created_at: sea_orm::ActiveValue::Set(chrono::Utc::now() - chrono::Duration::days(365)),
+                actor: sea_orm::ActiveValue::Set("old".into()),
+                action: sea_orm::ActiveValue::Set("put routing".into()),
+                resource: sea_orm::ActiveValue::Set("routing".into()),
+                ..Default::default()
+            };
+            let fresh = ActiveModel {
+                id: sea_orm::ActiveValue::NotSet,
+                created_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
+                actor: sea_orm::ActiveValue::Set("admin".into()),
+                action: sea_orm::ActiveValue::Set("put routing".into()),
+                resource: sea_orm::ActiveValue::Set("routing".into()),
+                ..Default::default()
+            };
+            use sea_orm::ActiveModelTrait;
+            stale.insert(&db).await.expect("insert stale");
+            fresh.insert(&db).await.expect("insert fresh");
+
+            // retention 0 = keep forever
+            let deleted = run_retention_sweep(&db, 0).await.expect("sweep");
+            assert_eq!(deleted, 0);
+            assert_eq!(count_rows(&db).await, 2);
+
+            let deleted = run_retention_sweep(&db, 90).await.expect("sweep");
+            assert_eq!(deleted, 1, "only the year-old row is swept");
+            let rows = AuditEntity::find()
+                .all(&db)
+                .await
+                .expect("reload rows");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].actor, "admin");
+        }
 
     // ── middleware coverage (real AppState via the skip-bind builder, the
-    // same shape as the settings-handler tests) ────────────────────────────
+    // same shape as the settings-handler tests). Console-gated: the
+    // middleware itself and the console test helpers exist only with the
+    // `console` feature.
 
-    use axum::http::{Request as HttpRequest, StatusCode};
-    use axum::response::IntoResponse;
-    use tower::ServiceExt;
+    #[cfg(feature = "console")]
+    mod middleware_tests {
+        // ── middleware coverage (real AppState via the skip-bind builder, the
+        // same shape as the settings-handler tests) ────────────────────────────
 
-    async fn probe_app() -> crate::app::AppState {
-        crate::app::AppStateBuilder::new()
-            .with_config(crate::config::Config {
-                database_url: "sqlite::memory:".into(),
-                ..Default::default()
-            })
-            .with_skip_sip_bind()
-            .build()
-            .await
-            .expect("build app state")
-    }
+        use crate::audit::audit_console_writes;
+        use axum::http::{Request as HttpRequest, StatusCode};
+        use axum::response::IntoResponse;
+        use sea_orm::{DatabaseConnection, EntityTrait};
+        use std::sync::Arc;
+        use tower::ServiceExt;
 
-    /// Echoes the received body back; `/denied` always refuses.
-    async fn probe_handler(request: HttpRequest<axum::body::Body>) -> axum::response::Response {
-        if request.uri().path() == "/denied" {
-            return (
-                StatusCode::FORBIDDEN,
-                "forbidden",
-            )
-                .into_response();
+        use crate::models::audit_log::Entity as AuditEntity;
+
+        async fn probe_app() -> crate::app::AppState {
+            crate::app::AppStateBuilder::new()
+                .with_config(crate::config::Config {
+                    database_url: "sqlite::memory:".into(),
+                    ..Default::default()
+                })
+                .with_skip_sip_bind()
+                .build()
+                .await
+                .expect("build app state")
         }
-        let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
-            .await
-            .expect("read probe body");
-        axum::http::Response::builder()
-            .status(StatusCode::OK)
-            .body(axum::body::Body::from(bytes))
-            .unwrap()
-    }
 
-    async fn probe_router(authenticated: bool) -> (crate::app::AppState, axum::Router) {
-        let app = probe_app().await;
-        let state = crate::console::handlers::test_helpers::setup_state().await;
-        state.set_app_state(Some(Arc::downgrade(&app)));
-        let mut router = axum::Router::new()
-            .route("/probe", axum::routing::post(probe_handler).get(probe_handler))
-            .route("/denied", axum::routing::post(probe_handler))
-            .layer(axum::middleware::from_fn_with_state(
-                state,
-                audit_console_writes,
-            ));
-        if authenticated {
-            router = router.layer(axum::Extension(
-                crate::console::middleware::ApiTokenAuth(crate::console::handlers::test_helpers::superuser()),
-            ));
-        }
-        (app, router)
-    }
-
-    async fn row_count(db: &DatabaseConnection) -> u64 {
-        use sea_orm::PaginatorTrait;
-        AuditEntity::find().count(db).await.expect("count audit rows")
-    }
-
-    async fn wait_for_rows(db: &DatabaseConnection, expected: u64) -> Vec<crate::models::audit_log::Model> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            if row_count(db).await >= expected {
-                return AuditEntity::find()
-                    .all(db)
-                    .await
-                    .expect("load audit rows");
+        /// Echoes the received body back; `/denied` always refuses.
+        async fn probe_handler(request: HttpRequest<axum::body::Body>) -> axum::response::Response {
+            if request.uri().path() == "/denied" {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                )
+                    .into_response();
             }
-            if tokio::time::Instant::now() >= deadline {
-                panic!("only {} audit rows after 3 s, expected {expected}", row_count(db).await);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
+                .await
+                .expect("read probe body");
+            axum::http::Response::builder()
+                .status(StatusCode::OK)
+                .body(axum::body::Body::from(bytes))
+                .unwrap()
         }
-    }
 
-    #[tokio::test]
-    async fn mutating_json_write_is_audited_with_actor_and_body() {
-        let (app, router) = probe_router(true).await;
-        let body = r#"{"k":"v","n":3}"#;
-        let response = router
-            .oneshot(
-                HttpRequest::builder()
-                    .method("POST")
-                    .uri("/probe")
-                    .header("content-type", "application/json")
-                    // A one-shot request does not get Content-Length filled in
-                    // for us (hyper does that on real connections).
-                    .header("content-length", body.len())
-                    .body(axum::body::Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .expect("request");
-        assert_eq!(response.status(), StatusCode::OK);
-        let echoed = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .expect("read echo");
-        // The buffering middleware must not consume or alter the request.
-        assert_eq!(&echoed[..], body.as_bytes(), "handler received a different body");
+        async fn probe_router(authenticated: bool) -> (crate::app::AppState, axum::Router) {
+            let app = probe_app().await;
+            let state = crate::console::handlers::test_helpers::setup_state().await;
+            state.set_app_state(Some(Arc::downgrade(&app)));
+            let mut router = axum::Router::new()
+                .route("/probe", axum::routing::post(probe_handler).get(probe_handler))
+                .route("/denied", axum::routing::post(probe_handler))
+                .layer(axum::middleware::from_fn_with_state(
+                    state,
+                    audit_console_writes,
+                ));
+            if authenticated {
+                router = router.layer(axum::Extension(
+                    crate::console::middleware::ApiTokenAuth(crate::console::handlers::test_helpers::superuser()),
+                ));
+            }
+            (app, router)
+        }
 
-        let rows = wait_for_rows(app.db(), 1).await;
-        let row = &rows[0];
-        assert_eq!(row.actor, "admin");
-        assert_eq!(row.action, "post probe");
-        assert_eq!(row.resource, "probe");
-        assert_eq!(row.resource_id, None);
-        assert_eq!(row.method.as_deref(), Some("POST"));
-        assert_eq!(row.status, Some(200));
-        assert_eq!(row.after, Some(serde_json::json!({"k":"v","n":3})));
-        assert_eq!(row.before, None);
-    }
+        async fn row_count(db: &DatabaseConnection) -> u64 {
+            use sea_orm::PaginatorTrait;
+            AuditEntity::find().count(db).await.expect("count audit rows")
+        }
 
-    #[tokio::test]
-    async fn refused_write_is_audited_without_an_actor() {
-        let (app, router) = probe_router(false).await;
-        let response = router
-            .oneshot(
-                HttpRequest::builder()
-                    .method("POST")
-                    .uri("/denied")
-                    .header("content-length", 2)
-                    .body(axum::body::Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .expect("request");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        async fn wait_for_rows(db: &DatabaseConnection, expected: u64) -> Vec<crate::models::audit_log::Model> {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if row_count(db).await >= expected {
+                    return AuditEntity::find()
+                        .all(db)
+                        .await
+                        .expect("load audit rows");
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("only {} audit rows after 3 s, expected {expected}", row_count(db).await);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
 
-        let rows = wait_for_rows(app.db(), 1).await;
-        assert_eq!(rows[0].actor, "unknown", "an unauthenticated write is still audited");
-        assert_eq!(rows[0].status, Some(403));
-        assert_eq!(rows[0].path.as_deref(), Some("/denied"));
-    }
+        #[tokio::test]
+        async fn mutating_json_write_is_audited_with_actor_and_body() {
+            let (app, router) = probe_router(true).await;
+            let body = r#"{"k":"v","n":3}"#;
+            let response = router
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/probe")
+                        .header("content-type", "application/json")
+                        // A one-shot request does not get Content-Length filled in
+                        // for us (hyper does that on real connections).
+                        .header("content-length", body.len())
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .expect("request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let echoed = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("read echo");
+            // The buffering middleware must not consume or alter the request.
+            assert_eq!(&echoed[..], body.as_bytes(), "handler received a different body");
 
-    #[tokio::test]
-    async fn reads_are_not_audited() {
-        let (app, router) = probe_router(true).await;
-        let response = router
-            .oneshot(
-                HttpRequest::builder()
-                    .method("GET")
-                    .uri("/probe")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .expect("request");
-        assert_eq!(response.status(), StatusCode::OK);
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        assert_eq!(row_count(app.db()).await, 0, "GET must not be audited");
-    }
+            let rows = wait_for_rows(app.db(), 1).await;
+            let row = &rows[0];
+            assert_eq!(row.actor, "admin");
+            assert_eq!(row.action, "post probe");
+            assert_eq!(row.resource, "probe");
+            assert_eq!(row.resource_id, None);
+            assert_eq!(row.method.as_deref(), Some("POST"));
+            assert_eq!(row.status, Some(200));
+            assert_eq!(row.after, Some(serde_json::json!({"k":"v","n":3})));
+            assert_eq!(row.before, None);
+        }
 
-    #[tokio::test]
-    async fn non_json_body_is_audited_without_the_after_column() {
-        let (app, router) = probe_router(true).await;
-        let response = router
-            .oneshot(
-                HttpRequest::builder()
-                    .method("POST")
-                    .uri("/probe")
-                    .header("content-type", "text/plain")
-                    .header("content-length", 5)
-                    .body(axum::body::Body::from("hello"))
-                    .unwrap(),
-            )
-            .await
-            .expect("request");
-        assert_eq!(response.status(), StatusCode::OK);
-        let echoed = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        assert_eq!(&echoed[..], b"hello");
+        #[tokio::test]
+        async fn refused_write_is_audited_without_an_actor() {
+            let (app, router) = probe_router(false).await;
+            let response = router
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/denied")
+                        .header("content-length", 2)
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .expect("request");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
-        let rows = wait_for_rows(app.db(), 1).await;
-        assert_eq!(rows[0].after, None, "a non-JSON body is not captured");
-    }
+            let rows = wait_for_rows(app.db(), 1).await;
+            assert_eq!(rows[0].actor, "unknown", "an unauthenticated write is still audited");
+            assert_eq!(rows[0].status, Some(403));
+            assert_eq!(rows[0].path.as_deref(), Some("/denied"));
+        }
 
-    #[tokio::test]
-    async fn retention_sweep_deletes_only_stale_rows() {
-        let db = test_db().await;
-        // Seed one stale row (beyond any plausible retention) and one fresh.
-        let stale = ActiveModel {
-            id: sea_orm::ActiveValue::NotSet,
-            created_at: sea_orm::ActiveValue::Set(chrono::Utc::now() - chrono::Duration::days(365)),
-            actor: sea_orm::ActiveValue::Set("old".into()),
-            action: sea_orm::ActiveValue::Set("put routing".into()),
-            resource: sea_orm::ActiveValue::Set("routing".into()),
-            ..Default::default()
-        };
-        let fresh = ActiveModel {
-            id: sea_orm::ActiveValue::NotSet,
-            created_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
-            actor: sea_orm::ActiveValue::Set("admin".into()),
-            action: sea_orm::ActiveValue::Set("put routing".into()),
-            resource: sea_orm::ActiveValue::Set("routing".into()),
-            ..Default::default()
-        };
-        use sea_orm::ActiveModelTrait;
-        stale.insert(&db).await.expect("insert stale");
-        fresh.insert(&db).await.expect("insert fresh");
+        #[tokio::test]
+        async fn reads_are_not_audited() {
+            let (app, router) = probe_router(true).await;
+            let response = router
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("GET")
+                        .uri("/probe")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("request");
+            assert_eq!(response.status(), StatusCode::OK);
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert_eq!(row_count(app.db()).await, 0, "GET must not be audited");
+        }
 
-        // retention 0 = keep forever
-        let deleted = run_retention_sweep(&db, 0).await.expect("sweep");
-        assert_eq!(deleted, 0);
-        assert_eq!(row_count(&db).await, 2);
+        #[tokio::test]
+        async fn non_json_body_is_audited_without_the_after_column() {
+            let (app, router) = probe_router(true).await;
+            let response = router
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/probe")
+                        .header("content-type", "text/plain")
+                        .header("content-length", 5)
+                        .body(axum::body::Body::from("hello"))
+                        .unwrap(),
+                )
+                .await
+                .expect("request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let echoed = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(&echoed[..], b"hello");
 
-        let deleted = run_retention_sweep(&db, 90).await.expect("sweep");
-        assert_eq!(deleted, 1, "only the year-old row is swept");
-        let rows = AuditEntity::find()
-            .all(&db)
-            .await
-            .expect("reload rows");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].actor, "admin");
-    }
+            let rows = wait_for_rows(app.db(), 1).await;
+            assert_eq!(rows[0].after, None, "a non-JSON body is not captured");
+        }
 
-    #[tokio::test]
-    async fn oversized_body_skips_capture_and_passes_through() {
-        let (app, router) = probe_router(true).await;
-        let response = router
-            .oneshot(
-                HttpRequest::builder()
-                    .method("POST")
-                    .uri("/probe")
-                    .header("content-length", "1000000")
-                    .body(axum::body::Body::from("tiny"))
-                    .unwrap(),
-            )
-            .await
-            .expect("request");
-        assert_eq!(response.status(), StatusCode::OK);
-        let echoed = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        assert_eq!(&echoed[..], b"tiny", "the body beyond the capture limit must pass through unread");
+        #[tokio::test]
+        async fn oversized_body_skips_capture_and_passes_through() {
+            let (app, router) = probe_router(true).await;
+            let response = router
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/probe")
+                        .header("content-length", "1000000")
+                        .body(axum::body::Body::from("tiny"))
+                        .unwrap(),
+                )
+                .await
+                .expect("request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let echoed = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(&echoed[..], b"tiny", "the body beyond the capture limit must pass through unread");
 
-        let rows = wait_for_rows(app.db(), 1).await;
-        assert_eq!(rows[0].after, None, "oversized bodies are audited without their content");
+            let rows = wait_for_rows(app.db(), 1).await;
+            assert_eq!(rows[0].after, None, "oversized bodies are audited without their content");
+        }
     }
 }

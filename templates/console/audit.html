@@ -1,0 +1,92 @@
+{% extends "console/layout.html" %}
+{% block title %}{{ "audit_page.title" | t }} · {{site_name|default('RustPBX')}}{% endblock %}
+{% block content %}
+<div class="p-6">
+    <div class="mx-auto max-w-6xl space-y-6">
+        <header class="space-y-1">
+            <h1 class="text-xl font-semibold text-slate-900">{{ "audit_page.title" | t }}</h1>
+            <p class="text-sm text-slate-500">{{ "audit_page.description" | t }}</p>
+        </header>
+
+        <form method="get" class="flex flex-wrap items-end gap-3 rounded-lg border border-slate-200 bg-white p-4">
+            <label class="flex flex-col gap-1">
+                <span class="text-xs font-semibold text-slate-500">{{ "audit_page.filter_actor" | t }}</span>
+                <input type="text" name="actor" value="{{ filter_actor }}"
+                    class="w-44 rounded-md border border-slate-200 px-2 py-1.5 text-sm text-slate-700 focus:border-sky-400 focus:outline-none"
+                    placeholder="{{ "audit_page.filter_actor_hint" | t }}" />
+            </label>
+            <label class="flex flex-col gap-1">
+                <span class="text-xs font-semibold text-slate-500">{{ "audit_page.filter_action" | t }}</span>
+                <input type="text" name="action" value="{{ filter_action }}"
+                    class="w-44 rounded-md border border-slate-200 px-2 py-1.5 text-sm text-slate-700 focus:border-sky-400 focus:outline-none"
+                    placeholder="{{ "audit_page.filter_action_hint" | t }}" />
+            </label>
+            <label class="flex flex-col gap-1">
+                <span class="text-xs font-semibold text-slate-500">{{ "audit_page.filter_resource" | t }}</span>
+                <input type="text" name="resource" value="{{ filter_resource }}"
+                    class="w-36 rounded-md border border-slate-200 px-2 py-1.5 text-sm text-slate-700 focus:border-sky-400 focus:outline-none"
+                    placeholder="{{ "audit_page.filter_resource_hint" | t }}" />
+            </label>
+            <label class="flex flex-col gap-1">
+                <span class="text-xs font-semibold text-slate-500">{{ "audit_page.filter_limit" | t }}</span>
+                <input type="number" name="limit" min="1" max="500" value="{{ limit }}"
+                    class="w-24 rounded-md border border-slate-200 px-2 py-1.5 text-sm text-slate-700 focus:border-sky-400 focus:outline-none" />
+            </label>
+            <button type="submit"
+                class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+                {{ "audit_page.filter_apply" | t }}
+            </button>
+        </form>
+
+        <div class="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+            <table class="min-w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+                    <tr>
+                        <th class="px-4 py-3">{{ "audit_page.time" | t }}</th>
+                        <th class="px-4 py-3">{{ "audit_page.actor" | t }}</th>
+                        <th class="px-4 py-3">{{ "audit_page.action" | t }}</th>
+                        <th class="px-4 py-3">{{ "audit_page.resource" | t }}</th>
+                        <th class="px-4 py-3">{{ "audit_page.status" | t }}</th>
+                        <th class="px-4 py-3">{{ "audit_page.source_ip" | t }}</th>
+                        <th class="px-4 py-3">{{ "audit_page.node" | t }}</th>
+                        <th class="px-4 py-3">{{ "audit_page.detail" | t }}</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for entry in entries %}
+                    <tr>
+                        <td class="whitespace-nowrap px-4 py-3 text-slate-600" data-utc-time>{{ entry.created_at }}</td>
+                        <td class="px-4 py-3 font-mono text-slate-900">{{ entry.actor }}</td>
+                        <td class="px-4 py-3 font-mono text-slate-700">{{ entry.action }}</td>
+                        <td class="px-4 py-3 text-slate-600">
+                            {{ entry.resource }}{% if entry.resource_id %}<span class="font-mono text-slate-400"> / {{ entry.resource_id }}</span>{% endif %}
+                        </td>
+                        <td class="px-4 py-3 text-slate-600">{{ entry.status | default('—') }}</td>
+                        <td class="px-4 py-3 font-mono text-slate-500">{{ entry.source_ip | default('—') }}</td>
+                        <td class="px-4 py-3 font-mono text-slate-500">{{ entry.node | default('—') }}</td>
+                        <td class="px-4 py-3">
+                            {% if entry.after_full %}
+                            <details>
+                                <summary class="cursor-pointer text-slate-600">
+                                    <code class="text-xs">{{ entry.after_preview }}</code>
+                                </summary>
+                                <pre class="mt-2 max-w-xl overflow-auto rounded bg-slate-50 p-2 text-xs text-slate-700">{{ entry.after_full }}</pre>
+                            </details>
+                            {% else %}
+                            <span class="text-slate-400">—</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% else %}
+                    <tr>
+                        <td colspan="8" class="px-4 py-8 text-center text-slate-400">
+                            {{ "audit_page.empty" | t }}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}

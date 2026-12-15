@@ -73,6 +73,7 @@ pub fn router(state: Arc<ConsoleState>) -> Router {
         .merge(sipflow::urls())
         .merge(notifications::urls())
         .merge(security::urls())
+        .merge(audit::page_urls())
         .merge(metrics::urls())
         .merge(reports::urls());
 
