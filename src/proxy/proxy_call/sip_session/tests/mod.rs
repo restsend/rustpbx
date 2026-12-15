@@ -2203,6 +2203,62 @@ async fn ivr_exec_explicit_ivr_name_keeps_direct_execution_available() {
 }
 
 #[tokio::test]
+async fn start_app_command_conference_queues_join_conference_after_answer() {
+    use crate::call::{DialDirection, Dialplan};
+    use crate::proxy::tests::common::{create_test_request, create_test_server};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+
+    let (server, _) = create_test_server().await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "alice",
+        None,
+        "rustpbx.com",
+        None,
+    );
+    let dialplan = Dialplan::new(
+        "conf-chain-session".to_string(),
+        request,
+        DialDirection::Inbound,
+    )
+    .with_caller("sip:alice@rustpbx.com".try_into().unwrap());
+    let (mut session, _handle, mut cmd_rx) = build_session_with_cmd_rx_on(server, dialplan).await;
+
+    let res = session
+        .process_start_app_command(
+            "conference".to_string(),
+            Some(serde_json::json!({ "id": "conf-8801" })),
+            false,
+            None,
+        )
+        .await;
+    assert!(res.success, "starting conference app must succeed: {res:?}");
+
+    let mut queued = Vec::new();
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        queued.push(cmd);
+    }
+    let answer_idx = queued
+        .iter()
+        .position(|c| match c {
+            CallCommand::Answer { .. } => true,
+            CallCommand::FromApplication { command } => {
+                matches!(command.as_ref(), CallCommand::Answer { .. })
+            }
+            _ => false,
+        })
+        .expect("starting conference app must synchronously queue Answer");
+    let join_idx = queued
+        .iter()
+        .position(|c| matches!(c, CallCommand::JoinConference { conf_id } if conf_id == "conf-8801"))
+        .expect("process_start_app_command must queue JoinConference for conf-8801");
+    assert!(
+        answer_idx < join_idx,
+        "JoinConference must be queued after Answer so media tracks exist, got: {queued:?}"
+    );
+}
+
+#[tokio::test]
 async fn ivr_exec_requires_exactly_one_target_selector() {
     use crate::call::{DialDirection, Dialplan};
     use crate::proxy::tests::common::{create_test_request, create_test_server};
