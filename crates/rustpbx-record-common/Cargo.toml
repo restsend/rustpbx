@@ -1,6 +1,6 @@
 [package]
 name = "rustpbx-record-common"
-version = "0.5.2-rc"
+version = "0.5.2"
 edition = "2024"
 description = "RustPBX component: record-common"
 license = "MIT"

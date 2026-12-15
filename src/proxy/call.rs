@@ -87,6 +87,7 @@ pub trait CallRouter: Send + Sync {
         route_invite: Box<dyn RouteInvite>,
         caller: &SipUser,
         cookie: &TransactionCookie,
+        server: &crate::proxy::server::SipServerInner,
     ) -> Result<Dialplan, RouteError>;
 }
 
@@ -1983,13 +1984,37 @@ impl CallModule {
             )?;
 
         let dialplan = if let Some(resolver) = self.inner.server.call_router.as_ref() {
-            resolver
-                .resolve(&tx.original, route_invite, caller, &cookie)
+            match resolver
+                .resolve(&tx.original, route_invite, caller, &cookie, &self.inner.server)
                 .await
+            {
+                Ok(plan) => plan,
+                Err(err) if err.status.is_none() => {
+                    debug!(
+                        error = %err.error,
+                        "call_router returned non-terminal error (not_handled / fallback_to_static); falling back to default_resolve"
+                    );
+                    let fallback_route_invite = compose_route_invites(
+                        &self.inner.server,
+                        self.inner.routing_state.clone(),
+                    )
+                    .map_err(|e| {
+                        RouteError {
+                            error: e,
+                            status: None,
+                            extensions: None,
+                        }
+                        .with_code(&crate::proxy::error_catalog::CREATE_ROUTE_INVITE_FAILED)
+                    })?;
+                    self.default_resolve(&tx.original, fallback_route_invite, caller, &cookie)
+                        .await?
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             self.default_resolve(&tx.original, route_invite, caller, &cookie)
-                .await
-        }?;
+                .await?
+        };
 
         let mut dialplan = dialplan;
 
@@ -2046,10 +2071,20 @@ impl CallModule {
                                 if let Some(dest) = loc.destination.clone() {
                                     debug!(
                                         aor = %target.aor,
+                                        contact = %loc.aor,
                                         destination = %dest,
                                         webrtc = loc.supports_webrtc,
-                                        "resolved target destination via locator"
+                                        "resolved target contact and destination via locator"
                                     );
+                                    // Preserve the logical AoR in `registered_aor` and rewrite
+                                    // `target.aor` to the registered Contact URI so the outbound
+                                    // INVITE Request-URI matches the UA's registered Contact
+                                    // (RFC 3261 §10.2 / §16.5), identical to `default_resolve`.
+                                    target.registered_aor = loc
+                                        .registered_aor
+                                        .clone()
+                                        .or_else(|| Some(target.aor.clone()));
+                                    target.aor = loc.aor.clone();
                                     target.destination = Some(dest);
                                     target.supports_webrtc = loc.supports_webrtc;
                                     if target.transport.is_none() {
@@ -2062,7 +2097,6 @@ impl CallModule {
                                     // directly — a blackhole whenever the
                                     // registration lives on another cluster node
                                     // (2026-12-03 dev finding, F5).
-                                    target.registered_aor = loc.registered_aor.clone();
                                     target.home_proxy = loc.home_proxy.clone();
                                 }
                             }

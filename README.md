@@ -42,10 +42,10 @@ RustPBX ships as four Docker images — the same core, with more addons baked in
 | Contact Center | `docker.cnb.cool/miuda.ai/rustpbx:cc` | + agents, skill groups, ACD, wallboards |
 
 ```bash
-# e.g. run the Contact Center edition
+# e.g. run the Contact Center edition (pin a release with the versioned tag)
 docker run -d --name rustpbx --net host \
   -v $(pwd)/config.toml:/app/config.toml \
-  docker.cnb.cool/miuda.ai/rustpbx:cc --conf /app/config.toml
+  docker.cnb.cool/miuda.ai/rustpbx:cc-0.5.2 --conf /app/config.toml
 ```
 
 > Commercial editions run in trial mode out of the box; set `[licenses]` in
@@ -117,9 +117,12 @@ base_path = "/console"
 
 | | |
 |---|---|
-| **SIP & Media** | Full SIP stack (UDP/TCP/WS/TLS/WebRTC), RTP relay & transcoding, NAT traversal, TLS/SRTP with auto ACME certs |
+| **SIP & Media** | Full SIP stack (UDP/TCP/WS/TLS/WebRTC), 100rel/PRACK, RTP relay & transcoding, NAT traversal, TLS/SRTP with auto ACME certs |
 | **Routing & Control** | HTTP Router (webhook routing decisions), RWI WebSocket (real-time call control), Queue/ACD |
 | **AI-Native** | AI agents as native call participants — listen, speak, barge, transfer via WebSocket |
+| **Encryption at rest** | Field-level encryption for CDR rows and sensitive config values (pluggable cipher backends, zero migration), read-path masking |
+| **Zero-downtime upgrades** | Built-in rolling handover — sub-second port handover, in-dialog relaying, registration handoff, ACD-aware eviction |
+| **Multi-node** | Cross-node attended transfers & session-id correlation, cluster CDR single-writer, DB-backed locator with serialized registration recovery |
 | **Recording & Analytics** | SipFlow unified SIP+RTP capture, offline transcription (SenseVoice), CDR webhooks |
 | **Operations** | Built-in Web Console & WebRTC phone, RBAC, Prometheus metrics, OpenTelemetry |
 

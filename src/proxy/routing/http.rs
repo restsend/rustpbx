@@ -4,14 +4,14 @@ use crate::call::{
     TrunkContext, build_sip_uri,
 };
 use crate::config::{
-    DialplanHints, HttpRouterConfig, MediaProxyMode, RecordingAutoStartAt, RtpConfig,
+    DialplanHints, HttpRouterConfig, MediaProxyMode, RecordingAutoStartAt,
 };
 use crate::proxy::call::{CallRouter, RouteError, apply_allowed_codecs};
 use crate::proxy::data::ProxyDataContext;
 use crate::proxy::routing::TrunkConfig;
+use crate::proxy::server::SipServerInner;
 use super::RetryPolicy;
 use anyhow::{Result, anyhow};
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use rsipstack::sip::prelude::*;
 use rsipstack::transport::SipConnection;
@@ -24,10 +24,6 @@ use tracing::{error, info};
 
 pub struct HttpCallRouter {
     pub config: HttpRouterConfig,
-    pub rtp_config: ArcSwap<RtpConfig>,
-    pub default_media_proxy_mode: ArcSwap<MediaProxyMode>,
-    pub enable_latching: bool,
-    pub probation_max_packets: Option<u8>,
     pub client: reqwest::Client,
     /// Trunk registry, so a target can name a trunk to dial through.
     pub data_context: Arc<ProxyDataContext>,
@@ -36,10 +32,6 @@ pub struct HttpCallRouter {
 impl HttpCallRouter {
     pub fn new(
         config: HttpRouterConfig,
-        rtp_config: ArcSwap<RtpConfig>,
-        default_media_proxy_mode: ArcSwap<MediaProxyMode>,
-        enable_latching: bool,
-        probation_max_packets: Option<u8>,
         data_context: Arc<ProxyDataContext>,
     ) -> Self {
         let mut builder = reqwest::Client::builder();
@@ -54,10 +46,6 @@ impl HttpCallRouter {
         }
         Self {
             config,
-            rtp_config,
-            default_media_proxy_mode,
-            enable_latching,
-            probation_max_packets,
             client: builder.build().unwrap_or_default(),
             data_context,
         }
@@ -262,6 +250,7 @@ impl CallRouter for HttpCallRouter {
         _route_invite: Box<dyn RouteInvite>,
         caller: &SipUser,
         cookie: &TransactionCookie,
+        server: &SipServerInner,
     ) -> Result<Dialplan, RouteError> {
         let source_trunk = cookie.get_extension::<TrunkContext>().map(|ctx| ctx.name.clone());
         let direction = if source_trunk.is_some() {
@@ -332,7 +321,6 @@ impl CallRouter for HttpCallRouter {
             Err(e) => {
                 let elapsed = start.elapsed();
                 let err_str = e.to_string();
-                let is_status_error = err_str.contains("HTTP returned");
                 error!(
                     %call_id,
                     from = %payload.from,
@@ -341,9 +329,9 @@ impl CallRouter for HttpCallRouter {
                     "HTTP router error: {}",
                     err_str
                 );
-                if is_status_error && self.config.fallback_to_static {
+                if self.config.fallback_to_static {
                     return Err(RouteError {
-                        error: anyhow!("HTTP router returned error"),
+                        error: anyhow!("HTTP router failed: {}", err_str),
                         status: None,
                         extensions: None,
                     }
@@ -597,87 +585,39 @@ impl CallRouter for HttpCallRouter {
                 let mut dialplan = Dialplan::new(session_id, original.clone(), direction)
                     .with_session_id_enabled(true);
 
-                // Start from server defaults (including `default_network_profile`
-                // when configured, mirroring `SipServer::default_media_config`),
-                // then let HTTP router override individual fields.
-                let rtp_cfg = self.rtp_config.load();
-                dialplan.media.proxy_mode = **self.default_media_proxy_mode.load();
-                dialplan.media.external_ip = rtp_cfg.external_ip.clone();
-                dialplan.media.bind_ip = rtp_cfg.bind_ip.clone();
-                dialplan.media.rtp_start_port = rtp_cfg.start_port;
-                dialplan.media.rtp_end_port = rtp_cfg.end_port;
-                dialplan.media.webrtc_port_start = rtp_cfg.webrtc_start_port;
-                dialplan.media.webrtc_port_end = rtp_cfg.webrtc_end_port;
-                dialplan.media.ice_servers = rtp_cfg.ice_servers.clone();
-                dialplan.media.enable_latching = self.enable_latching;
-                dialplan.media.probation_max_packets = self.probation_max_packets;
-                dialplan.media.ice_lite = rtp_cfg.ice_lite;
-                let network_state = self.data_context.trunk_registrar().network_state();
-                if let Some((_, default_profile, proxy)) = network_state.as_ref() {
-                    dialplan.media.external_ip = default_profile.external_ip.clone();
-                    dialplan.media.bind_ip = Some(
-                        default_profile
-                            .effective_bind_ip(&proxy.addr, rtp_cfg.bind_ip.as_deref())
-                            .to_string(),
-                    );
-                    if let Some(start) = default_profile.rtp_start_port {
-                        dialplan.media.rtp_start_port = Some(start);
-                    }
-                    if let Some(end) = default_profile.rtp_end_port {
-                        dialplan.media.rtp_end_port = Some(end);
-                    }
-                    dialplan.media.sip_contact = Some(default_profile.sip_contact_config());
-                }
+                // Start from server defaults (including `default_network_profile`),
+                // using the exact same `SipServerInner` profile helpers as static
+                // routing, transfers, and RWI originates.
+                dialplan.media = server.default_media_config();
+
                 // Caller-leg network (toward the arrival carrier), mirroring
-                // the static matcher (call.rs): seeded from the global /
-                // default-profile baseline, overridden only by the arrival
-                // trunk's profile and explicit IPs (isolated from B-leg
-                // `rtp_config` / target-trunk overrides).
-                dialplan.caller_media_network = {
-                    let mut caller_media = dialplan.media.clone();
-                    if let Some(trunk) = arrival_trunk.as_ref()
-                        && (trunk.profile.is_some()
-                            || trunk.external_ip.is_some()
-                            || trunk.bind_ip.is_some())
-                    {
-                        if let Some(id) = trunk.profile.as_deref() {
-                            // Same live view the dial-time profile resolution
-                            // uses; refreshed on every reload.
-                            if let Some((profiles, default_profile, proxy)) = network_state.as_ref()
-                            {
-                                let profile = profiles
-                                    .iter()
-                                    .find(|p| p.id == id)
-                                    .unwrap_or(default_profile);
-                                caller_media.external_ip = profile.external_ip.clone();
-                                caller_media.bind_ip = Some(
-                                    profile
-                                        .effective_bind_ip(&proxy.addr, rtp_cfg.bind_ip.as_deref())
-                                        .to_string(),
-                                );
-                                if let Some(start) = profile.rtp_start_port {
-                                    caller_media.rtp_start_port = Some(start);
-                                }
-                                if let Some(end) = profile.rtp_end_port {
-                                    caller_media.rtp_end_port = Some(end);
-                                }
-                            }
-                        }
-                        if let Some(ip) = trunk.external_ip.clone() {
-                            caller_media.external_ip = Some(ip);
-                        }
-                        if let Some(ip) = trunk.bind_ip.clone() {
-                            caller_media.bind_ip = Some(ip);
-                        }
-                    }
-                    crate::call::MediaNetworkConfig::from(&caller_media)
+                // the static matcher (call.rs): seeded from the default-profile
+                // baseline, overridden only by the arrival trunk's profile and
+                // explicit IPs (isolated from B-leg `rtp_config` / target-trunk
+                // overrides).
+                dialplan.caller_media_network = if let Some(trunk) = arrival_trunk.as_ref()
+                    && (trunk.profile.is_some()
+                        || trunk.external_ip.is_some()
+                        || trunk.bind_ip.is_some())
+                {
+                    let profile = server.resolve_network_profile(
+                        trunk.profile.as_deref(),
+                        trunk.external_ip.as_deref(),
+                        trunk.bind_ip.as_deref(),
+                    );
+                    server.media_network_for_profile(&profile)
+                } else {
+                    crate::call::MediaNetworkConfig::from(&dialplan.media)
                 };
+
                 // Call-wide B-leg override: parallel dialing carries no per-attempt hints.
-                if rtp_bind_ip.is_some() {
-                    dialplan.media.bind_ip = rtp_bind_ip;
-                }
-                if rtp_external_ip.is_some() {
-                    dialplan.media.external_ip = rtp_external_ip;
+                if rtp_bind_ip.is_some() || rtp_external_ip.is_some() {
+                    let profile = server.resolve_network_profile(
+                        response_profile.as_deref(),
+                        rtp_external_ip.as_deref(),
+                        rtp_bind_ip.as_deref(),
+                    );
+                    server.apply_network_profile_to_media(&profile, &mut dialplan.media);
                 }
 
                 if let Some(uri) = dialplan_caller {

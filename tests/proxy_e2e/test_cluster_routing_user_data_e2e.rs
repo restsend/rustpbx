@@ -31,6 +31,7 @@
 //! production, so the tests do not depend on broadcast timing.
 
 use crate::common::test_ua::{TestUa, TestUaConfig, TestUaEvent};
+use crate::common::wait::wait_until;
 use anyhow::{Result, anyhow};
 use rustpbx::config::{ClusterConfig, ClusterPeer, MediaProxyMode, ProxyConfig};
 use rustpbx::proxy::acl::AclModule;
@@ -187,6 +188,45 @@ async fn start_server(
         run.serve().await.ok();
     });
     Ok(server)
+}
+
+async fn wait_for_servers_ready(
+    server_a: &rustpbx::proxy::server::SipServer,
+    server_b: &rustpbx::proxy::server::SipServer,
+) -> Result<()> {
+    wait_until(Duration::from_secs(3), || async {
+        !server_a.inner.local_listen_addrs.is_empty()
+            && !server_b.inner.local_listen_addrs.is_empty()
+    })
+    .await
+    .map_err(|_| anyhow!("cluster servers did not bind their listeners"))
+}
+
+async fn wait_for_registrations(
+    server: &rustpbx::proxy::server::SipServer,
+    usernames: &[String],
+) -> Result<()> {
+    let aors: Vec<rsipstack::sip::Uri> = usernames
+        .iter()
+        .map(|u| format!("sip:{u}@127.0.0.1").parse())
+        .collect::<std::result::Result<_, _>>()?;
+    wait_until(Duration::from_secs(3), || async {
+        for aor in &aors {
+            if server
+                .inner
+                .locator
+                .lookup(aor)
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .map_err(|_| anyhow!("registrations {usernames:?} did not become visible in locator"))
 }
 
 async fn create_ua(username: &str, proxy_addr: SocketAddr, port: u16) -> Result<TestUa> {
@@ -373,18 +413,26 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         records,
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_servers_ready(&server_a, &server_b).await?;
 
     let proxy_a: SocketAddr = format!("127.0.0.1:{}", port_a).parse()?;
     let proxy_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse()?;
     let ua_port = |seed: u16| portpicker::pick_unused_port().unwrap_or(seed);
 
     // Usernames are unique: the locator DB is shared, duplicates fork the dial.
-    let alice_root = Arc::new(create_ua(&format!("alice_root_{tag}"), proxy_a, ua_port(27110)).await?);
-    let bob_root = create_ua(&format!("bob_root_{tag}"), proxy_a, ua_port(27112)).await?;
-    let alice_back = Arc::new(create_ua(&format!("alice_back_{tag}"), proxy_a, ua_port(27114)).await?);
-    let delta_b = create_ua(&format!("delta_{tag}"), proxy_b, ua_port(27116)).await?;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let alice_root_name = format!("alice_root_{tag}");
+    let bob_root_name = format!("bob_root_{tag}");
+    let alice_back_name = format!("alice_back_{tag}");
+    let delta_name = format!("delta_{tag}");
+    let alice_root = Arc::new(create_ua(&alice_root_name, proxy_a, ua_port(27110)).await?);
+    let bob_root = create_ua(&bob_root_name, proxy_a, ua_port(27112)).await?;
+    let alice_back = Arc::new(create_ua(&alice_back_name, proxy_a, ua_port(27114)).await?);
+    let delta_b = create_ua(&delta_name, proxy_b, ua_port(27116)).await?;
+    wait_for_registrations(
+        &server_a,
+        &[alice_root_name, bob_root_name, alice_back_name, delta_name],
+    )
+    .await?;
 
     let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
     let reentry_headers = vec![(CORRELATION_HEADER.to_string(), ROOT.to_string())];
@@ -590,7 +638,7 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
         "delta1_xg", "delta2_xg", generated_dir.path(), records,
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_servers_ready(&server_a, &server_b).await?;
 
     let proxy_a: SocketAddr = format!("127.0.0.1:{}", port_a).parse()?;
     let proxy_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse()?;
@@ -601,7 +649,17 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
     let alice = Arc::new(create_ua("alice_xg", proxy_a, ua_port(27224)).await?);
     let delta1 = create_ua("delta1_xg", proxy_b, ua_port(27226)).await?;
     let delta2 = create_ua("delta2_xg", proxy_b, ua_port(27228)).await?;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_registrations(
+        &server_a,
+        &[
+            "alice0_xg".to_string(),
+            "bob0_xg".to_string(),
+            "alice_xg".to_string(),
+            "delta1_xg".to_string(),
+            "delta2_xg".to_string(),
+        ],
+    )
+    .await?;
 
     let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
     let reentry_headers = vec![(CORRELATION_HEADER.to_string(), ROOT.to_string())];
@@ -670,10 +728,19 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
     .await?;
     check_round(&a1.payload, &v1, "round-1 answered");
 
-    // Let the dispatch re-INVITE (bridge delta1 into the customer dialog)
-    // settle before hanging up — a BYE crossing the in-flight re-INVITE
-    // leaks the agent leg (see AGENTS "派发桥接挂断竞态").
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Wait for node A to finish bridging delta1 into the customer dialog
+    // before hanging up — a BYE crossing the in-flight bridge can leak the
+    // agent leg.
+    let q1 = wait_for_event(
+        &events_a,
+        "round-1 queue_agent_connected",
+        |event| {
+            event.event_type == "queue_agent_connected"
+                && event.call_id.as_deref() == Some(ra1.as_str())
+        },
+    )
+    .await?;
+    check_round(&q1.payload, &v1, "round-1 queue_agent_connected");
     alice.hangup(&r1).await?;
     wait_for_owner_removal(&owners, &ra1).await?;
     wait_for_owner_removal(&owners, &agent1).await?;
@@ -754,7 +821,16 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
         assert_ne!(gv, "s34-xg_1", "{t} leaked the round-1 value");
     }
 
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let q2 = wait_for_event(
+        &events_a,
+        "round-2 queue_agent_connected",
+        |event| {
+            event.event_type == "queue_agent_connected"
+                && event.call_id.as_deref() == Some(ra2.as_str())
+        },
+    )
+    .await?;
+    check_round(&q2.payload, &v2, "round-2 queue_agent_connected");
     alice.hangup(&r2).await?;
     wait_for_owner_removal(&owners, &ra2).await?;
     wait_for_owner_removal(&owners, &agent2).await?;

@@ -1271,10 +1271,6 @@ impl SipServerBuilder {
         {
             call_router = Some(Box::new(crate::proxy::routing::http::HttpCallRouter::new(
                 http_router_config.clone(),
-                ArcSwap::new(Arc::new(rtp_config.clone())),
-                ArcSwap::new(Arc::new(self.config.media_proxy)),
-                self.config.enable_latching,
-                self.config.latching_probation_max_packets,
                 data_context.clone(),
             )));
         }
