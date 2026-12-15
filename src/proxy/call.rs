@@ -1443,6 +1443,20 @@ impl CallModule {
             dialplan.extensions.insert(crate::call::cookie::ClusterChildLeg);
         }
 
+        // The node that dispatched this leg may say that its own session has
+        // the call's full-call recorder running (a generated From parameter,
+        // trusted only from a cluster peer). The recording policy honours it:
+        // one whole-call recording per call, made by its owner.
+        if crate::proxy::proxy_call::sip_session::SipSession::from_cluster_peer(
+            &self.inner.server,
+            cookie,
+        ) && crate::call::session_id::owner_records_the_call(original)
+        {
+            dialplan
+                .extensions
+                .insert(crate::call::cookie::OwnerRecordsCall);
+        }
+
         // Recording shape: classified once, here, from the settled direction
         // (and the cluster-child fact above). Every later recording decision
         // for the call reads this marker instead of re-deriving one.
@@ -1660,14 +1674,20 @@ impl CallModule {
             // full-call recorder is "configured to run" once recording is on
             // for the call, auto start is on, and the routed app is not
             // exempted — whether the session then manages to install it is
-            // not knowable here.
+            // not knowable here. It also counts when the session that owns
+            // the call runs it and dispatched this leg saying so: the call
+            // is recorded, by its owner.
             let routed_app = match &dialplan.flow {
                 crate::call::DialplanFlow::Application { app_name, .. } => Some(app_name.as_str()),
                 _ => None,
             };
-            let full_call_auto = dialplan.recording.enabled
+            let full_call_auto = (dialplan.recording.enabled
                 && dialplan.recording.auto_start
-                && policy.auto_start_covers_app(routed_app);
+                && policy.auto_start_covers_app(routed_app))
+                || dialplan
+                    .extensions
+                    .get::<crate::call::cookie::OwnerRecordsCall>()
+                    .is_some();
             dialplan
                 .extensions
                 .insert(crate::call::EffectiveRecordingPolicy { policy, full_call_auto });
@@ -1685,6 +1705,22 @@ impl CallModule {
             Some(policy) => policy,
             None => return dialplan,
         };
+
+        // One whole-call recording per call, made by the session that owns
+        // it. When the node that dispatched this leg has the call's recorder
+        // running it says so, and this leg makes no second file of the call
+        // — a partial one, never merged with the owner's. `cluster_child_leg
+        // = true` asks this node for a copy of its own regardless.
+        if dialplan
+            .extensions
+            .get::<crate::call::cookie::OwnerRecordsCall>()
+            .is_some()
+            && policy.scope_decision(&crate::config::RecordingScope::ClusterChildLeg)
+                != RecordingScopeDecision::Record
+        {
+            dialplan.recording.enabled = false;
+            return dialplan;
+        }
 
         if dialplan.recording.enabled && dialplan.recording.option.is_some() {
             return dialplan;

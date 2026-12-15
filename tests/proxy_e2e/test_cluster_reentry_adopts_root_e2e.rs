@@ -485,6 +485,24 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         .session_id()
         .to_string();
     assert_ne!(agent_id, fourth_id);
+    // Whole-call recording belongs to the node that owns the call. The
+    // dispatching node's session (IVR → queue) records it; the session the
+    // agent's node adopted for the call makes no second file of it.
+    let adopted = registry_b
+        .get_handle_by_dialog(&agent_dialog.call_id)
+        .expect("the registration node owns the adopted session");
+    assert_eq!(
+        active_recording_path(&adopted).await?,
+        None,
+        "an adopted cluster child leg is not recorded by its own node"
+    );
+    let dispatching = registry_a
+        .get_handle_by_dialog(&fourth.call_id)
+        .expect("the dispatching node owns the root session");
+    assert!(
+        active_recording_path(&dispatching).await?.is_some(),
+        "the node that owns the call records it"
+    );
     alice2.hangup(&fourth).await?;
     wait_for_owner_removal(owners, &fourth_id).await?;
     wait_for_owner_removal(owners, &agent_id).await?;
@@ -517,16 +535,29 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
             })
         );
         assert_eq!(cdr.session_id.as_deref(), Some(ROOT));
-        let recording_file = cdr
+        let own_recording = cdr
             .recorder
             .iter()
             .map(|media| std::path::Path::new(&media.path))
-            .find(|path| path.starts_with(recording_dir.path()) && path.extension().is_some_and(|ext| ext == "wav"))
-            .expect("completed CDR must reference its own recording");
-        assert!(
-            recording_file.metadata()?.len() >= 44,
-            "expected finalized WAV"
-        );
+            .find(|path| {
+                path.starts_with(recording_dir.path())
+                    && path.extension().is_some_and(|ext| ext == "wav")
+            });
+        if cdr.call_id == agent_id {
+            // The session the agent's node adopted for the call makes no
+            // recording of its own: the call's recording is the dispatching
+            // node's (`fourth_id`).
+            assert!(
+                own_recording.is_none(),
+                "an adopted cluster child leg leaves the recording to the node that owns the call"
+            );
+        } else {
+            let recording_file = own_recording.expect("completed CDR must reference its own recording");
+            assert!(
+                recording_file.metadata()?.len() >= 44,
+                "expected finalized WAV"
+            );
+        }
         recorded.insert(cdr.call_id);
     }
     assert_eq!(

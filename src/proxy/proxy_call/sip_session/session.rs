@@ -17558,6 +17558,22 @@ impl SipSession {
         let wire_session_id = (!split_peer_dispatch)
             .then(|| self.session_id_for_outgoing_leg())
             .flatten();
+        // Say on an agent leg sent to another node whether this session has
+        // the call's full-call recorder running, so that the node taking the
+        // leg makes no second recording of the call (see
+        // `call::session_id::OWNER_RECORDS_FROM_PARAM`). Agent legs only: for
+        // those this session owns the call for as long as the leg lives.
+        let owner_records_call = route_via_home_proxy
+            && matches!(
+                purpose,
+                Some(crate::call::domain::LegPurpose::Agent)
+            )
+            && self
+                .context
+                .dialplan
+                .extensions
+                .get::<crate::call::EffectiveRecordingPolicy>()
+                .is_some_and(|recording| recording.full_call_auto);
         // Wire form of the session id for the INVITE below: native short ids
         // are appended here as a raw Session-ID header (rsipstack's
         // InviteOption.session_id validation only accepts 32 hex chars).
@@ -17711,6 +17727,12 @@ impl SipSession {
                 .chain(split_peer_dispatch.then(|| {
                     rsipstack::sip::Param::Other(
                         crate::call::session_id::PEER_REENTRY_FROM_PARAM.into(),
+                        None,
+                    )
+                }))
+                .chain(owner_records_call.then(|| {
+                    rsipstack::sip::Param::Other(
+                        crate::call::session_id::OWNER_RECORDS_FROM_PARAM.into(),
                         None,
                     )
                 }))

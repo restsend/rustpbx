@@ -99,6 +99,9 @@ fn a_policy_without_scopes_inherits_for_every_shape() {
     let mut three_way = internal();
     three_way.mark_three_way();
     assert_eq!(decided(&policy, &three_way), Inherit);
+    // An adopted leg included: whether the owning node records the call is
+    // said by that node, not guessed from the shape.
+    assert_eq!(decided(&policy, &child_leg()), Inherit);
 }
 
 #[test]
@@ -148,7 +151,9 @@ fn three_way_overrides_the_base_scopes() {
 
 /// The node that owns a cluster call already records it; an adopted child
 /// leg can be kept out of the generic recording without touching the rules
-/// for calls this node owns.
+/// for calls this node owns. Whether the owning node records the call is
+/// not for the scope to guess: the dispatching node says so (see
+/// `OwnerRecordsCall`), and only then does the adopted leg yield.
 #[test]
 fn a_cluster_child_leg_can_be_excluded_from_the_generic_recording() {
     let policy = rules(&[("whole_call", true), ("cluster_child_leg", false)]);
@@ -160,6 +165,10 @@ fn a_cluster_child_leg_can_be_excluded_from_the_generic_recording() {
     let inverted = rules(&[("whole_call", false), ("cluster_child_leg", true)]);
     assert_eq!(decided(&inverted, &child), Record);
     assert_eq!(decided(&inverted, &plain(CallBaseShape::Inbound)), Skip);
+
+    // With nothing said about adopted legs, the rules of this node apply.
+    let policy = rules(&[("whole_call", true)]);
+    assert_eq!(decided(&policy, &child), Record);
 }
 
 #[test]
@@ -314,6 +323,118 @@ async fn records(plan: crate::call::Dialplan, server: &Arc<crate::proxy::server:
         .enabled
 }
 
+/// A plan as the node that dispatched this leg left it: saying it has the
+/// call's full-call recorder running.
+fn owner_records(mut plan: crate::call::Dialplan) -> crate::call::Dialplan {
+    plan.extensions.insert(crate::call::cookie::OwnerRecordsCall);
+    plan
+}
+
+/// One whole-call recording per call, made by the session that owns it.
+/// When the node that dispatched a leg has the call's recorder running and
+/// says so, the leg makes no second file of the call; the addons still
+/// learn that the call is recorded — only this leg's own recorder is off.
+#[tokio::test]
+async fn a_leg_whose_owner_records_the_call_is_not_recorded_again() {
+    let (server, config) = server().await;
+    let module = CallModule::new(config.clone(), server.clone());
+    // Nothing said: this node's rules apply, as they always did.
+    assert!(records(plan(&server, &config, &rules(&[]), "bob", REALM).await, &server, &config).await);
+
+    let applied = module.apply_recording_policy(
+        owner_records(plan(&server, &config, &rules(&[]), "bob", REALM).await),
+        &caller(),
+    );
+    assert!(!applied.recording.enabled, "the owner records the call");
+    let in_force = applied
+        .extensions
+        .get::<crate::call::EffectiveRecordingPolicy>()
+        .expect("the policy is still stamped for addons");
+    assert!(in_force.full_call_auto, "the call is recorded — by its owner");
+    assert_eq!(in_force.policy.enabled, Some(true));
+
+    // A route that came with its recorder already built does not get past it.
+    let prebuilt = owner_records(plan(&server, &config, &rules(&[("cluster_child_leg", false)]), "bob", REALM).await);
+    assert!(prebuilt.recording.enabled, "the hint preset it");
+    assert!(!records(prebuilt, &server, &config).await);
+
+    // Asked for a copy of its own, the node records the leg.
+    let asked = owner_records(
+        plan(&server, &config, &rules(&[("cluster_child_leg", true)]), "bob", REALM).await,
+    );
+    assert!(records(asked, &server, &config).await);
+}
+
+/// The dispatcher's word is read behind the cluster-peer seam: an external
+/// INVITE with the parameter planted on its From is not believed.
+#[tokio::test]
+async fn the_owner_records_fact_comes_from_a_cluster_peer_only() {
+    let (mut server, config) = server().await;
+    let peer: std::net::IpAddr = "192.0.2.44".parse().unwrap();
+    Arc::get_mut(&mut server).expect("server not shared yet").cluster_peer_ips = vec![peer];
+    let module = CallModule::new(config.clone(), server.clone());
+
+    fn request(markers: usize) -> rsipstack::sip::Request {
+        use rsipstack::sip::{Header, Param, ToTypedHeader};
+        let mut request = create_test_request(
+            rsipstack::sip::Method::Invite,
+            "alice",
+            None,
+            REALM,
+            None,
+        );
+        request.uri = format!("sip:bob@{REALM}").parse().unwrap();
+        request
+            .headers
+            .retain(|header| !matches!(header, rsipstack::sip::Header::To(_)));
+        request.headers.push(
+            rsipstack::sip::typed::To {
+                display_name: None,
+                uri: format!("sip:bob@{REALM}").parse().unwrap(),
+                params: vec![],
+            }
+            .into(),
+        );
+        for header in request.headers.iter_mut() {
+            if let Header::From(from) = header {
+                let mut from = from.typed().unwrap();
+                from.params.extend((0..markers).map(|_| {
+                    Param::Other(
+                        crate::call::session_id::OWNER_RECORDS_FROM_PARAM.into(),
+                        None,
+                    )
+                }));
+                *header = from.into();
+                break;
+            }
+        }
+        request
+    }
+    fn cookie_from(ip: &str) -> TransactionCookie {
+        let cookie = TransactionCookie::default();
+        cookie.insert_extension(crate::call::CallerPeerContext(format!("{ip}:5060")));
+        cookie
+    }
+    async fn owner_said(
+        module: &CallModule,
+        request: rsipstack::sip::Request,
+        cookie: &TransactionCookie,
+    ) -> bool {
+        module
+            .default_resolve(&request, Box::new(PolicyRouteInvite(None)), &caller(), cookie)
+            .await
+            .expect("the plan must be built")
+            .extensions
+            .get::<crate::call::cookie::OwnerRecordsCall>()
+            .is_some()
+    }
+
+    assert!(owner_said(&module, request(1), &cookie_from("192.0.2.44")).await, "a cluster peer's word");
+    assert!(!owner_said(&module, request(1), &cookie_from("192.0.2.99")).await, "not a cluster peer");
+    assert!(!owner_said(&module, request(0), &cookie_from("192.0.2.44")).await, "the peer said nothing");
+    assert!(!owner_said(&module, request(2), &cookie_from("192.0.2.44")).await, "not a generated From");
+}
+
 #[tokio::test]
 async fn the_shape_is_tagged_when_the_plan_is_built() {
     let (server, config) = server().await;
@@ -393,6 +514,12 @@ async fn a_scope_rule_decides_over_the_selectors() {
 /// Joining a conference applies the `three_way` rule to a session's own
 /// recording: `false` ends it for everyone, `true` keeps exactly the file of
 /// the session that created the room, no rule changes nothing.
+fn child_leg() -> CallShape {
+    let mut child = plain(CallBaseShape::Inbound);
+    child.cluster_child_leg = true;
+    child
+}
+
 #[test]
 fn a_conference_join_ends_the_own_recording_per_the_three_way_rule() {
     let mut conference = internal();

@@ -387,9 +387,14 @@ above apply — so a policy without `scopes` behaves exactly as before.
 - `three_way = false`: conferences are not recorded. `three_way = true`: the conference is
   recorded as **one** file, by the first session to join that has a recording of its own;
   the other participants end their own recordings when they join.
-- `cluster_child_leg`: in a cluster, a leg this node adopted for a call another node owns.
-  The owning node already records the call, so this scope keeps the adopted leg out of the
-  generic recording.
+- `cluster_child_leg`: in a cluster, a queue's agent leg this node took for a call another
+  node dispatched. **One whole-call recording per call, made by the node that owns the call:**
+  when the dispatching node has the call's full-call recorder running it says so on the leg,
+  and this node records nothing of it — neither a second full-call file nor, for the contact
+  center, an agent segment on top of it. Only when the dispatching node does not record the
+  call do this node's own rules apply to the leg. `cluster_child_leg = true` asks this node
+  for a copy of its leg regardless; `false` never records one. Both nodes need this version:
+  a leg from an older dispatcher is recorded by this node's rules, as before.
 - `agent_leg` (contact center builds): whether an agent's leg is recorded as its own
   segment. It yields when the call's full-call auto recorder is configured to run (a
   segment is never stacked on it), and — once set — it decides over the console recording

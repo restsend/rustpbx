@@ -138,6 +138,15 @@ pub(crate) struct AuthenticatedSipUser;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClusterChildLeg;
 
+/// The node that dispatched this leg has the call's full-call recorder
+/// running — it said so on the generated From of the INVITE, trusted only
+/// from a cluster peer (see `call::session_id::OWNER_RECORDS_FROM_PARAM`).
+/// One whole-call recording per call, made by the session that owns it: the
+/// recording policy leaves this leg out of the generic recording, unless
+/// `cluster_child_leg = true` asks this node for a copy of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerRecordsCall;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundTrunkContext {
     pub id: Option<i64>,

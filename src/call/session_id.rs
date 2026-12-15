@@ -42,9 +42,9 @@ use rsipstack::sip::{Header, HeadersExt, Request};
 
 /// Cross-node queue dispatch carries the dispatching (routing) session's
 /// resolved user_data so the agent-home node installs it at leg creation —
-/// cluster user_data replication is fire-and-forget and can land AFTER the
-/// first ringing/answered callbacks (production 2026-12-11: agent callbacks
-/// with an EMPTY kz_GVPID on immediate cross-node dispatch).
+/// an event carrying it would land AFTER the first ringing/answered
+/// callbacks (production 2026-12-11: agent callbacks with an EMPTY kz_GVPID
+/// on immediate cross-node dispatch).
 ///
 /// Wire channel: RFC 3326 `Reason` header with our protocol token and the
 /// snapshot as base64url(JSON) in the quoted `text` parameter — the same
@@ -52,8 +52,10 @@ use rsipstack::sip::{Header, HeadersExt, Request};
 /// and custom `X-*` headers are not allowed on the wire (protocol red line);
 /// the RFC 7433 UUI segment cannot carry this (256-octet cap vs 3.5 KB).
 pub(super) const DISPATCH_USER_DATA_REASON_PROTOCOL: &str = "RustPBX-Dispatch-UserData";
-/// Keep the dispatch INVITE datagram well below fragmentation scale; over-cap
-/// snapshots fall back to the fire-and-forget cluster replication.
+/// Keep the dispatch INVITE datagram well below fragmentation scale. Session
+/// user data is node-local and is never replicated to peers, so an over-cap
+/// snapshot is simply not carried: the receiving node resolves the call
+/// without it (own → routing → root, all local).
 pub(crate) const DISPATCH_USER_DATA_MAX_BYTES: usize = 3500;
 
 /// Freeze a dispatching session's resolved user_data into the dispatch
@@ -69,7 +71,8 @@ pub(crate) fn dispatch_user_data_reason_header(
     }
     let body = serde_json::Value::Object(data.clone()).to_string();
     if body.len() > DISPATCH_USER_DATA_MAX_BYTES {
-        // 超限回落集群异步复制时留下计数，便于线上确认回落频率与是否需要上调携带上限。
+        // Counted so the frequency shows whether the cap needs raising:
+        // nothing else delivers an over-cap snapshot to the agent's node.
         metrics::counter!(
             "rwi_dispatch_user_data_carry_fallback_total",
             "reason" => "over_cap"
@@ -78,7 +81,7 @@ pub(crate) fn dispatch_user_data_reason_header(
         tracing::warn!(
             size = body.len(),
             cap = DISPATCH_USER_DATA_MAX_BYTES,
-            "dispatch user_data over carry cap — falling back to cluster replication"
+            "dispatch user_data over carry cap — not carried; the agent node resolves the call without it"
         );
         return None;
     }
@@ -364,6 +367,21 @@ pub(crate) fn extract_peer_reentry_root(request: &Request) -> Option<String> {
 /// From marker is the caller's job (it must be on the generated From).
 pub(crate) fn set_peer_reentry_root(headers: &mut Vec<rsipstack::sip::Header>, root: &str) {
     crate::call::uui::set_uui_param(headers, PEER_REENTRY_ROOT_PARAM, root);
+}
+
+/// A From-header parameter (RFC 3261) by which the node dispatching an agent
+/// leg says that its own session has the call's full-call recorder running:
+/// the node that takes the leg then makes no second recording of the call
+/// (see `crate::call::cookie::OwnerRecordsCall`). Presence means yes. A leg
+/// without the parameter is recorded by the receiving node by its own rules
+/// — which is also what the legs of an older dispatcher get. Trusted only
+/// from a cluster peer (`SipSession::from_cluster_peer`).
+pub(crate) const OWNER_RECORDS_FROM_PARAM: &str = "rustpbx-owner-records-v1";
+
+/// Whether the dispatcher's generated From says it records the call
+/// (exactly one marker, see [`generated_from_marker`]).
+pub(crate) fn owner_records_the_call(request: &Request) -> bool {
+    generated_from_marker(request, OWNER_RECORDS_FROM_PARAM)
 }
 
 /// Serialisation lock for settings-swapping tests: the generator settings
@@ -700,6 +718,49 @@ mod tests {
     /// is trusted only behind the generated From marker; a copied
     /// X-RustPBX-Reentry-Root header never counts (0.5.1's wire shape is
     /// not absorbed).
+    #[test]
+    fn the_owner_records_marker_is_a_generated_from_parameter_exactly_once() {
+        use rsipstack::sip::{Header, Param, ToTypedHeader};
+
+        fn request(markers: usize) -> Request {
+            let mut request = crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                "dispatcher",
+                None,
+                "example.test",
+                None,
+            );
+            for header in request.headers.iter_mut() {
+                if let Header::From(from) = header {
+                    let mut from = from.typed().unwrap();
+                    from.params.extend((0..markers).map(|_| {
+                        Param::Other(OWNER_RECORDS_FROM_PARAM.into(), None)
+                    }));
+                    *header = from.into();
+                    break;
+                }
+            }
+            request
+        }
+
+        assert!(!owner_records_the_call(&request(0)), "nothing said");
+        assert!(owner_records_the_call(&request(1)));
+        assert!(
+            !owner_records_the_call(&request(2)),
+            "a copied, duplicated parameter is not a generated From"
+        );
+        // The other generated From parameters do not count as this one.
+        let mut other = request(0);
+        for header in other.headers.iter_mut() {
+            if let Header::From(from) = header {
+                let mut from = from.typed().unwrap();
+                from.params.push(Param::Other(PEER_REENTRY_FROM_PARAM.into(), None));
+                *header = from.into();
+            }
+        }
+        assert!(!owner_records_the_call(&other));
+    }
+
     #[test]
     fn peer_reentry_root_requires_generated_from_marker_and_uui_segment() {
         use crate::call::uui::{UUI_HEADER_NAME, build_uui_header, set_uui_param};
