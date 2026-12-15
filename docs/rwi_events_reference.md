@@ -420,6 +420,19 @@ Webhook **不做发送侧去重**：网关产出的每一条事件都会被投�
 | `leg_id` | String | 被保持 / 恢复的腿（`caller` / `callee` / ...） |
 | *+ctx* | | 扁平化上下文 |
 
+**本地三方合并取回**：话机在恢复被保持的主腿**之前**宣告合并（咨询腿上的 `consult-state=merged;conference-scope=local`）时，这次恢复产生的 `call_unheld` 排在 `call_consultation_released`、`conference_created`、`conference_member_joined` 之后，并额外携带：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `unhold_reason` | String | 固定 `conference_merge` |
+| `merge_consult_session_id` | String | 宣告合并的咨询连接 |
+| `media_resumed_at` | String | 主腿实际恢复时刻（RFC 3339） |
+| `conference_mode` | String | `client_local` |
+
+话机先恢复、后宣告时，`call_unheld` 仍立即发出且不带上述字段；宣告之后主通话若再次保持，这次宣告不再对后续取回生效。字段名与混音方无关：服务端混音的合并取回使用同一组字段名。
+
+测试锚点：`merge_first_marker_orders_room_events_before_the_reasoned_unheld`、`legacy_marker_after_resume_never_stamps_a_later_unheld`（`src/proxy/proxy_call/sip_session/tests/local_merge_resume_tests.rs`）。
+
 #### call_userdata_updated
 
 分发：call_owner

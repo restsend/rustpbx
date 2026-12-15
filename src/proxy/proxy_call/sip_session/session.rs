@@ -598,6 +598,10 @@ impl SipSession {
     /// chairman's device must not wait on them (vendor A5 — removing an
     /// external leg must not stall on the relay).
     const CONSULT_STATE_RELAY_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Lifetime of the merge retrieve mark on the main call (see
+    /// [`crate::rwi::proto::MergeResumeMark`]): the announcing device's own
+    /// resume budget — one re-INVITE timeout plus its instant-failure retries.
+    const MERGE_RESUME_MARK_TTL: Duration = Duration::from_secs(15);
     /// Minimum length (ms) a `tone://` cue is rendered for. Shorter specs are
     /// padded up to this so a failure tone is always audible before the reject.
     const MIN_TONE_DURATION_MS: u64 = 1000;
@@ -6338,6 +6342,41 @@ impl SipSession {
         });
     }
 
+    /// Set or clear the merge retrieve mark on the RWI meta of `call_id`
+    /// (read-modify-write, the discipline of the agent context sync). A no-op
+    /// without a meta, or when the mark already holds that value.
+    fn set_merge_resume_mark(
+        &self,
+        call_id: &str,
+        mark: Option<crate::rwi::proto::MergeResumeMark>,
+    ) {
+        let Some(gateway) = self.server.rwi_gateway.as_ref() else {
+            return;
+        };
+        let gateway = gateway.read();
+        let Some(mut meta) = gateway.meta_store.get_sync(call_id) else {
+            return;
+        };
+        if meta.merge_resume_mark == mark {
+            return;
+        }
+        meta.merge_resume_mark = mark;
+        gateway.meta_store.insert(call_id.to_string(), meta);
+    }
+
+    /// Spend the merge retrieve mark of `call_id`: `Some` only while it is
+    /// live. An expired mark is dropped here and reports nothing.
+    fn take_merge_resume_mark(
+        &self,
+        call_id: &str,
+    ) -> Option<crate::rwi::proto::MergeResumeMark> {
+        let gateway = self.server.rwi_gateway.as_ref()?.read();
+        let mut meta = gateway.meta_store.get_sync(call_id)?;
+        let mark = meta.merge_resume_mark.take()?;
+        gateway.meta_store.insert(call_id.to_string(), meta);
+        (mark.expires_at > tokio::time::Instant::now()).then_some(mark)
+    }
+
     /// Client-side local 3-way merge (explicit local marker at device ingress).
     ///
     /// The room hangs on the MAIN call: `conference_created` plus exactly
@@ -6464,6 +6503,19 @@ impl SipSession {
             });
             // 3) arm the parent-end safety net.
             self.arm_local_three_way_parent_watch(&identity.main_call_id);
+            // 4) The announcing device resumes its held main leg AFTER this
+            //    marker (restsend-call announces first): that resume's
+            //    `call_unheld` is the merge's retrieve and reports the reason.
+            //    A device announcing after its resume arms nothing a later
+            //    retrieve could wear — the `call_held` ahead of any later
+            //    retrieve clears the mark.
+            self.set_merge_resume_mark(
+                &identity.main_call_id,
+                Some(crate::rwi::proto::MergeResumeMark {
+                    consult_session_id: consult_call_id,
+                    expires_at: tokio::time::Instant::now() + Self::MERGE_RESUME_MARK_TTL,
+                }),
+            );
         }
     }
 
@@ -6591,6 +6643,9 @@ impl SipSession {
     /// chairman's).
     fn end_local_three_way(&mut self, split: bool) {
         let Some(room) = self.local_three_way.lock().take() else { return; };
+        // The announced room is over (split or consult end): no retrieve of
+        // the main call belongs to it any more.
+        self.set_merge_resume_mark(&room.main_call_id, None);
         // A non-split end IS this consult session ending: the net has
         // nothing left to guard. A `talk` edge keeps the net until the
         // classification decides (parent alive = a real split, retired in
@@ -6964,16 +7019,26 @@ impl SipSession {
             // The device-facing PBX owns local conference reporting. Relaying
             // the presentation marker alone keeps old devices compatible and
             // does not depend on the next PBX supporting conference reporting.
-            if !peer_commit
+            let device_facing = !peer_commit
                 && request.method == rsipstack::sip::Method::Update
                 && request.body.is_empty()
-                && !Self::from_cluster_peer(&self.server, &self.context.cookie)
-            {
+                && !Self::from_cluster_peer(&self.server, &self.context.cookie);
+            if device_facing {
                 match phase {
                     "merged" if client_local => self.note_local_three_way_merged(),
                     "talk" => self.end_local_three_way(true),
                     _ => {}
                 }
+            }
+            // A client-local merge is confirmed to the announcing device as
+            // soon as its room effects are applied above: the device resumes
+            // its held main leg on this response, and a far end that never
+            // answers the relay (an external consult leg holds the marker
+            // bound) must not hold that resume. The relay still runs for the
+            // consulted side's presentation.
+            let confirmed_locally = device_facing && phase == "merged" && client_local;
+            if confirmed_locally {
+                tx_handle.reply(StatusCode::OK).await?;
             }
 
             let target_side = match side {
@@ -7073,6 +7138,11 @@ impl SipSession {
                     None
                 }
             };
+            if confirmed_locally {
+                // Already answered above; the relayed status only reflects
+                // the consulted side's presentation.
+                return Ok(());
+            }
             let response = match response {
                 Some(resp) => resp,
                 None => {
@@ -18753,6 +18823,22 @@ impl SipSession {
     }
 
     pub(crate) fn emit_typed_rwi_event<E: crate::rwi::RwiEventSpec>(&self, event: &E) {
+        // Merge retrieve bookkeeping (see `MergeResumeMark`), ahead of the
+        // gateway guard: the helpers take their own read.
+        let merge_resume = match E::TYPE {
+            // The retrieve of an announced client-local merge reports its
+            // reason; the mark is spent by this one event.
+            "call_unheld" => event.call_id().and_then(|id| self.take_merge_resume_mark(id)),
+            // A held leg precedes every later retrieve, so a merge announced
+            // before it is not what that retrieve belongs to.
+            "call_held" => {
+                if let Some(id) = event.call_id() {
+                    self.set_merge_resume_mark(id, None);
+                }
+                None
+            }
+            _ => None,
+        };
         if let Some(ref gw) = self.server.rwi_gateway {
             let g = gw.read();
             let retained = self.retained_transfer.as_ref().filter(|_| {
@@ -18771,7 +18857,7 @@ impl SipSession {
             // reuses it unchanged.
             let merged_marker = self.local_three_way_merged.load(std::sync::atomic::Ordering::SeqCst)
                 && matches!(E::TYPE, "call_hangup" | "call_consultation_origin");
-            if merged_marker || retained.is_some() || peer_dialog.is_some() {
+            if merged_marker || retained.is_some() || peer_dialog.is_some() || merge_resume.is_some() {
                 let mut flat = crate::rwi::RwiEvent::from_spec(event, None);
                 let leg_id = flat
                     .payload
@@ -18802,6 +18888,16 @@ impl SipSession {
                         // not acquire this state when replayed after the handoff.
                         flat.payload["retained_transfer"] = serde_json::json!(retained);
                     }
+                }
+                if let Some(mark) = merge_resume {
+                    // Mode-independent merge retrieve facts: a server-mixed
+                    // merge reports the very same names.
+                    flat.payload["unhold_reason"] = serde_json::json!("conference_merge");
+                    flat.payload["merge_consult_session_id"] =
+                        serde_json::json!(mark.consult_session_id);
+                    flat.payload["media_resumed_at"] =
+                        serde_json::json!(chrono::Utc::now().to_rfc3339());
+                    flat.payload["conference_mode"] = serde_json::json!("client_local");
                 }
                 g.send_flat_to_owner(&flat);
                 return;

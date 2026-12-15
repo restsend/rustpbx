@@ -1462,13 +1462,32 @@ struct Local3WayRig {
     _dave_pump: tokio::task::JoinHandle<()>,
 }
 
-/// Steps ①–② of the vendor flow on a real agent consult, with the merge-edge
-/// contract asserted: customer alice → queue → bob (main call); busy bob
-/// self-dials the consult (UUI `leg=consult`) → queue → dave; the merge
-/// marker rides the consult dialog.
-async fn merge_real_agent_consult(
-    capture: &WebhookCapture,
-) -> Result<(ContractHarness, TestUa, TestUa, TestUa, Local3WayRig)> {
+/// A connected agent consult before any merge announcement: customer alice →
+/// queue → bob (main call); busy bob self-dials the consult (UUI `leg=consult`)
+/// → queue → dave. The merge edge is the caller's to drive.
+struct StagedConsult {
+    harness: ContractHarness,
+    bob: TestUa,
+    alice: TestUa,
+    dave: TestUa,
+    main_call_id: String,
+    main_direction: String,
+    consult_call_id: String,
+    alice_main_dialog: rsipstack::dialog::DialogId,
+    consult_dialog: rsipstack::dialog::DialogId,
+    /// Dialogs bob answered, in arrival order: the main call is the first.
+    bob_dialogs: DialogLog,
+    dave_ended: EndedLog,
+    _bob_pump: tokio::task::JoinHandle<()>,
+    _dave_pump: tokio::task::JoinHandle<()>,
+    bob_name: Option<String>,
+    dave_name: Option<String>,
+}
+
+/// Steps ①–③ of [`merge_real_agent_consult`]: the calls up to the connected
+/// consult, with nothing announced yet.
+async fn stage_real_agent_consult(capture: &WebhookCapture) -> Result<StagedConsult> {
+
     let harness = start_harness(capture).await?;
     let proxy_addr = harness.server.proxy_addr;
 
@@ -1590,6 +1609,49 @@ async fn merge_real_agent_consult(
     let dave_name = agent_display_name(capture, "dave");
     assert_ne!(bob_name.as_deref(), dave_name.as_deref(), "distinct display names");
     sleep(Duration::from_millis(400)).await;
+    Ok(StagedConsult {
+        harness,
+        bob,
+        alice,
+        dave,
+        main_call_id,
+        main_direction,
+        consult_call_id,
+        alice_main_dialog,
+        consult_dialog,
+        bob_dialogs,
+        dave_ended,
+        _bob_pump: bob_pump,
+        _dave_pump: dave_pump,
+        bob_name,
+        dave_name,
+    })
+}
+
+/// Steps ①–② of the vendor flow on a real agent consult, with the merge-edge
+/// contract asserted: customer alice → queue → bob (main call); busy bob
+/// self-dials the consult (UUI `leg=consult`) → queue → dave; the merge
+/// marker rides the consult dialog.
+async fn merge_real_agent_consult(
+    capture: &WebhookCapture,
+) -> Result<(ContractHarness, TestUa, TestUa, TestUa, Local3WayRig)> {
+    let StagedConsult {
+        harness,
+        bob,
+        alice,
+        dave,
+        main_call_id,
+        main_direction,
+        consult_call_id,
+        alice_main_dialog,
+        consult_dialog,
+        bob_dialogs,
+        dave_ended,
+        _bob_pump: bob_pump,
+        _dave_pump: dave_pump,
+        bob_name,
+        dave_name,
+    } = stage_real_agent_consult(capture).await?;
 
     // 4) The merge announcement rides the consult dialog.
     bob.send_update_with_headers(
@@ -1819,6 +1881,215 @@ async fn test_local_three_way_agent_consult_releases_seats_and_hangs_the_room_on
     );
     let _ = alice.hangup(&rig.alice_main_dialog).await;
     let _ = bob.hangup(&rig.consult_dialog).await;
+    let _ = bob.stop();
+    let _ = alice.stop();
+    let _ = dave.stop();
+    harness.server.stop();
+    Ok(())
+}
+
+/// The announcement order of a device that declares the merge BEFORE resuming
+/// its held main leg (restsend-call): over the real SIP + webhook path the
+/// seat releases and the room go out first, and the chairman's resume is the
+/// merge's retrieve — after the room, under the main call's id, with its
+/// reason.
+#[tokio::test]
+async fn test_local_three_way_merge_first_resume_reports_the_reasoned_unheld_last() -> Result<()> {
+    let _ = tracing_subscriber::fmt().try_init();
+    let capture = WebhookCapture::start().await;
+    let StagedConsult {
+        harness,
+        bob,
+        alice,
+        dave,
+        main_call_id,
+        consult_call_id,
+        alice_main_dialog,
+        consult_dialog,
+        bob_dialogs,
+        ..
+    } = stage_real_agent_consult(&capture).await?;
+    let bob_main_dialog = bob_dialogs.lock().unwrap()[0].clone();
+
+    // The chairman holds the main leg, then announces the merge.
+    let hold_sdp = create_test_sdp(
+        "127.0.0.1",
+        portpicker::pick_unused_port().unwrap_or(30272),
+        false,
+    )
+    .replace("a=sendrecv", "a=sendonly");
+    bob.send_reinvite(&bob_main_dialog, Some(hold_sdp)).await?;
+    wait_webhook_matching(
+        &capture,
+        "call_held",
+        |v| v["call_id"].as_str() == Some(main_call_id.as_str()),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the chairman's hold on the main call is reported");
+
+    bob.send_update_with_headers(
+        &consult_dialog,
+        vec![rsipstack::sip::Header::UserToUser(
+            "consult-state=merged;conference-scope=local".into(),
+        )],
+    )
+    .await?;
+    wait_webhook_event(&capture, "conference_member_joined", Duration::from_secs(10))
+        .await
+        .expect("the room is reported on the announcement");
+    assert!(
+        !webhook_events_of(&capture, "call_unheld")
+            .iter()
+            .any(|v| v["call_id"].as_str() == Some(main_call_id.as_str())),
+        "no retrieve of the main call precedes its resume"
+    );
+
+    // The chairman resumes the main leg: the merge's own retrieve.
+    let resume_sdp = create_test_sdp(
+        "127.0.0.1",
+        portpicker::pick_unused_port().unwrap_or(30273),
+        false,
+    );
+    bob.send_reinvite(&bob_main_dialog, Some(resume_sdp)).await?;
+    let unheld = wait_webhook_matching(
+        &capture,
+        "call_unheld",
+        |v| v["event"]["unhold_reason"].as_str() == Some("conference_merge"),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the merge retrieve is reported with its reason");
+    let e = &unheld["event"];
+    for key in ["call_id", "session_id"] {
+        assert_eq!(e[key].as_str(), Some(main_call_id.as_str()), "{key}: {unheld}");
+    }
+    assert_eq!(unheld["call_id"].as_str(), Some(main_call_id.as_str()));
+    assert_eq!(e["leg_role"].as_str(), Some("agent"));
+    assert_eq!(e["merge_consult_session_id"].as_str(), Some(consult_call_id.as_str()));
+    assert_eq!(e["conference_mode"].as_str(), Some("client_local"));
+    assert_eq!(e["agent_id"].as_str(), Some("bob"));
+    assert!(
+        e["media_resumed_at"].as_str().is_some_and(|at| !at.is_empty()),
+        "{unheld}"
+    );
+    {
+        let events = capture.received.lock().unwrap();
+        let at = |event_type: &str| {
+            events
+                .iter()
+                .position(|v| v["event_type"].as_str() == Some(event_type))
+                .unwrap_or_else(|| panic!("{event_type} must be reported"))
+        };
+        assert!(
+            at("conference_member_joined") < at("call_unheld"),
+            "the retrieve follows the room: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|v| v["event_type"].as_str() == Some("call_unheld"))
+                .count(),
+            1,
+            "exactly one retrieve: {events:?}"
+        );
+    }
+
+    let _ = alice.hangup(&alice_main_dialog).await;
+    let _ = bob.hangup(&consult_dialog).await;
+    let _ = bob.stop();
+    let _ = alice.stop();
+    let _ = dave.stop();
+    harness.server.stop();
+    Ok(())
+}
+
+/// A device that announced the merge, failed to resume its main leg and
+/// retracts with `talk` (restsend-call compensation): the announced room ends
+/// as a split, and a later resume of the main leg is a plain retrieve.
+#[tokio::test]
+async fn test_local_three_way_merge_announcement_retracted_by_talk_leaves_no_merge_retrieve() -> Result<()> {
+    let _ = tracing_subscriber::fmt().try_init();
+    let capture = WebhookCapture::start().await;
+    let StagedConsult {
+        harness,
+        bob,
+        alice,
+        dave,
+        main_call_id,
+        alice_main_dialog,
+        consult_dialog,
+        bob_dialogs,
+        ..
+    } = stage_real_agent_consult(&capture).await?;
+    let bob_main_dialog = bob_dialogs.lock().unwrap()[0].clone();
+
+    let hold_sdp = create_test_sdp(
+        "127.0.0.1",
+        portpicker::pick_unused_port().unwrap_or(30274),
+        false,
+    )
+    .replace("a=sendrecv", "a=sendonly");
+    bob.send_reinvite(&bob_main_dialog, Some(hold_sdp)).await?;
+    wait_webhook_matching(
+        &capture,
+        "call_held",
+        |v| v["call_id"].as_str() == Some(main_call_id.as_str()),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the chairman's hold on the main call is reported");
+
+    // The announcement, then the retraction: the resume never happened.
+    bob.send_update_with_headers(
+        &consult_dialog,
+        vec![rsipstack::sip::Header::UserToUser(
+            "consult-state=merged;conference-scope=local".into(),
+        )],
+    )
+    .await?;
+    wait_webhook_event(&capture, "conference_member_joined", Duration::from_secs(10))
+        .await
+        .expect("the room is reported on the announcement");
+    bob.send_update_with_headers(
+        &consult_dialog,
+        vec![rsipstack::sip::Header::UserToUser(
+            "consult-state=talk".into(),
+        )],
+    )
+    .await?;
+    let left = wait_webhook_event(&capture, "conference_member_left", Duration::from_secs(10))
+        .await
+        .expect("the retracted announcement ends the room");
+    assert_eq!(
+        left["event"]["left_reason"].as_str(),
+        Some("conference_split"),
+        "{left}"
+    );
+    assert_eq!(left["event"]["call_id"].as_str(), Some(main_call_id.as_str()));
+
+    // A resume after the retraction is an ordinary retrieve.
+    let resume_sdp = create_test_sdp(
+        "127.0.0.1",
+        portpicker::pick_unused_port().unwrap_or(30275),
+        false,
+    );
+    bob.send_reinvite(&bob_main_dialog, Some(resume_sdp)).await?;
+    let unheld = wait_webhook_matching(
+        &capture,
+        "call_unheld",
+        |v| v["call_id"].as_str() == Some(main_call_id.as_str()),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the later resume is reported");
+    assert!(
+        unheld["event"].get("unhold_reason").is_none(),
+        "a retrieve after a retracted announcement is a plain one: {unheld}"
+    );
+
+    let _ = alice.hangup(&alice_main_dialog).await;
+    let _ = bob.hangup(&consult_dialog).await;
     let _ = bob.stop();
     let _ = alice.stop();
     let _ = dave.stop();
