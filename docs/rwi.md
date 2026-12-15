@@ -189,8 +189,7 @@ Some commands support aliases for convenience:
 | Command | Description |
 |---------|-------------|
 | `call.originate` | Initiate outbound call |
-| `call.answer` | Answer call (in the PBX) |
-| `call.answer_device` | Make the ringing phone answer by itself (`NOTIFY` with `Event: talk`; vendor-dependent) |
+| `call.answer` | Answer call |
 | `call.reject` | Reject call |
 | `call.ring` | Send ringing |
 | `call.hangup` | Hangup call |
@@ -201,14 +200,14 @@ Some commands support aliases for convenience:
 | `call.transfer.attended` | Attended transfer (consult first) |
 | `call.transfer.complete` | Complete attended transfer |
 | `call.transfer.cancel` | Cancel attended transfer |
-| `call.hold` | Hold a leg: re-INVITE with `a=sendonly`, then hold music (optional `music`, else the hold-music chain) |
-| `call.unhold` | Resume a held leg: re-INVITE with `a=sendrecv` and restore the bridged media |
+| `call.hold` | Hold call (with optional music) |
+| `call.unhold` | Unhold call |
 | `call.set_ringback_source` | Set ringback source |
 | `call.set_var` / `call.get_var` | Set / read a call variable |
 | `call.set_userdata` / `call.get_userdata` | Replace / read the session user data object (see below) |
 | `call.send_dtmf` | Send DTMF digits to the remote party |
 | `dtmf.collect` | Collect a multi-digit DTMF string |
-| `call.leg_add` / `call.leg_remove` | Dynamically add / remove a call leg (dialed, or answered from an SDP offer) |
+| `call.leg_add` / `call.leg_remove` | Dynamically add / remove a call leg |
 | `call.app_start` / `call.app_stop` | Start / stop a call application on the session |
 | `call.resume` | Resume receiving events for a call after re-attach |
 | `app.chain` | Chain into another call application |
@@ -239,48 +238,6 @@ invalid value fails the command instead of silently generating a fresh id.
 When omitted, the id is derived from `call_id`. Non-hex values correlate
 through events / CDR only — they are not stamped on the wire via the
 `Session-ID` header / UUI (see `session_id_correlation.md`).
-
-**Click-to-dial (third-party call control):**
-
-Ring the user's own phone first and dial the destination once it answers. With
-RWI, originate to the phone, wait for `call_answered`, then blind-transfer the
-call to the destination:
-
-```json
-{ "action": "call.originate", "action_id": "c2d-1",
-  "params": { "call_id": "c2d_1001", "destination": "sip:1001@pbx.local", "caller_id": "4000" } }
-```
-
-```json
-{ "action": "call.transfer", "action_id": "c2d-2",
-  "params": { "call_id": "c2d_1001", "target": "sip:+4930123456@pbx.local" } }
-```
-
-The transfer dials the destination in-session (B2BUA) and connects it to the
-phone; the session keeps its call id, CDR and recording. With
-`blind_transfer_use_refer = true` the phone receives a REFER instead, and a
-phone that rejects it (405/420/501) falls back to the in-session dial. The HTTP
-outbound API does both steps in one request with `"on_answer": {"type": "dial",
-"destination": "..."}`.
-
-**Answer on the desk phone (remote answer):**
-
-`call.answer` answers the call in the PBX. To make the ringing phone itself go
-off-hook — "answer by click" for a desk phone — use `call.answer_device`. The
-PBX sends the ringing device an out-of-dialog `NOTIFY` with `Event: talk`,
-addressed like the leg's INVITE:
-
-```json
-{ "action": "call.answer_device", "action_id": "ans-1",
-  "params": { "call_id": "c_92f4", "leg_id": "callee" } }
-```
-
-`leg_id` may be omitted while exactly one leg rings; with several ringing legs
-(parallel ring) the command fails and lists them. Support depends on the phone:
-Yealink, Snom, Polycom/BroadSoft and Grandstream implement the `talk` event,
-mostly only after it is enabled on the device (often together with a trusted
-server address). The command reports the device's answer — a `489 Bad Event`
-or no answer within 5 s fails it, so a client can fall back to `call.answer`.
 
 **Bridge two calls:**
 
@@ -352,31 +309,6 @@ without changing other legs. `call.hangup` still ends the whole call. Unbridge
 leaves the legs alive and disconnected; subsequent leg state changes do not
 select a replacement pair automatically. Caller hangup still ends the session.
 
-**Add a leg from an SDP offer (WebRTC join):**
-
-Instead of a `target`, `call.leg_add` may carry an `offer`: an SDP offer from
-a client that joins the call directly, such as a browser or a WebRTC agent
-whose controller relays signaling over RWI. The session creates the leg's media
-peer from the offer (ICE + DTLS → WebRTC, the same transport WebRTC SIP callers
-use), answers it, and returns the SDP answer with the leg ID. `target` and
-`offer` are exclusive.
-
-```json
-{"action":"call.leg_add","action_id":"join-1","params":{"call_id":"session-1","leg_id":"0192f0c4a8e47b3c9d2e5f6a7b8c9d0e","offer":"v=0\r\n..."}}
-{"type":"command_completed","action_id":"join-1","status":"success","data":{"leg_id":"0192f0c4a8e47b3c9d2e5f6a7b8c9d0e","answer":"v=0\r\n..."}}
-```
-
-Unlike a dialed leg, the command completes after the answer is ready (ICE
-candidates gathered, at most 10 s), and the leg is connected at once: it emits a
-leg-scoped `call_answered` with no `call_ringing`. The answer prefers the
-caller's negotiated codec when the offer carries it, so the bridge passes audio
-through; otherwise it follows the codec policy (G.711 when none is configured)
-and transcodes. ICE uses the media `external_ip`, `webrtc_port_start`/`end` and
-`ice_servers` settings. The leg has no SIP dialog: bridge it with `call.bridge`,
-end it with `call.leg_remove`, and it ends with the call. `call.bridge` checks
-leg IDs before dispatch and accepts `caller`, `callee`, `consult*` or at least
-32 hex characters, so give the leg such an ID.
-
 **Reject call:**
 
 ```json
@@ -424,6 +356,58 @@ with a farther one. A queue-dispatched agent leg therefore carries exactly
 what the queue-side events of that queue access carry: the data written to
 the session the queue runs in is what the agent leg's `call_ringing` /
 `call_answered` / `call_hangup` report.
+
+An explicit empty object is a value: writing `{}` clears the session's object
+and, like any other object, wins over a farther session's data.
+
+When a leg is dispatched to another node (the agent is registered on a
+cluster peer), the dispatching session's object is installed on the
+agent's node as the leg's own object before the leg's first callback — so
+the order above holds without waiting for a replicated copy. This covers
+queue dispatches and consult legs added to a call. A call set up directly
+to an agent on another node (a direct dial, a transfer target) is not
+dispatched from another session: its leg follows the order above with
+replicated copies. An object up to 3500 bytes serialized rides in the INVITE
+and is frozen when the INVITE leaves. A larger one (up to the 16 KiB limit)
+travels by name and is fetched from the dispatching node while the leg is
+created, bounded to one second: it is the object the dispatching session
+holds when that fetch is answered, so a rewrite that lands between the
+INVITE and the fetch is what the leg keeps. Should that node not answer the
+fetch, or answer without an object — an empty answer is never taken for a
+clear — the leg follows the order above on its own node.
+
+The dispatched object is the leg's own object for the rest of the leg's
+lifetime: a later `call.set_userdata` on the routing session or on the root
+changes their events and later dispatches, not this leg's callbacks. To
+change what one leg reports, call `call.set_userdata` with that leg's own
+session id (the `call_id` of its events). Only a leg on another node keeps a
+dispatched object: a leg on the dispatching node itself is a leg of that
+session and reports the session's current object, so a later
+`call.set_userdata` on the session does reach it.
+
+**Click-to-dial (third-party call control):**
+
+
+Ring the user's own phone first and dial the destination once it answers. With
+RWI, originate to the phone, wait for `call_answered`, then blind-transfer the
+call to the destination:
+
+```json
+{ "action": "call.originate", "action_id": "c2d-1",
+  "params": { "call_id": "c2d_1001", "destination": "sip:1001@pbx.local", "caller_id": "4000" } }
+```
+
+```json
+{ "action": "call.transfer", "action_id": "c2d-2",
+  "params": { "call_id": "c2d_1001", "target": "sip:+4930123456@pbx.local" } }
+```
+
+The transfer dials the destination in-session (B2BUA) and connects it to the
+phone; the session keeps its call id, CDR and recording. With
+`blind_transfer_use_refer = true` the phone receives a REFER instead, and a
+phone that rejects it (405/420/501) falls back to the in-session dial. The HTTP
+outbound API does both steps in one request with `"on_answer": {"type": "dial",
+"destination": "..."}`.
 
 ### 5.3 Media Commands
 
@@ -481,6 +465,32 @@ returns if the bridge disconnects).
 { "type": "silence" }
 { "type": "ringback" }
 ```
+
+**Add a leg from an SDP offer (WebRTC join):**
+
+
+Instead of a `target`, `call.leg_add` may carry an `offer`: an SDP offer from
+a client that joins the call directly, such as a browser or a WebRTC agent
+whose controller relays signaling over RWI. The session creates the leg's media
+peer from the offer (ICE + DTLS → WebRTC, the same transport WebRTC SIP callers
+use), answers it, and returns the SDP answer with the leg ID. `target` and
+`offer` are exclusive.
+
+```json
+{"action":"call.leg_add","action_id":"join-1","params":{"call_id":"session-1","leg_id":"0192f0c4a8e47b3c9d2e5f6a7b8c9d0e","offer":"v=0\r\n..."}}
+{"type":"command_completed","action_id":"join-1","status":"success","data":{"leg_id":"0192f0c4a8e47b3c9d2e5f6a7b8c9d0e","answer":"v=0\r\n..."}}
+```
+
+Unlike a dialed leg, the command completes after the answer is ready (ICE
+candidates gathered, at most 10 s), and the leg is connected at once: it emits a
+leg-scoped `call_answered` with no `call_ringing`. The answer prefers the
+caller's negotiated codec when the offer carries it, so the bridge passes audio
+through; otherwise it follows the codec policy (G.711 when none is configured)
+and transcodes. ICE uses the media `external_ip`, `webrtc_port_start`/`end` and
+`ice_servers` settings. The leg has no SIP dialog: bridge it with `call.bridge`,
+end it with `call.leg_remove`, and it ends with the call. `call.bridge` checks
+leg IDs before dispatch and accepts `caller`, `callee`, `consult*` or at least
+32 hex characters, so give the leg such an ID.
 
 ### 5.4 Recording Commands
 
@@ -711,8 +721,6 @@ Valid `mode` values:
 | `call.transfer.accepted` | REFER target accepted |
 | `call.transfer.failed` | REFER target failed |
 | `call.hangup` | Call ended |
-| `call_held` | A leg was put on hold — by `call.hold` or by the endpoint's own re-INVITE (`sendonly` / `inactive`). Carries `call_id`, `leg_id`, `leg_role` |
-| `call_unheld` | A held leg was resumed — by `call.unhold` or by the endpoint's re-INVITE back to `sendrecv`. Same fields as `call_held` |
 | `call.no_answer` | Outbound leg timed out |
 | `call.busy` | Outbound leg returned 486 Busy |
 | `call_userdata_updated` | Session user data was replaced (carries the full new `user_data` object) |
@@ -944,6 +952,8 @@ context = "ivr_bot"
 
 3. **PCM Stream**: `media.stream_start` / `media.inject_start` were removed. Real-time bidirectional PCM is provided by `call.transfer` to a `voip_bridge:` / `bridge:` WebSocket endpoint (works for inbound and outbound calls).
 
+4. **SDP Renegotiation**: Hold/reinvite SDP renegotiation is TODO.
+
 ---
 
 ## 12. Smart Routing and Rule Engine (DESIGN PROPOSAL — NOT IMPLEMENTED)
@@ -1077,3 +1087,5 @@ rules = ["maintain_call", "log_cdr"]
 4. **Presence**: Agent presence state is not managed in RWI. Use a separate Presence service.
 
 5. **Supervisor audio**: MediaMixer framework is in place but actual audio stream mixing is not yet connected.
+
+6. **3PCC Originate**: TransferController 3PCC fallback integration with originate is TODO (marked in code).

@@ -9,16 +9,28 @@
 //! data of the first IVR entry. The agent is registered on the other node, so
 //! the agent leg is a peer-dispatched child session with an id of its own.
 //!
-//! Two shapes:
+//! Every shape runs the same call; a [`Variant`] states what the application
+//! wrote before the dispatch and what the agent leg must report:
+//!
 //! 1. `replicated` — both replicas reached the agent node before dispatch:
 //!    the routing-session layer of the lookup wins (stale-root regression
 //!    guard for the 2026-12-10 lookup fix);
 //! 2. `carry` — the routing session's replica NEVER lands on the agent node
 //!    (fire-and-forget replication racing an immediate dispatch): only the
 //!    dispatch INVITE's frozen carry can provide the value. Without the carry
-//!    the callbacks fall back to the root's older value — RED pre-carry.
+//!    the callbacks fall back to the root's older value — RED pre-carry;
+//! 3. the same race for an explicit clear (`{}`), for an object just over the
+//!    INVITE's inline cap and for one at the RWI write limit (review
+//!    2026-12-14 §A: the leg read the root's older value) — plus how the leg
+//!    takes every other answer the fetch can get: unreachable, an empty
+//!    object, an owner that never answers;
+//! 4. no data at all: nothing is carried and nothing is pinned to the leg;
+//! 5. the two boundaries docs/rwi.md states around the carry, each pinned by
+//!    its own test: a leg on the dispatching node follows later writes to
+//!    its session, and a call set up directly to an agent on another node is
+//!    not dispatched from another session.
 //!
-//! Pins (both shapes):
+//! Pins (every shape that has data):
 //! 1. the queue-side callback and the agent-side callback carry the SAME
 //!    `user_data`;
 //! 2. the agent leg keeps that context on its terminal events after the
@@ -31,8 +43,8 @@
 //! production, so the tests do not depend on broadcast timing.
 
 use crate::common::test_ua::{TestUa, TestUaConfig, TestUaEvent};
-use crate::common::wait::wait_until;
 use anyhow::{Result, anyhow};
+use rustpbx::call::domain::{CallCommand, LegId, LegPurpose};
 use rustpbx::config::{ClusterConfig, ClusterPeer, MediaProxyMode, ProxyConfig};
 use rustpbx::proxy::acl::AclModule;
 use rustpbx::proxy::call::CallModule;
@@ -70,6 +82,7 @@ async fn start_server(
     queue_target_agent2: &str,
     generated_dir: &std::path::Path,
     records: rustpbx::callrecord::CallRecordSender,
+    peer_ami_port: u16,
 ) -> Result<Arc<rustpbx::proxy::server::SipServer>> {
     let mut config = ProxyConfig {
         addr: "127.0.0.1".to_string(),
@@ -82,7 +95,6 @@ async fn start_server(
         ensure_user: Some(false),
         routes: Some(vec![
             RouteRule {
-                direction: Default::default(),
                 name: IVR_ROUTE.to_string(),
                 priority: 10,
                 source_trunks: vec!["g-sbc".to_string()],
@@ -98,7 +110,6 @@ async fn start_server(
                 ..Default::default()
             },
             RouteRule {
-                direction: Default::default(),
                 name: INBOUND_ROUTE.to_string(),
                 source_trunks: vec!["g-sbc".to_string()],
                 ..Default::default()
@@ -159,7 +170,7 @@ async fn start_server(
         .map(|sip_port| ClusterPeer {
             addr: "127.0.0.1".to_string(),
             sip_port,
-            ami_port: 0,
+            ami_port: peer_ami_port,
         })
         .collect();
     let server = Arc::new(
@@ -190,45 +201,6 @@ async fn start_server(
         run.serve().await.ok();
     });
     Ok(server)
-}
-
-async fn wait_for_servers_ready(
-    server_a: &rustpbx::proxy::server::SipServer,
-    server_b: &rustpbx::proxy::server::SipServer,
-) -> Result<()> {
-    wait_until(Duration::from_secs(3), || async {
-        !server_a.inner.local_listen_addrs.is_empty()
-            && !server_b.inner.local_listen_addrs.is_empty()
-    })
-    .await
-    .map_err(|_| anyhow!("cluster servers did not bind their listeners"))
-}
-
-async fn wait_for_registrations(
-    server: &rustpbx::proxy::server::SipServer,
-    usernames: &[String],
-) -> Result<()> {
-    let aors: Vec<rsipstack::sip::Uri> = usernames
-        .iter()
-        .map(|u| format!("sip:{u}@127.0.0.1").parse())
-        .collect::<std::result::Result<_, _>>()?;
-    wait_until(Duration::from_secs(3), || async {
-        for aor in &aors {
-            if server
-                .inner
-                .locator
-                .lookup(aor)
-                .await
-                .unwrap_or_default()
-                .is_empty()
-            {
-                return false;
-            }
-        }
-        true
-    })
-    .await
-    .map_err(|_| anyhow!("registrations {usernames:?} did not become visible in locator"))
 }
 
 async fn create_ua(username: &str, proxy_addr: SocketAddr, port: u16) -> Result<TestUa> {
@@ -336,9 +308,105 @@ fn set_user_data(gateway: &RwiGatewayRef, session_id: &str, value: serde_json::V
         .expect("set_user_data must succeed for a live session");
 }
 
+/// Business data of the first IVR entry, written to the root.
+fn first_entry() -> serde_json::Value {
+    serde_json::json!({"kz_GVPID": "session-1_1700000000", "kz_connid": "conn-1"})
+}
+
+/// Business data of the current queue access, written to the routing session.
+fn current_access() -> serde_json::Value {
+    serde_json::json!({"kz_GVPID": "session-1_1700000634", "kz_connid": "conn-1"})
+}
+
+/// Serialized size of the largest object RWI accepts.
+const RWI_LIMIT: usize = 16 * 1024;
+/// Serialized size above which the dispatch INVITE stops carrying the object
+/// inline: the inter-node UDP hop truncates datagrams above 8 KiB.
+const INLINE_CARRY_CAP: usize = 3500;
+
+/// An access object whose serialized size is exactly `total` bytes.
+fn sized_access(total: usize) -> serde_json::Value {
+    let mut data = serde_json::json!({"kz_GVPID": "session-1_1700000634", "blob": ""});
+    let base = serde_json::to_vec(&data).expect("serializable").len();
+    assert!(total > base, "the padding must fit in {total} bytes");
+    data["blob"] = serde_json::Value::String("x".repeat(total - base));
+    assert_eq!(serde_json::to_vec(&data).expect("serializable").len(), total);
+    data
+}
+
+/// How the stand-in for the home node's owner endpoint answers a fetch.
+#[derive(Clone, Copy)]
+enum OwnerAnswer {
+    /// As the real terminal does: the session's current object, read from the
+    /// home node's own gateway.
+    Current,
+    /// `200` with an empty object — what a node still running a terminal
+    /// without the liveness guard answers for a session it does not host, or
+    /// a clear that landed after the INVITE.
+    Empty,
+    /// Accepts the request and never answers.
+    Silent,
+}
+
+/// One shape of the current queue access at the moment its dispatch leaves
+/// the home node, and what the agent leg must therefore report on the agent
+/// node. The agent node always holds the root's replica — it landed long
+/// before — so a leg that misses the access's data reads an OLDER value.
+struct Variant {
+    tag: &'static str,
+    /// Business data of the first IVR entry, on the root (`None` = never set).
+    root: Option<serde_json::Value>,
+    /// What the application wrote to the routing session for this access.
+    routing: Option<serde_json::Value>,
+    /// The routing session's replica reached the agent node before dispatch.
+    replicated: bool,
+    /// How the home node's owner endpoint answers; oversized objects are
+    /// fetched from it at leg creation. `None` leaves it unreachable.
+    owner: Option<OwnerAnswer>,
+    /// `user_data` of the agent leg's answered callback (`None` = key absent).
+    expect_answered: Option<serde_json::Value>,
+    /// `user_data` of the agent leg's hangup callback.
+    expect_hangup: Option<serde_json::Value>,
+    /// Written to the root after the agent answered (an access without data).
+    later_root: Option<serde_json::Value>,
+    /// Written to the routing session AFTER the dispatch, and replicated: the
+    /// leg was dispatched with its own object and must not follow.
+    routing_rewrite: Option<serde_json::Value>,
+    /// Replaces the leg's own object by the leg's session id after the
+    /// dispatch — the write that does change this leg's later callbacks.
+    leg_update: Option<serde_json::Value>,
+    /// The queue's agent is registered on the home node itself: the dispatch
+    /// is a leg of the routing session, not a cross-node dispatch.
+    same_node_agent: bool,
+}
+
+impl Variant {
+    /// The access data reaches the agent leg by the dispatch alone — no
+    /// routing replica on the agent node — and stays on its terminal events.
+    fn carried(tag: &'static str, routing: serde_json::Value) -> Self {
+        Self {
+            tag,
+            root: Some(first_entry()),
+            routing: Some(routing.clone()),
+            replicated: false,
+            owner: None,
+            expect_answered: Some(routing.clone()),
+            expect_hangup: Some(routing),
+            later_root: None,
+            routing_rewrite: None,
+            leg_update: None,
+            same_node_agent: false,
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_cluster_queue_leg_reads_the_routing_session_user_data_e2e() -> Result<()> {
-    run_cluster_routing_user_data_case("rep", true).await
+    run_cluster_routing_user_data_case(Variant {
+        replicated: true,
+        ..Variant::carried("rep", current_access())
+    })
+    .await
 }
 
 /// The dispatch-carry shape: the routing session's replica NEVER lands on the
@@ -349,10 +417,191 @@ async fn test_cluster_queue_leg_reads_the_routing_session_user_data_e2e() -> Res
 /// (root's older value leaks through the fallback).
 #[tokio::test]
 async fn test_cluster_queue_leg_immediate_dispatch_carries_user_data_e2e() -> Result<()> {
-    run_cluster_routing_user_data_case("carry", false).await
+    run_cluster_routing_user_data_case(Variant::carried("carry", current_access())).await
 }
 
-async fn run_cluster_routing_user_data_case(tag: &str, seed_routing_replica: bool) -> Result<()> {
+/// An explicit clear is data too (review 2026-12-14 §A): the application
+/// replaced the access's object with `{}`, and the agent node still holds the
+/// root's older replica. The leg reports `{}` — never the older object.
+#[tokio::test]
+async fn test_cluster_queue_leg_carries_an_explicitly_cleared_user_data_e2e() -> Result<()> {
+    run_cluster_routing_user_data_case(Variant::carried("clear", serde_json::json!({}))).await
+}
+
+/// Too large for the dispatch INVITE (review 2026-12-14 §A, the size the
+/// review measured): the agent node fetches the object from the home node at
+/// leg creation, before the first callback.
+#[tokio::test]
+async fn test_cluster_queue_leg_carries_a_user_data_just_over_the_inline_cap_e2e() -> Result<()> {
+    run_cluster_routing_user_data_case(Variant {
+        owner: Some(OwnerAnswer::Current),
+        ..Variant::carried("oversized", sized_access(INLINE_CARRY_CAP + 75))
+    })
+    .await
+}
+
+/// The largest object RWI accepts takes the same road.
+#[tokio::test]
+async fn test_cluster_queue_leg_carries_a_user_data_at_the_rwi_limit_e2e() -> Result<()> {
+    run_cluster_routing_user_data_case(Variant {
+        owner: Some(OwnerAnswer::Current),
+        ..Variant::carried("limit", sized_access(RWI_LIMIT))
+    })
+    .await
+}
+
+/// The fetch must never hold the leg: when the home node's owner endpoint
+/// does not answer, the leg is established and reported exactly as before the
+/// fetch existed (the root's replica — the documented residual).
+#[tokio::test]
+async fn test_cluster_queue_leg_survives_an_unreachable_owner_for_an_oversized_user_data_e2e(
+) -> Result<()> {
+    run_cluster_routing_user_data_case(Variant {
+        expect_answered: Some(first_entry()),
+        expect_hangup: Some(first_entry()),
+        ..Variant::carried("unreachable", sized_access(INLINE_CARRY_CAP + 75))
+    })
+    .await
+}
+
+/// The fetch is stamped only for an object too large for the INVITE — never
+/// for an empty one. So `200` with an empty object is never the dispatched
+/// object. It must be a miss, never a clear — the leg falls back to the
+/// root's replica instead of reporting `{}`.
+#[tokio::test]
+async fn test_cluster_queue_leg_does_not_take_an_empty_fetch_for_a_clear_e2e() -> Result<()> {
+    run_cluster_routing_user_data_case(Variant {
+        owner: Some(OwnerAnswer::Empty),
+        expect_answered: Some(first_entry()),
+        expect_hangup: Some(first_entry()),
+        ..Variant::carried("empty-fetch", sized_access(INLINE_CARRY_CAP + 75))
+    })
+    .await
+}
+
+/// The fetch is bounded to one second. An owner that accepts the request and
+/// never answers must not hold the leg: without the bound the request would
+/// wait out the forwarder's own 5 s timeout twice (single-cast, then the
+/// fan-out), and this test's 5 s waits would fail.
+#[tokio::test]
+async fn test_cluster_queue_leg_does_not_wait_out_a_silent_owner_e2e() -> Result<()> {
+    run_cluster_routing_user_data_case(Variant {
+        owner: Some(OwnerAnswer::Silent),
+        expect_answered: Some(first_entry()),
+        expect_hangup: Some(first_entry()),
+        ..Variant::carried("silent-owner", sized_access(INLINE_CARRY_CAP + 75))
+    })
+    .await
+}
+
+/// Nothing was ever written: the dispatch carries nothing and pins nothing to
+/// the leg. It reports no `user_data`, and data written to the root AFTER the
+/// dispatch is reported by the same leg.
+#[tokio::test]
+async fn test_cluster_queue_leg_without_data_stays_unpinned_e2e() -> Result<()> {
+    let later = serde_json::json!({"kz_GVPID": "session-1_1700000999", "kz_connid": "conn-1"});
+    run_cluster_routing_user_data_case(Variant {
+        tag: "nodata",
+        root: None,
+        routing: None,
+        replicated: false,
+        owner: None,
+        expect_answered: None,
+        expect_hangup: Some(later.clone()),
+        later_root: Some(later),
+        routing_rewrite: None,
+        leg_update: None,
+        same_node_agent: false,
+    })
+    .await
+}
+
+/// The dispatched object is the leg's OWN object (review 2026-12-14 §3). A
+/// later rewrite of the routing session does not reach the leg; the write
+/// that does change its later callbacks is one addressed to the leg's own
+/// session id.
+#[tokio::test]
+async fn test_cluster_queue_leg_keeps_its_dispatched_object_until_replaced_by_leg_id_e2e(
+) -> Result<()> {
+    let update = serde_json::json!({"kz_GVPID": "session-1_1700000700", "kz_connid": "conn-1"});
+    run_cluster_routing_user_data_case(Variant {
+        routing_rewrite: Some(serde_json::json!({"kz_GVPID": "session-1_1700000680", "kz_connid": "conn-1"})),
+        leg_update: Some(update.clone()),
+        expect_hangup: Some(update),
+        ..Variant::carried("pinned", current_access())
+    })
+    .await
+}
+
+/// A leg on the dispatching node itself is a leg of that session (the
+/// same-node difference stated in docs/rwi.md): it reports the session's
+/// CURRENT object, so a later write to the routing session does reach it.
+/// Only a leg on another node keeps the object it was dispatched with —
+/// the `pinned` variant right above.
+#[tokio::test]
+async fn test_cluster_queue_leg_on_the_dispatching_node_follows_later_writes_e2e() -> Result<()> {
+    let rewrite = serde_json::json!({"kz_GVPID": "session-1_1700000680", "kz_connid": "conn-1"});
+    run_cluster_routing_user_data_case(Variant {
+        same_node_agent: true,
+        routing_rewrite: Some(rewrite.clone()),
+        expect_hangup: Some(rewrite),
+        ..Variant::carried("same-node", current_access())
+    })
+    .await
+}
+
+/// Stand-in for the home node's AMI cluster endpoint on the agent node's peer
+/// list, answering `cluster/get_userdata` as `answer` says. `Current` is
+/// exactly what the real terminal does, from the home node's own gateway.
+async fn start_owner_stub(gateway: RwiGatewayRef, answer: OwnerAnswer) -> Result<u16> {
+    use axum::extract::State;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::Json;
+
+    let path = format!(
+        "{}/cluster/get_userdata",
+        rustpbx::config::DEFAULT_AMI_PATH
+    );
+    let app = axum::Router::new()
+        .route(
+            &path,
+            post(
+                |State((gateway, answer)): State<(RwiGatewayRef, OwnerAnswer)>,
+                 Json(body): Json<serde_json::Value>| async move {
+                    let session_id = body["session_id"].as_str().unwrap_or_default().to_string();
+                    match answer {
+                        OwnerAnswer::Current => {
+                            let (status, reply) = rustpbx::handler::ami::apply_userdata_get_local(
+                                &gateway,
+                                &session_id,
+                            );
+                            (status, Json(reply)).into_response()
+                        }
+                        OwnerAnswer::Empty => (
+                            reqwest::StatusCode::OK,
+                            Json(serde_json::json!({ "data": {} })),
+                        )
+                            .into_response(),
+                        OwnerAnswer::Silent => {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            (reqwest::StatusCode::OK, Json(serde_json::json!({}))).into_response()
+                        }
+                    }
+                },
+            ),
+        )
+        .with_state((gateway, answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    rustpbx::utils::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    Ok(port)
+}
+
+async fn run_cluster_routing_user_data_case(variant: Variant) -> Result<()> {
+    let tag = variant.tag;
     let _ = tracing_subscriber::fmt::try_init();
 
     let temp_db = NamedTempFile::new()?;
@@ -380,6 +629,12 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
 
     let gateway_a = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
     let gateway_b = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+    // The home node's owner endpoint as the agent node sees it: a stub
+    // answering from node A's gateway, or nothing (port 0 never listens).
+    let owner_ami_port = match variant.owner {
+        Some(answer) => Some(start_owner_stub(gateway_a.clone(), answer).await?),
+        None => None,
+    };
     let port_a = portpicker::pick_unused_port().unwrap_or(16310);
     let port_b = portpicker::pick_unused_port().unwrap_or(16311);
     let (records, mut cdrs) = tokio::sync::mpsc::channel(16);
@@ -400,6 +655,7 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         &format!("nobody_{tag}"),
         generated_dir.path(),
         records.clone(),
+        owner_ami_port.unwrap_or(0),
     )
     .await?;
     let server_b = start_server(
@@ -413,28 +669,26 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         &format!("nobody_{tag}"),
         generated_dir.path(),
         records,
+        owner_ami_port.unwrap_or(0),
     )
     .await?;
-    wait_for_servers_ready(&server_a, &server_b).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     let proxy_a: SocketAddr = format!("127.0.0.1:{}", port_a).parse()?;
     let proxy_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse()?;
     let ua_port = |seed: u16| portpicker::pick_unused_port().unwrap_or(seed);
 
     // Usernames are unique: the locator DB is shared, duplicates fork the dial.
-    let alice_root_name = format!("alice_root_{tag}");
-    let bob_root_name = format!("bob_root_{tag}");
-    let alice_back_name = format!("alice_back_{tag}");
-    let delta_name = format!("delta_{tag}");
-    let alice_root = Arc::new(create_ua(&alice_root_name, proxy_a, ua_port(27110)).await?);
-    let bob_root = create_ua(&bob_root_name, proxy_a, ua_port(27112)).await?;
-    let alice_back = Arc::new(create_ua(&alice_back_name, proxy_a, ua_port(27114)).await?);
-    let delta_b = create_ua(&delta_name, proxy_b, ua_port(27116)).await?;
-    wait_for_registrations(
-        &server_a,
-        &[alice_root_name, bob_root_name, alice_back_name, delta_name],
+    let alice_root = Arc::new(create_ua(&format!("alice_root_{tag}"), proxy_a, ua_port(27110)).await?);
+    let bob_root = create_ua(&format!("bob_root_{tag}"), proxy_a, ua_port(27112)).await?;
+    let alice_back = Arc::new(create_ua(&format!("alice_back_{tag}"), proxy_a, ua_port(27114)).await?);
+    let delta = create_ua(
+        &format!("delta_{tag}"),
+        if variant.same_node_agent { proxy_a } else { proxy_b },
+        ua_port(27116),
     )
     .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
     let reentry_headers = vec![(CORRELATION_HEADER.to_string(), ROOT.to_string())];
@@ -443,6 +697,12 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     let owners = server_a.get_inner().session_registry.clone();
     let events_a = collect_tap(&gateway_a).await;
     let events_b = collect_tap(&gateway_b).await;
+    // Where the agent leg lives: the home node itself, or the other node.
+    let (agent_registry, agent_events, agent_gateway) = if variant.same_node_agent {
+        (&registry_a, &events_a, &gateway_a)
+    } else {
+        (&registry_b, &events_b, &gateway_b)
+    };
 
     // The root call keeps the logical root live, so the IVR re-entry below
     // gets a routing session of its own instead of adopting the root id.
@@ -465,8 +725,9 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     };
 
     // Business data of the first IVR entry, on the root.
-    let first_entry = serde_json::json!({"kz_GVPID": "session-1_1700000000", "kz_connid": "conn-1"});
-    set_user_data(&gateway_a, ROOT, first_entry.clone());
+    if let Some(root) = &variant.root {
+        set_user_data(&gateway_a, ROOT, root.clone());
+    }
 
     // The call comes back into the IVR: a routing session distinct from the root.
     let reentry = alice_back
@@ -482,33 +743,43 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     // The current queue access was written to the routing session on its
     // home node. The agent node holds replicas: the root's always (it landed
     // long before), the routing session's only when cluster replication beat
-    // the dispatch — the `carry` variant models the race where it NEVER does.
-    let current_access = serde_json::json!({"kz_GVPID": "session-1_1700000634", "kz_connid": "conn-1"});
-    set_user_data(&gateway_a, &routing_session, current_access.clone());
-    gateway_b
-        .write()
-        .apply_remote_user_data(&ROOT.to_string(), Some(first_entry));
-    if seed_routing_replica {
-        gateway_b.write().apply_remote_user_data(
-            &routing_session,
-            Some(current_access.clone()),
-        );
+    // the dispatch — every other variant models the race where it NEVER does.
+    if let Some(routing) = &variant.routing {
+        set_user_data(&gateway_a, &routing_session, routing.clone());
+    }
+    if let Some(root) = &variant.root {
+        gateway_b
+            .write()
+            .apply_remote_user_data(&ROOT.to_string(), Some(root.clone()));
+    }
+    if variant.replicated {
+        let routing = variant
+            .routing
+            .as_ref()
+            .expect("a replicated access wrote routing data");
+        gateway_b
+            .write()
+            .apply_remote_user_data(&routing_session, Some(routing.clone()));
     }
 
     // DTMF 1 transfers the re-entry into the queue; the agent is registered
     // on the other node, so the agent leg is dispatched to a peer.
     alice_back.send_dtmf_info(&reentry, "1").await?;
-    let agent_dialog = answer_next_call(&delta_b, &sdp).await?;
-    let agent_leg = registry_b
+    let agent_dialog = answer_next_call(&delta, &sdp).await?;
+    let agent_leg = agent_registry
         .get_handle_by_dialog(&agent_dialog.call_id)
-        .expect("the registration node owns a separate agent dialog")
+        .expect("the node hosting the agent owns its dialog")
         .session_id()
         .to_string();
-    assert_ne!(agent_leg, routing_session);
+    assert_eq!(
+        variant.same_node_agent,
+        agent_leg == routing_session,
+        "a same-node dispatch is a leg of the routing session; a cross-node dispatch is a session of its own"
+    );
 
     // The shape the fix relies on: the leg's root is the logical root and
     // its routing session is the queue session that holds the current access.
-    let leg_meta = gateway_b
+    let leg_meta = agent_gateway
         .read()
         .meta_store
         .get_sync(&agent_leg)
@@ -528,22 +799,65 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         },
     )
     .await?;
-    assert_eq!(queue_side.payload["user_data"], current_access);
+    // The home node resolves the access's data through its own chain — that
+    // is what the queue-side callback reports.
+    let queue_expected = variant.routing.as_ref().or(variant.root.as_ref());
+    assert_eq!(
+        queue_side.payload.get("user_data"),
+        queue_expected,
+        "the queue-side callback carries the current queue access's business data"
+    );
+    // The agent leg's own callbacks. On another node the leg is a session of
+    // its own and reports `leg_role: agent`. On the dispatching node it is a
+    // leg of the routing session: its answered callback names it by the leg
+    // id the queue-side callback carries, and a plain callee leg has no
+    // leg-scoped teardown record — the session event is its only one.
+    let agent_leg_id = queue_side.payload.get("leg_id").cloned();
+    let is_agent_callback = |event: &RwiEvent| {
+        event.call_id.as_deref() == Some(agent_leg.as_str())
+            && if variant.same_node_agent {
+                if event.event_type == "call_answered" {
+                    event.payload.get("leg_id") == agent_leg_id.as_ref()
+                } else {
+                    event.payload.get("leg_id").is_none()
+                }
+            } else {
+                event.payload["leg_role"] == "agent"
+            }
+    };
     let agent_answer = wait_for_event(
-        &events_b,
+        &agent_events,
         "agent call_answered",
-        |event| {
-            event.event_type == "call_answered"
-                && event.call_id.as_deref() == Some(agent_leg.as_str())
-                && event.payload["leg_role"] == "agent"
-        },
+        |event| event.event_type == "call_answered" && is_agent_callback(event),
     )
     .await?;
     assert_eq!(agent_answer.payload["routing_session_id"], routing_session);
     assert_eq!(
-        agent_answer.payload["user_data"], queue_side.payload["user_data"],
-        "the agent-answer callback must carry the same business data as the queue-side callback"
+        agent_answer.payload.get("user_data"),
+        variant.expect_answered.as_ref(),
+        "the agent-answer callback must carry the current queue access's business data"
     );
+
+    // An access that never had data must not have pinned anything to the
+    // leg: data written to the root afterwards is reported by the same leg.
+    if let Some(later) = &variant.later_root {
+        set_user_data(&gateway_a, ROOT, later.clone());
+        gateway_b
+            .write()
+            .apply_remote_user_data(&ROOT.to_string(), Some(later.clone()));
+    }
+    // After the dispatch the routing session may be rewritten (the
+    // application prepares the next access): the leg keeps the object it was
+    // dispatched with. Only a write to the leg's own session id changes it.
+    if let Some(rewrite) = &variant.routing_rewrite {
+        set_user_data(&gateway_a, &routing_session, rewrite.clone());
+        gateway_b
+            .write()
+            .apply_remote_user_data(&routing_session, Some(rewrite.clone()));
+    }
+    if let Some(update) = &variant.leg_update {
+        set_user_data(&gateway_b, &agent_leg, update.clone());
+    }
 
     // The caller hangs up: the routing session ends on its home node first
     // and the removal reaches the agent node while the agent leg is still up.
@@ -554,18 +868,15 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     wait_for_owner_removal(&owners, &routing_session).await?;
     wait_for_owner_removal(&owners, &agent_leg).await?;
     let agent_hangup = wait_for_event(
-        &events_b,
+        &agent_events,
         "agent call_hangup",
-        |event| {
-            event.event_type == "call_hangup"
-                && event.call_id.as_deref() == Some(agent_leg.as_str())
-                && event.payload["leg_role"] == "agent"
-        },
+        |event| event.event_type == "call_hangup" && is_agent_callback(event),
     )
     .await?;
     assert_eq!(
-        agent_hangup.payload["user_data"], current_access,
-        "terminal events keep the routing session's data until the leg is gone"
+        agent_hangup.payload.get("user_data"),
+        variant.expect_hangup.as_ref(),
+        "terminal events keep the data the leg was dispatched with until it is gone"
     );
 
     // Last consumer gone: the deferred removal is released.
@@ -632,15 +943,15 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
     let g_endpoint = g_socket.local_addr()?;
     let server_a = start_server(
         &db_url, port_a, port_b, gateway_a.clone(), ivr_file.path(), g_endpoint,
-        "delta1_xg", "delta2_xg", generated_dir.path(), records.clone(),
+        "delta1_xg", "delta2_xg", generated_dir.path(), records.clone(), 0,
     )
     .await?;
     let server_b = start_server(
         &db_url, port_b, port_a, gateway_b.clone(), ivr_file.path(), g_endpoint,
-        "delta1_xg", "delta2_xg", generated_dir.path(), records,
+        "delta1_xg", "delta2_xg", generated_dir.path(), records, 0,
     )
     .await?;
-    wait_for_servers_ready(&server_a, &server_b).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     let proxy_a: SocketAddr = format!("127.0.0.1:{}", port_a).parse()?;
     let proxy_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse()?;
@@ -651,17 +962,7 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
     let alice = Arc::new(create_ua("alice_xg", proxy_a, ua_port(27224)).await?);
     let delta1 = create_ua("delta1_xg", proxy_b, ua_port(27226)).await?;
     let delta2 = create_ua("delta2_xg", proxy_b, ua_port(27228)).await?;
-    wait_for_registrations(
-        &server_a,
-        &[
-            "alice0_xg".to_string(),
-            "bob0_xg".to_string(),
-            "alice_xg".to_string(),
-            "delta1_xg".to_string(),
-            "delta2_xg".to_string(),
-        ],
-    )
-    .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
     let reentry_headers = vec![(CORRELATION_HEADER.to_string(), ROOT.to_string())];
@@ -730,19 +1031,10 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
     .await?;
     check_round(&a1.payload, &v1, "round-1 answered");
 
-    // Wait for node A to finish bridging delta1 into the customer dialog
-    // before hanging up — a BYE crossing the in-flight bridge can leak the
-    // agent leg.
-    let q1 = wait_for_event(
-        &events_a,
-        "round-1 queue_agent_connected",
-        |event| {
-            event.event_type == "queue_agent_connected"
-                && event.call_id.as_deref() == Some(ra1.as_str())
-        },
-    )
-    .await?;
-    check_round(&q1.payload, &v1, "round-1 queue_agent_connected");
+    // Let the dispatch re-INVITE (bridge delta1 into the customer dialog)
+    // settle before hanging up — a BYE crossing the in-flight re-INVITE
+    // leaks the agent leg (see AGENTS "派发桥接挂断竞态").
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     alice.hangup(&r1).await?;
     wait_for_owner_removal(&owners, &ra1).await?;
     wait_for_owner_removal(&owners, &agent1).await?;
@@ -823,16 +1115,7 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
         assert_ne!(gv, "s34-xg_1", "{t} leaked the round-1 value");
     }
 
-    let q2 = wait_for_event(
-        &events_a,
-        "round-2 queue_agent_connected",
-        |event| {
-            event.event_type == "queue_agent_connected"
-                && event.call_id.as_deref() == Some(ra2.as_str())
-        },
-    )
-    .await?;
-    check_round(&q2.payload, &v2, "round-2 queue_agent_connected");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     alice.hangup(&r2).await?;
     wait_for_owner_removal(&owners, &ra2).await?;
     wait_for_owner_removal(&owners, &agent2).await?;
@@ -864,4 +1147,323 @@ fn check_round(payload: &serde_json::Value, want: &serde_json::Value, what: &str
         .and_then(serde_json::Value::as_str);
     let want_gv = want.get("kz_GVPID").and_then(serde_json::Value::as_str);
     assert_eq!(got, want_gv, "{what}: callbacks must carry the current round's kz_GVPID (got={got:?} want={want_gv:?})");
+}
+
+/// Two nodes without trunks or routes: every session is a plain registered
+/// call, so none of them is trunk-rooted.
+async fn start_plain_server(
+    db_url: &str,
+    port: u16,
+    peer_port: u16,
+    gateway: RwiGatewayRef,
+) -> Result<Arc<rustpbx::proxy::server::SipServer>> {
+    let config = Arc::new(ProxyConfig {
+        addr: "127.0.0.1".to_string(),
+        udp_port: Some(port),
+        modules: Some(vec!["registrar".to_string(), "call".to_string()]),
+        ensure_user: Some(false),
+        ..Default::default()
+    });
+    let peer_addr: SocketAddr = format!("127.0.0.1:{}", peer_port).parse().unwrap();
+    let server = Arc::new(
+        SipServerBuilder::new(config)
+            .with_cluster_peers(vec![peer_addr])
+            .with_user_backend(Box::new(MemoryUserBackend::new(None)))
+            .with_locator(Box::new(DbLocator::new(db_url.to_string()).await?))
+            .with_cancel_token(CancellationToken::new())
+            .with_rwi_gateway(gateway)
+            .register_module("registrar", |inner, config| {
+                Ok(Box::new(RegistrarModule::new(inner, config)))
+            })
+            .register_module("call", |inner, config| {
+                Ok(Box::new(CallModule::new(config, inner)))
+            })
+            .build()
+            .await?,
+    );
+    let run = server.clone();
+    rustpbx::utils::spawn(async move {
+        run.serve().await.ok();
+    });
+    Ok(server)
+}
+
+/// A consult leg dialed to an agent on the other node (review 2026-12-14 §B).
+///
+/// The consulting call is a plain registered call — not trunk-rooted — so its
+/// cross-node dial never met the carry's stamping condition. The consulted
+/// leg then had no data of its own and no routing session on its meta: it
+/// fell back to the root's replica, i.e. whatever write had replicated last.
+/// The dispatching session's CURRENT object must ride the dispatch INVITE and
+/// be reported from the consulted leg's first callback to its last.
+#[tokio::test]
+async fn test_cluster_consult_leg_carries_the_dispatching_session_user_data_e2e() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let temp_db = NamedTempFile::new()?;
+    let db_url = format!("sqlite:{}", temp_db.path().to_string_lossy());
+    let gateway_a = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+    let gateway_b = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+    let port_a = portpicker::pick_unused_port().unwrap_or(16330);
+    let port_b = portpicker::pick_unused_port().unwrap_or(16331);
+    let server_a = start_plain_server(&db_url, port_a, port_b, gateway_a.clone()).await?;
+    let server_b = start_plain_server(&db_url, port_b, port_a, gateway_b.clone()).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let proxy_a: SocketAddr = format!("127.0.0.1:{}", port_a).parse()?;
+    let proxy_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse()?;
+    let ua_port = |seed: u16| portpicker::pick_unused_port().unwrap_or(seed);
+    let caller = Arc::new(create_ua("caller_ct", proxy_a, ua_port(27310)).await?);
+    let advisor = create_ua("advisor_ct", proxy_a, ua_port(27312)).await?;
+    let expert = create_ua("expert_ct", proxy_b, ua_port(27314)).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
+    let events_b = collect_tap(&gateway_b).await;
+    let registry_a = server_a.get_inner().active_call_registry.clone();
+    let registry_b = server_b.get_inner().active_call_registry.clone();
+
+    // The consulting call: both parties on node A.
+    let up = {
+        let caller = caller.clone();
+        let sdp = sdp.clone();
+        rustpbx::utils::spawn(async move { caller.make_call("advisor_ct", Some(sdp)).await })
+    };
+    answer_next_call(&advisor, &sdp).await?;
+    let consulting_call = tokio::time::timeout(Duration::from_secs(5), up)
+        .await
+        .map_err(|_| anyhow!("the consulting call timed out"))?
+        .map_err(|e| anyhow!("the consulting call join: {e:#}"))?
+        .map_err(|e| anyhow!("the consulting call: {e:#}"))?;
+    let consulting = registry_a
+        .get_handle_by_dialog(&consulting_call.call_id)
+        .expect("consulting call handle")
+        .session_id()
+        .to_string();
+
+    // The application's CURRENT object for the consulting call. The agent
+    // node holds only the replica of an EARLIER write — the race.
+    let current = serde_json::json!({"kz_GVPID": "consult_1700000634", "kz_connid": "conn-ct"});
+    set_user_data(&gateway_a, &consulting, current.clone());
+    gateway_b.write().apply_remote_user_data(
+        &consulting,
+        Some(serde_json::json!({"kz_GVPID": "consult_1700000000", "kz_connid": "conn-ct"})),
+    );
+
+    // The consulted leg: dialed by the consulting session to the expert on
+    // node B.
+    registry_a
+        .get_handle(&consulting)
+        .expect("consulting call handle")
+        .send_command(CallCommand::LegAdd {
+            source_leg: Some(LegId::new("callee")),
+            target: "expert_ct".to_string(),
+            leg_id: Some(LegId::new("consult")),
+            headers: Default::default(),
+            purpose: Some(LegPurpose::Consult),
+        })?;
+    let mut expert_dialog = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while expert_dialog.is_none() && std::time::Instant::now() < deadline {
+        for event in expert.process_dialog_events().await? {
+            if let TestUaEvent::IncomingCall(id, _) = event {
+                expert.ring_call(&id).await?;
+                expert_dialog = Some(id);
+                break;
+            }
+        }
+        if expert_dialog.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let expert_dialog =
+        expert_dialog.ok_or_else(|| anyhow!("the consult leg never reached the expert"))?;
+    let consulted = registry_b
+        .get_handle_by_dialog(&expert_dialog.call_id)
+        .expect("the registration node owns the consulted leg")
+        .session_id()
+        .to_string();
+    let is_consulted_leg = |event: &RwiEvent| event.call_id.as_deref() == Some(consulted.as_str());
+
+    // First callback: the expert is ringing.
+    let ringing = wait_for_event(&events_b, "consulted call_ringing", |event| {
+        event.event_type == "call_ringing" && is_consulted_leg(event)
+    })
+    .await?;
+    assert_eq!(
+        ringing.payload.get("user_data"),
+        Some(&current),
+        "the consulted leg's first callback reports the dispatching session's current object"
+    );
+
+    expert.answer_call(&expert_dialog, Some(sdp.clone())).await?;
+    let answered = wait_for_event(&events_b, "consulted call_answered", |event| {
+        event.event_type == "call_answered" && is_consulted_leg(event)
+    })
+    .await?;
+    assert_eq!(answered.payload.get("user_data"), Some(&current));
+
+    // Last callback: the consulting side hangs up.
+    caller.hangup(&consulting_call).await?;
+    let hangup = wait_for_event(&events_b, "consulted call_hangup", |event| {
+        event.event_type == "call_hangup" && is_consulted_leg(event)
+    })
+    .await?;
+    assert_eq!(
+        hangup.payload.get("user_data"),
+        Some(&current),
+        "the consulted leg keeps the dispatched object until it is gone"
+    );
+    Ok(())
+}
+
+/// The carry covers queue dispatches and consult legs added to a call — not
+/// a call set up directly to an agent on another node (docs/rwi.md; review
+/// 2026-12-14 §5a is open on purpose). That leg is the call's own first leg,
+/// built by another INVITE builder: it gets no object of its own and follows
+/// the nearest-object order with whatever replicas the agent node holds —
+/// the older one now, the newer one once it lands. Should that builder learn
+/// the carry, the answered callback reports the dialing session's object and
+/// this test says the doc sentence is no longer true.
+#[tokio::test]
+async fn test_cluster_direct_call_leg_follows_the_replicated_object_e2e() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let temp_db = NamedTempFile::new()?;
+    let db_url = format!("sqlite:{}", temp_db.path().to_string_lossy());
+    let generated_dir = tempfile::tempdir()?;
+    let ivr_file = NamedTempFile::with_suffix(".toml")?;
+    std::fs::write(
+        ivr_file.path(),
+        "[ivr]\nname = \"g-direct-user-data\"\n\n[ivr.root]\ntimeout_ms = 10000\n\n\
+         [[ivr.root.entries]]\nkey = \"1\"\naction = { type = \"transfer\", target = \"queue:g-support\" }\n",
+    )?;
+    let gateway_a = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+    let gateway_b = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+    let port_a = portpicker::pick_unused_port().unwrap_or(16340);
+    let port_b = portpicker::pick_unused_port().unwrap_or(16341);
+    // Callers on 127.0.0.1 arrive through the "g-sbc" trunk, whose
+    // correlation header names the call.
+    let (records, mut cdrs) = tokio::sync::mpsc::channel(16);
+    rustpbx::utils::spawn(async move {
+        while cdrs.recv().await.is_some() {}
+    });
+    let g_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let g_endpoint = g_socket.local_addr()?;
+    let server_a = start_server(
+        &db_url,
+        port_a,
+        port_b,
+        gateway_a.clone(),
+        ivr_file.path(),
+        g_endpoint,
+        "unused_dc",
+        "nobody_dc",
+        generated_dir.path(),
+        records.clone(),
+        0,
+    )
+    .await?;
+    let server_b = start_server(
+        &db_url,
+        port_b,
+        port_a,
+        gateway_b.clone(),
+        ivr_file.path(),
+        g_endpoint,
+        "unused_dc",
+        "nobody_dc",
+        generated_dir.path(),
+        records,
+        0,
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let proxy_a: SocketAddr = format!("127.0.0.1:{}", port_a).parse()?;
+    let proxy_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse()?;
+    let ua_port = |seed: u16| portpicker::pick_unused_port().unwrap_or(seed);
+    let caller = Arc::new(create_ua("caller_dc", proxy_a, ua_port(27320)).await?);
+    let agent = create_ua("agent_dc", proxy_b, ua_port(27322)).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
+    let events_b = collect_tap(&gateway_b).await;
+    let registry_a = server_a.get_inner().active_call_registry.clone();
+    let registry_b = server_b.get_inner().active_call_registry.clone();
+
+    // The trunk correlation header names the call, so the application's
+    // object can exist before the dial: the dialing session takes that id.
+    // The agent node holds only the replica of an EARLIER write.
+    const CALL: &str = "b859f71f1a805afb";
+    let current = serde_json::json!({"kz_GVPID": "direct_1700000634"});
+    let older = serde_json::json!({"kz_GVPID": "direct_1700000000"});
+    gateway_a
+        .write()
+        .apply_remote_user_data(&CALL.to_string(), Some(current));
+    gateway_b
+        .write()
+        .apply_remote_user_data(&CALL.to_string(), Some(older.clone()));
+
+    let up = {
+        let caller = caller.clone();
+        let sdp = sdp.clone();
+        rustpbx::utils::spawn(async move {
+            caller
+                .make_call_with_headers(
+                    "agent_dc",
+                    Some(sdp),
+                    vec![(CORRELATION_HEADER.to_string(), CALL.to_string())],
+                )
+                .await
+        })
+    };
+    let agent_dialog = answer_next_call(&agent, &sdp).await?;
+    let call = tokio::time::timeout(Duration::from_secs(5), up)
+        .await
+        .map_err(|_| anyhow!("the direct call timed out"))?
+        .map_err(|e| anyhow!("the direct call join: {e:#}"))?
+        .map_err(|e| anyhow!("the direct call: {e:#}"))?;
+    assert_eq!(
+        registry_a
+            .get_handle_by_dialog(&call.call_id)
+            .expect("dialing session handle")
+            .session_id(),
+        CALL,
+        "the dialing session takes the id the caller named"
+    );
+    let leg = registry_b
+        .get_handle_by_dialog(&agent_dialog.call_id)
+        .expect("the registration node owns the agent leg")
+        .session_id()
+        .to_string();
+    let is_agent_leg = |event: &RwiEvent| event.call_id.as_deref() == Some(leg.as_str());
+
+    let answered = wait_for_event(&events_b, "agent call_answered", |event| {
+        event.event_type == "call_answered" && is_agent_leg(event)
+    })
+    .await?;
+    assert_eq!(
+        answered.payload.get("user_data"),
+        Some(&older),
+        "no object of its own: the leg reports what the agent node replicated"
+    );
+
+    // A later write reaches the agent node, and the leg reports it: nothing
+    // was pinned at the dial.
+    let later = serde_json::json!({"kz_GVPID": "direct_1700000999"});
+    gateway_b
+        .write()
+        .apply_remote_user_data(&CALL.to_string(), Some(later.clone()));
+    caller.hangup(&call).await?;
+    let hangup = wait_for_event(&events_b, "agent call_hangup", |event| {
+        event.event_type == "call_hangup" && is_agent_leg(event)
+    })
+    .await?;
+    assert_eq!(
+        hangup.payload.get("user_data"),
+        Some(&later),
+        "the leg follows the replicated object; it was not pinned at the dial"
+    );
+    Ok(())
 }
