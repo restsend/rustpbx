@@ -12090,6 +12090,7 @@ if self.meta.transferred
         // Latch the conference participant's agent before any detach: an
         // uncommitted room end removes the leg before on_call_ended runs.
         self.remember_ended_conference_agent();
+        self.end_dialog_events();
         if let Some(join) = self.routed_consultation_data_join.take() {
             // This actor can no longer process a BindTransferPartner command:
             // revoke any tentative room member before closing the data join.
@@ -16230,6 +16231,114 @@ impl SipSession {
         }
     }
 
+    /// Report this session's legs to the RFC 4235 dialog event package.
+    /// Each leg facing a user is one INVITE dialog of that user; the manager
+    /// diffs against the previous report and notifies only the watchers of
+    /// entities that changed. Off (`[proxy] dialog_events = false`, the
+    /// default) this is one atomic load: nothing is allocated, no lock.
+    pub(super) fn publish_dialog_events(&self) {
+        let events = self.server.presence_manager.dialog_events();
+        if !events.is_enabled() {
+            return;
+        }
+        let dialogs = self
+            .legs
+            .iter()
+            .filter_map(|(id, leg)| self.leg_dialog_info(id, leg))
+            .collect();
+        events.update_session(&self.dialog_events_key(), dialogs);
+    }
+
+    /// Key of this session instance in the RFC 4235 dialog event store. A
+    /// REFER-Replaces replacement inherits the session id while the replaced
+    /// session is still alive, so the id alone is not unique.
+    pub(super) fn dialog_events_key(&self) -> String {
+        format!("{}#{}", self.context.session_id, self.registry_instance)
+    }
+
+    /// Report every dialog of this session as terminated (call over).
+    pub(super) fn end_dialog_events(&self) {
+        let events = self.server.presence_manager.dialog_events();
+        if !events.is_enabled() {
+            return;
+        }
+        events.end_session(&self.dialog_events_key());
+    }
+
+    /// The leg as an INVITE dialog of the party it faces, from that party's
+    /// point of view: the `caller` slot is the user who sent the INVITE
+    /// (`initiator`), every other leg is a user the PBX invited
+    /// (`recipient`) — identified by the dialed target when the leg does not
+    /// carry an endpoint.
+    fn leg_dialog_info(
+        &self,
+        id: &LegId,
+        leg: &Leg,
+    ) -> Option<crate::proxy::dialog_event::LegDialog> {
+        use crate::proxy::dialog_event::{
+            DialogDirection, DialogInfoState, LegDialog, identity_uri, normalize_entity,
+        };
+        let is_caller = id.as_str() == "caller";
+        let party = if is_caller {
+            self.context.original_caller.as_str()
+        } else {
+            // Non-caller legs carry the dialed target on RWI/leg_add paths;
+            // the plain dial paths report the dialplan's callee.
+            leg.endpoint.as_deref().unwrap_or(&self.context.original_callee)
+        };
+        let entity = normalize_entity(party)?;
+        let peer = if is_caller {
+            Self::leg_peer_or(&self.meta.connected_callee, &self.context.original_callee)
+        } else {
+            self.context.original_caller.as_str()
+        };
+        let state = match leg.state {
+            // The PBX answers an incoming INVITE with 100 Trying at once.
+            LegState::Initializing if is_caller => DialogInfoState::Proceeding,
+            LegState::Initializing => DialogInfoState::Trying,
+            LegState::Ringing | LegState::EarlyMedia => DialogInfoState::Early,
+            LegState::Connected | LegState::Hold => DialogInfoState::Confirmed,
+            LegState::Ending | LegState::Ended => DialogInfoState::Terminated,
+        };
+        // The PBX's remote tag is the tag the party's own UA chose.
+        let (call_id, local_tag, remote_tag) = match self.legs.get_dialog(id) {
+            Some(dialog) => {
+                let dialog_id = dialog.id();
+                let non_empty = |tag: String| (!tag.is_empty()).then_some(tag);
+                (
+                    Some(dialog_id.call_id),
+                    non_empty(dialog_id.remote_tag),
+                    non_empty(dialog_id.local_tag),
+                )
+            }
+            None => (None, None, None),
+        };
+        Some(LegDialog {
+            id: leg.lifecycle_id.simple().to_string(),
+            entity,
+            direction: if is_caller {
+                DialogDirection::Initiator
+            } else {
+                DialogDirection::Recipient
+            },
+            state,
+            call_id,
+            local_tag,
+            remote_tag,
+            local_uri: identity_uri(party),
+            remote_uri: identity_uri(peer),
+            held: leg.state == LegState::Hold,
+        })
+    }
+
+    /// The connected callee when known, else the dialed one.
+    fn leg_peer_or<'a>(
+        connected: &'a Option<String>,
+        fallback: &'a str,
+    ) -> &'a str {
+        connected.as_deref().unwrap_or(fallback)
+    }
+
     pub fn update_leg_state(&mut self, leg_id: &LegId, new_state: LegState) -> bool {
         if let Some(leg) = self.legs.get_mut(leg_id) {
             let prev_state = leg.state;
@@ -16260,6 +16369,9 @@ impl SipSession {
                         );
                     }
                     LegTransitionAction::CallAnswered => {
+                        // Both endpoints are confirmed: the callee's phone
+                        // answered, and (when this session answered the
+                        // caller's leg) the caller's line is busy too.
                         self.emit_typed_rwi_event(&crate::rwi::CallAnswered {
                             leg_id: Some(leg_id.to_string()),
                             // Child-leg session (cluster-dispatched queue
@@ -18204,6 +18316,9 @@ impl SipSession {
             self.state = new_state;
             self.update_snapshot_cache();
         }
+        // RFC 4235: report the legs on every transition — the manager diffs
+        // and notifies only the watchers of entities that changed.
+        self.publish_dialog_events();
     }
 
     /// Resolve when playback finishes (natural EOF or interrupted), or when

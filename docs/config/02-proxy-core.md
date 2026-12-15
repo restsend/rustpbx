@@ -575,3 +575,26 @@ A session that reached the talking state without ever emitting
 zero when the caller never reaches an agent) logs a warning and increments the
 `rwi_session_connected_without_answered_total` counter. A non-zero rate there
 indicates a call shape missing its session-level emit site.
+
+### BLF (dialog event package)
+
+BLF keys on desk phones subscribe to a user's calls with `SUBSCRIBE` and
+`Event: dialog` (RFC 4235) and receive `application/dialog-info+xml`
+NOTIFYs (trying, early, confirmed, held, terminated). The package is off by
+default:
+
+```toml
+[proxy]
+modules = ["acl", "auth", "presence", "registrar", "call"]
+dialog_events = true
+```
+
+- It needs the `presence` module, which serves the SUBSCRIBEs.
+- While off, call sessions skip all dialog-event bookkeeping (one atomic
+  check per leg transition), and `SUBSCRIBE` with `Event: dialog` is
+  answered with `489 Bad Event`.
+- Switching it off at runtime (config reload) ends every dialog
+  subscription with `Subscription-State: terminated;reason=rejected`.
+- The NOTIFYs carry call-id and tags of the user's calls. RFC 4235 §6 notes
+  this could allow call takeover via `Replaces`, so restrict who may
+  subscribe.

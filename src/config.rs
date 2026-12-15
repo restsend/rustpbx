@@ -2305,6 +2305,12 @@ pub struct ProxyConfig {
     pub routes_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routes: Option<Vec<RouteRule>>,
+    /// Serve the RFC 4235 dialog event package (`Event: dialog`, busy lamps)
+    /// from the presence module. Off by default: the package exposes
+    /// call-id/tags that could aid `Replaces` call takeover, so deployments
+    /// that want BLF turn it on explicitly (RFC 4235 §6).
+    #[serde(default)]
+    pub dialog_events: bool,
     #[serde(default)]
     pub session_timer: bool,
     #[serde(default)]
@@ -3249,6 +3255,7 @@ impl Default for ProxyConfig {
             session_id_header_mode: Default::default(),
             session_id_device_custom_root: false,
             session_id_live_reentry_adopt: true,
+            dialog_events: false,
             session_id_inherit_callid: default_session_id_inherit_callid(),
             session_id_default_header: None,
             modules: Some(vec![

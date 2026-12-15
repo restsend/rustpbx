@@ -546,3 +546,23 @@ SipServerBuilder::new(config)
 呼叫方未转人工时合法地为 0 条）时，会打 warning 日志并递增
 `rwi_session_connected_without_answered_total` 计数器。该计数非零即说明存在缺少
 session 级发射点的通话形态，需要排查。
+
+### BLF (dialog 事件包)
+
+话机的 BLF 键以 `SUBSCRIBE` + `Event: dialog`（RFC 4235）订阅一个用户的呼叫，收到
+`application/dialog-info+xml` 的 NOTIFY（trying、early、confirmed、held、terminated）。
+该包默认关闭：
+
+```toml
+[proxy]
+modules = ["acl", "auth", "presence", "registrar", "call"]
+dialog_events = true
+```
+
+- 需要 `presence` 模块（由它处理 SUBSCRIBE）。
+- 关闭时，呼叫会话跳过全部 dialog 事件的记账（每条腿转移一次原子检查），
+  `Event: dialog` 的 SUBSCRIBE 会收到 `489 Bad Event`。
+- 运行时关闭（配置重载）会以 `Subscription-State: terminated;reason=rejected`
+  结束全部 dialog 订阅。
+- NOTIFY 携带用户呼叫的 call-id 与 tag。RFC 4235 §6 指出这可能被用于经
+  `Replaces` 抢占呼叫，因此应限制可订阅者。
