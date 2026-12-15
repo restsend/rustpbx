@@ -51,6 +51,8 @@ save_changes = "حفظ التغييرات"
 saving = "جارٍ الحفظ…"
 deleting = "جارٍ الحذف…"
 add = "إضافة"
+active = "نشط"
+system = "النظام"
 
 [nav]
 dashboard = "لوحة المعلومات"
@@ -846,6 +848,7 @@ pagination_showing = "عرض {from}–{to} من {total}"
 pagination_prev = "السابق"
 pagination_page = "الصفحة"
 pagination_next = "التالي"
+sort_sip_trunks = "فرز خطوط SIP"
 sort_updated_newest = "آخر تحديث · الأحدث أولًا"
 sort_updated_oldest = "آخر تحديث · الأقدم أولًا"
 sort_name_az = "الاسم · A → Z"
@@ -1134,6 +1137,7 @@ filter_only_transcribed = "المنسوخة نصيًا فقط"
 filter_all_legs = "جميع أطراف المكالمة"
 filter_departments = "الأقسام"
 filter_sip_trunks = "خطوط SIP"
+filter_outbound_sip_trunks = "خطوط الصادر"
 filter_billing_status = "حالة الفوترة"
 filter_caller = "المتصل"
 filter_callee = "المتصَل به"
@@ -2397,6 +2401,9 @@ internal = "SIP الداخلي"
 
 [rtp]
 "provider.net" = "شبكة المزوّد (RTP)"
+
+[errors]
+network = "خطأ في الشبكة"
 
 [errors.proxy]
 rtp_timeout = "انتهت مهلة خمول RTP"

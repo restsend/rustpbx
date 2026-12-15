@@ -681,4 +681,95 @@ save = "保存"
         assert!(path.join("en.toml").is_file(), "missing en.toml under {}", dir);
         assert!(path.join("zh.toml").is_file(), "missing zh.toml under {}", dir);
     }
+
+    #[test]
+    fn all_template_t_keys_exist_in_en_and_zh_locales() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let core_dir = manifest_dir.join("locales");
+        let addon_dirs = [
+            manifest_dir.join("src/addons/acme/locales"),
+            manifest_dir.join("src/addons/archive/locales"),
+            manifest_dir.join("src/addons/queue/locales"),
+            manifest_dir.join("src/addons/transcript/locales"),
+        ];
+
+        // 1. Every configured default locale's core TOML must parse cleanly.
+        let console_cfg = crate::config::ConsoleConfig::default();
+        let locale_cfg = LocaleConfig::from(&console_cfg);
+        for info in &locale_cfg.available {
+            I18n::load_file(&core_dir.to_string_lossy(), &info.code).unwrap_or_else(|e| {
+                panic!("failed to load core locale '{}': {}", info.code, e);
+            });
+        }
+
+        // 2. Load core + built-in addons into I18n so fallback & JSON hydration are exercised too.
+        let i18n = I18n::new_with_core_dir(locale_cfg, core_dir.to_string_lossy().to_string());
+        for (idx, dir) in addon_dirs.iter().enumerate() {
+            i18n.register_addon_locales(&format!("addon_{}", idx), dir.to_string_lossy().to_string());
+        }
+
+        // 3. Collect raw keys from en and zh (core + addons) without fallback.
+        let load_raw = |code: &str| -> Translations {
+            let mut map = I18n::load_file(&core_dir.to_string_lossy(), code).unwrap();
+            for dir in &addon_dirs {
+                map.extend(I18n::load_file(&dir.to_string_lossy(), code).unwrap());
+            }
+            map
+        };
+        let en = load_raw("en");
+        let zh = load_raw("zh");
+
+        // 4. Every quoted string passed to `| t` or `| tvars` in any template must exist in en & zh.
+        let re = regex::Regex::new(r#"(?s)(?:"([^"]+)"|'([^']+)')\s*\|\s*t(?:vars)?\b"#).unwrap();
+        let mut html_files = Vec::new();
+        let mut stack = vec![manifest_dir.join("templates"), manifest_dir.join("src/addons")];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|s| s.to_str()) == Some("html") {
+                        html_files.push(p);
+                    }
+                }
+            }
+        }
+        assert!(!html_files.is_empty(), "expected console HTML templates");
+
+        let mut missing = Vec::new();
+        for path in html_files {
+            let content = std::fs::read_to_string(&path).unwrap();
+            for cap in re.captures_iter(&content) {
+                let key = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str();
+                if !en.contains_key(key) || !zh.contains_key(key) {
+                    missing.push(format!(
+                        "{}: {:?} (en={}, zh={})",
+                        path.strip_prefix(manifest_dir).unwrap_or(&path).display(),
+                        key,
+                        en.contains_key(key),
+                        zh.contains_key(key)
+                    ));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "template `| t` keys missing from en/zh locales:\n{}",
+            missing.join("\n")
+        );
+
+        // 5. Spot-check JS-consumed keys resolve in both en and zh JSON maps.
+        for code in ["en", "zh", "de", "ja", "ar"] {
+            let json = i18n.get_translations_json(code);
+            assert!(json["errors"]["network"].as_str().is_some(), "missing errors.network in {}", code);
+            assert!(
+                json["call_record"]["filter_outbound_sip_trunks"].as_str().is_some(),
+                "missing call_record.filter_outbound_sip_trunks in {}",
+                code
+            );
+            assert!(json["common"]["active"].as_str().is_some(), "missing common.active in {}", code);
+            assert!(json["common"]["system"].as_str().is_some(), "missing common.system in {}", code);
+        }
+    }
 }

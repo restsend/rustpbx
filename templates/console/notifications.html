@@ -53,8 +53,8 @@
                         <div class="flex items-center gap-2">
                             <p class="text-sm font-semibold text-slate-900">{{ n.title }}</p>
                             {% if not n.read %}
-                            <span class="inline-block h-2 w-2 rounded-full bg-sky-500" title="{{ "
-                                notifications_page.unread" | t }}"></span>
+                            <span class="inline-block h-2 w-2 rounded-full bg-sky-500"
+                                title="{{ "notifications_page.unread" | t }}"></span>
                             {% endif %}
                         </div>
                         <time class="shrink-0 text-xs text-slate-400" data-utc-time>{{ n.created_at }}</time>

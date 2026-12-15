@@ -51,6 +51,8 @@ save_changes = "Save changes"
 saving = "Saving…"
 deleting = "Deleting…"
 add = "Add"
+active = "Active"
+system = "System"
 
 [nav]
 dashboard = "Dashboard"
@@ -846,6 +848,7 @@ pagination_showing = "Showing {from}–{to} of {total}"
 pagination_prev = "Prev"
 pagination_page = "Page"
 pagination_next = "Next"
+sort_sip_trunks = "Sort SIP trunks"
 sort_updated_newest = "Updated · Newest first"
 sort_updated_oldest = "Updated · Oldest first"
 sort_name_az = "Name · A → Z"
@@ -1134,6 +1137,7 @@ filter_only_transcribed = "Transcribed only"
 filter_all_legs = "All call legs"
 filter_departments = "Departments"
 filter_sip_trunks = "SIP trunks"
+filter_outbound_sip_trunks = "Outbound trunks"
 filter_billing_status = "Billing status"
 filter_caller = "Caller"
 filter_callee = "Callee"
@@ -2397,6 +2401,9 @@ internal = "Internal SIP"
 
 [rtp]
 "provider.net" = "Provider network (RTP)"
+
+[errors]
+network = "Network error"
 
 [errors.proxy]
 rtp_timeout = "RTP inactivity timeout"

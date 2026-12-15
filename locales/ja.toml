@@ -51,6 +51,8 @@ save_changes = "変更を保存"
 saving = "保存中…"
 deleting = "削除中…"
 add = "追加"
+active = "有効"
+system = "システム"
 
 [nav]
 dashboard = "ダッシュボード"
@@ -846,6 +848,7 @@ pagination_showing = "{total} 件中 {from}～{to} 件を表示"
 pagination_prev = "前へ"
 pagination_page = "ページ"
 pagination_next = "次へ"
+sort_sip_trunks = "SIP トランクの並べ替え"
 sort_updated_newest = "更新日時 · 新しい順"
 sort_updated_oldest = "更新日時 · 古い順"
 sort_name_az = "名前 · A → Z"
@@ -1134,6 +1137,7 @@ filter_only_transcribed = "文字起こし済みのみ"
 filter_all_legs = "すべての通話レッグ"
 filter_departments = "部門"
 filter_sip_trunks = "SIP トランク"
+filter_outbound_sip_trunks = "発信トランク"
 filter_billing_status = "課金ステータス"
 filter_caller = "発信者"
 filter_callee = "着信先"
@@ -2397,6 +2401,9 @@ internal = "内部 SIP"
 
 [rtp]
 "provider.net" = "プロバイダーネットワーク（RTP）"
+
+[errors]
+network = "ネットワークエラー"
 
 [errors.proxy]
 rtp_timeout = "RTP 無通信タイムアウト"

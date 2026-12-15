@@ -5,7 +5,7 @@
     <div class="mx-auto max-w-7xl space-y-6">
         <div class="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
             <div class="space-y-0.5">
-                <p class="text-[11px] font-semibold uppercase tracking-wide text-sky-600">{{ "notifications.system" | t
+                <p class="text-[11px] font-semibold uppercase tracking-wide text-sky-600">{{ "common.system" | t
                     }}</p>
                 {% if commerce_enabled %}
                 <h1 class="text-2xl font-semibold text-slate-900">{{ "addons.title" | t }} &amp; {{ "licenses.title" | t
@@ -445,8 +445,7 @@
 </div>
 
 <script>
-    const addonsTranslations = window.__i18n_t || {};
-    const i18n = (key) => addonsTranslations[key] || key;
+    const i18n = (key) => window.t(key);
 
     document.addEventListener('alpine:init', () => {
         Alpine.data('addonsPage', () => ({
@@ -469,7 +468,7 @@
                 const action = currentState ? 'disable' : 'enable';
                 const event = new CustomEvent('console:confirm', {
                     detail: {
-                        title: `${action.charAt(0).toUpperCase() + action.slice(1)} Addon?`,
+                        title: currentState ? i18n('addons.confirm_disable') : i18n('addons.confirm_enable'),
                         message: i18n('addons.confirm_message').replace('{action}', action).replace('{id}', id),
                         confirmLabel: action.charAt(0).toUpperCase() + action.slice(1),
                         destructive: currentState,

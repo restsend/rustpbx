@@ -317,31 +317,31 @@
                                 </svg>
                                 <div>
                                     <p class="text-xs font-semibold text-green-800"
-                                        x-text="translations['addon_detail.license_verified']"></p>
+                                        x-text="t('addon_detail.license_verified')"></p>
                                     <p class="text-xs text-green-700 mt-0.5">
-                                        <span x-text="translations['addon_detail.plan_label']"></span> <span
+                                        <span x-text="t('addon_detail.plan_label')"></span> <span
                                             class="font-medium" x-text="verifiedPlan"></span>
                                         <template x-if="verifiedExpiry">
                                             <span> &mdash; <span
-                                                    x-text="translations['addon_detail.expires_on']"></span> <span
+                                                    x-text="t('addon_detail.expires_on')"></span> <span
                                                     x-text="verifiedExpiry"></span></span>
                                         </template>
                                     </p>
                                     <template x-if="verifiedScope && verifiedScope.length > 0">
                                         <p class="text-xs text-green-700 mt-0.5">
-                                            <span x-text="translations['addon_detail.covers_label']"></span> <span
+                                            <span x-text="t('addon_detail.covers_label')"></span> <span
                                                 class="font-medium" x-text="verifiedScope.join(', ')"></span>
                                         </p>
                                     </template>
                                     <template x-if="!verifiedScope || verifiedScope.length === 0">
                                         <p class="text-xs text-green-700 mt-0.5"><span
-                                                x-text="translations['addon_detail.covers_label']"></span> <span
+                                                x-text="t('addon_detail.covers_label')"></span> <span
                                                 class="font-medium"
-                                                x-text="translations['addon_detail.covers_all']"></span></p>
+                                                x-text="t('addon_detail.covers_all')"></span></p>
                                     </template>
                                 </div>
                             </div>
-                            <p class="text-xs text-green-600 mt-2" x-text="translations['addon_detail.reloading']"></p>
+                            <p class="text-xs text-green-600 mt-2" x-text="t('addon_detail.reloading')"></p>
                         </div>
             </div>
         </div>
@@ -365,8 +365,7 @@
 
 <script>
     document.addEventListener('alpine:init', () => {
-        const translations = window.__i18n_t || {};
-        const i18n = (key) => translations[key] || key;
+        const i18n = (key) => window.t(key);
 
     Alpine.data('addonDetail', (id, licenseExpired, licenseUnlicensed) => ({
         licenseKey: '',
@@ -378,7 +377,7 @@
         showInput: false,
         licenseExpired: licenseExpired,
         showExpiredModal: licenseExpired || licenseUnlicensed,
-        translations: translations,
+        t: i18n,
 
         async verifyLicense() {
             this.error = '';
