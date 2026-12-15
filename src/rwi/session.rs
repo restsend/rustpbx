@@ -755,10 +755,6 @@ impl RwiCommandPayload {
                 if r.call_id.is_empty() {
                     r.call_id = Uuid::new_v4().to_string();
                 }
-                // Historical quirk preserved for wire compatibility: the
-                // WS layer has always dropped extra_headers from originate
-                // requests (the SIP-side headers come from the dialplan).
-                r.extra_headers = HashMap::new();
             }
             Self::MediaPlay(r) => {
                 if r.call_id.is_empty() {
