@@ -6,7 +6,8 @@
 
 ## 静态路由（`[[proxy.routes]]`）
 
-在 TOML 中定义。按 `priority` 从高到低求值，再按定义顺序求值。
+在 TOML 中定义。按 `priority` 从高到低求值；同一优先级内，目的号码前缀（`"to.user_prefix"`）更长的先；
+再按定义顺序。**第一条匹配的规则决定呼叫**。
 
 ```toml
 [[proxy.routes]]
@@ -46,6 +47,39 @@ direction = "any" # inbound, outbound, any
 | `policy` | string | 无 | 计费策略引用 |
 | `disabled` | bool | `false` | 禁用路由而不删除它 |
 | *平铺的动作字段* | — | — | 见下面的 RouteAction |
+
+### 匹配条件
+
+`[proxy.routes.match]` 下的键。第一条匹配的规则决定呼叫——匹配到的规则中继失败时，**不会**落到后面的规则。
+
+| 键 | 匹配对象 | 值 |
+|----|----------|-----|
+| `"to.user"` | 被叫用户（被拨号码） | 正则；不含正则字符的字符串按精确匹配 |
+| `"to.user_prefix"` | 被叫用户 | **字面前缀**，不是正则（`"+86"` 在这里是前缀；作为 `"to.user"` 模式则是正则错误） |
+| `"from.user"` / `"from.host"` | 主叫用户 / 主机 | 正则 |
+| `"to.host"` / `"to.port"` | 被叫主机 / 端口 | 正则 |
+| `"request_uri.user"` / `"request_uri.host"` / `"request_uri.port"` | Request-URI 各部分 | 正则 |
+| `"header.<Name>"` | INVITE 上的该 SIP 头 | 正则；头不存在则规则不匹配 |
+
+`"to.user_prefix"` 用来写号码计划与最低成本路由表：成千上万条嵌套前缀的规则，每条只是一次字符串比较。
+**同一优先级内按前缀长度定序**——无论规则以什么顺序书写或存储，`1380` 都先于 `138` 被尝试——而显式的
+`priority` 可以覆盖这一点。特异性只在前后缀规则之间有定义：无前缀的规则相对同侪保持原位，排在同优先级的
+前缀规则之后；正则 `"to.user"` 视为"无前缀"——所以在同一优先级混用正则与前缀规则时，用 priority 把意图写明。
+
+前缀之后的部分作为改写用的捕获组 1（组 0 是整个号码），因此用普通的改写规则即可剥掉或替换前缀：
+
+```toml
+[[proxy.routes]]
+name = "Outside line"
+priority = 100
+[proxy.routes.match]
+"to.user_prefix" = "9"
+[proxy.routes.rewrite]
+"to.user" = "{1}"        # 913800123456 → 13800123456
+```
+
+空前缀匹配所有号码。在数据库里（控制台路由页）同一个键以 `to_user_prefix` 存在该路由的匹配过滤器中；键里的
+`_`、`-`、`.` 读法相同。
 
 ### RouteAction 字段
 
@@ -126,6 +160,39 @@ hold_audio = "sounds/phone-calling.wav"  # 可选；默认保持音
 - 仅 **486 Busy** 触发等待；其他失败（不在线/无人接听）仍按各自失败提示音立即拒接。
 - 等待期间出现非忙失败（分机注销、错误等）会终止等待并按该状态拒接。
 - 主叫在等待期间挂机，会话立即结束（停止重拨，不残留状态）。
+
+### 路由的导入与导出（控制台）
+
+路由页可以把全部路由导出为 CSV，再导回来。CSV 的一行就是一条路由的表格形式：
+
+- **只写表头里有的列，别的一概不动。** 只有 `name` 和 `to_user_prefix` 两列的表格，恰好只改这些指定路由的
+  这两个字段。导出带着全部列，所以导出再导入不改变任何内容（只有路由的备注没有对应的列）。
+- `name` 是键：名称已存在的行更新该路由，否则新建。
+- 列内以单元格为准：空单元格清空该值。
+- 导入是全有或全无——只要有一行有错就什么都不写。控制台会先检查文件并报告将要发生的
+  事情，包括导入的路由参与的前缀包含关系。
+
+列：`name`（必填）、`description`、`owner`、`direction`（`inbound` | `outbound`）、`priority`、
+`active`（`true` | `false`）、`to_user_prefix`、`to_user`、`from_user`、`from_host`、`to_host`、
+`request_uri_user`、`header.<Name>`、`source_trunk`、`target_type`（`sip_trunk` | `queue` |
+`voicemail` | `ivr` | `realtime`）、`trunks`（`name` 或 `name:weight`，用 `|` 分隔）、`select`
+（`roundrobin` | `weighted` | `hash`）、`hash_key`、`target`（队列、语音信箱、IVR 或实时目的地）、
+`rewrite_to_user`、`rewrite_from_user`、`rewrite_to_host`、`rewrite_from_host`、
+`rewrite_request_uri_user`、`rewrite_request_uri_host`、`rewrite_header.<Name>`。单个文件最多
+20,000 行。
+
+脚本可以直接调同样的端点：`GET <api_prefix>/routing/export.csv`，以及
+`POST <api_prefix>/routing/import`，正文 `{"csv": "<文本>", "dry_run": true}`
+（写 `false` 才真正写入）。导入后要重新加载路由。
+
+### 前缀包含关系
+
+按被叫号码前缀的路由会嵌套——`138` 包含 `1380`——路由页列出全都生效的前缀路由之间的每一条包含
+关系（`GET <api_prefix>/routing/containment`；加 `?prefix=138&priority=100` 可纳入一个草稿）。
+同一优先级内更长的前缀先匹配（*最长前缀优先*）。**更高**优先级上的宽前缀会先于嵌套的规则匹配，并接走它的
+全部呼叫：这条窄规则*永远不会匹配*，路由栈会就此告警。带有其它条件（来源中继、主叫、头）的宽规则，只在
+那些条件成立时接走窄规则的呼叫。两条规则前缀与优先级都相同时：先存入的（id 较小的）先匹配。
+快速创建表单在保存前会拿草稿的前缀与已存路由核对。
 
 ## HTTP 动态路由器（`proxy.http_router`）
 

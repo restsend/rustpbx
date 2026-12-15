@@ -868,6 +868,16 @@ fn matches_rule(rule: &crate::proxy::routing::RouteRule, ctx: &MatchContext) -> 
         return Ok(false);
     }
 
+    // Check to.user_prefix: a literal prefix of the callee user — compared
+    // as a string, never compiled as a regex (so `+86` is a prefix here,
+    // where as a `to.user` pattern it would be a regex error).
+    if let Some(prefix) = conditions.to_user_prefix.as_deref()
+        && !prefix.is_empty()
+        && !ctx.callee_user.starts_with(prefix)
+    {
+        return Ok(false);
+    }
+
     // Check to.host
     if let Some(pattern) = &conditions.to_host
         && !matches_pattern(pattern, &ctx.callee_host.to_string())?
@@ -950,6 +960,19 @@ fn collect_match_captures(
         conditions.to_user.as_deref(),
         ctx.callee_user,
     )?;
+    // A matched prefix exposes what follows it as capture group 1 (group 0
+    // is the whole number, as with a regex): `to.user = "{1}"` strips the
+    // prefix. A regex `to.user` on the same rule keeps its own groups.
+    if let Some(prefix) = conditions.to_user_prefix.as_deref()
+        && !prefix.is_empty()
+        && let Some(rest) = ctx.callee_user.strip_prefix(prefix)
+        && !captures.contains_key("to.user")
+    {
+        captures.insert(
+            "to.user".to_string(),
+            vec![ctx.callee_user.to_string(), rest.to_string()],
+        );
+    }
 
     let callee_host = ctx.callee_host.to_string();
     collect_field_capture(
@@ -1939,3 +1962,176 @@ mod rewrite_ops_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod prefix_match_tests {
+    use super::*;
+    use crate::proxy::routing::{MatchConditions, RouteRule, RewriteRules, sort_routes_for_match};
+
+    /// A stand-in for the request a rule is matched against.
+    struct Call {
+        request: rsipstack::sip::Request,
+        host: rsipstack::sip::Host,
+    }
+
+    impl Call {
+        fn new() -> Self {
+            let uri: rsipstack::sip::Uri = "sip:0@pbx.example".parse().expect("uri");
+            Self {
+                request: rsipstack::sip::Request {
+                    method: rsipstack::sip::Method::Invite,
+                    uri,
+                    version: rsipstack::sip::Version::V2,
+                    headers: Vec::<rsipstack::sip::Header>::new().into(),
+                    body: Vec::new(),
+                },
+                host: "pbx.example".parse().expect("host"),
+            }
+        }
+
+        fn context<'a>(&'a self, callee: &'a str) -> MatchContext<'a> {
+            MatchContext {
+                origin: &self.request,
+                caller_user: "1001",
+                caller_host: &self.host,
+                callee_user: callee,
+                callee_host: &self.host,
+                request_user: callee,
+                request_host: &self.host,
+            }
+        }
+    }
+
+    fn rule(name: &str, priority: i32, conditions: MatchConditions) -> RouteRule {
+        RouteRule {
+            name: name.into(),
+            priority,
+            match_conditions: conditions,
+            ..Default::default()
+        }
+    }
+
+    /// The rule the engine would use for `callee`: the first in match order
+    /// that matches, exactly as `match_invite` walks the list.
+    fn first_match(routes: &mut [RouteRule], callee: &str) -> Option<String> {
+        sort_routes_for_match(routes);
+        let call = Call::new();
+        let ctx = call.context(callee);
+        routes
+            .iter()
+            .find(|rule| matches_rule(rule, &ctx).expect("rule evaluates"))
+            .map(|rule| rule.name.clone())
+    }
+
+    fn prefix(prefix: &str) -> MatchConditions {
+        MatchConditions {
+            to_user_prefix: Some(prefix.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_longest_prefix_decides_and_a_shorter_one_catches_the_rest() {
+        // Written shortest-first: the engine's order decides, not this one.
+        let mut routes = vec![
+            rule("13", 100, prefix("13")),
+            rule("138", 100, prefix("138")),
+            rule("1380", 100, prefix("1380")),
+            rule("139", 100, prefix("139")),
+        ];
+        assert_eq!(first_match(&mut routes, "13801234567").as_deref(), Some("1380"));
+        assert_eq!(first_match(&mut routes, "13812345678").as_deref(), Some("138"));
+        assert_eq!(first_match(&mut routes, "13900000000").as_deref(), Some("139"));
+        assert_eq!(first_match(&mut routes, "13000000000").as_deref(), Some("13"));
+        assert_eq!(first_match(&mut routes, "14000000000"), None, "no prefix, no rule");
+    }
+
+    #[test]
+    fn an_explicit_priority_overrides_the_longer_prefix() {
+        let mut routes = vec![
+            rule("1380", 100, prefix("1380")),
+            rule("138", 200, prefix("138")),
+        ];
+        assert_eq!(first_match(&mut routes, "13801234567").as_deref(), Some("138"));
+    }
+
+    #[test]
+    fn a_prefix_is_a_literal_not_a_regex() {
+        let call = Call::new();
+        let plus = rule("intl", 100, prefix("+86"));
+        assert!(matches_rule(&plus, &call.context("+8613800000000")).unwrap());
+        assert!(!matches_rule(&plus, &call.context("8613800000000")).unwrap());
+
+        // The same value as a `to.user` pattern is a regex — and a broken one.
+        let as_pattern = rule(
+            "intl",
+            100,
+            MatchConditions {
+                to_user: Some("+86".into()),
+                ..Default::default()
+            },
+        );
+        assert!(matches_rule(&as_pattern, &call.context("+8613800000000")).is_err());
+    }
+
+    #[test]
+    fn an_empty_prefix_is_no_condition() {
+        let any = rule("any", 100, prefix(""));
+        let call = Call::new();
+        assert!(matches_rule(&any, &call.context("anything")).unwrap());
+        assert!(matches_rule(&any, &call.context("")).unwrap());
+    }
+
+    #[test]
+    fn the_remainder_is_capture_group_1_so_a_rewrite_can_strip_the_prefix() {
+        let outside = rule("outside", 100, prefix("0"));
+        let call = Call::new();
+        let ctx = call.context("013801234567");
+        assert!(matches_rule(&outside, &ctx).unwrap());
+        let captures = collect_match_captures(&outside, &ctx).unwrap();
+        assert_eq!(
+            captures
+                .get("to.user")
+                .map(|groups| groups.iter().map(String::as_str).collect::<Vec<_>>()),
+            Some(vec!["013801234567", "13801234567"])
+        );
+
+        for (template, expected) in [("{1}", "13801234567"), ("86{1}", "8613801234567"), ("{0}", "013801234567")] {
+            let mut option = InviteOption {
+                callee: "sip:013801234567@pbx.example".parse().unwrap(),
+                ..Default::default()
+            };
+            apply_rewrite_rules(
+                &mut option,
+                &RewriteRules {
+                    to_user: Some(template.into()),
+                    ..Default::default()
+                },
+                &call.request,
+                &captures,
+            )
+            .unwrap();
+            assert_eq!(option.callee.user(), Some(expected), "template {template}");
+        }
+    }
+
+    #[test]
+    fn a_regex_on_the_same_rule_keeps_its_own_groups() {
+        let both = rule(
+            "both",
+            100,
+            MatchConditions {
+                to_user: Some(r"^0(138)(\d+)$".into()),
+                to_user_prefix: Some("0".into()),
+                ..Default::default()
+            },
+        );
+        let call = Call::new();
+        let captures = collect_match_captures(&both, &call.context("013801234567")).unwrap();
+        let groups = captures.get("to.user").expect("captures");
+        assert_eq!(groups.len(), 3, "whole match + 2 regex groups, not the prefix remainder pair");
+        assert_eq!(groups[1], "138");
+        assert_eq!(groups[2], "01234567");
+    }
+}
+

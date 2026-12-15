@@ -822,7 +822,9 @@ impl ProxyDataContext {
             }
         }
 
-        routes.sort_by_key(|route| Reverse(route.priority));
+        // The order rules are matched in (priority, then destination-prefix
+        // specificity) is fixed here, once per snapshot.
+        crate::proxy::routing::sort_routes_for_match(&mut routes);
         let len = routes.len();
         *self.routes.write().unwrap() = routes;
         let finished_at = Utc::now();
@@ -1863,6 +1865,10 @@ fn handle_match_key(match_conditions: &mut MatchConditions, key: &str, value: &s
             set_field(&mut match_conditions.to_user, value);
             true
         }
+        "to.user.prefix" => {
+            set_field(&mut match_conditions.to_user_prefix, value);
+            true
+        }
         "to.host" => {
             set_field(&mut match_conditions.to_host, value);
             true
@@ -2361,8 +2367,8 @@ file = "db://ivr/lf-step-ivr.generated.toml"
     fn parse_generated_routes(toml_str: &str) -> Vec<RouteRule> {
         let data: RouteIncludeFile = toml::from_str(toml_str).expect("parse generated routes toml");
         let mut routes = data.routes;
-        // Mirror `reload_routes`: same sort the runtime snapshot uses.
-        routes.sort_by_key(|route| Reverse(route.priority));
+        // Mirror `reload_routes`: same order the runtime snapshot uses.
+        crate::proxy::routing::sort_routes_for_match(&mut routes);
         routes
     }
 
@@ -3274,3 +3280,26 @@ mod credential_tests {
         assert!(trunks.contains_key("live-trunk"));
     }
 }
+
+#[cfg(test)]
+mod match_filter_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_keys_map_to_the_typed_field_in_both_spellings() {
+        for key in ["to_user_prefix", "to-user-prefix", "to.user_prefix"] {
+            let mut conditions = MatchConditions::default();
+            apply_match_filters(
+                &mut conditions,
+                HashMap::from([
+                    (key.to_string(), " 1380 ".to_string()),
+                    ("Vendor-Custom".to_string(), "v".to_string()),
+                ]),
+            );
+            assert_eq!(conditions.to_user_prefix.as_deref(), Some("1380"), "{key}: trimmed like every value");
+            assert!(conditions.to_user.is_none(), "{key}");
+            assert_eq!(conditions.headers.len(), 1, "{key}: an unknown key stays a header condition");
+        }
+    }
+}
+

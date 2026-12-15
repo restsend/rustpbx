@@ -8,11 +8,18 @@ use crate::models::{
     },
     sip_trunk::{Column as SipTrunkColumn, Entity as SipTrunkEntity, Model as SipTrunkModel},
 };
-use crate::proxy::routing::ConfigOrigin;
+use crate::proxy::routing::{
+    ConfigOrigin, MatchConditions, PrefixContainment, PrefixRelation, PrefixRuleFacts,
+    prefix_containment,
+};
 use axum::{
+    body::Body,
     Router,
-    extract::{Json, Path as AxumPath, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Json, Path as AxumPath, Query, State},
+    http::{
+        HeaderMap, StatusCode,
+        header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+    },
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
@@ -35,6 +42,8 @@ const MAX_PRIORITY: i32 = 10_000;
 const DEFAULT_DIRECTION: RoutingDirection = RoutingDirection::Outbound;
 const DEFAULT_SELECTION: RoutingSelectionStrategy = RoutingSelectionStrategy::RoundRobin;
 
+mod csv;
+
 pub fn urls() -> Router<Arc<ConsoleState>> {
     Router::new()
         .route(
@@ -48,6 +57,9 @@ pub fn urls() -> Router<Arc<ConsoleState>> {
                 .patch(update_routing)
                 .delete(delete_routing),
         )
+        .route("/routing/import", post(import_routing))
+        .route("/routing/export.csv", get(export_routing_csv))
+        .route("/routing/containment", get(get_routing_containment))
         .route("/routing/{id}/clone", post(clone_routing))
         .route("/routing/{id}/toggle", post(toggle_routing))
         .route("/routing/{id}/data", get(route_detail_data))
@@ -56,6 +68,9 @@ pub fn urls() -> Router<Arc<ConsoleState>> {
 pub fn api_urls() -> Router<Arc<ConsoleState>> {
     Router::new()
         .route("/routing", post(query_routing).put(create_routing))
+        .route("/routing/import", post(import_routing))
+        .route("/routing/export.csv", get(export_routing_csv))
+        .route("/routing/containment", get(get_routing_containment))
         .route("/routing-stack", get(get_routing_stack))
         .route("/routing-stack/{id}", patch(patch_routing_stack))
         .route(
@@ -81,28 +96,84 @@ async fn load_routing_stack_warnings(
 ) -> Vec<crate::proxy::routing::stack::RoutingStackWarning> {
     let shortcode = check_voicemail_shortcode(config);
     let db = state.db();
-    let Ok(routes) = RoutingEntity::find().all(db).await else {
+    let Ok(mut routes) = RoutingEntity::find().all(db).await else {
         return Vec::new();
     };
-    let pattern_routes: Vec<(i64, String, bool, Option<String>, Option<String>)> = routes
-        .into_iter()
+    // Lowest id first: the order the engine stores, and so tries, rules that
+    // share a priority and a prefix length.
+    routes.sort_by_key(|route| route.id);
+    let pattern_refs: Vec<(i64, String, bool, Option<&str>, Option<&str>)> = routes
+        .iter()
         .map(|route| {
             (
                 route.id,
-                route.name,
+                route.name.clone(),
                 route.is_active,
-                route.destination_pattern,
-                route.source_pattern,
+                route.destination_pattern.as_deref(),
+                route.source_pattern.as_deref(),
             )
         })
         .collect();
-    let pattern_refs: Vec<(i64, String, bool, Option<&str>, Option<&str>)> = pattern_routes
-        .iter()
-        .map(|(id, name, active, dest, src)| {
-            (*id, name.clone(), *active, dest.as_deref(), src.as_deref())
+    let mut warnings =
+        crate::proxy::routing::stack::detect_route_pattern_conflicts(&shortcode, &pattern_refs);
+    warnings.extend(prefix_shadow_warnings(&routes));
+    warnings
+}
+
+/// Stored routes ordered by id: the order the engine stores them in.
+async fn load_routes_by_id(db: &DatabaseConnection) -> Result<Vec<RoutingModel>, DbErr> {
+    RoutingEntity::find()
+        .order_by_asc(RoutingColumn::Id)
+        .all(db)
+        .await
+}
+
+/// The destination-prefix rules among active routes, in the given order.
+fn prefix_facts(docs: &[RouteDocument]) -> Vec<PrefixRuleFacts> {
+    docs.iter()
+        .filter(|doc| !doc.disabled)
+        .filter_map(|doc| {
+            let prefix = csv::matcher_value(doc, "to_user_prefix")?;
+            if prefix.is_empty() {
+                return None;
+            }
+            Some(PrefixRuleFacts {
+                id: doc.id,
+                name: doc.name.clone(),
+                priority: doc.priority,
+                prefix,
+                has_other_conditions: doc.source_trunk.is_some()
+                    || doc.matchers.iter().any(|(key, value)| {
+                        canonical_route_key(key) != "to.user.prefix"
+                            && !extract_string(value.clone()).is_empty()
+                    }),
+            })
         })
-        .collect();
-    crate::proxy::routing::stack::detect_route_pattern_conflicts(&shortcode, &pattern_refs)
+        .collect()
+}
+
+/// Nested prefix rules that can never match — a wider rule on a higher
+/// priority takes every one of their calls.
+fn prefix_shadow_warnings(routes: &[RoutingModel]) -> Vec<crate::proxy::routing::stack::RoutingStackWarning> {
+    let docs: Vec<RouteDocument> = routes.iter().map(RouteDocument::from_model).collect();
+    prefix_containment(&prefix_facts(&docs))
+        .into_iter()
+        .filter(|relation| relation.relation == PrefixRelation::Shadowed)
+        .map(|relation| crate::proxy::routing::stack::RoutingStackWarning {
+            code: "prefix_rule_shadowed".to_string(),
+            message: format!(
+                "Route \"{}\" (to.user_prefix \"{}\", priority {}) can never match: \"{}\" (to.user_prefix \"{}\", priority {}) is tried first and matches every number it does",
+                relation.narrower.name,
+                relation.narrower.prefix,
+                relation.narrower.priority,
+                relation.wider.name,
+                relation.wider.prefix,
+                relation.wider.priority
+            ),
+            route_id: relation.narrower.id,
+            route_name: Some(relation.narrower.name.clone()),
+        })
+        .collect()
 }
 
 fn check_voicemail_shortcode(config: &crate::config::Config) -> String {
@@ -292,7 +363,7 @@ pub(crate) struct RouteActionDocument {
     realtime_preset: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RouteTrunkDocument {
     name: String,
     weight: i32,
@@ -712,6 +783,11 @@ fn matchers_by_field(matchers: &JsonMap<String, Value>) -> HashMap<&'static str,
 
 fn validate_match_patterns(matchers: &JsonMap<String, Value>) -> Result<(), RouteError> {
     for (key, value) in matchers {
+        // Prefix conditions are literal strings (`+86` is a prefix, and an
+        // invalid regex): nothing to compile.
+        if MatchConditions::is_prefix_condition_key(&canonical_route_key(key)) {
+            continue;
+        }
         let pattern = extract_string(value.clone());
         if pattern.is_empty() || !pattern.chars().any(|c| REGEX_HINT_CHARS.contains(&c)) {
             continue;
@@ -1846,6 +1922,259 @@ pub(crate) async fn update_routing(
     Json(json!({"status": "ok", "id": id})).into_response()
 }
 
+#[derive(Deserialize)]
+pub struct ImportRoutingPayload {
+    csv: String,
+    /// Validate and report only; write nothing.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Import routes from CSV text. All-or-nothing: one bad row and nothing is
+/// written. A dry run reports exactly what the import would do, the prefix
+/// containments the imported rules take part in included.
+pub async fn import_routing(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+    Json(payload): Json<ImportRoutingPayload>,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "routes", "write").await {
+        return resp;
+    }
+    let table = match csv::parse_csv(&payload.csv) {
+        Ok(table) => table,
+        Err(message) => return bad_request(message),
+    };
+    let unknown: Vec<String> = table
+        .columns
+        .iter()
+        .filter(|column| !csv::is_known_column(column))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return bad_request(format!("Unknown column(s): {}", unknown.join(", ")));
+    }
+
+    let db = state.db();
+    let trunks = match load_trunks(db).await {
+        Ok(list) => list,
+        Err(err) => {
+            warn!("failed to load trunks for route import: {}", err);
+            return internal_error(format!("Failed to import routing rules: {}", err));
+        }
+    };
+    let trunk_lookup = build_trunk_name_lookup(&trunks);
+    let models = match load_routes_by_id(db).await {
+        Ok(list) => list,
+        Err(err) => {
+            warn!("failed to load routes for import: {}", err);
+            return internal_error(format!("Failed to import routing rules: {}", err));
+        }
+    };
+    let stored: HashMap<&str, &RoutingModel> = models
+        .iter()
+        .map(|model| (model.name.as_str(), model))
+        .collect();
+
+    let mut errors: Vec<Value> = Vec::new();
+    let mut imported_names: HashSet<String> = HashSet::new();
+    let mut imports: Vec<RouteDocument> = Vec::new();
+    for (line, row) in &table.rows {
+        let name = row.get("name").cloned().unwrap_or_default();
+        // Each imported document passes the same checks as a saved route.
+        let outcome = if !imported_names.insert(name.clone()) {
+            Err("the same name appears twice in this file".to_string())
+        } else {
+            let base = match stored.get(name.as_str()) {
+                Some(model) => RouteDocument::from_model(model),
+                None => RouteDocument::default(),
+            };
+            csv::apply_row(base, row).and_then(|mut doc| {
+                doc.ensure_consistency();
+                doc.validate().map_err(|err| err.message().to_string())?;
+                doc.source_trunk = sanitize_optional_string(doc.source_trunk.take());
+                if let Some(source) = doc.source_trunk.as_deref()
+                    && resolve_trunk_id(&trunk_lookup, Some(source)).is_none()
+                {
+                    return Err(format!("Source trunk \"{}\" was not found", source));
+                }
+                validate_target_trunks(&doc, &trunk_lookup)
+                    .map_err(|err| err.message().to_string())?;
+                Ok(doc)
+            })
+        };
+        match outcome {
+            Ok(doc) => imports.push(doc),
+            Err(message) => errors.push(json!({"row": line, "name": name, "message": message})),
+        }
+    }
+    if !errors.is_empty() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"status": "error", "applied": false, "errors": errors})),
+        )
+            .into_response();
+    }
+
+    // The prefix rules as they will stand: the stored routes with the
+    // imported ones in their place (an updated route keeps its position, a
+    // new one comes last).
+    let mut after: Vec<RouteDocument> = models
+        .iter()
+        .filter(|model| !imported_names.contains(&model.name))
+        .map(RouteDocument::from_model)
+        .collect();
+    after.extend(imports.iter().cloned());
+    let relations: Vec<PrefixContainment> = prefix_containment(&prefix_facts(&after))
+        .into_iter()
+        .filter(|relation| {
+            imported_names.contains(&relation.wider.name)
+                || imported_names.contains(&relation.narrower.name)
+        })
+        .collect();
+
+    let created = imports.iter().filter(|doc| doc.id.is_none()).count();
+    let updated = imports.len() - created;
+    let summary = json!({
+        "status": "ok",
+        "dry_run": payload.dry_run,
+        "created": created,
+        "updated": updated,
+        "errors": [],
+        "relations": relations,
+    });
+    if payload.dry_run {
+        return Json(summary).into_response();
+    }
+
+    let tx = match db.begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            warn!("failed to start transaction for route import: {}", err);
+            return internal_error(format!("Failed to import routing rules: {}", err));
+        }
+    };
+    for doc in &imports {
+        let now = Utc::now();
+        let saved = match doc.id {
+            Some(id) => {
+                let Some(model) = models.iter().find(|model| model.id == id) else {
+                    continue;
+                };
+                let mut active: RoutingActiveModel = model.clone().into();
+                apply_document_to_active(&mut active, doc, &trunk_lookup, now);
+                active.update(&tx).await.map(|_| ())
+            }
+            None => {
+                let mut active = RoutingActiveModel {
+                    created_at: Set(now),
+                    ..Default::default()
+                };
+                apply_document_to_active(&mut active, doc, &trunk_lookup, now);
+                active.insert(&tx).await.map(|_| ())
+            }
+        };
+        if let Err(err) = saved {
+            warn!("failed to import routing rule {}: {}", doc.name, err);
+            let _ = tx.rollback().await;
+            return internal_error(format!(
+                "Failed to import routing rules ({}): {}; nothing was written",
+                doc.name, err
+            ));
+        }
+    }
+    if let Err(err) = tx.commit().await {
+        warn!("failed to commit route import: {}", err);
+        return internal_error(format!("Failed to import routing rules: {}", err));
+    }
+    state.mark_pending_reload(ReloadTarget::Routes);
+    Json(summary).into_response()
+}
+
+/// Every route as CSV (the full column set — see [`csv`]).
+pub async fn export_routing_csv(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "routes", "read").await {
+        return resp;
+    }
+    let models = match RoutingEntity::find()
+        .order_by_desc(RoutingColumn::Priority)
+        .order_by_asc(RoutingColumn::Name)
+        .all(state.db())
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            warn!("failed to load routes for export: {}", err);
+            return internal_error(format!("Failed to export routing rules: {}", err));
+        }
+    };
+    let docs: Vec<RouteDocument> = models.iter().map(RouteDocument::from_model).collect();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(CONTENT_DISPOSITION, "attachment; filename=\"routes.csv\"")
+        .body(Body::from(csv::export_csv(&docs)))
+        .unwrap_or_else(|err| internal_error(format!("Failed to export routing rules: {}", err)))
+}
+
+#[derive(Deserialize)]
+pub struct ContainmentQuery {
+    /// A prefix being drafted, checked against the stored routes.
+    prefix: Option<String>,
+    /// The draft's priority (the routes' default when left out).
+    priority: Option<i32>,
+    /// The route being edited, left out of the stored set.
+    exclude: Option<i64>,
+}
+
+/// Containments between the stored destination-prefix rules (active ones),
+/// optionally with a drafted prefix. The draft is the rule without an id.
+pub async fn get_routing_containment(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+    Query(query): Query<ContainmentQuery>,
+) -> Response {
+    if let Err(resp) = state.require_permission(&user, "routes", "read").await {
+        return resp;
+    }
+    let models = match load_routes_by_id(state.db()).await {
+        Ok(list) => list,
+        Err(err) => {
+            warn!("failed to load routes for containment: {}", err);
+            return internal_error(format!("Failed to load routes: {}", err));
+        }
+    };
+    let docs: Vec<RouteDocument> = models
+        .iter()
+        .filter(|model| Some(model.id) != query.exclude)
+        .map(RouteDocument::from_model)
+        .collect();
+    let mut facts = prefix_facts(&docs);
+    if let Some(prefix) = query
+        .prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|prefix| !prefix.is_empty())
+    {
+        facts.push(PrefixRuleFacts {
+            id: None,
+            name: String::new(),
+            priority: query.priority.unwrap_or(DEFAULT_PRIORITY),
+            prefix: prefix.to_string(),
+            has_other_conditions: false,
+        });
+    }
+    let relations = prefix_containment(&facts);
+    let shadowed = relations
+        .iter()
+        .filter(|relation| relation.relation == PrefixRelation::Shadowed)
+        .count();
+    Json(json!({"relations": relations, "shadowed": shadowed})).into_response()
+}
+
 pub async fn delete_routing(
     AxumPath(id): AxumPath<i64>,
     State(state): State<Arc<ConsoleState>>,
@@ -2256,6 +2585,81 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[test]
+    fn validate_treats_a_prefix_condition_as_a_literal_not_a_regex() {
+        // `+86` is a prefix and an invalid regex: accepted as the former.
+        for key in ["to_user_prefix", "To-User-Prefix"] {
+            let mut matchers = JsonMap::new();
+            matchers.insert(key.into(), Value::String("+86".into()));
+            let mut rewrite = JsonMap::new();
+            rewrite.insert("to_user".into(), Value::String("{1}".into()));
+            doc_with_match_rewrite(matchers, rewrite)
+                .validate()
+                .unwrap_or_else(|error| panic!("{key}: {error:?}"));
+        }
+        // The skip is key-specific: the same value as a `to.user` pattern is
+        // still compiled and rejected.
+        let mut matchers = JsonMap::new();
+        matchers.insert("to_user".into(), Value::String("+86".into()));
+        let err = doc_with_match_rewrite(matchers, JsonMap::new())
+            .validate()
+            .expect_err("a broken to.user regex must still fail validation");
+        assert!(err.message().contains("Invalid regex"));
+    }
+
+    #[tokio::test]
+    async fn create_routing_persists_a_prefix_matcher_without_a_schema_change() {
+        use crate::models::sip_trunk::ActiveModel as SipTrunkActiveModel;
+
+        let state = setup_state().await;
+        let db = state.db();
+        SipTrunkActiveModel {
+            name: Set("carrier-a".to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert trunk");
+
+        let payload = json!({
+            "name": "international-to-carrier",
+            "description": null,
+            "owner": null,
+            "direction": "outbound",
+            "priority": 100,
+            "disabled": false,
+            "match": { "to_user_prefix": "+86" },
+            "rewrite": { "to_user": "{1}" },
+            "action": {
+                "select": "roundrobin",
+                "hash_key": null,
+                "trunks": [{ "name": "carrier-a", "weight": 0 }],
+                "target_type": "sip_trunk"
+            },
+            "source_trunk": null,
+            "notes": []
+        });
+        let doc: RouteDocument =
+            serde_json::from_value(payload).expect("payload should deserialize");
+        let resp = create_routing(State(state.clone()), AuthRequired(superuser()), Json(doc)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let model = RoutingEntity::find()
+            .filter(RoutingColumn::Name.eq("international-to-carrier"))
+            .one(db)
+            .await
+            .expect("query route")
+            .expect("route persisted");
+        // The prefix lives in the existing match-filters column — no new column.
+        let filters: Value = model.header_filters.clone().expect("match filters stored");
+        assert_eq!(
+            filters.get("to_user_prefix").and_then(|v| v.as_str()),
+            Some("+86")
+        );
+        let rewrites: Value = model.rewrite_rules.clone().expect("rewrite rules stored");
+        assert_eq!(rewrites.get("to_user").and_then(|v| v.as_str()), Some("{1}"));
+    }
+
     #[tokio::test]
     async fn create_routing_accepts_quick_create_payload() {
         use crate::models::sip_trunk::ActiveModel as SipTrunkActiveModel;
@@ -2355,5 +2759,672 @@ mod tests {
             html.contains("routingForm"),
             "routing form component missing"
         );
+    }
+
+    /// Every `{{ "section.key" | t }}` the routing pages use resolves in each
+    /// shipped locale: a key without a translation renders as its own name.
+    #[tokio::test]
+    async fn every_routing_page_key_resolves_in_every_locale() {
+        let state = setup_state().await;
+        let key_pattern = regex::Regex::new(
+            r#""((?:routing|routing_form|routing_quick)\.[a-z_0-9]+)"\s*\|\s*t"#,
+        )
+        .unwrap();
+        let mut keys = std::collections::BTreeSet::new();
+        for name in ["routing.html", "routing_form.html"] {
+            let source = std::fs::read_to_string(format!(
+                "{}/templates/console/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("routing template source");
+            for key in key_pattern.captures_iter(&source) {
+                keys.insert(key[1].to_string());
+            }
+        }
+        assert!(keys.len() > 250, "the scan saw {} keys", keys.len());
+        let mut missing = Vec::new();
+        for key in &keys {
+            for locale in ["en", "zh", "de"] {
+                if state.i18n().t(locale, key) == *key {
+                    missing.push(format!("{locale}:{key}"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "keys without a translation: {}",
+            missing.join(", ")
+        );
+        for key in [
+            "routing.import_csv",
+            "routing.prefix_title",
+            "routing_form.match_to_user_prefix",
+            "routing_quick.quick_containment_nested",
+        ] {
+            assert!(keys.contains(key), "{key} is used by the pages");
+        }
+    }
+
+    /// Text inside a `<script>` is not HTML-unescaped by the browser: a
+    /// translation with a quote, an ampersand or an angle bracket in it shows
+    /// up as `&#x27;` / `&quot;` / `&amp;` / `&lt;` on the page.
+    #[tokio::test]
+    async fn no_html_entities_inside_the_routing_pages_scripts() {
+        let state = setup_state().await;
+        let list = page_html(
+            page_routing(
+                State(state.clone()),
+                HeaderMap::new(),
+                AuthRequired(superuser()),
+            )
+            .await,
+        )
+        .await;
+        let form = page_html(
+            page_routing_create(
+                State(state.clone()),
+                HeaderMap::new(),
+                AuthRequired(superuser()),
+            )
+            .await,
+        )
+        .await;
+        for (name, marker, html) in [
+            ("routing", "Alpine.data('routingConsole'", &list),
+            ("routing form", "Alpine.data('routingForm'", &form),
+        ] {
+            let mut scripts = Vec::new();
+            let mut rest = html.as_str();
+            while let Some(start) = rest.find("<script") {
+                let after_tag = &rest[start..];
+                let open_end = after_tag.find('>').expect("script tag closes");
+                let attributes = &after_tag[..open_end];
+                let body_start = open_end + 1;
+                let body = &after_tag[body_start..];
+                let end = body.find("</script>").expect("script body ends");
+                // Only real programs: not external scripts, not data blocks.
+                if !attributes.contains("src=") && !attributes.contains("json") {
+                    scripts.push(&body[..end]);
+                }
+                rest = &body[end..];
+            }
+            assert!(
+                scripts.iter().any(|script| script.contains(marker)),
+                "{name}: the page's own script was not found"
+            );
+            for script in &scripts {
+                for entity in ["&#x27;", "&quot;", "&amp;", "&lt;", "&gt;"] {
+                    assert!(
+                        !script.contains(entity),
+                        "{name}: {entity} inside a script — a translation is escaped where the browser will not unescape it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Writes the rendered routing pages, in every shipped locale, for
+    /// `scripts/check_console_js.mjs`, which checks the console's inline
+    /// JavaScript without a browser:
+    ///
+    /// ```text
+    /// cargo test --lib dump_routing_pages -- --ignored
+    /// node scripts/check_console_js.mjs "$RUSTPBX_RENDER_DUMP_DIR"/*.html
+    /// ```
+    ///
+    /// Ignored by default: it writes files instead of asserting.
+    #[tokio::test]
+    #[ignore = "writes the rendered routing pages for scripts/check_console_js.mjs"]
+    async fn dump_routing_pages_for_the_js_check() {
+        let dir = std::env::var("RUSTPBX_RENDER_DUMP_DIR")
+            .unwrap_or_else(|_| "/tmp/opencode/routing-pages".to_string());
+        std::fs::create_dir_all(&dir).expect("render dump directory");
+        let state = setup_state().await;
+        for locale in ["en", "zh", "de"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::ACCEPT_LANGUAGE,
+                format!("{locale};q=1").parse().expect("Accept-Language value"),
+            );
+            let pages = [
+                (
+                    "routing",
+                    page_routing(
+                        State(state.clone()),
+                        headers.clone(),
+                        AuthRequired(superuser()),
+                    )
+                    .await,
+                ),
+                (
+                    "routing_form",
+                    page_routing_create(
+                        State(state.clone()),
+                        headers.clone(),
+                        AuthRequired(superuser()),
+                    )
+                    .await,
+                ),
+            ];
+            for (name, response) in pages {
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{name}.{locale}.html")),
+                    page_html(response).await,
+                )
+                .expect("write rendered page");
+            }
+        }
+    }
+
+    async fn page_html(response: Response) -> String {
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read page body");
+        std::str::from_utf8(&body).expect("page is utf8").to_string()
+    }
+
+    #[tokio::test]
+    async fn routing_console_page_renders_import_export_and_prefix_containment() {
+        let state = setup_state().await;
+        let html = page_html(
+            page_routing(
+                State(state.clone()),
+                HeaderMap::new(),
+                AuthRequired(superuser()),
+            )
+            .await,
+        )
+        .await;
+        for needle in [
+            "/routing/export.csv",
+            "/routing/containment",
+            "/routing/import",
+            "runImport(true)",
+            "fetchPrefixContainment()",
+            "quickMatchKey",
+            "quickCheckContainment()",
+            "'to_user_prefix': 'to.user_prefix'",
+        ] {
+            assert!(html.contains(needle), "{needle} missing from the routing page");
+        }
+        // The new texts come out translated, not as key names.
+        for key in [
+            "routing.import_title",
+            "routing.prefix_title",
+            "routing_quick.quick_prefix_stored",
+        ] {
+            let text = state.i18n().t("en", key);
+            assert_ne!(text, key, "{key} untranslated");
+            assert!(html.contains(&text), "{key} not on the routing page");
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_form_offers_the_prefix_condition() {
+        let state = setup_state().await;
+        let html = page_html(
+            page_routing_create(
+                State(state.clone()),
+                HeaderMap::new(),
+                AuthRequired(superuser()),
+            )
+            .await,
+        )
+        .await;
+        assert!(html.contains("key: 'to_user_prefix'"), "prefix match field missing");
+        assert!(html.contains("literal: true"), "the prefix field is not flagged as literal");
+        assert!(html.contains("x-show=\"!field.literal\""), "the regex helper must not open on a literal field");
+        for key in ["routing_form.match_to_user_prefix", "routing_form.prefix_help"] {
+            let text = state.i18n().t("en", key);
+            assert_ne!(text, key, "{key} untranslated");
+            assert!(html.contains(&text), "{key} not on the routing form");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod import_export_tests {
+    use crate::console::handlers::test_helpers::{setup_state, superuser, unprivileged_user};
+    use crate::models::sip_trunk::ActiveModel as SipTrunkActiveModel;
+
+    use super::*;
+    use crate::console::middleware::AuthRequired;
+    use axum::{Json, extract::State, http::StatusCode};
+
+    async fn body_json(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    async fn seed_trunk(state: &ConsoleState, name: &str) {
+        SipTrunkActiveModel {
+            name: Set(name.to_string()),
+            ..Default::default()
+        }
+        .insert(state.db())
+        .await
+        .expect("insert trunk");
+    }
+
+    /// A route through the console's own create handler.
+    async fn create(state: &Arc<ConsoleState>, doc: RouteDocument) {
+        let response =
+            create_routing(State(state.clone()), AuthRequired(superuser()), Json(doc)).await;
+        assert_eq!(response.status(), StatusCode::OK, "route created");
+    }
+
+    fn prefix_route(name: &str, priority: i32, prefix: &str) -> RouteDocument {
+        let mut matchers = JsonMap::new();
+        matchers.insert("to_user_prefix".into(), Value::String(prefix.into()));
+        RouteDocument {
+            name: name.into(),
+            priority,
+            matchers,
+            ..Default::default()
+        }
+    }
+
+    async fn stored_doc(state: &ConsoleState, name: &str) -> RouteDocument {
+        let model = RoutingEntity::find()
+            .filter(RoutingColumn::Name.eq(name))
+            .one(state.db())
+            .await
+            .expect("query route")
+            .unwrap_or_else(|| panic!("route {name} stored"));
+        RouteDocument::from_model(&model)
+    }
+
+    async fn stored_route_count(state: &ConsoleState) -> u64 {
+        RoutingEntity::find()
+            .count(state.db())
+            .await
+            .expect("count routes")
+    }
+
+    async fn import(state: &Arc<ConsoleState>, csv: &str, dry_run: bool) -> Response {
+        import_routing(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(ImportRoutingPayload {
+                csv: csv.to_string(),
+                dry_run,
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_writes_nothing_and_the_import_writes_what_it_reported() {
+        let state = setup_state().await;
+        seed_trunk(&state, "carrier-a").await;
+        let mut matchers = JsonMap::new();
+        matchers.insert("to_user".into(), Value::String("^139".into()));
+        create(
+            &state,
+            RouteDocument {
+                name: "existing".into(),
+                description: Some("kept".into()),
+                matchers,
+                ..Default::default()
+            },
+        )
+        .await;
+        // `to_user` is not a column: the existing route keeps it.
+        let csv = "name,to_user_prefix,trunks\nexisting,139,\nmobile-138,138,carrier-a\nmobile-1380,1380,carrier-a\n";
+
+        let report = body_json(import(&state, csv, true).await).await;
+        assert_eq!(report["dry_run"], true);
+        assert_eq!(report["created"], 2);
+        assert_eq!(report["updated"], 1);
+        assert_eq!(stored_route_count(&state).await, 1, "a dry run writes nothing");
+        let existing = stored_doc(&state, "existing").await;
+        assert!(existing.matchers.get("to_user_prefix").is_none());
+
+        // The nested prefixes are reported, as the longest-prefix routing they are.
+        let relations = report["relations"].as_array().expect("relations");
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0]["wider"]["name"], "mobile-138");
+        assert_eq!(relations[0]["narrower"]["name"], "mobile-1380");
+        assert_eq!(relations[0]["relation"], "narrower_wins");
+
+        let report = body_json(import(&state, csv, false).await).await;
+        assert_eq!(report["dry_run"], false);
+        assert_eq!(report["created"], 2);
+        assert_eq!(report["updated"], 1);
+        assert_eq!(stored_route_count(&state).await, 3);
+
+        let existing = stored_doc(&state, "existing").await;
+        assert_eq!(existing.description.as_deref(), Some("kept"), "not a column, untouched");
+        assert_eq!(
+            existing.matchers.get("to_user").and_then(Value::as_str),
+            Some("^139"),
+            "not a column, untouched"
+        );
+        assert_eq!(
+            existing.matchers.get("to_user_prefix").and_then(Value::as_str),
+            Some("139")
+        );
+        assert!(existing.action.trunks.is_empty(), "an empty cell clears");
+        let mobile = stored_doc(&state, "mobile-138").await;
+        assert_eq!(mobile.priority, 100, "a new route takes the default");
+        assert_eq!(
+            mobile.action.trunks,
+            [RouteTrunkDocument { name: "carrier-a".into(), weight: 0 }]
+        );
+
+        // Like the console's own save, an import waits for the routes reload.
+        let pending = crate::console::handlers::pending_reloads_handler(State(state.clone())).await;
+        let pending = body_json(pending.into_response()).await;
+        assert_eq!(pending["pending"]["routes"], true);
+    }
+
+    #[tokio::test]
+    async fn one_bad_row_and_nothing_is_written() {
+        let state = setup_state().await;
+        seed_trunk(&state, "carrier-a").await;
+        let csv = "name,priority,to_user_prefix\nfine-1,100,138\nfine-2,100,139\nbroken,high,140\n";
+
+        let response = import(&state, csv, false).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let report = body_json(response).await;
+        assert_eq!(report["applied"], false);
+        let errors = report["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 1, "{report}");
+        assert_eq!(errors[0]["row"], 4, "the line in the file");
+        assert_eq!(errors[0]["name"], "broken");
+        assert_eq!(stored_route_count(&state).await, 0, "the two good rows are not written either");
+
+        // The same file as a dry run reports the same thing.
+        let report = body_json(import(&state, csv, true).await).await;
+        assert_eq!(report["errors"][0]["row"], 4);
+        assert_eq!(stored_route_count(&state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_text_is_refused_as_a_whole_with_its_line() {
+        let state = setup_state().await;
+        // One line with more values than columns: the file cannot be read.
+        let response = import(&state, "name,to_user_prefix\nfine-1,138\nbroken,140,extra\n", false).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(text.contains("Line 3") && text.contains("3 values for 2 columns"), "{text}");
+        assert_eq!(stored_route_count(&state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_bad_cell_is_reported_with_its_row_and_name() {
+        let state = setup_state().await;
+        seed_trunk(&state, "carrier-a").await;
+        let csv = "name,priority,to_user_prefix,trunks\nok,100,138,carrier-a\nno-priority,high,139,\nno-trunk,100,140,no-such-trunk\n";
+
+        let report = body_json(import(&state, csv, false).await).await;
+        let errors = report["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 2, "{report}");
+        assert_eq!(errors[0]["row"], 3);
+        assert_eq!(errors[0]["name"], "no-priority");
+        assert_eq!(errors[0]["message"], "priority \"high\" is not a whole number");
+        assert_eq!(errors[1]["row"], 4);
+        assert!(errors[1]["message"].as_str().unwrap().contains("no-such-trunk"), "{report}");
+        assert_eq!(stored_route_count(&state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_columns_and_unusable_text_are_refused_up_front() {
+        let state = setup_state().await;
+        let response = import(&state, "name,to_user_prefix,notes\na,138,x\n", false).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(response).await.contains("notes"));
+
+        let response = import(&state, "name,to_user_prefix\n", false).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(response).await.contains("no data rows"));
+    }
+
+    #[tokio::test]
+    async fn export_import_through_the_store_changes_nothing() {
+        let state = setup_state().await;
+        for trunk in ["carrier-a", "carrier-b"] {
+            seed_trunk(&state, trunk).await;
+        }
+        let mut intl = prefix_route("international", 250, "+86");
+        intl.description = Some("a, \"quoted\"".into());
+        intl.matchers.insert("header.Diversion".into(), "unconditional".into());
+        intl.rewrite.insert("to_user".into(), "{1}".into());
+        intl.action.trunks = vec![
+            RouteTrunkDocument { name: "carrier-a".into(), weight: 0 },
+            RouteTrunkDocument { name: "carrier-b".into(), weight: 30 },
+        ];
+        intl.action.select = RoutingSelectionStrategy::Weighted;
+        let mut queued = RouteDocument {
+            name: "to-queue".into(),
+            disabled: true,
+            ..Default::default()
+        };
+        queued.matchers.insert("to_user".into(), "^139".into());
+        queued.action.target_type = RouteTargetKind::Queue;
+        queued.action.queue_file = Some("db://queues/main.generated.toml".into());
+        let mut hashed = prefix_route("hashed", 50, "95");
+        hashed.matchers.insert("from_user".into(), "^86".into());
+        hashed.action.trunks = vec![RouteTrunkDocument { name: "carrier-a".into(), weight: 0 }];
+        hashed.action.select = RoutingSelectionStrategy::Hash;
+        hashed.action.hash_key = Some("from.user".into());
+        for doc in [intl, queued, hashed] {
+            create(&state, doc).await;
+        }
+        let response = export_routing_csv(State(state.clone()), AuthRequired(superuser())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(CONTENT_TYPE).unwrap(),
+            "text/csv; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers().get(CONTENT_DISPOSITION).unwrap(),
+            "attachment; filename=\"routes.csv\""
+        );
+        let text = body_text(response).await;
+        assert!(text.contains("header.Diversion"), "{text}");
+
+        let report = body_json(import(&state, &text, false).await).await;
+        assert_eq!(report["created"], 0, "{report}");
+        assert_eq!(report["updated"], 3, "{report}");
+        for name in ["international", "to-queue", "hashed"] {
+            let doc = stored_doc(&state, name).await;
+            let mut expected = match name {
+                "international" => {
+                    let mut doc = prefix_route("international", 250, "+86");
+                    doc.description = Some("a, \"quoted\"".into());
+                    doc.matchers.insert("header.Diversion".into(), "unconditional".into());
+                    doc.rewrite.insert("to_user".into(), "{1}".into());
+                    doc.action.trunks = vec![
+                        RouteTrunkDocument { name: "carrier-a".into(), weight: 0 },
+                        RouteTrunkDocument { name: "carrier-b".into(), weight: 30 },
+                    ];
+                    doc.action.select = RoutingSelectionStrategy::Weighted;
+                    doc
+                }
+                "to-queue" => {
+                    let mut doc = RouteDocument { name: "to-queue".into(), disabled: true, ..Default::default() };
+                    doc.matchers.insert("to_user".into(), "^139".into());
+                    doc.action.target_type = RouteTargetKind::Queue;
+                    doc.action.queue_file = Some("db://queues/main.generated.toml".into());
+                    doc
+                }
+                _ => {
+                    let mut doc = prefix_route("hashed", 50, "95");
+                    doc.matchers.insert("from_user".into(), "^86".into());
+                    doc.action.trunks = vec![RouteTrunkDocument { name: "carrier-a".into(), weight: 0 }];
+                    doc.action.select = RoutingSelectionStrategy::Hash;
+                    doc.action.hash_key = Some("from.user".into());
+                    doc
+                }
+            };
+            expected.ensure_consistency();
+            expected.id = doc.id;
+            assert_eq!(json_of_doc(&doc), json_of_doc(&expected), "{name}");
+        }
+    }
+
+    fn json_of_doc(doc: &RouteDocument) -> Value {
+        serde_json::to_value(doc).expect("document json")
+    }
+
+    fn relation_text(relation: &Value) -> String {
+        fn name_of(rule: &Value) -> &str {
+            match rule["name"].as_str() {
+                Some("") | None => "(draft)",
+                Some(name) => name,
+            }
+        }
+        format!(
+            "{} {} {}",
+            name_of(&relation["wider"]),
+            relation["relation"].as_str().unwrap_or(""),
+            name_of(&relation["narrower"])
+        )
+    }
+
+    fn warnings_of(report: &Value) -> Vec<Value> {
+        // The stack leaves the key out when there is nothing to warn about.
+        report["warnings"].as_array().cloned().unwrap_or_default()
+    }
+
+    async fn containment(state: &Arc<ConsoleState>, query: ContainmentQuery) -> Value {
+        let response = get_routing_containment(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Query(query),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        body_json(response).await
+    }
+
+    #[tokio::test]
+    async fn containment_reports_dead_and_nested_prefix_rules_and_checks_a_draft() {
+        let state = setup_state().await;
+        for (name, priority, prefix) in [
+            ("r1380", 100, "1380"),
+            ("r95", 50, "95"),
+            ("r138", 100, "138"),
+            ("r9", 200, "9"),
+        ] {
+            create(&state, prefix_route(name, priority, prefix)).await;
+        }
+        let mut paused = prefix_route("paused", 500, "1");
+        paused.disabled = true;
+        create(&state, paused).await;
+
+        let report = containment(
+            &state,
+            ContainmentQuery { prefix: None, priority: None, exclude: None },
+        )
+        .await;
+        let relations = report["relations"].as_array().expect("relations");
+        let lines: Vec<String> = relations.iter().map(relation_text).collect();
+        assert_eq!(
+            lines,
+            ["r9 shadowed r95", "r138 narrower_wins r1380"],
+            "a paused rule takes no part"
+        );
+        assert_eq!(report["shadowed"], 1);
+        assert_eq!(relations[0]["wider"]["prefix"], "9");
+        assert_eq!(relations[0]["wider"]["priority"], 200);
+
+        // A drafted prefix on a higher priority would kill every rule under it.
+        let report = containment(
+            &state,
+            ContainmentQuery { prefix: Some("138".into()), priority: Some(300), exclude: None },
+        )
+        .await;
+        let relations = report["relations"].as_array().expect("relations");
+        let drafted: Vec<&Value> = relations
+            .iter()
+            .filter(|relation| relation["wider"].get("id").is_none())
+            .collect();
+        assert_eq!(
+            drafted.iter().map(|relation| relation_text(relation)).collect::<Vec<_>>(),
+            ["(draft) shadowed r138", "(draft) shadowed r1380"]
+        );
+        assert!(drafted[0]["wider"].get("id").is_none(), "the draft has no id");
+        assert_eq!(report["shadowed"], 3, "r95 and the two the draft covers");
+
+        // The rule being edited is left out of the stored set.
+        let r1380 = RoutingEntity::find()
+            .filter(RoutingColumn::Name.eq("r1380"))
+            .one(state.db())
+            .await
+            .unwrap()
+            .unwrap();
+        let report = containment(
+            &state,
+            ContainmentQuery { prefix: Some("1380".into()), priority: Some(100), exclude: Some(r1380.id) },
+        )
+        .await;
+        let lines: Vec<String> = report["relations"].as_array().unwrap().iter().map(relation_text).collect();
+        assert_eq!(lines, ["r9 shadowed r95", "r138 narrower_wins (draft)"]);
+    }
+
+    #[tokio::test]
+    async fn the_routing_stack_warns_about_prefix_rules_that_can_never_match() {
+        let state = setup_state().await;
+        for (name, priority, prefix) in [("r1380", 100, "1380"), ("r138", 100, "138")] {
+            create(&state, prefix_route(name, priority, prefix)).await;
+        }
+        let response =
+            get_routing_stack(State(state.clone()), AuthRequired(superuser())).await;
+        let report = body_json(response).await;
+        let warnings = warnings_of(&report);
+        let codes: Vec<&str> = warnings
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert!(!codes.contains(&"prefix_rule_shadowed"), "longest prefix is not a fault: {codes:?}");
+
+        create(&state, prefix_route("catch-all", 200, "1")).await;
+        let response =
+            get_routing_stack(State(state.clone()), AuthRequired(superuser())).await;
+        let report = body_json(response).await;
+        let all_warnings = warnings_of(&report);
+        let warnings: Vec<&Value> = all_warnings
+            .iter()
+            .filter(|warning| warning["code"] == "prefix_rule_shadowed")
+            .collect();
+        assert_eq!(warnings.len(), 2, "{report}");
+        assert_eq!(warnings[0]["routeName"], "r138", "the stack warnings are camelCase");
+        assert!(warnings[0]["message"].as_str().unwrap().contains("catch-all"));
+        assert!(warnings[1]["message"].as_str().unwrap().contains("r1380"));
+    }
+
+    #[tokio::test]
+    async fn import_export_and_containment_need_the_routes_permission() {
+        let state = setup_state().await;
+        let user = unprivileged_user();
+        let import = import_routing(
+            State(state.clone()),
+            AuthRequired(user.clone()),
+            Json(ImportRoutingPayload { csv: "name\na\n".into(), dry_run: false }),
+        )
+        .await;
+        assert_eq!(import.status(), StatusCode::FORBIDDEN);
+        let export = export_routing_csv(State(state.clone()), AuthRequired(user.clone())).await;
+        assert_eq!(export.status(), StatusCode::FORBIDDEN);
+        let containment = get_routing_containment(
+            State(state.clone()),
+            AuthRequired(user),
+            Query(ContainmentQuery { prefix: None, priority: None, exclude: None }),
+        )
+        .await;
+        assert_eq!(containment.status(), StatusCode::FORBIDDEN);
     }
 }

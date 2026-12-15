@@ -826,6 +826,184 @@ pub struct RouteRule {
     pub origin: ConfigOrigin,
 }
 
+impl MatchConditions {
+    /// The canonical condition keys (lower-case, `_` / `-` read as `.` — so
+    /// `to.user_prefix` and `to-user-prefix` are the same key) whose value is
+    /// a literal prefix rather than a regex pattern. Anything that treats a
+    /// condition value as a regex must skip these.
+    pub const PREFIX_CONDITION_KEYS: &'static [&'static str] = &["to.user.prefix"];
+
+    /// Whether a canonical condition key holds a literal prefix.
+    pub fn is_prefix_condition_key(canonical: &str) -> bool {
+        Self::PREFIX_CONDITION_KEYS.contains(&canonical)
+    }
+}
+
+impl RouteRule {
+    /// How specific the rule's destination prefix is: its length in
+    /// characters. `0` for a rule without a prefix (or with an empty one).
+    pub fn prefix_specificity(&self) -> usize {
+        self.match_conditions
+            .to_user_prefix
+            .as_deref()
+            .map(str::chars)
+            .map(Iterator::count)
+            .unwrap_or(0)
+    }
+}
+
+/// Put rules in the order they are matched in: higher `priority` first;
+/// among rules of the same priority, the longer destination prefix
+/// (`to.user_prefix`) first. So `1380` is tried before `138` whatever order
+/// they were written or stored in — the first rule that matches decides —
+/// and an explicit priority still overrides that (a `138` rule with a higher
+/// priority is tried before a `1380` rule with a lower one).
+///
+/// The sort is stable: rules without a prefix keep their relative order,
+/// after the prefixed rules of their priority. (Specificity is only defined
+/// between prefix rules; a regex `to.user` counts as "no prefix" here, so
+/// when mixing both at one priority, state the intent with priorities.)
+pub fn sort_routes_for_match(routes: &mut [RouteRule]) {
+    routes.sort_by_key(|route| {
+        (
+            std::cmp::Reverse(route.priority),
+            std::cmp::Reverse(route.prefix_specificity()),
+        )
+    });
+}
+
+/// A destination-prefix rule as the containment analysis reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixRuleFacts {
+    /// `None` for a rule that does not exist yet (a draft being checked).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    pub name: String,
+    pub priority: i32,
+    pub prefix: String,
+    /// Whether the rule has conditions besides its prefix (source trunk,
+    /// caller, headers …). A pure prefix rule that is tried first takes
+    /// every call of the rules nested under it; one with other conditions
+    /// takes only the calls on which they hold.
+    pub has_other_conditions: bool,
+}
+
+/// How two nested destination prefixes stand to each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefixRelation {
+    /// The wider rule is tried first and has no other condition: the
+    /// narrower rule can never match (a dead rule).
+    Shadowed,
+    /// The wider rule is tried first but has other conditions: it takes the
+    /// narrower rule's calls whenever those hold.
+    ShadowedWhenOtherConditionsHold,
+    /// The narrower rule is tried first (same priority, longer prefix): it
+    /// takes its own numbers and the wider rule the rest — longest-prefix
+    /// routing as intended.
+    NarrowerWins,
+}
+
+/// One containment between two prefix rules: `wider.prefix` is a prefix of
+/// `narrower.prefix` (or both are equal).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixContainment {
+    pub wider: PrefixRuleFacts,
+    pub narrower: PrefixRuleFacts,
+    pub relation: PrefixRelation,
+}
+
+/// The order two prefix rules are matched in, per [`sort_routes_for_match`]:
+/// priority first, then the longer prefix. Rules equal on both keep their
+/// input order (the sort is stable), so the caller must pass them in match
+/// order for that case.
+fn tried_first(wider: &PrefixRuleFacts, narrower: &PrefixRuleFacts) -> bool {
+    let key = |rule: &PrefixRuleFacts| (rule.priority, rule.prefix.chars().count());
+    key(wider) >= key(narrower)
+}
+
+fn containment(
+    wider: &PrefixRuleFacts,
+    narrower: &PrefixRuleFacts,
+) -> PrefixContainment {
+    let relation = if tried_first(wider, narrower) {
+        if wider.has_other_conditions {
+            PrefixRelation::ShadowedWhenOtherConditionsHold
+        } else {
+            PrefixRelation::Shadowed
+        }
+    } else {
+        PrefixRelation::NarrowerWins
+    };
+    PrefixContainment {
+        wider: wider.clone(),
+        narrower: narrower.clone(),
+        relation,
+    }
+}
+
+/// Containments between the given prefix rules (active ones — the caller
+/// decides what takes part). Rules are expected in match order. Empty
+/// prefixes are not prefix rules and are ignored.
+///
+/// Cost is linear in the input times the prefix lengths: every rule looks up
+/// its own prefixes in an index, there is no pairwise comparison.
+pub fn prefix_containment(rules: &[PrefixRuleFacts]) -> Vec<PrefixContainment> {
+    use std::collections::HashMap;
+
+    let mut by_prefix: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, rule) in rules.iter().enumerate() {
+        if !rule.prefix.is_empty() {
+            by_prefix.entry(rule.prefix.as_str()).or_default().push(index);
+        }
+    }
+
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        // Every proper prefix of this rule's prefix is a wider rule; rules
+        // with the very same prefix are reported once, from the first of them.
+        for boundary in rule.prefix.char_indices().skip(1).map(|(at, _)| at) {
+            if let Some(others) = by_prefix.get(&rule.prefix[..boundary]) {
+                found.extend(others.iter().map(|&other| (other, index)));
+            }
+        }
+        if let Some(others) = by_prefix.get(rule.prefix.as_str()) {
+            found.extend(others.iter().filter(|&&other| other < index).map(|&other| (other, index)));
+        }
+    }
+    if found.is_empty() {
+        return Vec::new();
+    }
+
+    // Equal prefixes: whichever is tried first is the one that covers.
+    for pair in &mut found {
+        let (first, second) = *pair;
+        if rules[first].prefix == rules[second].prefix && !tried_first(&rules[first], &rules[second])
+        {
+            *pair = (second, first);
+        }
+    }
+
+    // Read top-down: by the wider rule's priority, then its shortest
+    // prefix first, then input order; the rules nested under one wider rule
+    // by their prefix.
+    found.sort_by(|&(wider, narrower), &(other_wider, other_narrower)| {
+        let wide = &rules[wider];
+        let other_wide = &rules[other_wider];
+        other_wide.priority
+            .cmp(&wide.priority)
+            .then_with(|| wide.prefix.chars().count().cmp(&other_wide.prefix.chars().count()))
+            .then_with(|| wider.cmp(&other_wider))
+            .then_with(|| rules[narrower].prefix.cmp(&rules[other_narrower].prefix))
+            .then_with(|| narrower.cmp(&other_narrower))
+    });
+
+    found
+        .into_iter()
+        .map(|(wider, narrower)| containment(&rules[wider], &rules[narrower]))
+        .collect()
+}
+
 impl Default for RouteRule {
     fn default() -> Self {
         Self {
@@ -880,6 +1058,13 @@ pub struct MatchConditions {
     /// To user part
     #[serde(rename = "to.user")]
     pub to_user: Option<String>,
+    /// To user **literal prefix** (never a regex): the rule matches when the
+    /// callee user starts with this string. Evaluated like `to.user` (same
+    /// callee user). Among rules of the same priority the longer prefix is
+    /// tried first — see [`RouteRule::prefix_specificity`]. What follows the
+    /// prefix is exposed as capture group 1, so a rewrite of `"{1}"` strips it.
+    #[serde(rename = "to.user_prefix")]
+    pub to_user_prefix: Option<String>,
     /// To host part
     #[serde(rename = "to.host")]
     pub to_host: Option<String>,
@@ -1774,5 +1959,255 @@ end = "17:00"
         let schedule = queue.schedule.unwrap();
         assert_eq!(schedule.timezone, "UTC", "timezone defaults to UTC");
         assert_eq!(schedule.windows[0].days, vec!["mon", "tue"]);
+    }
+}
+
+#[cfg(test)]
+mod route_order_tests {
+    use super::{MatchConditions, RouteRule, sort_routes_for_match};
+
+    fn rule(name: &str, priority: i32, prefix: Option<&str>) -> RouteRule {
+        RouteRule {
+            name: name.into(),
+            priority,
+            match_conditions: MatchConditions {
+                to_user_prefix: prefix.map(str::to_string),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn names(routes: &[RouteRule]) -> String {
+        routes
+            .iter()
+            .map(|route| route.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn longer_prefix_first_whatever_order_the_rules_come_in() {
+        for input in [
+            vec![rule("138", 100, Some("138")), rule("1380", 100, Some("1380"))],
+            vec![rule("1380", 100, Some("1380")), rule("138", 100, Some("138"))],
+        ] {
+            let mut routes = input;
+            sort_routes_for_match(&mut routes);
+            assert_eq!(names(&routes), "1380,138");
+        }
+    }
+
+    #[test]
+    fn nested_prefixes_order_by_length() {
+        let mut routes = vec![
+            rule("13", 100, Some("13")),
+            rule("1", 100, Some("1")),
+            rule("13800", 100, Some("13800")),
+            rule("138", 100, Some("138")),
+            rule("1380", 100, Some("1380")),
+        ];
+        sort_routes_for_match(&mut routes);
+        assert_eq!(names(&routes), "13800,1380,138,13,1");
+    }
+
+    #[test]
+    fn priority_is_the_primary_key() {
+        // An explicit priority overrides specificity, prefix or not.
+        let mut routes = vec![rule("1380", 100, Some("1380")), rule("138", 200, Some("138"))];
+        sort_routes_for_match(&mut routes);
+        assert_eq!(names(&routes), "138,1380");
+
+        let mut routes = vec![rule("1380", 100, Some("1380")), rule("default", 200, None)];
+        sort_routes_for_match(&mut routes);
+        assert_eq!(names(&routes), "default,1380");
+
+        // A longer prefix on a lower priority stays behind.
+        let mut routes = vec![rule("1380", 50, Some("1380")), rule("138", 100, Some("138"))];
+        sort_routes_for_match(&mut routes);
+        assert_eq!(names(&routes), "138,1380");
+    }
+
+    #[test]
+    fn rules_without_a_prefix_keep_their_relative_order() {
+        let mut routes = vec![
+            rule("regex-b", 100, None),
+            rule("prefix-9", 100, Some("9")),
+            rule("regex-a", 100, None),
+            rule("prefix-91", 100, Some("91")),
+            rule("catch-all", 100, None),
+        ];
+        sort_routes_for_match(&mut routes);
+        assert_eq!(names(&routes), "prefix-91,prefix-9,regex-b,regex-a,catch-all");
+    }
+
+    #[test]
+    fn specificity_is_the_prefix_length_in_characters() {
+        assert_eq!(rule("x", 0, None).prefix_specificity(), 0);
+        assert_eq!(rule("x", 0, Some("")).prefix_specificity(), 0, "an empty prefix is none");
+        assert_eq!(rule("x", 0, Some("1380")).prefix_specificity(), 4);
+        assert_eq!(rule("x", 0, Some("+86")).prefix_specificity(), 3);
+    }
+
+    #[test]
+    fn the_prefix_condition_key_is_recognised_in_every_spelling() {
+        let canonical = |raw: &str| raw.trim().to_ascii_lowercase().replace(['_', '-'], ".");
+        for raw in ["to.user_prefix", "to_user_prefix", "To-User-Prefix", "to.user.prefix"] {
+            assert!(MatchConditions::is_prefix_condition_key(&canonical(raw)), "{raw}");
+        }
+        assert!(!MatchConditions::is_prefix_condition_key(&canonical("to.user")));
+    }
+
+    #[test]
+    fn toml_reads_to_user_prefix_into_the_field() {
+        let rule: RouteRule = toml::from_str(
+            r#"
+name = "mobile"
+priority = 100
+
+[match]
+"to.user_prefix" = "1380"
+"#,
+        )
+        .expect("route rule parses");
+        assert_eq!(rule.match_conditions.to_user_prefix.as_deref(), Some("1380"));
+        assert!(rule.match_conditions.to_user.is_none());
+        assert!(
+            rule.match_conditions.headers.is_empty(),
+            "a typed key is not parked as a header condition"
+        );
+    }
+}
+
+#[cfg(test)]
+mod prefix_containment_tests {
+    use super::{
+        PrefixContainment, PrefixRelation, PrefixRuleFacts, prefix_containment,
+    };
+
+    fn rule(name: &str, priority: i32, prefix: &str) -> PrefixRuleFacts {
+        PrefixRuleFacts {
+            id: Some(name.len() as i64),
+            name: name.into(),
+            priority,
+            prefix: prefix.into(),
+            has_other_conditions: false,
+        }
+    }
+
+    fn names(relations: &[PrefixContainment]) -> Vec<String> {
+        relations
+            .iter()
+            .map(|relation| {
+                format!(
+                    "{} {} {}",
+                    relation.wider.name,
+                    match relation.relation {
+                        PrefixRelation::Shadowed => "shadows",
+                        PrefixRelation::ShadowedWhenOtherConditionsHold => "partly shadows",
+                        PrefixRelation::NarrowerWins => "is narrowed by",
+                    },
+                    relation.narrower.name
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nested_prefixes_at_one_priority_is_longest_prefix_routing_not_a_conflict() {
+        let relations = prefix_containment(&[rule("138", 100, "138"), rule("1380", 100, "1380")]);
+        assert_eq!(names(&relations), ["138 is narrowed by 1380"]);
+        assert_eq!(relations[0].relation, PrefixRelation::NarrowerWins);
+    }
+
+    #[test]
+    fn a_wider_rule_with_a_higher_priority_kills_the_nested_one() {
+        let relations = prefix_containment(&[rule("1380", 100, "1380"), rule("138", 200, "138")]);
+        assert_eq!(names(&relations), ["138 shadows 1380"]);
+        assert_eq!(relations[0].relation, PrefixRelation::Shadowed);
+    }
+
+    #[test]
+    fn a_wider_rule_with_other_conditions_only_partly_shadows() {
+        let mut wide = rule("138", 200, "138");
+        wide.has_other_conditions = true;
+        let relations = prefix_containment(&[rule("1380", 100, "1380"), wide]);
+        assert_eq!(names(&relations), ["138 partly shadows 1380"]);
+    }
+
+    #[test]
+    fn every_nesting_level_is_reported_widest_first() {
+        let relations = prefix_containment(&[
+            rule("13800", 100, "13800"),
+            rule("1", 100, "1"),
+            rule("138", 100, "138"),
+            rule("1380", 100, "1380"),
+            rule("139", 100, "139"),
+        ]);
+        assert_eq!(
+            names(&relations),
+            [
+                "1 is narrowed by 138",
+                "1 is narrowed by 1380",
+                "1 is narrowed by 13800",
+                "1 is narrowed by 139",
+                "138 is narrowed by 1380",
+                "138 is narrowed by 13800",
+                "1380 is narrowed by 13800",
+            ]
+        );
+    }
+
+    #[test]
+    fn same_prefix_at_one_priority_the_first_stored_wins() {
+        let relations = prefix_containment(&[rule("first", 100, "138"), rule("second", 100, "138")]);
+        assert_eq!(names(&relations), ["first shadows second"]);
+        assert_eq!(relations[0].relation, PrefixRelation::Shadowed);
+    }
+
+    #[test]
+    fn same_prefix_the_higher_priority_wins_whatever_the_order() {
+        let relations = prefix_containment(&[rule("low", 100, "138"), rule("high", 200, "138")]);
+        assert_eq!(names(&relations), ["high shadows low"]);
+    }
+
+    #[test]
+    fn the_report_is_ordered_by_the_rule_that_covers_after_the_roles_are_settled() {
+        // "high" (priority 300) ties with "low" on the prefix but is tried
+        // first, so it covers "low" and "deep" — and comes before the
+        // priority-200 "nine", whatever order the pairs were found in.
+        let relations = prefix_containment(&[
+            rule("deep", 100, "1380"),
+            rule("nine", 200, "9"),
+            rule("five", 50, "95"),
+            rule("low", 100, "138"),
+            rule("high", 300, "138"),
+        ]);
+        assert_eq!(
+            names(&relations),
+            ["high shadows low", "high shadows deep", "nine shadows five", "low is narrowed by deep"]
+        );
+    }
+
+    #[test]
+    fn a_wider_rule_on_a_lower_priority_is_just_narrowed() {
+        let relations = prefix_containment(&[rule("138", 50, "138"), rule("1380", 100, "1380")]);
+        assert_eq!(names(&relations), ["138 is narrowed by 1380"]);
+    }
+
+    #[test]
+    fn unrelated_or_empty_prefixes_have_no_containment() {
+        assert!(prefix_containment(&[rule("138", 100, "138"), rule("139", 100, "139")]).is_empty());
+        // An empty prefix is "no condition", not a prefix rule.
+        assert!(prefix_containment(&[rule("any", 100, ""), rule("138", 100, "138")]).is_empty());
+        assert!(prefix_containment(&[]).is_empty());
+    }
+
+    #[test]
+    fn prefixes_are_compared_on_character_boundaries() {
+        // A multi-byte prefix is split on characters, never inside one.
+        let relations = prefix_containment(&[rule("wide", 100, "+86"), rule("narrow", 100, "+86138")]);
+        assert_eq!(names(&relations), ["wide is narrowed by narrow"]);
+        assert_eq!(relations[0].wider.prefix, "+86");
     }
 }

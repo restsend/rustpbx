@@ -211,13 +211,15 @@
                             <div class="space-y-2">
                                 <label class="text-xs font-semibold uppercase tracking-wide text-slate-500"
                                     x-text="field.label"></label>
+                                <p x-show="field.literal" x-cloak
+                                    class="text-xs normal-case tracking-normal text-slate-400">{{ "routing_form.prefix_help" | t }}</p>
                                 <div class="relative">
                                     <input type="text" :name="'match[' + field.key + ']'"
                                         x-model="route.match[field.key]"
                                         class="w-full rounded-lg border border-slate-200 pl-3 pr-16 py-2 text-sm text-slate-800 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
                                         :placeholder="field.placeholder">
 
-                                    <button type="button" @click.prevent="openRegexPanel(field.key)"
+                                    <button type="button" @click.prevent="openRegexPanel(field.key)" x-show="!field.literal"
                                         class="absolute right-1 top-1/2 -translate-y-1/2 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-600 hover:bg-slate-50">
                                         {{ "routing_form.regex" | t }}
                                     </button>
@@ -830,6 +832,7 @@
                     match_from_user: '{{ "routing_form.match_from_user" | t }}',
                     match_from_host: '{{ "routing_form.match_from_host" | t }}',
                     match_to_user: '{{ "routing_form.match_to_user" | t }}',
+                    match_to_user_prefix: '{{ "routing_form.match_to_user_prefix" | t }}',
                     match_to_host: '{{ "routing_form.match_to_host" | t }}',
                     match_request_uri_user: '{{ "routing_form.match_request_uri_user" | t }}',
                     match_request_uri_host: '{{ "routing_form.match_request_uri_host" | t }}',
@@ -1232,6 +1235,8 @@
                         { key: 'from_user', label: this.translations.match_from_user, placeholder: '^20(0[1-9]|[1-9][0-9])$' },
                         { key: 'from_host', label: this.translations.match_from_host, placeholder: '^sip\\.example\\.com$' },
                         { key: 'to_user', label: this.translations.match_to_user, placeholder: '^(852|853)\\d{7,8}$' },
+                        // A literal prefix, not a regex: no regex helper for it.
+                        { key: 'to_user_prefix', label: this.translations.match_to_user_prefix, placeholder: '1380', literal: true },
                         { key: 'to_host', label: this.translations.match_to_host, placeholder: '^carrier\\.provider\\.net$' },
                         { key: 'request_uri_user', label: this.translations.match_request_uri_user, placeholder: '^(400|800)\\d{6}$' },
                         { key: 'request_uri_host', label: this.translations.match_request_uri_host, placeholder: '.*' },

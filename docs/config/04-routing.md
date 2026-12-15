@@ -3,7 +3,9 @@
 Routing determines how calls are processed. 
 
 ## Static Routes (`[[proxy.routes]]`)
-Defined in TOML. Evaluated in order of `priority` (higher first), then definition order.
+Defined in TOML. Evaluated in order of `priority` (higher first); among rules with the same
+priority, the longer destination prefix (`"to.user_prefix"`) first; then definition order.
+The first rule that matches decides the call.
 
 ```toml
 [[proxy.routes]]
@@ -43,6 +45,45 @@ direction = "any" # inbound, outbound, any
 | `policy` | string | none | Billing policy reference |
 | `disabled` | bool | `false` | Disable route without removing it |
 | *flattened action fields* | — | — | See RouteAction below |
+
+### Match Conditions
+
+Keys under `[proxy.routes.match]`. The first matching rule decides the call — there is no
+fall-through to a later rule when the matched rule's trunks fail.
+
+| Key | Matches the | Value |
+|-----|-------------|-------|
+| `"to.user"` | callee user (the dialled number) | regex; a string without regex characters is an exact match |
+| `"to.user_prefix"` | callee user | **literal prefix**, never a regex (`"+86"` is a prefix here, where as a `"to.user"` pattern it is a regex error) |
+| `"from.user"` / `"from.host"` | caller user / host | regex |
+| `"to.host"` / `"to.port"` | callee host / port | regex |
+| `"request_uri.user"` / `"request_uri.host"` / `"request_uri.port"` | Request-URI parts | regex |
+| `"header.<Name>"` | that SIP header on the INVITE | regex; the rule fails when the header is absent |
+
+`"to.user_prefix"` is how number-plan and least-cost tables are written: thousands of
+rules on nested prefixes, each a plain string comparison. **Ordering among rules of one
+priority is by prefix length** — `1380` is tried before `138`, whatever order the rules were
+written or stored in — and an explicit `priority` overrides that. Specificity is only defined
+between prefix rules: a rule without a prefix keeps its position relative to its peers, after
+the prefixed rules of its priority, and a regex `"to.user"` counts as "no prefix" — so when
+mixing regex and prefix rules at one priority, state the intent with priorities.
+
+What follows the prefix is capture group 1 for the rewrites (group 0 is the whole number), so
+the ordinary rewrite rules strip or replace it:
+
+```toml
+[[proxy.routes]]
+name = "Outside line"
+priority = 100
+[proxy.routes.match]
+"to.user_prefix" = "9"
+[proxy.routes.rewrite]
+"to.user" = "{1}"        # 913800123456 → 13800123456
+```
+
+An empty prefix matches every number. In the database (the console's routing page) the same
+key is stored in the route's match filters as `to_user_prefix`; `_`, `-` and `.` in a key are
+read alike.
 
 ### RouteAction Fields
 
@@ -125,6 +166,51 @@ Notes:
   ends the wait and rejects with that status.
 - If the caller hangs up while waiting, the session ends immediately (no
   further re-dials, no leaked state).
+
+### Importing and exporting routes (console)
+
+The routing page exports every route as CSV and imports them back. A CSV row
+is the tabular form of a route:
+
+- **The columns in the header are the fields an import writes — nothing
+  else.** A sheet with `name` and `to_user_prefix` changes exactly those of
+  the named routes. The export carries every column, so exporting and
+  importing back changes nothing (only a route's notes have no column).
+- `name` is the key: a row whose name exists updates that route, any other
+  creates one.
+- Within a column the cell is authoritative: an empty cell clears the value.
+- Importing is all-or-nothing — one bad line and nothing is written. The
+  console checks the file first and reports what it would do, the prefix
+  containments the imported routes take part in included.
+
+Columns: `name` (required), `description`, `owner`, `direction` (`inbound` |
+`outbound`), `priority`, `active` (`true` | `false`), `to_user_prefix`,
+`to_user`, `from_user`, `from_host`, `to_host`, `request_uri_user`,
+`header.<Name>`, `source_trunk`, `target_type` (`sip_trunk` | `queue` |
+`voicemail` | `ivr` | `realtime`), `trunks` (`name` or `name:weight`,
+separated by `|`), `select` (`roundrobin` | `weighted` | `hash`), `hash_key`,
+`target` (the queue, voicemail, IVR or realtime destination),
+`rewrite_to_user`, `rewrite_from_user`, `rewrite_to_host`, `rewrite_from_host`,
+`rewrite_request_uri_user`, `rewrite_request_uri_host`,
+`rewrite_header.<Name>`. Up to 20,000 rows a file.
+
+The same endpoints serve scripts: `GET <api_prefix>/routing/export.csv` and
+`POST <api_prefix>/routing/import` with `{"csv": "<text>", "dry_run": true}`
+(or `false` to write). Reload routes after an import.
+
+### Prefix containments
+
+Routes with a callee-number prefix nest — `138` contains `1380` — and the
+routing page lists every containment between the active ones
+(`GET <api_prefix>/routing/containment`; `?prefix=138&priority=100` adds a
+draft). Within one priority the longer prefix is tried first (*longest prefix
+wins*). A wider prefix on a **higher** priority is tried before the nested
+rule and takes every one of its calls: the nested rule *can never match*, and
+the routing stack warns about it. A wider rule with other conditions (a
+source trunk, caller, headers) takes the nested rule's calls only where those
+hold. Two rules with the same prefix and priority: the one stored first (the
+lower id) is tried first. The quick-create form checks a drafted prefix
+against the stored routes before you save it.
 
 ## HTTP Dynamic Router (`proxy.http_router`)
 Ask an external service for routing instructions per call. 

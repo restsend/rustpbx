@@ -51,6 +51,22 @@
                         <path stroke-linecap="round" stroke-linejoin="round" d="M10 13v3m-2 0h4" />
                     </svg>
                 </button>
+                <a x-show="activeTab === 'user-routes'" x-cloak
+                    :href="resolvePath(`${apiBase}/routing/export.csv`)"
+                    class="inline-flex items-center justify-center rounded-lg border border-slate-200 p-2 text-slate-600 transition hover:border-sky-300 hover:text-sky-700 focus:outline-none focus:ring-2 focus:ring-sky-200"
+                    :title="'{{ "routing.export_csv" | t }}'" :aria-label="'{{ "routing.export_csv" | t }}'">
+                    <svg class="h-4 w-4" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M10 3v9m0 0 3.5-3.5M10 12 6.5 8.5M4 15v1a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-1" />
+                    </svg>
+                </a>
+                <button type="button" x-show="activeTab === 'user-routes'" x-cloak
+                    class="inline-flex items-center justify-center rounded-lg border border-slate-200 p-2 text-slate-600 transition hover:border-sky-300 hover:text-sky-700 focus:outline-none focus:ring-2 focus:ring-sky-200"
+                    :title="'{{ "routing.import_csv" | t }}'" :aria-label="'{{ "routing.import_csv" | t }}'"
+                    @click="openImport()">
+                    <svg class="h-4 w-4" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M10 12V3m0 0 3.5 3.5M10 3 6.5 6.5M4 15v1a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-1" />
+                    </svg>
+                </button>
                 <button type="button" x-show="activeTab === 'user-routes'" x-cloak
                     class="inline-flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-4 py-2 text-sm font-semibold text-sky-700 transition hover:border-sky-300 hover:bg-sky-100 focus:outline-none focus:ring-2 focus:ring-sky-200 focus:ring-offset-2"
                     @click="openQuickCreate()">
@@ -134,6 +150,60 @@
             <div class="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700" x-text="error">
             </div>
         </template>
+
+        <section x-show="prefixRelations.length" x-cloak class="rounded-xl bg-white shadow-sm ring-1 ring-black/5"
+            x-data="{ open: prefixShadowed > 0 }">
+            <button type="button" class="flex w-full items-center justify-between gap-4 px-5 py-4 text-left"
+                @click="open = !open" :aria-expanded="open">
+                <div>
+                    <h2 class="text-base font-semibold text-slate-900">{{ "routing.prefix_title" | t }}
+                        <span class="ml-1.5 inline-flex min-w-[1.25rem] items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-bold"
+                            :class="prefixShadowed ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-600'"
+                            x-text="prefixRelations.length"></span>
+                    </h2>
+                    <p class="mt-1 text-sm text-slate-500" x-text="prefixSummary"></p>
+                </div>
+                <svg class="h-4 w-4 shrink-0 text-slate-400 transition" :class="open ? 'rotate-180' : ''" viewBox="0 0 20 20"
+                    fill="none" stroke="currentColor" stroke-width="1.6">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="m5 8 5 5 5-5" />
+                </svg>
+            </button>
+            <div x-show="open" x-cloak class="border-t border-slate-100 px-5 py-4">
+                <p class="text-xs text-slate-500">{{ "routing.prefix_help" | t }}</p>
+                <div class="mt-3 overflow-x-auto">
+                    <table class="min-w-full divide-y divide-slate-100 text-sm">
+                        <thead class="text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                            <tr>
+                                <th class="py-2 pr-4">{{ "routing.prefix_col_wider" | t }}</th>
+                                <th class="py-2 pr-4">{{ "routing.prefix_col_narrower" | t }}</th>
+                                <th class="py-2">{{ "routing.prefix_col_relation" | t }}</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            <template x-for="(relation, idx) in prefixRelations" :key="idx">
+                                <tr class="align-top">
+                                    <td class="py-2 pr-4">
+                                        <span class="font-medium text-slate-800" x-text="relation.wider.name"></span>
+                                        <code class="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-xs" x-text="relation.wider.prefix"></code>
+                                        <span class="ml-1 text-xs text-slate-400" x-text="relationPriority(relation.wider)"></span>
+                                    </td>
+                                    <td class="py-2 pr-4">
+                                        <span class="font-medium text-slate-800" x-text="relation.narrower.name"></span>
+                                        <code class="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-xs" x-text="relation.narrower.prefix"></code>
+                                        <span class="ml-1 text-xs text-slate-400" x-text="relationPriority(relation.narrower)"></span>
+                                    </td>
+                                    <td class="py-2">
+                                        <span class="rounded-full px-2 py-0.5 text-xs font-semibold"
+                                            :class="relationClass(relation.relation)"
+                                            x-text="relationLabel(relation.relation)"></span>
+                                    </td>
+                                </tr>
+                            </template>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
 
         <template x-if="lastReload">
             <div class="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
@@ -569,7 +639,7 @@
                                 <th scope="col" class="px-4 py-2">{{ "routing.col_route" | t }}</th>
                                 <th scope="col" class="px-4 py-2">{{ "routing.col_match" | t }}</th>
                                 <th scope="col" class="px-4 py-2">{{ "routing.col_source" | t }}</th>
-                                <th scope="col" class="px-4 py-2">{{ "routing.col_priority" | t }}</th>
+                                <th scope="col" class="px-4 py-2">{{ "routing.priority" | t }}</th>
                                 <th scope="col" class="px-4 py-2">{{ "routing.source_file" | t }}</th>
                                 <th scope="col" class="px-4 py-2">{{ "routing.col_state" | t }}</th>
                             </tr>
@@ -1060,6 +1130,133 @@
             </div>
         </div>
 
+        <div x-show="importOpen" x-cloak x-transition.opacity.duration.150ms
+            class="fixed inset-0 z-40 flex items-center justify-center px-4 py-12">
+            <div class="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" @click="closeImport()"></div>
+            <div class="relative z-10 flex max-h-full w-full max-w-4xl origin-top flex-col rounded-2xl bg-white shadow-2xl ring-1 ring-black/10"
+                @keydown.escape.window="closeImport()">
+                <div class="flex items-start justify-between gap-4 border-b border-slate-100 px-6 py-4">
+                    <div>
+                        <h2 class="text-base font-semibold text-slate-900">{{ "routing.import_title" | t }}</h2>
+                        <p class="mt-0.5 text-xs text-slate-500">{{ "routing.import_desc" | t }}</p>
+                    </div>
+                    <button type="button"
+                        class="rounded-lg border border-slate-200 p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+                        @click="closeImport()">
+                        <svg class="h-4 w-4" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l8 8M14 6l-8 8" />
+                        </svg>
+                    </button>
+                </div>
+
+                <div x-show="importStep === 'edit'" class="space-y-4 overflow-y-auto px-6 py-5">
+                    <label
+                        class="flex w-full cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50/60 px-4 py-5 text-center transition hover:border-sky-300 hover:bg-sky-50/40">
+                        <span class="text-sm font-semibold text-slate-700">{{ "routing.import_choose_file" | t }}</span>
+                        <span class="mt-1 text-xs text-slate-500">{{ "routing.import_choose_file_hint" | t }}</span>
+                        <input type="file" accept=".csv,.txt,text/csv,text/plain" x-ref="importFile" class="sr-only"
+                            @change="handleImportFile()">
+                    </label>
+                    <label class="flex flex-col gap-1.5">
+                        <span class="text-xs font-semibold text-slate-500">{{ "routing.import_or_paste" | t }}</span>
+                        <textarea x-model="importRawText" rows="9" spellcheck="false"
+                            class="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
+                            :placeholder="translations.import_example"></textarea>
+                    </label>
+                    <details class="rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
+                        <summary class="cursor-pointer font-semibold">{{ "routing.import_columns_title" | t }}</summary>
+                        <p class="mt-2 leading-relaxed">{{ "routing.import_columns_help" | t }}</p>
+                    </details>
+                    <p x-show="importError" x-cloak
+                        class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+                        x-text="importError"></p>
+                    <div class="flex justify-end gap-2">
+                        <button type="button" @click="closeImport()"
+                            class="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                            {{ "routing.import_cancel" | t }}
+                        </button>
+                        <button type="button" @click="runImport(true)"
+                            :disabled="importBusy || !(importRawText || '').trim().length"
+                            class="rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50">
+                            {{ "routing.import_check" | t }}
+                        </button>
+                    </div>
+                </div>
+
+                <div x-show="importStep === 'report'" x-cloak class="space-y-4 overflow-y-auto px-6 py-5">
+                    <template x-if="importReport && importReport.status === 'error'">
+                        <div class="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+                            <h3 class="font-semibold">{{ "routing.import_errors_title" | t }}</h3>
+                            <ul class="mt-2 list-disc space-y-1 pl-5">
+                                <template x-for="(failure, idx) in (importReport.errors || [])" :key="idx">
+                                    <li>
+                                        <span class="font-semibold" x-text="importFailureText(failure)"></span>
+                                        <span x-text="failure.message"></span>
+                                    </li>
+                                </template>
+                            </ul>
+                        </div>
+                    </template>
+                    <template x-if="importReport && importReport.status === 'ok'">
+                        <div class="space-y-4">
+                            <div class="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">
+                                <template x-if="importReport.dry_run">
+                                    <p>
+                                        {{ "routing.import_would_create" | t }}
+                                        <span class="font-semibold" x-text="importReport.created"></span>
+                                        &middot; {{ "routing.import_would_update" | t }}
+                                        <span class="font-semibold" x-text="importReport.updated"></span>
+                                    </p>
+                                </template>
+                                <template x-if="!importReport.dry_run">
+                                    <p>{{ "routing.import_done" | t }}</p>
+                                </template>
+                            </div>
+                            <div x-show="(importReport.relations || []).length">
+                                <h3 class="text-xs font-bold uppercase tracking-wide text-slate-500">{{ "routing.import_relations_title" | t }}</h3>
+                                <ul class="mt-2 space-y-1 text-xs">
+                                    <template x-for="(relation, idx) in (importReport.relations || [])" :key="idx">
+                                        <li class="flex flex-wrap items-center gap-2">
+                                            <span class="font-medium text-slate-700" x-text="relation.wider.name"></span>
+                                            <code class="rounded bg-slate-100 px-1.5 py-0.5" x-text="relation.wider.prefix"></code>
+                                            <span class="text-slate-400">&rarr;</span>
+                                            <span class="font-medium text-slate-700" x-text="relation.narrower.name"></span>
+                                            <code class="rounded bg-slate-100 px-1.5 py-0.5" x-text="relation.narrower.prefix"></code>
+                                            <span class="rounded-full px-2 py-0.5 font-semibold"
+                                                :class="relationClass(relation.relation)"
+                                                x-text="relationLabel(relation.relation)"></span>
+                                        </li>
+                                    </template>
+                                </ul>
+                            </div>
+                        </div>
+                    </template>
+                    <p x-show="importError" x-cloak
+                        class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+                        x-text="importError"></p>
+                    <div class="flex justify-end gap-2">
+                        <button type="button" @click="importStep = 'edit'; importReport = null" :disabled="importBusy"
+                            class="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                            {{ "routing.import_back" | t }}
+                        </button>
+                        <button type="button"
+                            x-show="importReport && importReport.status === 'ok' && importReport.dry_run"
+                            @click="runImport(false)" :disabled="importBusy"
+                            class="rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50">
+                            <span x-show="!importBusy">{{ "routing.import_confirm" | t }}</span>
+                            <span x-show="importBusy">{{ "routing.import_importing" | t }}</span>
+                        </button>
+                        <button type="button"
+                            x-show="importReport && importReport.status === 'ok' && !importReport.dry_run"
+                            @click="closeImport()"
+                            class="rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-sky-500">
+                            {{ "routing.import_close" | t }}
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <div x-show="quickOpen" x-cloak x-transition.opacity.duration.150ms
             class="fixed inset-0 z-40 flex items-center justify-center px-4 py-12">
             <div class="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" @click="closeQuickCreate()"></div>
@@ -1084,7 +1281,7 @@
                         <div class="mt-3 grid gap-3 md:grid-cols-3">
                             <label class="flex flex-col gap-1.5">
                                 <span class="text-xs font-semibold text-slate-500">{{ "routing_quick.quick_match_field" | t }}</span>
-                                <select x-model="quickDraft.field"
+                                <select x-model="quickDraft.field" @change="quickCheckContainment()"
                                     class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
                                     <option value="to_user">{{ "routing_quick.quick_field_to_user" | t }}</option>
                                     <option value="from_user">{{ "routing_quick.quick_field_from_user" | t }}</option>
@@ -1094,6 +1291,7 @@
                             <label class="flex flex-col gap-1.5">
                                 <span class="text-xs font-semibold text-slate-500">{{ "routing_quick.quick_match_type" | t }}</span>
                                 <select x-model="quickDraft.matchType" :disabled="quickMatchTypeLocked"
+                                    @change="quickCheckContainment()"
                                     :class="quickMatchTypeLocked ? 'cursor-not-allowed opacity-60' : ''"
                                     class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
                                     <option value="starts_with">{{ "routing_quick.quick_match_starts_with" | t }}</option>
@@ -1104,6 +1302,7 @@
                             <label class="flex flex-col gap-1.5">
                                 <span class="text-xs font-semibold text-slate-500">{{ "routing_quick.quick_match_value" | t }}</span>
                                 <input type="text" x-model.trim="quickDraft.value" x-ref="quickValue"
+                                    @input="quickCheckContainment()"
                                     class="rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
                                     placeholder="{{ "routing_quick.quick_match_value_placeholder" | t }}">
                             </label>
@@ -1112,6 +1311,19 @@
                             <span class="text-xs text-slate-400">{{ "routing_quick.quick_generated_pattern" | t }}</span>
                             <code class="rounded-md bg-slate-900 px-2 py-1 font-mono text-xs text-emerald-300"
                                 x-text="quickGeneratedPattern"></code>
+                        </div>
+                        <p class="mt-2 text-xs text-sky-700" x-show="quickUsesPrefix">{{ "routing_quick.quick_prefix_stored" | t }}</p>
+                        <div class="mt-3 rounded-lg border border-slate-200 bg-white p-3 text-xs"
+                            x-show="quickUsesPrefix && quickContainmentState === 'ready'">
+                            <div class="font-semibold text-slate-600">{{ "routing_quick.quick_containment_title" | t }}</div>
+                            <template x-if="!quickContainment.length">
+                                <p class="mt-1 text-emerald-700">{{ "routing_quick.quick_containment_clear" | t }}</p>
+                            </template>
+                            <ul class="mt-1 list-disc space-y-1 pl-5">
+                                <template x-for="(hint, idx) in quickContainment" :key="idx">
+                                    <li :class="hint.tone" x-text="hint.text"></li>
+                                </template>
+                            </ul>
                         </div>
                     </section>
 
@@ -1222,6 +1434,7 @@
                                 <label class="flex flex-col gap-1.5">
                                     <span class="text-xs font-semibold text-slate-500">{{ "routing_quick.quick_priority" | t }}</span>
                                     <input type="number" min="0" max="10000" x-model.number="quickDraft.priority"
+                                        @input="quickCheckContainment()"
                                         class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
                                 </label>
                                 <label class="flex flex-col gap-1.5">
@@ -1335,6 +1548,18 @@
             quickError: null,
             quickSuccess: null,
             quickPreviewNumber: '',
+            quickContainment: [],
+            quickContainmentState: 'idle',
+            quickContainmentSeq: 0,
+            quickContainmentTimer: null,
+            importOpen: false,
+            importStep: 'edit',
+            importRawText: '',
+            importReport: null,
+            importError: null,
+            importBusy: false,
+            prefixRelations: [],
+            prefixShadowed: 0,
             quickDraft: {
                 field: 'to_user',
                 matchType: 'starts_with',
@@ -1418,6 +1643,24 @@
                 quick_err_value_required: '{{ "routing_quick.quick_err_value_required" | t }}',
                 quick_created: '{{ "routing_quick.quick_created" | t }}',
                 quick_error_prefix: '{{ "routing_quick.quick_error_prefix" | t }}',
+                quick_containment_title: '{{ "routing_quick.quick_containment_title" | t }}',
+                quick_containment_clear: '{{ "routing_quick.quick_containment_clear" | t }}',
+                quick_containment_shadowed: '{{ "routing_quick.quick_containment_shadowed" | t }}',
+                quick_containment_kills: '{{ "routing_quick.quick_containment_kills" | t }}',
+                quick_containment_shadowed_partly: '{{ "routing_quick.quick_containment_shadowed_partly" | t }}',
+                quick_containment_inside: '{{ "routing_quick.quick_containment_inside" | t }}',
+                quick_containment_nested: '{{ "routing_quick.quick_containment_nested" | t }}',
+                quick_containment_prefix: '{{ "routing_quick.quick_containment_prefix" | t }}',
+                quick_containment_priority: '{{ "routing_quick.quick_containment_priority" | t }}',
+                prefix_summary: '{{ "routing.prefix_summary" | t }}',
+                prefix_priority: '{{ "routing.prefix_priority" | t }}',
+                prefix_relation_shadowed: '{{ "routing.prefix_relation_shadowed" | t }}',
+                prefix_relation_partial: '{{ "routing.prefix_relation_partial" | t }}',
+                prefix_relation_narrower_wins: '{{ "routing.prefix_relation_narrower_wins" | t }}',
+                import_failed_prefix: '{{ "routing.import_failed_prefix" | t }}',
+                import_read_failed: '{{ "routing.import_read_failed" | t }}',
+                import_row: '{{ "routing.import_row" | t }}',
+                import_example: 'name,to_user_prefix,trunks\nmobile-138,138,carrier-a\nmobile-1380,1380,carrier-b\n',
             },
 
             init() {
@@ -1428,6 +1671,7 @@
                 this.forwardingCatalog = options.forwardingCatalog || {};
                 this.setupFilterOptions();
                 this.fetchRoutes();
+                this.fetchPrefixContainment();
                 this.fetchPendingReload();
                 const hashTab = (window.location.hash || '').replace(/^#/, '');
                 if (hashTab === 'file-routes' || hashTab === 'routing-stack') {
@@ -1885,6 +2129,7 @@
                     'from_user': 'from.user',
                     'from_host': 'from.host',
                     'to_user': 'to.user',
+                    'to_user_prefix': 'to.user_prefix',
                     'to_host': 'to.host',
                     'to_port': 'to.port',
                     'request_uri_user': 'request.uri.user',
@@ -2355,6 +2600,15 @@
                 }
                 return this.quickDraft.matchType || 'starts_with';
             },
+            /// The callee number "starts with" is the literal `to_user_prefix`
+            /// condition — not a regex — so that nested prefixes are ordered
+            /// longest-first by the engine.
+            get quickUsesPrefix() {
+                return this.quickDraft.field === 'to_user' && this.quickEffectiveMatchType === 'starts_with';
+            },
+            get quickMatchKey() {
+                return this.quickUsesPrefix ? 'to_user_prefix' : this.quickDraft.field;
+            },
             get quickGeneratedPattern() {
                 const value = (this.quickDraft.value || '').trim();
                 if (!value.length) {
@@ -2367,6 +2621,9 @@
                 if (type === 'equals') {
                     return `^${this.quickEscapeRegex(value)}$`;
                 }
+                if (this.quickUsesPrefix) {
+                    return value;
+                }
                 return `^${this.quickEscapeRegex(value)}(\\d+)$`;
             },
             get quickGeneratedRewrite() {
@@ -2375,13 +2632,15 @@
                 if (type === 'strip') {
                     return { field, value: '{1}' };
                 }
+                // A rewrite value is literal text with {n} capture references,
+                // never a regex: nothing to escape in it.
                 if (type === 'replace') {
                     const prefix = (this.quickDraft.newPrefix || '').trim();
-                    return { field, value: `${this.quickEscapeRegex(prefix)}{1}` };
+                    return { field, value: `${prefix}{1}` };
                 }
                 if (type === 'prepend') {
                     const digits = (this.quickDraft.prependDigits || '').trim();
-                    return { field, value: `${this.quickEscapeRegex(digits)}{0}` };
+                    return { field, value: `${digits}{0}` };
                 }
                 return null;
             },
@@ -2391,25 +2650,90 @@
                 if (!pattern.length || !number.length) {
                     return null;
                 }
-                let regex;
-                try {
-                    regex = new RegExp(pattern);
-                } catch (_) {
-                    return null;
-                }
-                const match = regex.exec(number);
-                if (!match) {
-                    return { matched: false };
+                // Capture groups as the engine sees them: the whole number,
+                // then what follows the prefix (or the regex groups).
+                let groups;
+                if (this.quickUsesPrefix) {
+                    if (!number.startsWith(pattern)) {
+                        return { matched: false };
+                    }
+                    groups = [number, number.slice(pattern.length)];
+                } else {
+                    let regex;
+                    try {
+                        regex = new RegExp(pattern);
+                    } catch (_) {
+                        return null;
+                    }
+                    const match = regex.exec(number);
+                    if (!match) {
+                        return { matched: false };
+                    }
+                    groups = Array.from(match);
                 }
                 const rewrite = this.quickGeneratedRewrite;
                 let after = number;
                 if (rewrite) {
                     after = rewrite.value.replace(/\{(\d+)\}/g, (raw, index) => {
-                        const group = match[Number(index)];
+                        const group = groups[Number(index)];
                         return group === undefined ? '' : group;
                     });
                 }
                 return { matched: true, before: number, after, changed: after !== number };
+            },
+            /// What a drafted prefix would do to the stored routes, and they
+            /// to it. Debounced; an answer for an older draft is dropped.
+            quickCheckContainment() {
+                const seq = (this.quickContainmentSeq = (this.quickContainmentSeq || 0) + 1);
+                const prefix = (this.quickDraft.value || '').trim();
+                if (!this.quickUsesPrefix || !prefix.length) {
+                    this.quickContainment = [];
+                    this.quickContainmentState = 'idle';
+                    return;
+                }
+                this.quickContainmentState = 'loading';
+                clearTimeout(this.quickContainmentTimer);
+                this.quickContainmentTimer = setTimeout(async () => {
+                    const params = new URLSearchParams({
+                        prefix,
+                        priority: String(Math.round(Number(this.quickDraft.priority) || 0)),
+                    });
+                    try {
+                        const response = await fetch(this.resolvePath(`${this.apiBase}/routing/containment?${params}`));
+                        if (!response.ok) {
+                            throw new Error(`HTTP ${response.status}`);
+                        }
+                        const data = await response.json();
+                        if (seq !== this.quickContainmentSeq) {
+                            return;
+                        }
+                        const labels = this.translations;
+                        const describe = (rule) => `${rule.name} (${labels.quick_containment_prefix} ${rule.prefix}, ${labels.quick_containment_priority} ${rule.priority})`;
+                        this.quickContainment = (Array.isArray(data.relations) ? data.relations : [])
+                            .filter((relation) => relation.wider?.id == null || relation.narrower?.id == null)
+                            .map((relation) => {
+                                const draftIsWider = relation.wider?.id == null;
+                                const other = describe(draftIsWider ? relation.narrower : relation.wider);
+                                if (relation.relation === 'shadowed') {
+                                    return draftIsWider
+                                        ? { tone: 'text-amber-700', text: labels.quick_containment_kills.replace('{name}', other) }
+                                        : { tone: 'font-semibold text-rose-700', text: labels.quick_containment_shadowed.replace('{name}', other) };
+                                }
+                                // Only a stored rule can have other conditions, so
+                                // only the draft can be the one partly covered.
+                                if (relation.relation === 'shadowed_when_other_conditions_hold') {
+                                    return { tone: 'text-amber-700', text: labels.quick_containment_shadowed_partly.replace('{name}', other) };
+                                }
+                                const nested = draftIsWider ? labels.quick_containment_inside : labels.quick_containment_nested;
+                                return { tone: 'text-slate-600', text: nested.replace('{name}', other) };
+                            });
+                        this.quickContainmentState = 'ready';
+                    } catch (_) {
+                        if (seq === this.quickContainmentSeq) {
+                            this.quickContainmentState = 'idle';
+                        }
+                    }
+                }, 250);
             },
             quickAutoName() {
                 const parts = [];
@@ -2437,6 +2761,9 @@
                 this.quickError = null;
                 this.quickSuccess = null;
                 this.quickPreviewNumber = '';
+                this.quickContainment = [];
+                this.quickContainmentState = 'idle';
+                this.quickContainmentSeq = (this.quickContainmentSeq || 0) + 1;
                 this.quickOpen = true;
                 this.$nextTick(() => {
                     this.$refs.quickValue?.focus();
@@ -2452,7 +2779,7 @@
                 const match = {};
                 const pattern = this.quickGeneratedPattern.trim();
                 if (pattern.length) {
-                    match[this.quickDraft.field] = pattern;
+                    match[this.quickMatchKey] = pattern;
                 }
                 const rewrite = {};
                 const generated = this.quickGeneratedRewrite;
@@ -2480,6 +2807,115 @@
                     source_trunk: null,
                     notes: [],
                 };
+            },
+            async fetchPrefixContainment() {
+                try {
+                    const response = await fetch(this.resolvePath(`${this.apiBase}/routing/containment`));
+                    if (!response.ok) {
+                        throw new Error(`HTTP ${response.status}`);
+                    }
+                    const data = await response.json();
+                    this.prefixRelations = Array.isArray(data.relations) ? data.relations : [];
+                    this.prefixShadowed = Number(data.shadowed) || 0;
+                } catch (err) {
+                    console.error(err);
+                }
+            },
+            get prefixSummary() {
+                return this.translations.prefix_summary
+                    .replace('{total}', this.prefixRelations.length)
+                    .replace('{shadowed}', this.prefixShadowed);
+            },
+            relationPriority(rule) {
+                return `${this.translations.prefix_priority} ${rule?.priority}`;
+            },
+            relationLabel(relation) {
+                const map = {
+                    shadowed: this.translations.prefix_relation_shadowed,
+                    shadowed_when_other_conditions_hold: this.translations.prefix_relation_partial,
+                    narrower_wins: this.translations.prefix_relation_narrower_wins,
+                };
+                return map[relation] || relation;
+            },
+            relationClass(relation) {
+                if (relation === 'shadowed') {
+                    return 'bg-rose-100 text-rose-700';
+                }
+                if (relation === 'shadowed_when_other_conditions_hold') {
+                    return 'bg-amber-100 text-amber-700';
+                }
+                return 'bg-slate-100 text-slate-600';
+            },
+            importFailureText(failure) {
+                return this.translations.import_row
+                    .replace('{row}', failure?.row ?? '')
+                    .replace('{name}', failure?.name ?? '');
+            },
+            openImport() {
+                if (this.importBusy) {
+                    return;
+                }
+                this.importStep = 'edit';
+                this.importReport = null;
+                this.importError = null;
+                this.importOpen = true;
+            },
+            closeImport() {
+                if (this.importBusy) {
+                    return;
+                }
+                this.importOpen = false;
+            },
+            handleImportFile() {
+                const file = this.$refs.importFile?.files?.[0];
+                if (!file) {
+                    return;
+                }
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    this.importRawText = String(event.target?.result || '');
+                    this.importReport = null;
+                    this.importError = null;
+                    this.importStep = 'edit';
+                };
+                reader.onerror = () => {
+                    this.importError = this.translations.import_read_failed;
+                };
+                reader.readAsText(file);
+            },
+            /// `dryRun` checks the text and reports what it would do; without
+            /// it the routes are written — all of them or none.
+            async runImport(dryRun) {
+                const csv = (this.importRawText || '').trim();
+                if (!csv.length) {
+                    return;
+                }
+                this.importBusy = true;
+                this.importError = null;
+                try {
+                    const response = await fetch(this.resolvePath(`${this.apiBase}/routing/import`), {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                        credentials: 'same-origin',
+                        body: JSON.stringify({ csv, dry_run: dryRun }),
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    // Unreadable text stays in the editor with its reason.
+                    if (response.status === 400) {
+                        throw new Error(data?.message || data?.error || `HTTP ${response.status}`);
+                    }
+                    this.importReport = data;
+                    this.importStep = 'report';
+                    if (!dryRun && response.ok) {
+                        this.fetchRoutes();
+                        this.fetchPrefixContainment();
+                        this.fetchPendingReload();
+                    }
+                } catch (err) {
+                    this.importError = `${this.translations.import_failed_prefix}${err?.message || err}`;
+                } finally {
+                    this.importBusy = false;
+                }
             },
             async quickSubmit() {
                 if (this.quickSaving) {
@@ -2527,7 +2963,7 @@
                 };
                 const pattern = this.quickGeneratedPattern.trim();
                 if (pattern.length) {
-                    draft.match[this.quickDraft.field] = pattern;
+                    draft.match[this.quickMatchKey] = pattern;
                 }
                 const generated = this.quickGeneratedRewrite;
                 if (generated && generated.value.length) {
