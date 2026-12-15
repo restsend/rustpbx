@@ -1149,11 +1149,22 @@ impl RwiCommandProcessor {
                 }
             };
 
-        // Resolve NetworkProfile: trunk profile -> else default profile.
-        let profile = originate_trunk_name
+        // Resolve NetworkProfile: explicit request profile -> trunk profile -> default profile.
+        let profile = if let Some(profile_id) = req
+            .network_profile_id
             .as_deref()
-            .map(|name| server.network_profile_for_trunk(name))
-            .unwrap_or_else(|| server.default_network_profile());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            server.network_profile(profile_id).ok_or_else(|| {
+                CommandError::CommandFailed(format!("unknown network_profile_id '{profile_id}'"))
+            })?
+        } else {
+            originate_trunk_name
+                .as_deref()
+                .map(|name| server.network_profile_for_trunk(name))
+                .unwrap_or_else(|| server.default_network_profile())
+        };
         server.apply_network_profile_to_media(&profile, &mut media);
         let transport = invite_option
             .destination

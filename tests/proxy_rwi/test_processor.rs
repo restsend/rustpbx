@@ -799,6 +799,7 @@ async fn test_originate_no_server_returns_error() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: None,
                 record: None,
             },
@@ -827,6 +828,7 @@ async fn test_originate_invalid_destination_returns_error() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: None,
                 record: None,
             },
@@ -889,6 +891,7 @@ async fn test_originate_routes_when_enabled_and_reject_aborts() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: Some(true),
                 record: None,
             },
@@ -963,6 +966,7 @@ async fn test_originate_explicit_trunk_skips_route() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: Some("gw1".to_string()),
+                network_profile_id: None,
                 route_originated_calls: Some(true),
                 record: None,
             },
@@ -1035,6 +1039,7 @@ async fn test_originate_route_table_stamps_trunk_correlation_header() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: Some(true),
                 record: None,
             },
@@ -1054,6 +1059,156 @@ async fn test_originate_route_table_stamps_trunk_correlation_header() {
     assert!(
         invite.contains(&format!("\r\nx-gsession-id: {ROOT}")),
         "route-table originate must stamp the selected trunk's header: {invite}"
+    );
+}
+
+#[tokio::test]
+async fn test_originate_network_profile_id_overrides_default_profile() {
+    use crate::common::e2e_test_server::E2eTestServer;
+    use rustpbx::config::{NetworkProfile, ProxyConfig};
+
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = format!("sip:callee@{}", socket.local_addr().unwrap());
+
+    let server = E2eTestServer::start_with_config(ProxyConfig::default())
+        .await
+        .expect("start e2e server");
+    let lan_profile = NetworkProfile {
+        id: "lan".to_string(),
+        label: None,
+        description: None,
+        external_ip: Some("10.11.0.10".to_string()),
+        auto_external_ip: None,
+        sip_external_ip: Some("10.11.0.10".to_string()),
+        auto_sip_external_ip: None,
+        local_networks: Vec::new(),
+        contact_lan_use_bind: false,
+        sip_contact_always_bind: false,
+        bind_ip: Some("127.0.0.1".to_string()),
+        rtp_start_port: Some(41100),
+        rtp_end_port: Some(41110),
+    };
+    let wan_profile = NetworkProfile {
+        id: "wan".to_string(),
+        label: None,
+        description: None,
+        external_ip: Some("198.51.100.10".to_string()),
+        auto_external_ip: None,
+        sip_external_ip: Some("198.51.100.10".to_string()),
+        auto_sip_external_ip: None,
+        local_networks: Vec::new(),
+        contact_lan_use_bind: false,
+        sip_contact_always_bind: false,
+        bind_ip: Some("127.0.0.1".to_string()),
+        rtp_start_port: Some(41200),
+        rtp_end_port: Some(41210),
+    };
+    server
+        .server_ref
+        .network_profiles
+        .store(Arc::new(vec![lan_profile.clone(), wan_profile]));
+    server
+        .server_ref
+        .default_network_profile
+        .store(Arc::new(lan_profile));
+
+    let processor = RwiCommandProcessor::new(
+        Arc::new(ActiveProxyCallRegistry::new()),
+        Arc::new(RwLock::new(RwiGateway::new())),
+        Arc::new(ConferenceManager::new()),
+    )
+    .with_sip_server(server.server_ref.clone());
+
+    let result = processor
+        .process_command(RwiCommandPayload::Originate(
+            rustpbx::rwi::session::OriginateRequest {
+                session_id: None,
+                call_id: "originate-wan-profile".into(),
+                destination,
+                caller_id: None,
+                timeout_secs: Some(2),
+                extra_headers: std::collections::HashMap::new(),
+                agent: None,
+                trunk: None,
+                network_profile_id: Some("wan".into()),
+                route_originated_calls: None,
+                record: None,
+            },
+        ))
+        .await;
+    assert!(result.is_ok(), "originate with wan profile failed: {result:?}");
+
+    let mut buffer = [0u8; 8192];
+    let (size, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        socket.recv_from(&mut buffer),
+    )
+    .await
+    .expect("originate INVITE must reach destination")
+    .expect("UDP receive");
+    let invite = String::from_utf8_lossy(&buffer[..size]);
+    assert!(
+        invite.contains("Contact: <sip:") && invite.contains("198.51.100.10"),
+        "Contact must advertise wan sip_external_ip, got:\n{invite}"
+    );
+    assert!(
+        invite.contains("IN IP4 198.51.100.10"),
+        "SDP must advertise wan external_ip, got:\n{invite}"
+    );
+    let audio_port: u16 = invite
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("m=audio ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|p| p.parse().ok())
+        })
+        .expect("INVITE SDP must have m=audio port");
+    assert!(
+        (41200..=41210).contains(&audio_port),
+        "RTP port {audio_port} must come from wan profile range 41200..=41210:\n{invite}"
+    );
+    assert!(
+        !invite.contains("10.11.0.10"),
+        "default lan profile IP must not leak into wan-overridden INVITE:\n{invite}"
+    );
+}
+
+#[tokio::test]
+async fn test_originate_unknown_network_profile_id_returns_error() {
+    use crate::common::e2e_test_server::E2eTestServer;
+    use rustpbx::config::ProxyConfig;
+
+    let server = E2eTestServer::start_with_config(ProxyConfig::default())
+        .await
+        .expect("start e2e server");
+    let processor = RwiCommandProcessor::new(
+        Arc::new(ActiveProxyCallRegistry::new()),
+        Arc::new(RwLock::new(RwiGateway::new())),
+        Arc::new(ConferenceManager::new()),
+    )
+    .with_sip_server(server.server_ref.clone());
+
+    let result = processor
+        .process_command(RwiCommandPayload::Originate(
+            rustpbx::rwi::session::OriginateRequest {
+                session_id: None,
+                call_id: "originate-bad-profile".into(),
+                destination: "sip:callee@127.0.0.1:5099".into(),
+                caller_id: None,
+                timeout_secs: Some(2),
+                extra_headers: std::collections::HashMap::new(),
+                agent: None,
+                trunk: None,
+                network_profile_id: Some("does-not-exist".into()),
+                route_originated_calls: None,
+                record: None,
+            },
+        ))
+        .await;
+    let err = result.expect_err("unknown network_profile_id must fail synchronously");
+    assert!(
+        err.to_string().contains("unknown network_profile_id"),
+        "unexpected error: {err}"
     );
 }
 
@@ -1143,6 +1298,7 @@ async fn test_originate_agent_click_to_call_emits_agent_attributed_call_events()
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: None,
                 record: None,
             },
@@ -1359,6 +1515,7 @@ async fn test_originate_provisionals_emit_call_ringing_with_early_media_flag() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: None,
                 record: None,
             },

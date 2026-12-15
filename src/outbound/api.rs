@@ -122,6 +122,7 @@ pub async fn execute_dial_core(
         // per-agent outbound policy applies.
         agent: None,
         trunk: req.trunk.clone(),
+        network_profile_id: None,
         route_originated_calls: None,
         record: req.record.clone(),
     };

@@ -575,6 +575,12 @@ pub struct OriginateRequest {
     /// apply_explicit_originate_trunk for the security/admission caveats.
     #[serde(default)]
     pub trunk: Option<String>,
+    /// Optional explicit `[[network_profile]]` id override for the originated leg
+    /// (controls SIP Contact and SDP/RTP bind + external IP). Takes precedence over
+    /// the selected trunk's profile and `default_network_profile`. Fails synchronously
+    /// if the named profile does not exist.
+    #[serde(default)]
+    pub network_profile_id: Option<String>,
     /// Per-request override for routing the originate through the route table
     /// (match/rewrite/trunk selection). Takes precedence over the session-level
     /// dialplan flag and the global `ProxyConfig.route_originated_calls` default.
