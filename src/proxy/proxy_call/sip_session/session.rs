@@ -2417,8 +2417,9 @@ impl SipSession {
     /// `user_data` of session `source`, read from the node hosting it — the
     /// same owner-routed `userdata get` that `call.get_userdata` uses. `None`
     /// when the owner does not answer within
-    /// [`Self::DISPATCH_USER_DATA_PULL_BUDGET`]; the caller then keeps the
-    /// plain nearest-object order, exactly as if nothing had been carried.
+    /// [`Self::DISPATCH_USER_DATA_PULL_BUDGET`] or answers without an object;
+    /// the caller then keeps the plain nearest-object order, exactly as if
+    /// nothing had been carried.
     async fn fetch_dispatch_user_data(
         server: &SipServerRef,
         source: &str,
@@ -2452,6 +2453,13 @@ impl SipSession {
             {
                 body.get("data")
                     .and_then(|data| data.as_object())
+                    // The pull is stamped only for an object too large for the
+                    // INVITE, never for an empty one, so an empty answer is
+                    // never the dispatched object. It comes from a node still
+                    // running a terminal without the liveness guard, or from
+                    // a clear that landed after the INVITE. Either way it is
+                    // a miss for this leg, never a clear.
+                    .filter(|data| !data.is_empty())
                     .cloned()
             }
             _ => None,

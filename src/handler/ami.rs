@@ -2585,14 +2585,29 @@ pub fn apply_userdata_set_local(
 }
 
 /// Terminal: read the whole user-data object of a session hosted here.
+///
+/// A session this node does not host is not found — the answer the set
+/// terminal already gives. An error status is also the only kind of answer an
+/// owner-routed fan-out skips without letting the answering node win: a node
+/// answering an empty object for somebody else's session beats the node
+/// actually hosting it. A hosted session with no object is a different fact
+/// and still reads as an empty object.
 pub fn apply_userdata_get_local(
     gateway: &RwiGatewayRef,
     session_id: &str,
 ) -> (StatusCode, serde_json::Value) {
-    let data = gateway.read().get_user_data(&session_id.to_string());
+    let gateway = gateway.read();
+    if !gateway.meta_store.contains_key(session_id) {
+        return (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "message": "Call not found" }),
+        );
+    }
     (
         StatusCode::OK,
-        serde_json::json!({ "data": serde_json::Value::Object(data) }),
+        serde_json::json!({
+            "data": serde_json::Value::Object(gateway.get_user_data(&session_id.to_string())),
+        }),
     )
 }
 
@@ -2867,6 +2882,54 @@ mod reload_addon_tests {
     fn build_local_reload_map_empty() {
         let map = build_local_reload_map(&[], vec![]);
         assert!(map.as_object().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cluster_userdata_tests {
+    use super::*;
+
+    /// The cluster read terminal answers for a session this node hosts, and
+    /// only for such a session: a node answering an empty object for somebody
+    /// else's session wins an owner-routed fan-out against the node actually
+    /// hosting it (vendor review of c2e93d18, item 1). "Hosted, no object" is
+    /// a different fact and still reads as an empty object, and "hosted" means
+    /// the same thing for the read as it already did for the write.
+    #[test]
+    fn get_answers_only_for_a_session_hosted_here() {
+        let gateway: RwiGatewayRef = std::sync::Arc::new(parking_lot::RwLock::new(
+            crate::rwi::RwiGateway::new(),
+        ));
+
+        // Never hosted here: the write already says not found; so does the read.
+        let (status, _) = apply_userdata_set_local(&gateway, "never-here", serde_json::json!({}));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = apply_userdata_get_local(&gateway, "never-here");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Hosted, nothing written yet: an empty object is the true answer.
+        gateway
+            .write()
+            .meta_store
+            .insert("hosted-1".to_string(), crate::rwi::proto::CallMeta::default());
+        let (status, body) = apply_userdata_get_local(&gateway, "hosted-1");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"], serde_json::json!({}));
+
+        // Hosted, with an object.
+        let object = serde_json::json!({"kz_GVPID": "g-1"});
+        gateway
+            .write()
+            .set_user_data(&"hosted-1".to_string(), object.as_object().unwrap().clone())
+            .unwrap();
+        let (status, body) = apply_userdata_get_local(&gateway, "hosted-1");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"], object);
+
+        // The session ended and its meta is gone: not found again.
+        gateway.write().meta_store.remove("hosted-1");
+        let (status, _) = apply_userdata_get_local(&gateway, "hosted-1");
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
 

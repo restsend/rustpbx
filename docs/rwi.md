@@ -361,20 +361,29 @@ An explicit empty object is a value: writing `{}` clears the session's object
 and, like any other object, wins over a farther session's data.
 
 When a leg is dispatched to another node (the agent is registered on a
-cluster peer), the dispatching session's object is frozen when the dispatch
-INVITE leaves and installed on the agent's node as the leg's own object
-before the leg's first callback — so the order above holds without waiting
-for a replicated copy. This covers queue dispatches and consult legs. An
-object up to 3500 bytes serialized rides in the INVITE; a larger one (up to
-the 16 KiB limit) is fetched from the dispatching node while the leg is
-created, bounded to one second. Should that node not answer the fetch, the
-leg follows the order above on its own node.
+cluster peer), the dispatching session's object is installed on the
+agent's node as the leg's own object before the leg's first callback — so
+the order above holds without waiting for a replicated copy. This covers
+queue dispatches and consult legs added to a call. A call set up directly
+to an agent on another node (a direct dial, a transfer target) is not
+dispatched from another session: its leg follows the order above with
+replicated copies. An object up to 3500 bytes serialized rides in the INVITE
+and is frozen when the INVITE leaves. A larger one (up to the 16 KiB limit)
+travels by name and is fetched from the dispatching node while the leg is
+created, bounded to one second: it is the object the dispatching session
+holds when that fetch is answered, so a rewrite that lands between the
+INVITE and the fetch is what the leg keeps. Should that node not answer the
+fetch, or answer without an object — an empty answer is never taken for a
+clear — the leg follows the order above on its own node.
 
 The dispatched object is the leg's own object for the rest of the leg's
 lifetime: a later `call.set_userdata` on the routing session or on the root
 changes their events and later dispatches, not this leg's callbacks. To
 change what one leg reports, call `call.set_userdata` with that leg's own
-session id (the `call_id` of its events).
+session id (the `call_id` of its events). Only a leg on another node keeps a
+dispatched object: a leg on the dispatching node itself is a leg of that
+session and reports the session's current object, so a later
+`call.set_userdata` on the session does reach it.
 
 ### 5.3 Media Commands
 

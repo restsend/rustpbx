@@ -1460,6 +1460,70 @@ mod tests {
     }
 
     /// `locate_owner` maps registry outcomes 1:1.
+    /// A node that does not host the session must not win a fan-out against
+    /// the node that does (vendor review of c2e93d18, item 1). The non-owner
+    /// answers through the REAL read terminal, on a gateway that has never
+    /// seen the session, and answers first; the owner answers 300 ms later.
+    /// With a terminal that answered an empty object for a session it does
+    /// not host, the first answer won and the caller read `{}` for a call
+    /// that has data.
+    #[tokio::test]
+    async fn userdata_op_fanout_is_not_won_by_a_node_not_hosting_the_session() {
+        use axum::{Json, Router, extract::State, routing::post};
+
+        let bare: crate::rwi::RwiGatewayRef = std::sync::Arc::new(parking_lot::RwLock::new(
+            crate::rwi::RwiGateway::new(),
+        ));
+        let app = Router::new()
+            .route(
+                "/cluster/get_userdata",
+                post(
+                    |State(gateway): State<crate::rwi::RwiGatewayRef>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let session_id =
+                            body["session_id"].as_str().unwrap_or_default().to_string();
+                        let (status, reply) = crate::handler::ami::apply_userdata_get_local(
+                            &gateway,
+                            &session_id,
+                        );
+                        (status, Json(reply))
+                    },
+                ),
+            )
+            .with_state(bare);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let non_owner = peer("127.0.0.1", port, port);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let (owner, _rx, _hits) =
+            spawn_delayed_peer(std::time::Duration::from_millis(300), "owner").await;
+        // The owner is not one of the configured peers, so the targeted
+        // single-cast is skipped and the fan-out runs.
+        let registry = MockRegistry::new(MockPlan::Row("203.0.113.9:5060".to_string()));
+
+        let outcome = routed_op_on_owner(
+            &registry,
+            &[non_owner, owner],
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "call-9",
+            &UserdataOp::Get,
+        )
+        .await;
+
+        match outcome {
+            OwnerOpOutcome::Applied(status, body) => {
+                assert_eq!(status, reqwest::StatusCode::OK);
+                assert_eq!(body["peer"], "owner", "the node hosting the session must win");
+            }
+            other => panic!("expected Applied, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn locate_owner_maps_registry_outcomes() {
         assert_eq!(
