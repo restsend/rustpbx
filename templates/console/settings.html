@@ -3459,7 +3459,6 @@
                 // an all-inherit draft can still clear a previously set table.
                 recording_scopes: {},
                 recording_scopes_loaded: {},
-                recordingKnownScopes: ['whole_call', 'extension_to_extension', 'three_way', 'cluster_child_leg', 'agent_leg'],
                 recording_force_file: false,
                 recording_type: 'local',
                 recording_record_ringing: false,
@@ -3483,6 +3482,10 @@
                 recording_sources: [],
             },
             storageProcessing: false,
+            // The scopes the storage page offers as fixed rows. A constant of
+            // the component, not of the draft: `recordingScopeRows` and
+            // `initRecordingScopes` read it as `this.recordingKnownScopes`.
+            recordingKnownScopes: ['whole_call', 'extension_to_extension', 'three_way', 'cluster_child_leg', 'agent_leg'],
             recordingMode: 'sipflow',
             sipflowDraft: {
                 backend_type: 'none',

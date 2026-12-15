@@ -295,20 +295,22 @@ async function checkRoutingConsole(script) {
         const slow = component();
         const releases = [];
         answers['/api/routing/containment'] = () => new Promise((resolve) => { releases.push(resolve); });
+        await sleep(60); // the list refresh of init issues its containment fetch first
+        const base = releases.length; // the drafts' requests start here
         Object.assign(slow.quickDraft, { value: '138', priority: 100 });
         slow.quickCheckContainment();
         await sleep(300); // the request for "138" is in flight
         slow.quickDraft.value = '1390';
         slow.quickCheckContainment(); // a newer draft replaces the older check
         await sleep(300);
-        eq(releases.length, 2, 'two requests in flight');
-        releases[0](json({
+        eq(releases.length - base, 2, 'two draft requests in flight');
+        releases[base](json({
             shadowed: 1,
             relations: [{ wider: { name: '', priority: 100, prefix: '138' }, narrower: stored(9, 'old', 50, '1380'), relation: 'shadowed' }],
         }));
         await sleep(50);
         eq([slow.quickContainmentState, slow.quickContainment.length], ['loading', 0], 'the old answer settles nothing');
-        releases[1](json({
+        releases[base + 1](json({
             shadowed: 1,
             relations: [{ wider: { name: '', priority: 100, prefix: '1390' }, narrower: stored(8, 'deep', 50, '13901'), relation: 'shadowed' }],
         }));
@@ -336,7 +338,31 @@ async function checkRoutingConsole(script) {
         await sleep(20);
         eq(cmp.prefixRelations.length, 2, 'relations loaded on init');
         eq(cmp.prefixShadowed, 1, 'dead rules counted');
-        const summary = cmp.translations.prefix_summary.replace('{total}', 2).replace('{shadowed}', 1);
+        // A list refresh refreshes the containments: creating, cloning,
+        // pausing or deleting a route changes them. (The browser check found
+        // the panel going stale after a quick create.)
+        const containments = () => calls.filter((call) => call.key === 'GET /api/routing/containment').length;
+        const beforeRefresh = containments();
+        // The server's answer changes; the refresh must pick the new one up.
+        answers['/api/routing/containment'] = () => json({
+            shadowed: 1,
+            relations: [{ wider: stored(1, 'nine', 200, '9'), narrower: stored(2, 'r95', 50, '95'), relation: 'shadowed' }],
+        });
+        await cmp.fetchRoutes();
+        await sleep(20); // the containments are fetched once the list has arrived
+        eq(containments() - beforeRefresh, 1, 'the list refresh reloaded the containments');
+        eq([cmp.prefixRelations.length, cmp.prefixShadowed], [1, 1], 'with what the server says now');
+        answers['/api/routing/containment'] = json({
+            shadowed: 1,
+            relations: [
+                { wider: stored(1, 'nine', 200, '9'), narrower: stored(2, 'r95', 50, '95'), relation: 'shadowed' },
+                { wider: stored(3, 'r138', 100, '138'), narrower: stored(4, 'r1380', 100, '1380'), relation: 'narrower_wins' },
+            ],
+        });
+        // Summed up from whatever the server last said.
+        const summary = cmp.translations.prefix_summary
+            .replace('{total}', cmp.prefixRelations.length)
+            .replace('{shadowed}', cmp.prefixShadowed);
         eq(cmp.prefixSummary, summary, 'summary');
         eq(cmp.relationLabel('shadowed'), cmp.translations.prefix_relation_shadowed, 'label');
         eq(cmp.relationLabel('shadowed_when_other_conditions_hold'), cmp.translations.prefix_relation_partial, 'label');
@@ -372,9 +398,12 @@ async function checkRoutingConsole(script) {
 
         answers['*'] = json({ status: 'ok', dry_run: true, created: 2, updated: 1, errors: [], relations: [] });
         const listsBefore = lists();
+        const containmentsBeforeDryRun = containments();
         await cmp.runImport(true);
+        await sleep(20);
         eq([cmp.importStep, cmp.importReport.created, cmp.importReport.updated, cmp.importReport.dry_run], ['report', 2, 1, true], 'dry-run report shown');
         eq(lists() - listsBefore, 0, 'a dry run does not reload the list');
+        eq(containments() - containmentsBeforeDryRun, 0, 'nor the containments');
         eq(
             calls.filter((call) => call.key === 'POST /api/routing/import').pop().body,
             { csv: csv.trim(), dry_run: true },
@@ -387,6 +416,7 @@ async function checkRoutingConsole(script) {
         await cmp.runImport(false);
         eq([cmp.importStep, cmp.importReport.dry_run], ['report', false], 'import report shown');
         eq(lists() - listsBefore2, 1, 'the list is reloaded');
+        await sleep(20); // the containments follow the list refresh
         eq(containments() - containmentsBefore, 1, 'the containments too');
 
         answers['*'] = json({

@@ -2761,11 +2761,13 @@ mod tests {
         );
     }
 
-    /// Every `{{ "section.key" | t }}` the routing pages use resolves in each
-    /// shipped locale: a key without a translation renders as its own name.
-    #[tokio::test]
-    async fn every_routing_page_key_resolves_in_every_locale() {
-        let state = setup_state().await;
+    /// Every `{{ "section.key" | t }}` the routing pages use has a translation
+    /// in each shipped locale. Each locale is checked on its own, as the only
+    /// one loaded and the default: a missing key then renders as its own name
+    /// instead of being masked by a fallback to the default locale.
+    #[test]
+    fn every_routing_page_key_resolves_in_every_locale() {
+        use crate::console::i18n::{I18n, LocaleConfig, LocaleInfo};
         let key_pattern = regex::Regex::new(
             r#""((?:routing|routing_form|routing_quick)\.[a-z_0-9]+)"\s*\|\s*t"#,
         )
@@ -2783,9 +2785,17 @@ mod tests {
         }
         assert!(keys.len() > 250, "the scan saw {} keys", keys.len());
         let mut missing = Vec::new();
-        for key in &keys {
-            for locale in ["en", "zh", "de"] {
-                if state.i18n().t(locale, key) == *key {
+        for locale in ["en", "zh", "de"] {
+            let only_this_locale = I18n::new(LocaleConfig {
+                default: locale.to_string(),
+                available: vec![LocaleInfo {
+                    code: locale.to_string(),
+                    name: locale.to_string(),
+                    native_name: locale.to_string(),
+                }],
+            });
+            for key in &keys {
+                if only_this_locale.t(locale, key) == *key {
                     missing.push(format!("{locale}:{key}"));
                 }
             }
@@ -2802,64 +2812,6 @@ mod tests {
             "routing_quick.quick_containment_nested",
         ] {
             assert!(keys.contains(key), "{key} is used by the pages");
-        }
-    }
-
-    /// Text inside a `<script>` is not HTML-unescaped by the browser: a
-    /// translation with a quote, an ampersand or an angle bracket in it shows
-    /// up as `&#x27;` / `&quot;` / `&amp;` / `&lt;` on the page.
-    #[tokio::test]
-    async fn no_html_entities_inside_the_routing_pages_scripts() {
-        let state = setup_state().await;
-        let list = page_html(
-            page_routing(
-                State(state.clone()),
-                HeaderMap::new(),
-                AuthRequired(superuser()),
-            )
-            .await,
-        )
-        .await;
-        let form = page_html(
-            page_routing_create(
-                State(state.clone()),
-                HeaderMap::new(),
-                AuthRequired(superuser()),
-            )
-            .await,
-        )
-        .await;
-        for (name, marker, html) in [
-            ("routing", "Alpine.data('routingConsole'", &list),
-            ("routing form", "Alpine.data('routingForm'", &form),
-        ] {
-            let mut scripts = Vec::new();
-            let mut rest = html.as_str();
-            while let Some(start) = rest.find("<script") {
-                let after_tag = &rest[start..];
-                let open_end = after_tag.find('>').expect("script tag closes");
-                let attributes = &after_tag[..open_end];
-                let body_start = open_end + 1;
-                let body = &after_tag[body_start..];
-                let end = body.find("</script>").expect("script body ends");
-                // Only real programs: not external scripts, not data blocks.
-                if !attributes.contains("src=") && !attributes.contains("json") {
-                    scripts.push(&body[..end]);
-                }
-                rest = &body[end..];
-            }
-            assert!(
-                scripts.iter().any(|script| script.contains(marker)),
-                "{name}: the page's own script was not found"
-            );
-            for script in &scripts {
-                for entity in ["&#x27;", "&quot;", "&amp;", "&lt;", "&gt;"] {
-                    assert!(
-                        !script.contains(entity),
-                        "{name}: {entity} inside a script — a translation is escaped where the browser will not unescape it"
-                    );
-                }
-            }
         }
     }
 

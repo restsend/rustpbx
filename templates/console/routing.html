@@ -1671,7 +1671,6 @@
                 this.forwardingCatalog = options.forwardingCatalog || {};
                 this.setupFilterOptions();
                 this.fetchRoutes();
-                this.fetchPrefixContainment();
                 this.fetchPendingReload();
                 const hashTab = (window.location.hash || '').replace(/^#/, '');
                 if (hashTab === 'file-routes' || hashTab === 'routing-stack') {
@@ -1910,6 +1909,9 @@
                     );
                     this.updateFiltersFromResponse(data?.filters);
                     this.updatePagination(data);
+                    // Every list refresh refreshes the containments too: a
+                    // route created, cloned, paused or deleted changes them.
+                    this.fetchPrefixContainment();
                 } catch (err) {
                     console.error(err);
                     this.error = err?.message || this.translations.unable_load;
@@ -2908,7 +2910,6 @@
                     this.importStep = 'report';
                     if (!dryRun && response.ok) {
                         this.fetchRoutes();
-                        this.fetchPrefixContainment();
                         this.fetchPendingReload();
                     }
                 } catch (err) {
