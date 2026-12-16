@@ -160,7 +160,7 @@ fn normalize_generates_missing_ids() {
         "params": {
             "destination": "sip:1001@x",
             "extra_headers": {
-                "X-Custom": "value"
+                "Vendor-Custom": "value"
             }
         },
     });
@@ -170,7 +170,7 @@ fn normalize_generates_missing_ids() {
         rustpbx::rwi::session::RwiCommandPayload::Originate(r) => {
             assert!(!r.call_id.is_empty(), "call_id must be generated");
             assert_eq!(
-                r.extra_headers.get("X-Custom").map(String::as_str),
+                r.extra_headers.get("Vendor-Custom").map(String::as_str),
                 Some("value"),
                 "extra_headers must be preserved"
             );
