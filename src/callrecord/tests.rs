@@ -2969,6 +2969,57 @@ impl rustpbx_crypto::FieldCipher for FailingCipher {
 /// Cipher whose envelopes exceed any realistic column width.
 pub(crate) struct WideCipher;
 
+/// Opaque-envelope cipher for storage-shape assertions: the payload goes
+/// into the envelope REVERSED, so a row that leaks plaintext anywhere fails
+/// a `contains(plaintext)` check even though the envelope is well-formed
+/// (an `e1.cdr.<plaintext>` fake would self-match, see the 2026-12-15
+/// self-review list). Counts decode batches.
+pub(crate) struct OpaqueCdrCipher {
+    pub decode_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl OpaqueCdrCipher {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            decode_calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn seal(&self, value: &str) -> String {
+        let reversed: String = value.chars().rev().collect();
+        format!("e1.cdr.{reversed}")
+    }
+
+    fn open<'a>(&self, value: &'a str) -> &'a str {
+        value
+            .strip_prefix("e1.cdr.")
+            .map(|payload| payload)
+            .unwrap_or(value)
+    }
+}
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for OpaqueCdrCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| self.seal(v)).collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        use std::sync::atomic::Ordering;
+        self.decode_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(values
+            .iter()
+            .map(|v| {
+                let payload = self.open(v);
+                payload.chars().rev().collect::<String>()
+            })
+            .collect())
+    }
+}
 #[async_trait::async_trait]
 impl rustpbx_crypto::FieldCipher for WideCipher {
     fn is_encoded(&self, value: &str) -> bool {
@@ -2992,6 +3043,157 @@ impl rustpbx_crypto::FieldCipher for WideCipher {
             })
             .collect())
     }
+}
+
+/// Review 2026-12-16 #2: `metadata.user_data` and the whole `leg_timeline`
+/// column are enveloped at rest (they carried the customer number in
+/// plaintext next to the encrypted columns) and restore RAW on read —
+/// masking stays on the number columns only.
+#[tokio::test]
+async fn user_data_and_leg_timeline_are_enveloped_at_rest_and_restore_on_read() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut record = make_record();
+    record.call_id = "nested-env-1".into();
+    record.details.metadata = Some(HashMap::from([(
+        "user_data".to_string(),
+        serde_json::json!({
+            "kz_ani": "13812348000",
+            "kz_GVPID": "s_1",
+        }),
+    )]));
+    record.leg_timeline.add_event(
+        "leg-1".to_string(),
+        crate::callrecord::LegTimelineEventType::Added,
+        None,
+        Some(serde_json::json!({"uri": "sip:13812348000@host"})),
+    );
+
+    let cipher = OpaqueCdrCipher::new();
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        cipher.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    // At rest: both nested bags are opaque envelopes; no plaintext anywhere.
+    let row = CallRecordEntity::find().one(&db).await.unwrap().expect("row");
+    let stored_user_data = row
+        .metadata
+        .as_ref()
+        .unwrap()
+        .get("user_data")
+        .unwrap()
+        .as_str()
+        .expect("user_data stored as an envelope string");
+    assert!(stored_user_data.starts_with("e1.cdr."));
+    assert!(
+        !stored_user_data.contains("13812348000"),
+        "plaintext leaked: {stored_user_data}"
+    );
+    let stored_timeline = row
+        .leg_timeline
+        .as_ref()
+        .unwrap()
+        .as_str()
+        .expect("leg_timeline stored as an envelope string");
+    assert!(stored_timeline.starts_with("e1.cdr."));
+    assert!(
+        !stored_timeline.contains("13812348000"),
+        "plaintext leaked: {stored_timeline}"
+    );
+
+    // Read: ONE decode batch restores both bags; masking covers the
+    // restored leaves.
+    let mut models = CallRecordEntity::find().all(&db).await.unwrap();
+    crate::callrecord::decipher_call_record_models(&mut models, cipher.as_ref()).await;
+    crate::callrecord::mask_call_record_models(&mut models, &rustpbx_crypto::masking::DefaultMasker);
+    assert_eq!(
+        cipher.decode_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one decode batch for the whole row"
+    );
+    let model = &models[0];
+    let user_data = model.metadata.as_ref().unwrap().get("user_data").unwrap();
+    assert_eq!(user_data["kz_ani"], "13812348000", "user_data restored raw");
+    assert_eq!(user_data["kz_GVPID"], "s_1");
+    let timeline = model.leg_timeline.as_ref().unwrap();
+    assert_eq!(
+        timeline["events"][0]["details"]["uri"],
+        "sip:13812348000@host",
+        "timeline restored raw"
+    );
+}
+
+/// Legacy rows written before the envelopes (user_data as a plain object,
+/// leg_timeline as plain JSON — today's at-rest shape under IdentityCipher)
+/// pass through decipher untouched and raw: masking stays on the number
+/// columns only.
+#[tokio::test]
+async fn legacy_nested_bags_stay_objects_and_restore_raw() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut record = make_record();
+    record.call_id = "nested-legacy-1".into();
+    record.details.metadata = Some(HashMap::from([(
+        "user_data".to_string(),
+        serde_json::json!({"kz_ani": "13812348000"}),
+    )]));
+    record.leg_timeline.add_event(
+        "leg-1".to_string(),
+        crate::callrecord::LegTimelineEventType::Added,
+        None,
+        Some(serde_json::json!({"uri": "sip:13812348000@host"})),
+    );
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &rustpbx_crypto::IdentityCipher,
+    )
+    .await
+    .unwrap();
+
+    // At rest (IdentityCipher): exactly today's shape — objects, no
+    // envelopes.
+    let row = CallRecordEntity::find().one(&db).await.unwrap().expect("row");
+    assert!(
+        row.metadata
+            .as_ref()
+            .unwrap()
+            .get("user_data")
+            .unwrap()
+            .is_object()
+    );
+    assert!(row.leg_timeline.as_ref().unwrap().is_object());
+
+    let cipher = OpaqueCdrCipher::new();
+    let mut models = CallRecordEntity::find().all(&db).await.unwrap();
+    crate::callrecord::decipher_call_record_models(&mut models, cipher.as_ref()).await;
+    crate::callrecord::mask_call_record_models(&mut models, &rustpbx_crypto::masking::DefaultMasker);
+    assert_eq!(
+        cipher.decode_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "legacy plaintext costs no cipher round-trip"
+    );
+    let model = &models[0];
+    let user_data = model.metadata.as_ref().unwrap().get("user_data").unwrap();
+    assert!(
+        user_data.is_object(),
+        "legacy object stays an object: {user_data}"
+    );
+    assert_eq!(user_data["kz_ani"], "13812348000", "user_data stays raw");
+    let timeline = model.leg_timeline.as_ref().unwrap();
+    assert_eq!(
+        timeline["events"][0]["details"]["uri"],
+        "sip:13812348000@host",
+        "timeline restored raw"
+    );
 }
 
 #[tokio::test]

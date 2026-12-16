@@ -6,11 +6,20 @@ rustpbx can encrypt persisted sensitive data at the field level:
 
 | Data | Covered fields | Deliberately not covered |
 |---|---|---|
-| CDR database rows (`rustpbx_call_records`) | `from_number` / `to_number` / `caller_uri` / `callee_uri` / `rewrite_original_from` / `rewrite_original_to` | `metadata` / `tags` / `leg_timeline` (SQL-level JSON merges depend on the plaintext structure) |
+| CDR database rows (`rustpbx_call_records`) | `from_number` / `to_number` / `caller_uri` / `callee_uri` / `rewrite_original_from` / `rewrite_original_to` | `metadata.sipflow_fragments` / `metadata.trace` (see the signaling boundary note below) |
+| CDR database rows — nested bags | `metadata.user_data` (whole subtree as one envelope) and the whole `leg_timeline` column (one envelope): both carried the customer number in plaintext next to the encrypted columns (review 2026-12-16 #2) | `metadata.call_notes` / `acw_*` / `route_name` / media quality (no number-bearing structure; sibling keys must stay plaintext for the SQL fragment merge) |
 | CDR JSON files (local / S3 / HTTP storage) | `caller` / `callee` / `fromNumber` / `toNumber` / `rewrite.*` / `metadata` (one envelope blob) | `callerPeer` / `calleePeer` (IP metadata) |
-| CC call rows (`cc_calls`) | `customer_phone` — encrypted at persist through the CDR scope; `get_agent_call_history`, `list_csat_calls`, and `get_call_detail` batch-decrypt + display-mask | — (`voicemail_box.pin` already stores a one-way password hash) |
+| CC call rows (`cc_calls`) | `customer_phone` — encrypted in its **bare-number form** (the SIP URI userpart when numeric), so deterministic query candidates match number searches; the column is VARCHAR(255), and URI-sized inputs expand past narrow guards. `get_agent_call_history`, `list_csat_calls`, and `get_call_detail` batch-decrypt + display-mask. `disposition` stores the raw hangup reason in plaintext — it is a SQL filter key (the agent history judges it with the same `record_outcome` formula), never a display number | — (`voicemail_box.pin` already stores a one-way password hash) |
 | Static credentials (`sip_trunks`, `rustpbx_extensions`, `rustpbx_users`) | `sip_trunks.auth_username` / `auth_password` (DB and generated `trunks.generated.toml`), `rustpbx_extensions.sip_password` (create, update, CSV import), `rustpbx_users.mfa_secret` (raw 20-byte key encoded as `raw:<base64>` before encryption so ciphertext fits `char(64)`, dual-read with legacy Base32) | `extensions.email`, `call_forwarding_destination` |
 | Config documents (`config.toml`, `cc.toml`, `observability.toml`, `config_entries` table, FS-generated docs) | string values matching the sensitive-key list, configured `value_markers`, or `cipher.is_encoded(value)` (covers non-sensitive keys such as `database_url`) | structural fields: hosts, names, routing, DTMF keys (`menu_key`, `replay_key`) |
+
+**Contract boundary (2026-12-16)**: raw SIP signaling text under
+`metadata.sipflow_fragments` and the post-call `trace` appends are **out of the
+encryption/masking scope** — rewriting raw SIP is unreliable and destroys its
+troubleshooting value; the numbers inside signaling are gated by the
+`call_records/reveal_phone` permission on the sip-flow download instead. A
+plaintext copy of the customer number inside signaling is therefore accepted
+and documented, while every column-shaped copy is encrypted.
 
 Out of scope in this release (follow-up work):
 `wholesale_cdr`, `voicemail.toml` (sync ad-hoc loaders), archive export, and an
@@ -341,5 +350,11 @@ same protection.
    fall into `on_encode_error` (`plaintext`, `mask`, or `fail_closed`). Custom
    in-process ciphers without the `e1.<tag>.` prefix can store 60-char native
    ciphertexts directly inside `VARCHAR(64)` / `CHAR(64)` with zero DDL.
-4. The `metadata` column stays plaintext inside the DB row (SQL JSON merge
-   constraint); its sensitive content is covered by the CDR JSON file.
+4. The `metadata` column stays structurally plaintext inside the DB row: the
+   sibling keys (`sipflow_fragments`) are merged by a SQL-level expression,
+   and the signaling raw text inside them is out of scope by contract. The
+   number-bearing nested bags (`metadata.user_data`, `leg_timeline`) ARE
+   enveloped (see the overview table); the post-call metadata updates
+   (signaling fragment registration, trace appends, JSONL URL) compose under
+   a row lock in Rust so they do not need any JSON functions on the
+   database.
