@@ -133,14 +133,26 @@ async fn refer_replacing_a_ringing_consultation_transfers_blind() {
     .expect("final REFER NOTIFY");
     assert!(notify.contains("SIP/2.0 200"), "{notify}");
 
-    // A and C stay connected; A's dialog survives.
-    sleep(Duration::from_millis(300)).await;
+    // A's dialog survives the transfer ...
     for event in alice.process_dialog_events().await.unwrap() {
         assert!(
             !matches!(event, TestUaEvent::CallTerminated(ref id) if id == &at_alice),
             "A must stay connected: {event:?}"
         );
     }
+    // ... and is bridged to C: C hanging up ends A's call.
     charlie.hangup(&transferred).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            for event in alice.process_dialog_events().await.unwrap() {
+                if matches!(event, TestUaEvent::CallTerminated(ref id) if id == &at_alice) {
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("C hanging up must end A's call");
     server.stop();
 }
