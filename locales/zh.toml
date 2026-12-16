@@ -604,12 +604,12 @@ prefix_priority = "优先级"
 prefix_relation_shadowed = "永远不会匹配"
 prefix_relation_partial = "宽规则的其余条件成立时被接走"
 prefix_relation_narrower_wins = "最长前缀优先"
+
+[routing_form]
 sel_queue_handoff = "队列转交"
 sel_round_robin_balancing = "轮询负载均衡"
 sel_weighted_distribution = "加权分配"
 sel_hash_based = "确定性哈希选择"
-
-[routing_form]
 routing = "路由"
 edit_rule = "编辑规则"
 create_rule = "创建规则"

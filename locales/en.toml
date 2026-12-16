@@ -604,12 +604,12 @@ prefix_priority = "priority"
 prefix_relation_shadowed = "can never match"
 prefix_relation_partial = "covered while the other conditions of the wider rule hold"
 prefix_relation_narrower_wins = "longest prefix wins"
+
+[routing_form]
 sel_queue_handoff = "Queue handoff"
 sel_round_robin_balancing = "Round robin balancing"
 sel_weighted_distribution = "Weighted distribution"
 sel_hash_based = "Deterministic hash-based"
-
-[routing_form]
 routing = "Routing"
 edit_rule = "Edit rule"
 create_rule = "Create rule"
