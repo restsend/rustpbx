@@ -526,6 +526,7 @@ pub(crate) fn recording_trace_event(
 /// s3/http/local storages keep no database row — the trace stays in the logs
 /// and the `.upload_failed.*` markers).
 async fn append_recording_trace_db(
+    cipher: Option<&dyn rustpbx_crypto::FieldCipher>,
     db: Option<&sea_orm::DatabaseConnection>,
     call_id: Option<&str>,
     events: &[TraceEvent],
@@ -540,7 +541,7 @@ async fn append_recording_trace_db(
         .iter()
         .filter_map(|event| serde_json::to_value(event).ok())
         .collect::<Vec<_>>();
-    if let Err(err) = crate::models::call_record::append_call_trace(db, call_id, values).await {
+    if let Err(err) = crate::callrecord::database::append_call_trace(db, call_id, values, cipher).await {
         warn!(call_id, %err, "failed to append recording trace to call record");
     }
 }
@@ -564,7 +565,11 @@ impl PendingTraceBatch {
         }
     }
 
-    async fn flush(&mut self, db: Option<&sea_orm::DatabaseConnection>) {
+    async fn flush(
+        &mut self,
+        cipher: Option<&dyn rustpbx_crypto::FieldCipher>,
+        db: Option<&sea_orm::DatabaseConnection>,
+    ) {
         if self.entries.is_empty() {
             return;
         }
@@ -572,21 +577,20 @@ impl PendingTraceBatch {
         let Some(db) = db else {
             return;
         };
-        let batch: Vec<(String, Vec<serde_json::Value>)> = entries
-            .into_iter()
-            .map(|(call_id, value)| (call_id, vec![value]))
-            .collect();
-        let count = batch.len();
-        eprintln!("PROBE flush batch={batch:?}");
-        if let Err(err) = crate::models::call_record::append_call_trace_batch(db, batch).await {
-            eprintln!("PROBE flush-err: {err}");
-            warn!(
-                count,
-                %err,
-                "failed to append recording trace batch to call records"
-            );
-        } else {
-            eprintln!("PROBE flush-ok");
+        let count = entries.len();
+        // The persisted trace may be a sealed whole-trace envelope: the row-locked
+        // compose decodes it, appends, and re-seals through the field cipher.
+        for (call_id, events) in entries {
+            if let Err(err) = crate::callrecord::database::append_call_trace(
+                db,
+                &call_id,
+                vec![events],
+                cipher,
+            )
+            .await
+            {
+                warn!(call_id = %call_id, %err, "failed to append recording trace to call record");
+            }
         }
     }
 }
@@ -614,6 +618,8 @@ pub struct RecordingUploadHook {
     /// write-back) after `CallRecordSaver::save` already ran. `None` in
     /// tests and DB-less deployments.
     db: Option<sea_orm::DatabaseConnection>,
+    /// Field cipher for the persisted-row trace patch.
+    cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
 }
 
 pub struct RecordingUploadManager {
@@ -621,6 +627,8 @@ pub struct RecordingUploadManager {
     receiver: tokio::sync::mpsc::Receiver<PendingRecordingUpload>,
     /// See [`RecordingUploadHook::db`] — trace patches for async uploads.
     db: Option<sea_orm::DatabaseConnection>,
+    /// See [`RecordingUploadHook::cipher`].
+    cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
     cancel_token: CancellationToken,
 }
 
@@ -674,6 +682,7 @@ impl RecordingUploadHook {
             runtime: runtime.clone(),
             receiver,
             db: db.clone(),
+            cipher: None,
             cancel_token: CancellationToken::new(),
         });
 
@@ -683,6 +692,7 @@ impl RecordingUploadHook {
                 rwi_gateway: None,
                 s3_upload_sender: Some(sender),
                 db,
+                cipher: None,
             },
             upload_manager,
             upload_storage,
@@ -805,6 +815,7 @@ impl RecordingUploadManager {
                         "recording uploader storage unavailable; local file retained"
                     );
                     append_recording_trace_db(
+                        self.cipher.as_deref(),
                         self.db.as_ref(),
                         call_id,
                         &[recording_trace_event(
@@ -829,6 +840,7 @@ impl RecordingUploadManager {
                     "recording uploader disabled by policy reload; local file retained"
                 );
                 append_recording_trace_db(
+                    self.cipher.as_deref(),
                     self.db.as_ref(),
                     call_id,
                     &[recording_trace_event(
@@ -852,6 +864,7 @@ impl RecordingUploadManager {
                     "recording uploader disabled by policy reload; local file retained"
                 );
                 append_recording_trace_db(
+                    self.cipher.as_deref(),
                     self.db.as_ref(),
                     call_id,
                     &[recording_trace_event(
@@ -877,6 +890,7 @@ impl RecordingUploadManager {
                     "recording uploader has no S3 target; local file retained"
                 );
                 append_recording_trace_db(
+                    self.cipher.as_deref(),
                     self.db.as_ref(),
                     call_id,
                     &[recording_trace_event(
@@ -908,6 +922,7 @@ impl RecordingUploadManager {
                         "recording uploader failed to read local media"
                     );
                     append_recording_trace_db(
+                        self.cipher.as_deref(),
                         self.db.as_ref(),
                         call_id,
                         &[recording_trace_event(
@@ -958,6 +973,7 @@ impl RecordingUploadManager {
                 );
                 crate::metrics::recording::upload_failure("s3");
                 append_recording_trace_db(
+                    self.cipher.as_deref(),
                     self.db.as_ref(),
                     call_id,
                     &[recording_trace_event(
@@ -1015,6 +1031,7 @@ impl RecordingUploadManager {
                 "s3",
             );
             append_recording_trace_db(
+                self.cipher.as_deref(),
                 self.db.as_ref(),
                 call_id,
                 &[recording_trace_event(
@@ -1048,6 +1065,8 @@ pub struct RecordingRetryWorker {
     runtime: Arc<RecordingUploadRuntime>,
     /// See [`RecordingUploadHook::db`] — trace patches for retried uploads.
     db: Option<sea_orm::DatabaseConnection>,
+    /// See [`RecordingUploadHook::cipher`].
+    cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
     cancel_token: CancellationToken,
 }
 
@@ -1183,8 +1202,15 @@ impl RecordingRetryWorker {
         Self {
             runtime,
             db: None,
+            cipher: None,
             cancel_token: CancellationToken::new(),
         }
+    }
+
+    /// Field cipher for the persisted-row trace patch (builder style).
+    pub fn with_cipher(mut self, cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>) -> Self {
+        self.cipher = cipher;
+        self
     }
 
     /// Attach the main-DB handle for post-save CDR trace patches and the
@@ -1375,6 +1401,7 @@ impl RecordingRetryWorker {
                     "recording upload retry succeeded"
                 );
                 append_recording_trace_db(
+                    self.cipher.as_deref(),
                     self.db.as_ref(),
                     marker.call_id.as_deref(),
                     &[recording_trace_event(
@@ -1414,6 +1441,7 @@ impl RecordingRetryWorker {
                     "recording upload retry failed"
                 );
                 append_recording_trace_db(
+                    self.cipher.as_deref(),
                     self.db.as_ref(),
                     marker.call_id.as_deref(),
                     &[recording_trace_event(
@@ -1887,7 +1915,7 @@ impl CallRecordHook for RecordingUploadHook {
                         ),
                     );
                 }
-                pending_traces.flush(self.db.as_ref()).await;
+                pending_traces.flush(self.cipher.as_deref(), self.db.as_ref()).await;
                 return Ok(());
             }
             Err(err) => {
@@ -1909,7 +1937,7 @@ impl CallRecordHook for RecordingUploadHook {
                         ),
                     );
                 }
-                pending_traces.flush(self.db.as_ref()).await;
+                pending_traces.flush(self.cipher.as_deref(), self.db.as_ref()).await;
                 return Err(err);
             }
         };
@@ -1936,7 +1964,7 @@ impl CallRecordHook for RecordingUploadHook {
                     ),
                 );
             }
-            pending_traces.flush(self.db.as_ref()).await;
+            pending_traces.flush(self.cipher.as_deref(), self.db.as_ref()).await;
             return Err(anyhow!(
                 "recording http upload is not configured (missing url?)"
             ));
@@ -2205,7 +2233,6 @@ impl CallRecordHook for RecordingUploadHook {
                                         crate::metrics::recording::upload_sla_breach("http");
                                     }
                                 }
-                                eprintln!("PROBE uploded-push entered");
                                 pending_traces.push(
                                     record,
                                     recording_trace_event(
@@ -2404,9 +2431,7 @@ impl CallRecordHook for RecordingUploadHook {
             }
         }
 
-        eprintln!("PROBE final-flush: entries={}", pending_traces.entries.len());
-        pending_traces.flush(self.db.as_ref()).await;
-        eprintln!("PROBE flushed");
+        pending_traces.flush(self.cipher.as_deref(), self.db.as_ref()).await;
         Ok(())
     }
 }
@@ -2829,6 +2854,7 @@ mod tests {
             receiver,
             db: None,
             cancel_token: CancellationToken::new(),
+            cipher: None,
         };
         let uploader = crate::utils::spawn(async move {
             manager.serve().await;
@@ -3848,6 +3874,7 @@ mod tests {
             receiver,
             db: None,
             cancel_token: CancellationToken::new(),
+            cipher: None,
         };
         let uploader = crate::utils::spawn(async move { manager.serve().await });
         sender
@@ -3975,7 +4002,6 @@ mod tests {
             .and_then(|meta| meta.get("trace").cloned())
             .and_then(|value| value.as_array().cloned())
             .unwrap_or_default();
-        eprintln!("PROBE stored-trace: row-metadata={:?}", row.metadata);
         let _ = crate::models::call_record::append_call_trace(
             db,
             call_id,
@@ -3983,7 +4009,6 @@ mod tests {
         )
         .await;
         let row2 = stored_row(db, call_id).await;
-        eprintln!("PROBE after-manual-append: {:?}", row2.metadata.as_ref().map(|m| m.get("trace")));
         out
     }
 
@@ -4269,6 +4294,7 @@ mod tests {
             },
             db: Some(db.clone()),
             cancel_token: CancellationToken::new(),
+        cipher: None,
         };
         manager.serve().await;
 

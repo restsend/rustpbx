@@ -6,20 +6,24 @@ rustpbx can encrypt persisted sensitive data at the field level:
 
 | Data | Covered fields | Deliberately not covered |
 |---|---|---|
-| CDR database rows (`rustpbx_call_records`) | `from_number` / `to_number` / `caller_uri` / `callee_uri` / `rewrite_original_from` / `rewrite_original_to` | `metadata.sipflow_fragments` / `metadata.trace` (see the signaling boundary note below) |
+| CDR database rows (`rustpbx_call_records`) | `from_number` / `to_number` / `caller_uri` / `callee_uri` / `rewrite_original_from` / `rewrite_original_to` / `metadata.user_data` / `metadata.trace` / `metadata.connected_callee` / `leg_timeline` | `metadata.sipflow_fragments` (see the signaling boundary note below) |
 | CDR database rows — nested bags | `metadata.user_data` (whole subtree as one envelope) and the whole `leg_timeline` column (one envelope): both carried the customer number in plaintext next to the encrypted columns (review 2026-12-16 #2) | `metadata.call_notes` / `acw_*` / `route_name` / media quality (no number-bearing structure; sibling keys must stay plaintext for the SQL fragment merge) |
 | CDR JSON files (local / S3 / HTTP storage) | `caller` / `callee` / `fromNumber` / `toNumber` / `rewrite.*` / `metadata` (one envelope blob) | `callerPeer` / `calleePeer` (IP metadata) |
 | CC call rows (`cc_calls`) | `customer_phone` — encrypted in its **bare-number form** (the SIP URI userpart when numeric), so deterministic query candidates match number searches; the column is VARCHAR(255), and URI-sized inputs expand past narrow guards. `get_agent_call_history`, `list_csat_calls`, and `get_call_detail` batch-decrypt + display-mask. `disposition` stores the raw hangup reason in plaintext — it is a SQL filter key (the agent history judges it with the same `record_outcome` formula), never a display number | — (`voicemail_box.pin` already stores a one-way password hash) |
 | Static credentials (`sip_trunks`, `rustpbx_extensions`, `rustpbx_users`) | `sip_trunks.auth_username` / `auth_password` (DB and generated `trunks.generated.toml`), `rustpbx_extensions.sip_password` (create, update, CSV import), `rustpbx_users.mfa_secret` (raw 20-byte key encoded as `raw:<base64>` before encryption so ciphertext fits `char(64)`, dual-read with legacy Base32) | `extensions.email`, `call_forwarding_destination` |
 | Config documents (`config.toml`, `cc.toml`, `observability.toml`, `config_entries` table, FS-generated docs) | string values matching the sensitive-key list, configured `value_markers`, or `cipher.is_encoded(value)` (covers non-sensitive keys such as `database_url`) | structural fields: hosts, names, routing, DTMF keys (`menu_key`, `replay_key`) |
 
-**Contract boundary (2026-12-16)**: raw SIP signaling text under
-`metadata.sipflow_fragments` and the post-call `trace` appends are **out of the
+**Contract boundary (2026-12-16, refined after the final review)**: raw SIP
+signaling text under `metadata.sipflow_fragments` stays **out of the
 encryption/masking scope** — rewriting raw SIP is unreliable and destroys its
 troubleshooting value; the numbers inside signaling are gated by the
-`call_records/reveal_phone` permission on the sip-flow download instead. A
-plaintext copy of the customer number inside signaling is therefore accepted
-and documented, while every column-shaped copy is encrypted.
+`call_records/reveal_phone` permission on the sip-flow download instead. The
+in-call `metadata.trace` array and `metadata.connected_callee` ARE protected
+(whole-value envelopes, see the nested-bags row above), and their numbers are
+masked again on the detail-page trace-tab display. The `cdr-json` download is
+the authorized raw-data exit: it requires the same
+`call_records/reveal_phone` permission as reveal-phone and writes an
+`audit::reveal_phone` line (`field = "cdr_json"`).
 
 Out of scope in this release (follow-up work):
 `wholesale_cdr`, `voicemail.toml` (sync ad-hoc loaders), archive export, and an

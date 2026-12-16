@@ -408,10 +408,24 @@ async fn download_call_record_cdr_json(
     AxumPath(identifier): AxumPath<String>,
     State(state): State<Arc<ConsoleState>>,
     AuthRequired(user): AuthRequired,
+    headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = state.require_permission(&user, "cdr", "read").await {
+    // The CDR JSON document carries the decrypted nested bags
+    // (metadata.user_data, leg_timeline, trace) — the same raw-value exit as
+    // sip-flow, so it demands the same dedicated permission and audit trail.
+    if let Err(resp) = state.require_permission(&user, "call_records", "reveal_phone").await {
         return resp;
     }
+    let client_ip = client_ip_from(&headers);
+    tracing::info!(
+        target: "audit::reveal_phone",
+        operator_id = user.id,
+        operator_username = %user.username,
+        record_id = %identifier,
+        field = "cdr_json",
+        client_ip = %client_ip,
+        "call-record cdr json downloaded"
+    );
     let mut record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
         Ok(record) => record,
         Err(response) => return response,
@@ -2793,13 +2807,26 @@ fn build_error_payload(metadata: Option<&Value>) -> Value {
 
 /// Extract the call trace timeline from `metadata["trace"]` (a JSON array of
 /// [`crate::call_errors::TraceEvent`] objects). Returns the array, or `Null`
-/// when absent. Only surfaced on the detail page trace tab.
-fn build_trace_payload(metadata: Option<&Value>) -> Value {
-    metadata
+/// when absent. Only surfaced on the detail page trace tab. Number-bearing
+/// leaves (`detail.callee`, and any string leaf when display masking is on)
+/// are masked here — UI display is the only place masking applies.
+fn build_trace_payload(metadata: Option<&Value>, masker: Option<&rustpbx_crypto::masking::DefaultMasker>) -> Value {
+    let mut trace = metadata
         .and_then(|value| value.as_object())
         .and_then(|meta| meta.get("trace"))
         .cloned()
-        .unwrap_or(Value::Null)
+        .unwrap_or(Value::Null);
+    if let (Some(masker), Some(events)) = (masker, trace.as_array_mut()) {
+        for event in events.iter_mut() {
+            if let Some(detail) = event.get_mut("detail").and_then(|d| d.as_object_mut()) {
+                if let Some(callee) = detail.get_mut("callee").and_then(|c| c.as_str()) {
+                    let masked = masker.mask(callee);
+                    detail.insert("callee".to_string(), Value::String(masked));
+                }
+            }
+        }
+    }
+    trace
 }
 
 /// Lifetime applied to presigned URLs when the owning config section is
@@ -3637,7 +3664,13 @@ async fn build_detail_payload(
         "back_url": state.url_for("/call-records"),
         "error_codes_url": state.url_for("/error-codes"),
         "record": record_payload,
-        "trace": build_trace_payload(record.metadata.as_ref()),
+        "trace": build_trace_payload(
+            record.metadata.as_ref(),
+            state
+                .app_state()
+                .as_ref()
+                .and_then(|app| app.core.masking.as_deref()),
+        ),
         //"sip_flow": sip_flow_download,
         "media_metrics": media_metrics,
         "notes": notes.unwrap_or(Value::Null),
@@ -4199,6 +4232,7 @@ pub(crate) mod tests {
                 AxumPath(record.call_id.clone()),
                 State(state.clone()),
                 AuthRequired(superuser()),
+                HeaderMap::new(),
             )
             .await;
             assert_eq!(response.status(), StatusCode::OK);
@@ -4969,14 +5003,14 @@ pub(crate) mod tests {
         .await
         .expect("insert call record");
 
-        let trace = build_trace_payload(record.metadata.as_ref());
+        let trace = build_trace_payload(record.metadata.as_ref(), None);
         let arr = trace.as_array().expect("trace is an array");
         assert_eq!(arr.len(), 4);
         assert_eq!(arr[0]["kind"], "ring");
         assert_eq!(arr[3]["kind"], "end");
         assert_eq!(arr[3]["severity"], "warn");
         // No trace -> Null
-        let no_trace = build_trace_payload(Some(&json!({ "error_code": "proxy.callee_offline" })));
+        let no_trace = build_trace_payload(Some(&json!({ "error_code": "proxy.callee_offline" })), None);
         assert!(no_trace.is_null());
     }
 
@@ -6869,6 +6903,146 @@ mod cipher_view_tests {
         assert!(!text.contains("MYKMS:"), "custom ciphertext leaked: {text}");
         assert!(text.contains("13812348000"), "{text}");
         assert_eq!(cipher.calls().1, 1);
+    }
+
+    /// Deterministic cipher with an OPAQUE envelope (the value is reversed
+    /// into it): a plaintext `LIKE` must not be able to match the stored
+    /// form — that is what tells the candidate match apart from luck. An
+    /// envelope that embeds its plaintext would match `LIKE '%N%'` by
+    /// itself and hide the defect this fixture exists to expose.
+    struct OpaqueCipher;
+
+    impl OpaqueCipher {
+        fn envelop(value: &str) -> String {
+            if value.is_empty() {
+                String::new()
+            } else {
+                format!("e1.cdr.{}", value.chars().rev().collect::<String>())
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for OpaqueCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cdr.")
+        }
+
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values.iter().map(|v| Self::envelop(v)).collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix("e1.cdr.")
+                        .map(|payload| payload.chars().rev().collect())
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+
+        async fn encode_for_query(&self, plaintext: &str) -> anyhow::Result<Vec<String>> {
+            Ok(vec![Self::envelop(plaintext)])
+        }
+    }
+
+    /// The same number in two filters: each filter must keep its own
+    /// ciphertext candidates. `q=N&caller=N` used to hand the candidates
+    /// to `q` and leave `caller` with the plaintext `LIKE` alone, which
+    /// filtered every encrypted row out (review 2026-12-14 #6).
+    #[tokio::test]
+    async fn same_number_in_two_filters_still_matches_encrypted_rows() {
+        let (app, _dir) = cipher_app(cdr_handles(Arc::new(OpaqueCipher))).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        let db = state.db().clone();
+        let stored = |plain: &str| Some(OpaqueCipher::envelop(plain));
+        call_record::ActiveModel {
+            call_id: Set("cv-dup-term".into()),
+            direction: Set("inbound".into()),
+            status: Set("completed".into()),
+            started_at: Set(Utc::now()),
+            duration_secs: Set(10),
+            from_number: Set(stored("13812348000")),
+            to_number: Set(stored("0987654321")),
+            caller_uri: Set(stored("13812348000")),
+            callee_uri: Set(stored("0987654321")),
+            rewrite_original_from: Set(stored("13812348000")),
+            rewrite_original_to: Set(stored("0987654321")),
+            has_transcript: Set(false),
+            transcript_status: Set("pending".into()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("insert the encrypted row");
+        assert!(
+            !OpaqueCipher::envelop("13812348000").contains("13812348000"),
+            "the fixture envelope must not embed its plaintext"
+        );
+
+        let response = query_call_records(
+            State(state),
+            AuthRequired(superuser()),
+            Json(forms::ListQuery::<QueryCallRecordFilters> {
+                filters: Some(QueryCallRecordFilters {
+                    q: Some("13812348000".into()),
+                    caller: Some("13812348000".into()),
+                    all_legs: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(
+            text.contains("cv-dup-term"),
+            "the encrypted row must match both filters: {text}"
+        );
+        assert!(text.contains("13812348000"), "the row is deciphered: {text}");
+        assert!(!text.contains("e1.cdr."), "no envelope may leak: {text}");
+    }
+
+    /// Review 2026-12-16 P1: the cdr-json download carries decrypted nested
+    /// bags, so it demands the same dedicated permission as reveal-phone /
+    /// sip-flow and leaves an audit line (field = "cdr_json") — the gate
+    /// and the audit must never drift from the sip-flow pair.
+    #[tokio::test]
+    async fn cdr_json_download_requires_the_reveal_permission() {
+        use crate::console::middleware::ApiTokenAuth;
+        use axum::{Extension, body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let fixture = CipheredViewFixture::new().await;
+        let router = urls()
+            .with_state(fixture.state.clone())
+            .layer(Extension(ApiTokenAuth(unprivileged_user())));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/call-records/any-call/cdr-json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     /// AppStateBuilder wires the default `Plaintext` write policy onto the

@@ -945,6 +945,7 @@ impl AppStateBuilder {
         // exits cleanly on shutdown token cancellation).
         {
             let worker = RecordingRetryWorker::with_runtime(recording_upload_runtime.clone())
+                .with_cipher(Some(cipher.cdr.clone()))
                 .with_db(db_conn.clone())
                 .with_cancel_token(core.token.child_token());
             crate::utils::spawn(async move {

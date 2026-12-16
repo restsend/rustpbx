@@ -36,86 +36,6 @@ pub async fn update_recording_url(
     Ok(())
 }
 
-/// Append pre-serialized trace events to the stored `metadata["trace"]` array
-/// of a call record after it has been inserted. Used by the post-call
-/// recording upload paths (synchronous HTTP upload in `on_record_completed`,
-/// the async S3 uploader and the retry worker) which all run after the saver
-/// has persisted the row, so the in-memory record mutation never reaches the
-/// database. No-op when the row does not exist (`[callrecord]` s3/http/local
-/// storages keep no database row).
-///
-/// Composed under the row lock (see [`update_call_record_metadata`]) so
-/// concurrent uploads accumulate their events instead of replacing each
-/// other's. A `trace` value that is not an array (hand-edited rows) leaves
-/// the metadata untouched, exactly like the retired SQL CASE did.
-pub async fn append_call_trace(
-    db: &DatabaseConnection,
-    call_id: &str,
-    events: Vec<serde_json::Value>,
-) -> anyhow::Result<()> {
-    if events.is_empty() {
-        return Ok(());
-    }
-    update_call_record_metadata(db, call_id, |metadata| {
-        let appendable = match metadata.get("trace") {
-            None | Some(serde_json::Value::Array(_)) => true,
-            Some(_) => false,
-        };
-        if !appendable {
-            return;
-        }
-        let mut items = match metadata.get("trace") {
-            Some(serde_json::Value::Array(items)) => items.clone(),
-            _ => Vec::new(),
-        };
-        items.extend(events.iter().cloned());
-        if let Some(map) = metadata.as_object_mut() {
-            map.insert("trace".to_string(), serde_json::Value::Array(items));
-        }
-    })
-    .await
-}
-
-/// Batch version of [`append_call_trace`]: appends trace events for multiple
-/// `call_id`s in a single database round-trip on Postgres (one `UPDATE ... FROM
-/// (VALUES ...)` statement) or a single transaction on SQLite/MySQL.
-///
-/// Duplicate `call_id` entries in `entries` are merged in order so a call with
-/// multiple segments is updated once.
-pub async fn append_call_trace_batch(
-    db: &DatabaseConnection,
-    entries: Vec<(String, Vec<serde_json::Value>)>,
-) -> anyhow::Result<()> {
-
-    let mut grouped: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
-        std::collections::BTreeMap::new();
-    for (call_id, events) in entries {
-        if !events.is_empty() {
-            grouped.entry(call_id).or_default().extend(events);
-        }
-    }
-    if grouped.is_empty() {
-        return Ok(());
-    }
-    if grouped.len() == 1 {
-        let (call_id, events) = grouped.into_iter().next().unwrap();
-        return append_call_trace(db, &call_id, events).await;
-    }
-
-        // The single-append path composes under a row lock with retry; the
-    // batched SQL CASE arms it replaced were per-backend one-shots. A loop
-    // keeps the same merge semantics (array-preserving, deduped) with the
-    // lock taken per call.
-    for (call_id, events) in grouped {
-        append_call_trace(db, &call_id, events).await?;
-    }
-    Ok(())
-}
-
-/// Overwrite only the recording URL of a call record after it has been
-/// inserted, leaving `recording_duration_secs` untouched. Used by the retry
-/// worker, which no longer knows the call's time window when a previously
-/// failed HTTP upload finally succeeds.
 pub async fn set_recording_url(
     db: &DatabaseConnection,
     call_id: &str,
@@ -144,13 +64,14 @@ pub async fn update_sipflow_jsonl(
     call_id: &str,
     jsonl_url: &str,
 ) -> anyhow::Result<()> {
-    update_call_record_metadata(db, call_id, |metadata| {
+    update_call_record_metadata(db, call_id, |mut metadata| {
         if let Some(map) = metadata.as_object_mut() {
             map.insert(
                 "sipflow_jsonl".to_string(),
                 serde_json::Value::String(jsonl_url.to_string()),
             );
         }
+        metadata
     })
     .await
 }
@@ -164,7 +85,7 @@ pub async fn update_sipflow_fragment(
     fragment_id: &str,
     jsonl_url: &str,
 ) -> anyhow::Result<()> {
-    update_call_record_metadata(db, call_id, |metadata| {
+    update_call_record_metadata(db, call_id, |mut metadata| {
         let mut fragments = metadata
             .get("sipflow_fragments")
             .and_then(|value| value.as_object())
@@ -186,6 +107,7 @@ pub async fn update_sipflow_fragment(
                 serde_json::Value::String(jsonl_url.to_string()),
             );
         }
+        metadata
     })
     .await
 }
@@ -200,18 +122,115 @@ pub async fn update_sipflow_fragment(
 /// overwriting each other. A missing row is a no-op (calls without a database
 /// row). SQLite has no `FOR UPDATE`; its single-writer engine serializes the
 /// transactions, and lock contention is retried like on the other backends.
-async fn update_call_record_metadata<F>(
+/// Append pre-serialized trace events to the stored `metadata["trace"]` array
+/// of a call record after it has been inserted. Used by the post-call
+/// recording upload paths which run after the saver has persisted the row.
+/// Composes under the row lock (see [`compose_call_record_metadata`]) so
+/// concurrent uploads accumulate their events instead of replacing each
+/// other's; a `trace` value that is not an array (hand-edited rows) leaves
+/// the metadata untouched.
+pub async fn append_call_trace(
+    db: &DatabaseConnection,
+    call_id: &str,
+    events: Vec<serde_json::Value>,
+) -> anyhow::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    compose_call_record_metadata(db, call_id, move |mut metadata| {
+        let events = events.clone();
+        Box::pin(async move {
+            let appendable = match metadata.get("trace") {
+                None | Some(serde_json::Value::Array(_)) => true,
+                Some(_) => false,
+            };
+            if appendable {
+                let mut items = match metadata.get("trace") {
+                    Some(serde_json::Value::Array(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                items.extend(events.iter().cloned());
+                if let Some(map) = metadata.as_object_mut() {
+                    map.insert("trace".to_string(), serde_json::Value::Array(items));
+                }
+            }
+            Ok(metadata)
+        })
+    })
+    .await
+}
+
+/// Append trace events for several calls in one pass. The single-append path
+/// composes under a row lock with retry; a loop keeps the same merge
+/// semantics (array-preserving, deduped) with the lock taken per call.
+pub async fn append_call_trace_batch(
+    db: &DatabaseConnection,
+    entries: Vec<(String, Vec<serde_json::Value>)>,
+) -> anyhow::Result<()> {
+    let mut grouped: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+        std::collections::BTreeMap::new();
+    for (call_id, events) in entries {
+        if !events.is_empty() {
+            grouped.entry(call_id).or_default().extend(events);
+        }
+    }
+    for (call_id, events) in grouped {
+        append_call_trace(db, &call_id, events).await?;
+    }
+    Ok(())
+}
+
+pub async fn compose_call_record_metadata<'a, F>(
     db: &DatabaseConnection,
     call_id: &str,
     compose: F,
 ) -> anyhow::Result<()>
 where
-    F: Fn(&mut serde_json::Value),
+    F: Fn(
+        serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = anyhow::Result<serde_json::Value>>
+                + Send
+                + 'a,
+        >,
+    >,
 {
+    // The compose may await (decode/re-encode a whole-trace envelope through
+    // the field cipher); the row lock is held across that await, which is
+    // bounded by the cipher timeout and scoped to one post-call row.
     let backend = db.get_database_backend();
     let mut backoff_ms = [5u64, 10, 20].into_iter();
     loop {
-        let outcome = apply_call_record_metadata_update(db, backend, call_id, &compose).await;
+        let outcome = {
+            let tx = db.begin().await?;
+            let query = Entity::find().filter(Column::CallId.eq(call_id));
+            let row = if backend == DbBackend::Sqlite {
+                query.one(&tx).await?
+            } else {
+                query.lock_exclusive().one(&tx).await?
+            };
+            let Some(row) = row else {
+                // Late upload for a call without a database row: the retired SQL
+                // UPDATE matched nothing, and this path must stay a no-op.
+                tx.rollback().await?;
+                return Ok(());
+            };
+            // A stored non-object metadata (SQL NULL, scalar) starts from `{}` —
+            // `metadata_object` in the retired SQL normalized the same way.
+            let metadata = match row.metadata.clone() {
+                Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                _ => serde_json::Value::Object(Default::default()),
+            };
+            let metadata = compose(metadata).await?;
+            let mut active: ActiveModel = row.into();
+            active.metadata = Set(Some(metadata));
+            active.updated_at = Set(chrono::Utc::now());
+            // The row is lock-held and was just read; the update cannot miss.
+            active.update_without_returning(&tx).await?;
+            tx.commit().await?;
+            anyhow::Ok(())
+        };
         match outcome {
             Ok(()) => return Ok(()),
             Err(error) if is_metadata_lock_error(error.downcast_ref::<DbErr>()) => {
@@ -225,42 +244,19 @@ where
     }
 }
 
-async fn apply_call_record_metadata_update<F>(
+async fn update_call_record_metadata<'a, F>(
     db: &DatabaseConnection,
-    backend: DbBackend,
     call_id: &str,
-    compose: &F,
+    compose: F,
 ) -> anyhow::Result<()>
 where
-    F: Fn(&mut serde_json::Value),
+    F: Fn(serde_json::Value) -> serde_json::Value + Send + Sync + 'a,
 {
-    let tx = db.begin().await?;
-    let query = Entity::find().filter(Column::CallId.eq(call_id));
-    let row = if backend == DbBackend::Sqlite {
-        query.one(&tx).await?
-    } else {
-        query.lock_exclusive().one(&tx).await?
-    };
-    let Some(row) = row else {
-        // Late upload for a call without a database row: the retired SQL
-        // UPDATE matched nothing, and this path must stay a no-op.
-        tx.rollback().await?;
-        return Ok(());
-    };
-    // A stored non-object metadata (SQL NULL, scalar) starts from `{}` —
-    // `metadata_object` in the retired SQL normalized the same way.
-    let mut metadata = match row.metadata.clone() {
-        Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
-        _ => serde_json::Value::Object(Default::default()),
-    };
-    compose(&mut metadata);
-    let mut active: ActiveModel = row.into();
-    active.metadata = Set(Some(metadata));
-    active.updated_at = Set(chrono::Utc::now());
-    // The row is lock-held and was just read; the update cannot miss.
-    active.update_without_returning(&tx).await?;
-    tx.commit().await?;
-    Ok(())
+    compose_call_record_metadata(db, call_id, |metadata| {
+        let compose = &compose;
+        Box::pin(async move { anyhow::Ok(compose(metadata)) })
+    })
+    .await
 }
 
 /// Lock-contention errors worth retrying: MySQL lock wait (1205) and
@@ -354,14 +350,7 @@ pub fn merge_sipflow_fragments(
             extract(incoming),
         ],
     );
-    // PostgreSQL requires both CASE branches to have the same type, even when
-    // no fragments exist. Cast directly to preserve SQL NULL on that path.
-    let selected = if backend == DbBackend::Postgres {
-        Expr::cust_with_expr("CAST($1 AS jsonb)", selected)
-    } else {
-        selected
-    };
-    // Calls without a signaling archive keep their original metadata values,
+    // Calls without a signaling archive keep their original metadata verbatim,
     // including SQL NULL; this index must not alter unrelated CDR snapshots.
     Expr::case(has_fragments, merged).finally(selected).into()
 }
