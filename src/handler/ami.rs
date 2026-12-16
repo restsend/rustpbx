@@ -3108,10 +3108,23 @@ pub fn apply_userdata_set_local(
 }
 
 /// Terminal: read the whole user-data object of a session hosted here.
+///
+/// A session this node does not host is not found — the answer the set
+/// terminal already gives. An error status is also the only kind of answer an
+/// owner-routed fan-out skips without letting the answering node win: a node
+/// answering an empty object for somebody else's session beats the node
+/// actually hosting it. A hosted session with no object is a different fact
+/// and still reads as an empty object.
 pub fn apply_userdata_get_local(
     gateway: &RwiGatewayRef,
     session_id: &str,
 ) -> (StatusCode, serde_json::Value) {
+    if !gateway.read().meta_store.contains_key(&session_id.to_string()) {
+        return (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "message": "Call not found" }),
+        );
+    }
     let data = gateway.read().get_user_data(&session_id.to_string());
     (
         StatusCode::OK,

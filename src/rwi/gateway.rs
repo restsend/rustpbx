@@ -843,13 +843,25 @@ impl RwiGateway {
         &self,
         session_id: &SessionId,
     ) -> serde_json::Map<String, serde_json::Value> {
+        self.resolved_user_data(session_id).unwrap_or_default()
+    }
+
+    /// The object a leg of `session_id` reports, resolved through its chain
+    /// ([`Self::resolve_user_data`]). `None` when no session of the chain
+    /// holds an object; `Some` of an empty map for an explicit clear. The two
+    /// are different facts and a caller that freezes the value (the dispatch
+    /// carry) must keep them apart: a clear has to travel, "nothing" must not
+    /// be turned into one.
+    pub fn resolved_user_data(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
         let meta = self.meta_store.get_sync(session_id);
         self.resolve_user_data(
             session_id,
             meta.as_ref().and_then(|meta| meta.routing_session_id.as_deref()),
             meta.as_ref().and_then(|meta| meta.session_id.as_deref()),
         )
-        .unwrap_or_default()
     }
 
     /// The business data of a leg, from the nearest session that holds an

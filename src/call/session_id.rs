@@ -40,168 +40,154 @@ use std::sync::RwLock;
 
 use rsipstack::sip::{Header, HeadersExt, Request};
 
-/// Cross-node queue dispatch carries the dispatching (routing) session's
-/// resolved user_data so the agent-home node installs it at leg creation —
-/// an event carrying it would land AFTER the first ringing/answered
-/// callbacks (production 2026-12-11: agent callbacks with an EMPTY kz_GVPID
-/// on immediate cross-node dispatch).
+/// A cross-node agent-facing dial (queue dispatch, consult leg) carries the
+/// dispatching session's resolved user_data so the agent-home node installs
+/// it at leg creation — cluster user_data replication is fire-and-forget and
+/// can land AFTER the first ringing/answered callbacks (production
+/// 2026-12-11: agent callbacks with an EMPTY kz_GVPID on immediate
+/// cross-node dispatch).
 ///
-/// Wire channel: RFC 3326 `Reason` header with our protocol token and the
+/// Wire channel: RFC 3326 `Reason` headers with our protocol tokens and the
 /// snapshot as base64url(JSON) in the quoted `text` parameter — the same
-/// pattern as the blind-release facts. A quoted string has no length limit,
-/// and custom `X-*` headers are not allowed on the wire (protocol red line);
-/// the RFC 7433 UUI segment cannot carry this (256-octet cap vs 3.5 KB).
+/// pattern as the blind-release facts. Custom `X-*` headers are not allowed
+/// on the wire (protocol red line); the RFC 7433 UUI segment cannot carry
+/// this (256-octet cap).
 pub(super) const DISPATCH_USER_DATA_REASON_PROTOCOL: &str = "RustPBX-Dispatch-UserData";
-/// Total carry cap for the dispatch user_data snapshot. A snapshot at or
-/// below this size rides the dispatch INVITE as one or more RFC 3326 `Reason`
-/// headers (see [`DISPATCH_USER_DATA_CHUNK_BYTES`]); anything larger is
-/// simply not carried — the receiving node then resolves the call locally
-/// (own → routing → root). 32 KB bounds the retransmission amplification of
-/// a UDP dispatch INVITE while covering realistic screen-pop payloads
-/// (the historical 3.5 KB cap dropped real CRM snapshots).
-pub(crate) const DISPATCH_USER_DATA_MAX_BYTES: usize = 32_000;
-/// Binary payload per `Reason` header. One ~2.4 KB header line stays within
-/// the per-header limits of typical intermediary proxies; a single 32 KB
-/// header line would not.
-pub(crate) const DISPATCH_USER_DATA_CHUNK_BYTES: usize = 1800;
+pub(super) const DISPATCH_USER_DATA_PULL_PROTOCOL: &str = "RustPBX-Dispatch-UserData-Pull";
+/// The inter-node hop is UDP and rsipstack reads datagrams of at most 8 KiB
+/// (0.8.9 through 0.8.13), so no cap change can carry a larger object on the
+/// INVITE. An object over this cap travels by name instead: the pull header
+/// names the dispatching session, and the agent-home node fetches the
+/// object from the node hosting that session while the leg is created.
+pub(crate) const DISPATCH_USER_DATA_MAX_BYTES: usize = 3500;
 
 /// Freeze a dispatching session's resolved user_data into the dispatch
-/// INVITE. Snapshots up to [`DISPATCH_USER_DATA_MAX_BYTES`] are carried:
-/// within one chunk the header is exactly the historical single-header form
-/// (no `part` parameter, so pre-chunking receivers still read it), larger
-/// snapshots are split across several `Reason` headers carrying
-/// `part=N/total` parameters. `None` when the object is empty or over the
-/// size cap (the receiver then keeps its own resolution order — own →
-/// routing → root).
-pub(crate) fn dispatch_user_data_reason_headers(
-    data: &serde_json::Map<String, serde_json::Value>,
-) -> Vec<Header> {
+/// INVITE. An empty object is a value (an explicit clear) and travels like
+/// any other; `None` from the caller (the chain holds no object at all)
+/// carries nothing. Over the cap: the caller sends the pull header instead.
+///
+/// Wire form: one RFC 3326 `Reason` header —
+/// `RustPBX-Dispatch-UserData;text="<base64url(json)>"`.
+pub(crate) fn dispatch_user_data_reason_header(
+    data: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<Header> {
     use base64::Engine as _;
 
-    if data.is_empty() {
-        return Vec::new();
-    }
+    let data = data?;
     let body = serde_json::Value::Object(data.clone()).to_string();
     if body.len() > DISPATCH_USER_DATA_MAX_BYTES {
-        // Counted so the frequency shows whether the cap needs raising:
-        // nothing else delivers an over-cap snapshot to the agent's node.
         metrics::counter!(
             "rwi_dispatch_user_data_carry_fallback_total",
             "reason" => "over_cap"
         )
         .increment(1);
-        tracing::warn!(
+        tracing::debug!(
             size = body.len(),
             cap = DISPATCH_USER_DATA_MAX_BYTES,
-            "dispatch user_data over carry cap — not carried; the agent node resolves the call without it"
+            "dispatch user_data over carry cap — the agent node pulls it"
         );
-        return Vec::new();
+        return None;
     }
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body.as_bytes());
-    if encoded.len() <= DISPATCH_USER_DATA_CHUNK_BYTES {
-        return vec![Header::Reason(rsipstack::sip::Reason::new(format!(
-            "{DISPATCH_USER_DATA_REASON_PROTOCOL};text=\"{encoded}\""
-        )))];
-    }
-    let total = encoded.len().div_ceil(DISPATCH_USER_DATA_CHUNK_BYTES);
-    (0..total)
-        .map(|part| {
-            let slice = &encoded[part * DISPATCH_USER_DATA_CHUNK_BYTES
-                ..((part + 1) * DISPATCH_USER_DATA_CHUNK_BYTES).min(encoded.len())];
-            Header::Reason(rsipstack::sip::Reason::new(format!(
-                "{DISPATCH_USER_DATA_REASON_PROTOCOL};part={}/{total};text=\"{slice}\"",
-                part + 1
-            )))
-        })
-        .collect()
+    Some(Header::Reason(rsipstack::sip::Reason::new(format!(
+        "{DISPATCH_USER_DATA_REASON_PROTOCOL};text=\"{encoded}\""
+    ))))
 }
 
-/// One carried chunk: its `part=N/total` position (1-based) and the base64url
-/// text. `None` for the part pair on the single-header form (no parameters).
-fn carried_dispatch_chunk(reason: &rsipstack::sip::Reason) -> Option<(Option<(usize, usize)>, String)> {
+/// The pull road: the INVITE names the dispatching session and the
+/// agent-home node fetches the resolved object from the node hosting it.
+pub(crate) fn dispatch_user_data_pull_header(session_id: &str) -> Header {
+    Header::Reason(rsipstack::sip::Reason::new(format!(
+        "{DISPATCH_USER_DATA_PULL_PROTOCOL};text=\"{session_id}\""
+    )))
+}
+
+fn carried_dispatch_payload(
+    reason: &rsipstack::sip::Reason,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use base64::Engine as _;
+
     let value = reason.value().trim_start();
     let text = value
         .split_once("text=\"")
         .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?
-        .trim()
-        .to_string();
-    let part = value.split(';').find_map(|param| {
-        let (key, rest) = param.trim().split_once('=')?;
-        if !key.eq_ignore_ascii_case("part") {
-            return None;
-        }
-        let (current, total) = rest.split_once('/')?;
-        Some((current.trim().parse::<usize>().ok()?, total.trim().parse::<usize>().ok()?))
-    });
-    Some((part, text))
+        .trim();
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    parsed.as_object().cloned()
 }
 
-/// Parse the carried user_data back out of a dispatch INVITE's `Reason`
-/// headers: chunks of our protocol token reassembled in `part` order, else
-/// `None` — the receiver keeps its existing resolution order (own → routing
-/// → root). A single header without a `part` parameter is the historical
-/// pre-chunking form and is accepted as-is.
+fn carried_dispatch_pull_session(
+    reason: &rsipstack::sip::Reason,
+) -> Option<String> {
+    let value = reason.value().trim_start();
+    let text = value
+        .split_once("text=\"")
+        .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?
+        .trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Extract the carried user_data object of a dispatch INVITE: the
+/// `RustPBX-Dispatch-UserData` Reason header. A pull header alone, both
+/// roads at once, or no road at all return `None`.
 pub(crate) fn carried_dispatch_user_data(
     headers: &rsipstack::sip::Headers,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    use base64::Engine as _;
-
-    let mut chunks: Vec<(usize, usize, String)> = Vec::new();
+    let mut carry: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let mut pull = false;
     for header in headers.iter() {
-        let Header::Reason(reason) = header else {
-            continue;
-        };
-        if !reason.value().trim_start().starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL) {
-            continue;
-        }
-        let (part, text) = carried_dispatch_chunk(reason)?;
-        match part {
-            None => {
-                // The single-header form: it must be the only chunk of ours.
-                if !chunks.is_empty() {
-                    return None;
-                }
-                chunks.push((1, 1, text));
+        let Header::Reason(reason) = header else { continue };
+        let value = reason.value().trim_start();
+        if value.starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL) {
+            if carry.is_some() {
+                return None;
             }
-            Some((current, total)) => {
-                if total == 0 || current == 0 || current > total {
-                    return None;
-                }
-                chunks.push((current, total, text));
+            carry = carried_dispatch_payload(reason);
+        } else if value.starts_with(DISPATCH_USER_DATA_PULL_PROTOCOL) {
+            if pull {
+                return None;
             }
+            pull = true;
         }
     }
-    if chunks.is_empty() {
+    if pull {
         return None;
     }
-    // Every chunk must agree on the total and cover 1..=total exactly once.
-    let total = chunks[0].1;
-    if chunks.len() != total || chunks.iter().any(|(_, chunk_total, _)| *chunk_total != total) {
-        return None;
-    }
-    chunks.sort_by_key(|(current, _, _)| *current);
-    for (position, (current, _, _)) in chunks.iter().enumerate() {
-        if *current != position + 1 {
-            return None;
+    // The header exists whenever the dispatcher had a resolved object — an
+    // explicit clear (`{}`) included: the receiver installs the clear, it
+    // must not fall back to a farther session's older object.
+    carry
+}
+
+/// Whether the INVITE carries the pull road and for which dispatching
+/// session: `Some(session_id)` pulls; `None` means no pull header. A carry
+/// header present alongside the pull makes both parsers refuse (never
+/// cross the roads).
+pub(crate) fn carried_dispatch_pull_session_id(
+    headers: &rsipstack::sip::Headers,
+) -> Option<String> {
+    let mut pull: Option<String> = None;
+    let mut carry = false;
+    for header in headers.iter() {
+        let Header::Reason(reason) = header else { continue };
+        let value = reason.value().trim_start();
+        if value.starts_with(DISPATCH_USER_DATA_PULL_PROTOCOL) {
+            if pull.is_some() {
+                return None;
+            }
+            pull = carried_dispatch_pull_session(reason);
+        } else if value.starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL) {
+            if carry {
+                return None;
+            }
+            carry = true;
         }
     }
-    let mut body: Vec<u8> = Vec::with_capacity(total * DISPATCH_USER_DATA_CHUNK_BYTES);
-    for (_, _, text) in &chunks {
-        body.extend_from_slice(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(text)
-                .ok()?,
-        );
-    }
-    if body.len() > DISPATCH_USER_DATA_MAX_BYTES {
+    if carry {
         return None;
     }
-    let parsed: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    let obj = parsed.as_object()?.clone();
-    if obj.is_empty() {
-        return None;
-    }
-    Some(obj)
+    pull
 }
 /// Outgoing `Session-ID` header wire format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -1494,92 +1480,75 @@ mod tests {
         let mut data = serde_json::Map::new();
         data.insert("kz_GVPID".into(), serde_json::json!("s_1700000634"));
         data.insert("kz_connid".into(), serde_json::json!("conn-1"));
-        let headers = dispatch_user_data_reason_headers(&data);
-        assert_eq!(headers.len(), 1, "a small snapshot is a single header");
-        // RFC 3326 Reason header with our protocol token (no custom X-*).
-        let rsipstack::sip::Header::Reason(reason) = &headers[0] else {
+        let header =
+            dispatch_user_data_reason_header(Some(&data)).expect("small object carries");
+        let rsipstack::sip::Header::Reason(reason) = &header else {
             panic!("dispatch carry must be a Reason header");
         };
-        assert!(reason
-            .value()
-            .starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL));
-        // No `part` parameter on the single-header form: pre-chunking
-        // receivers keep reading it unchanged (mixed-version safety).
-        assert!(!reason.value().contains("part="));
-        let carried = carried_dispatch_user_data(&rsipstack::sip::Headers::from(
-            headers.clone(),
-        ))
-        .expect("roundtrip");
+        assert!(reason.value().starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL));
+        let carried = carried_dispatch_user_data(&rsipstack::sip::Headers::from(vec![header]))
+            .expect("roundtrip");
         assert_eq!(&carried, &data);
 
-        // Empty object: nothing to carry.
-        assert!(dispatch_user_data_reason_headers(&serde_json::Map::new()).is_empty());
+        // No object at all: nothing to carry (the caller distinguishes).
+        assert!(dispatch_user_data_reason_header(None).is_none());
 
-        // Over the carry cap: not carried (the metric counts it).
+        // Over the carry cap: None — the caller sends the pull header instead
+        // (the metric counts it).
         let mut huge = serde_json::Map::new();
         huge.insert(
             "blob".into(),
             serde_json::json!("x".repeat(DISPATCH_USER_DATA_MAX_BYTES)),
         );
-        assert!(dispatch_user_data_reason_headers(&huge).is_empty());
+        assert!(dispatch_user_data_reason_header(Some(&huge)).is_none());
         assert!(
             carried_dispatch_user_data(&rsipstack::sip::Headers::from(vec![])).is_none(),
             "no carry header = no user data"
         );
     }
 
-    /// A snapshot between the old 3.5 KB cap and the new one is split across
-    /// `part=N/total` Reason headers and reassembled in order.
+    /// An explicit clear (`{}`) is a value and travels: the agent leg must
+    /// stay pinned to the cleared object, not fall back to a farther
+    /// session's older one.
     #[test]
-    fn oversize_dispatch_user_data_carries_in_chunks() {
-        let mut data = serde_json::Map::new();
-        data.insert(
-            "blob".into(),
-            serde_json::json!("x".repeat(12_000)),
-        );
-        let headers = dispatch_user_data_reason_headers(&data);
-        assert!(
-            headers.len() > 1,
-            "a 12 KB snapshot must not fit one chunk header"
-        );
-        for (position, header) in headers.iter().enumerate() {
-            let rsipstack::sip::Header::Reason(reason) = header else {
-                panic!("chunks are Reason headers");
-            };
-            let expected = format!("part={}/{}", position + 1, headers.len());
-            assert!(
-                reason.value().contains(&expected),
-                "chunk {} carries its position: {}",
-                position + 1,
-                reason.value()
-            );
-        }
-        let carried = carried_dispatch_user_data(&rsipstack::sip::Headers::from(headers))
-            .expect("chunked roundtrip");
-        assert_eq!(&carried, &data);
+    fn an_explicit_clear_travels_like_any_object() {
+        let cleared = serde_json::Map::new();
+        let header =
+            dispatch_user_data_reason_header(Some(&cleared)).expect("a clear carries");
+        let rsipstack::sip::Header::Reason(reason) = &header else {
+            panic!("a clear carries as a Reason header");
+        };
+        // The carried object is the clear itself: base64url of "{}" = "e30".
+        assert!(reason.value().contains("text=\"e30\""), "{}", reason.value());
+        let carried =
+            carried_dispatch_user_data(&rsipstack::sip::Headers::from(vec![header]))
+                .expect("the clear travels as the carried object");
+        assert!(carried.is_empty(), "the carried object IS the clear");
     }
 
-    /// A dropped chunk leaves the reassembly incomplete: the receiver refuses
-    /// the whole snapshot rather than installing a truncated one.
+    /// The pull road names the dispatching session; a receiver reads it
+    /// back. A carry header on the same INVITE makes both parsers refuse
+    /// (never cross the roads).
     #[test]
-    fn an_incomplete_chunk_set_is_refused() {
-        let mut data = serde_json::Map::new();
-        data.insert("blob".into(), serde_json::json!("y".repeat(8_000)));
-        let headers = dispatch_user_data_reason_headers(&data);
-        assert!(headers.len() > 2);
-        // Drop the middle chunk.
-        let mut broken: Vec<rsipstack::sip::Header> = headers.clone();
-        broken.remove(1);
-        assert!(carried_dispatch_user_data(&rsipstack::sip::Headers::from(broken)).is_none());
-        // Duplicate the first chunk (wrong count and duplicated position).
-        let duplicated: Vec<rsipstack::sip::Header> = vec![
-            headers[0].clone(),
-            headers[0].clone(),
-            headers[headers.len() - 1].clone(),
-        ];
-        assert!(
-            carried_dispatch_user_data(&rsipstack::sip::Headers::from(duplicated)).is_none(),
-            "duplicated chunks are not a reassembly"
+    fn pull_header_roundtrips_the_session_id() {
+        let header = dispatch_user_data_pull_header("sess-dispatch-1");
+        let rsipstack::sip::Header::Reason(reason) = &header else {
+            panic!("the pull road is a Reason header");
+        };
+        assert!(reason.value().starts_with(DISPATCH_USER_DATA_PULL_PROTOCOL));
+        assert_eq!(
+            carried_dispatch_pull_session_id(&rsipstack::sip::Headers::from(vec![header]))
+                .as_deref(),
+            Some("sess-dispatch-1")
         );
+        let carry =
+            dispatch_user_data_reason_header(Some(&serde_json::Map::new())).unwrap();
+        let both = rsipstack::sip::Headers::from(vec![
+            carry,
+            dispatch_user_data_pull_header("sess-dispatch-1"),
+        ]);
+        assert!(carried_dispatch_user_data(&both).is_none());
+        assert!(carried_dispatch_pull_session_id(&both).is_none());
     }
+
 }
