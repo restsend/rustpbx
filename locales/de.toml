@@ -51,6 +51,8 @@ save_changes = "Änderungen speichern"
 saving = "Wird gespeichert…"
 deleting = "Wird gelöscht…"
 add = "Hinzufügen"
+active = "Aktiv"
+system = "System"
 
 [nav]
 dashboard = "Dashboard"
@@ -895,6 +897,7 @@ pagination_showing = "{from}–{to} von {total}"
 pagination_prev = "Zurück"
 pagination_page = "Seite"
 pagination_next = "Weiter"
+sort_sip_trunks = "SIP-Trunks sortieren"
 sort_updated_newest = "Aktualisiert · Neueste zuerst"
 sort_updated_oldest = "Aktualisiert · Älteste zuerst"
 sort_name_az = "Name · A → Z"
@@ -1181,6 +1184,7 @@ filter_only_transcribed = "Nur transkribierte"
 filter_all_legs = "Alle Anruf-Legs"
 filter_departments = "Abteilungen"
 filter_sip_trunks = "SIP-Trunks"
+filter_outbound_sip_trunks = "Ausgehende Trunks"
 filter_billing_status = "Abrechnungsstatus"
 filter_caller = "Anrufer"
 filter_callee = "Angerufener"
@@ -2454,6 +2458,9 @@ internal = "Internes SIP"
 
 [rtp]
 "provider.net" = "Provider-Netz (RTP)"
+
+[errors]
+network = "Netzwerkfehler"
 
 [errors.proxy]
 rtp_timeout = "RTP-Inaktivitäts-Zeitüberschreitung"

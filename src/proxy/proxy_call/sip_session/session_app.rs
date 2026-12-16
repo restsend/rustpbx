@@ -970,17 +970,42 @@ impl SipSession {
                 Err(error) => CommandResult::failure(error.to_string()),
             };
         }
+        let conference_id = (app_name == "conference").then(|| {
+            params
+                .as_ref()
+                .and_then(|p| p.get("id").and_then(|v| v.as_str()))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("conf-{}", self.id.0))
+        });
+        // ConferenceApp always answers in `on_enter` (which runs in a spawned
+        // task). Queue `Answer` synchronously here via `auto_answer` so that
+        // `JoinConference` queued immediately below is guaranteed to run AFTER
+        // the caller leg is Connected even when the caller passed `auto_answer: false`
+        // (e.g. RWI `app.chain`).
+        let effective_auto_answer = auto_answer || conference_id.is_some();
         let result = if let Some(context) = route_context {
             self.app_runtime
-                .start_app_with_route_context(&app_name, params, auto_answer, context)
+                .start_app_with_route_context(&app_name, params, effective_auto_answer, context)
                 .await
         } else {
             self.app_runtime
-                .start_app(&app_name, params, auto_answer)
+                .start_app(&app_name, params, effective_auto_answer)
                 .await
         };
         match result {
             Ok(()) => {
+                if let Some(conf_id) = conference_id {
+                    // Mirror the DialplanFlow::Application path: ConferenceApp::on_enter
+                    // only queues Answer, so queue JoinConference right behind it —
+                    // command ordering guarantees the caller leg is Connected (media
+                    // tracks exist) when the join runs.
+                    Self::send_or_log_cmd(
+                        &self.cmd_tx,
+                        crate::call::domain::CallCommand::JoinConference { conf_id },
+                        "queue JoinConference",
+                        &self.context.session_id.to_string(),
+                    );
+                }
                 self.bind_suspended_ivr_exec_to_current_app().await;
                 self.sync_rtp_timeout_pause();
                 CommandResult::success()

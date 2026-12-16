@@ -157,13 +157,23 @@ fn normalize_generates_missing_ids() {
     let json = serde_json::json!({
         "action": "call.originate",
         "action_id": "a4",
-        "params": {"destination": "sip:1001@x"},
+        "params": {
+            "destination": "sip:1001@x",
+            "extra_headers": {
+                "X-Custom": "value"
+            }
+        },
     });
     let mut req: RwiRequest = serde_json::from_value(json).unwrap();
     req.payload.normalize();
     match req.payload {
         rustpbx::rwi::session::RwiCommandPayload::Originate(r) => {
             assert!(!r.call_id.is_empty(), "call_id must be generated");
+            assert_eq!(
+                r.extra_headers.get("X-Custom").map(String::as_str),
+                Some("value"),
+                "extra_headers must be preserved"
+            );
         }
         other => panic!("wrong variant: {other:?}"),
     }

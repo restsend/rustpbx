@@ -691,10 +691,14 @@ pub enum CallCommand {
         reply: oneshot::Sender<std::result::Result<DeviceDialTarget, String>>,
     },
 
-    /// Join a conference mixer (for attended-transfer or 3-way calling)
+    /// Join a conference mixer (for supervisor monitor, attended-transfer, or 3-way calling)
     JoinMixer {
         /// Mixer ID / conference room ID
         mixer_id: String,
+        /// When true (e.g. `supervisor.listen`), mute this participant's uplink
+        /// in the mixer immediately after joining so it hears the mix without
+        /// being heard.
+        muted: bool,
     },
 
     /// Join a specific leg of this session into a conference mixer.

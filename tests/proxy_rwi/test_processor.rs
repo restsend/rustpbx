@@ -799,6 +799,7 @@ async fn test_originate_no_server_returns_error() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: None,
                 record: None,
             },
@@ -827,6 +828,7 @@ async fn test_originate_invalid_destination_returns_error() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: None,
                 record: None,
             },
@@ -890,6 +892,7 @@ async fn test_originate_routes_when_enabled_and_reject_aborts() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: Some(true),
                 record: None,
             },
@@ -965,6 +968,7 @@ async fn test_originate_explicit_trunk_skips_route() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: Some("gw1".to_string()),
+                network_profile_id: None,
                 route_originated_calls: Some(true),
                 record: None,
             },
@@ -1038,6 +1042,7 @@ async fn test_originate_route_table_stamps_trunk_correlation_header() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: Some(true),
                 record: None,
             },
@@ -1057,6 +1062,156 @@ async fn test_originate_route_table_stamps_trunk_correlation_header() {
     assert!(
         invite.contains(&format!("\r\nx-gsession-id: {ROOT}")),
         "route-table originate must stamp the selected trunk's header: {invite}"
+    );
+}
+
+#[tokio::test]
+async fn test_originate_network_profile_id_overrides_default_profile() {
+    use crate::common::e2e_test_server::E2eTestServer;
+    use rustpbx::config::{NetworkProfile, ProxyConfig};
+
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = format!("sip:callee@{}", socket.local_addr().unwrap());
+
+    let server = E2eTestServer::start_with_config(ProxyConfig::default())
+        .await
+        .expect("start e2e server");
+    let lan_profile = NetworkProfile {
+        id: "lan".to_string(),
+        label: None,
+        description: None,
+        external_ip: Some("10.11.0.10".to_string()),
+        auto_external_ip: None,
+        sip_external_ip: Some("10.11.0.10".to_string()),
+        auto_sip_external_ip: None,
+        local_networks: Vec::new(),
+        contact_lan_use_bind: false,
+        sip_contact_always_bind: false,
+        bind_ip: Some("127.0.0.1".to_string()),
+        rtp_start_port: Some(41100),
+        rtp_end_port: Some(41110),
+    };
+    let wan_profile = NetworkProfile {
+        id: "wan".to_string(),
+        label: None,
+        description: None,
+        external_ip: Some("198.51.100.10".to_string()),
+        auto_external_ip: None,
+        sip_external_ip: Some("198.51.100.10".to_string()),
+        auto_sip_external_ip: None,
+        local_networks: Vec::new(),
+        contact_lan_use_bind: false,
+        sip_contact_always_bind: false,
+        bind_ip: Some("127.0.0.1".to_string()),
+        rtp_start_port: Some(41200),
+        rtp_end_port: Some(41210),
+    };
+    server
+        .server_ref
+        .network_profiles
+        .store(Arc::new(vec![lan_profile.clone(), wan_profile]));
+    server
+        .server_ref
+        .default_network_profile
+        .store(Arc::new(lan_profile));
+
+    let processor = RwiCommandProcessor::new(
+        Arc::new(ActiveProxyCallRegistry::new()),
+        Arc::new(RwLock::new(RwiGateway::new())),
+        Arc::new(ConferenceManager::new()),
+    )
+    .with_sip_server(server.server_ref.clone());
+
+    let result = processor
+        .process_command(RwiCommandPayload::Originate(
+            rustpbx::rwi::session::OriginateRequest {
+                session_id: None,
+                call_id: "originate-wan-profile".into(),
+                destination,
+                caller_id: None,
+                timeout_secs: Some(2),
+                extra_headers: std::collections::HashMap::new(),
+                agent: None,
+                trunk: None,
+                network_profile_id: Some("wan".into()),
+                route_originated_calls: None,
+                record: None,
+            },
+        ))
+        .await;
+    assert!(result.is_ok(), "originate with wan profile failed: {result:?}");
+
+    let mut buffer = [0u8; 8192];
+    let (size, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        socket.recv_from(&mut buffer),
+    )
+    .await
+    .expect("originate INVITE must reach destination")
+    .expect("UDP receive");
+    let invite = String::from_utf8_lossy(&buffer[..size]);
+    assert!(
+        invite.contains("Contact: <sip:") && invite.contains("198.51.100.10"),
+        "Contact must advertise wan sip_external_ip, got:\n{invite}"
+    );
+    assert!(
+        invite.contains("IN IP4 198.51.100.10"),
+        "SDP must advertise wan external_ip, got:\n{invite}"
+    );
+    let audio_port: u16 = invite
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("m=audio ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|p| p.parse().ok())
+        })
+        .expect("INVITE SDP must have m=audio port");
+    assert!(
+        (41200..=41210).contains(&audio_port),
+        "RTP port {audio_port} must come from wan profile range 41200..=41210:\n{invite}"
+    );
+    assert!(
+        !invite.contains("10.11.0.10"),
+        "default lan profile IP must not leak into wan-overridden INVITE:\n{invite}"
+    );
+}
+
+#[tokio::test]
+async fn test_originate_unknown_network_profile_id_returns_error() {
+    use crate::common::e2e_test_server::E2eTestServer;
+    use rustpbx::config::ProxyConfig;
+
+    let server = E2eTestServer::start_with_config(ProxyConfig::default())
+        .await
+        .expect("start e2e server");
+    let processor = RwiCommandProcessor::new(
+        Arc::new(ActiveProxyCallRegistry::new()),
+        Arc::new(RwLock::new(RwiGateway::new())),
+        Arc::new(ConferenceManager::new()),
+    )
+    .with_sip_server(server.server_ref.clone());
+
+    let result = processor
+        .process_command(RwiCommandPayload::Originate(
+            rustpbx::rwi::session::OriginateRequest {
+                session_id: None,
+                call_id: "originate-bad-profile".into(),
+                destination: "sip:callee@127.0.0.1:5099".into(),
+                caller_id: None,
+                timeout_secs: Some(2),
+                extra_headers: std::collections::HashMap::new(),
+                agent: None,
+                trunk: None,
+                network_profile_id: Some("does-not-exist".into()),
+                route_originated_calls: None,
+                record: None,
+            },
+        ))
+        .await;
+    let err = result.expect_err("unknown network_profile_id must fail synchronously");
+    assert!(
+        err.to_string().contains("unknown network_profile_id"),
+        "unexpected error: {err}"
     );
 }
 
@@ -1146,6 +1301,7 @@ async fn test_originate_agent_click_to_call_emits_agent_attributed_call_events()
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: None,
                 record: None,
             },
@@ -1362,6 +1518,7 @@ async fn test_originate_provisionals_emit_call_ringing_with_early_media_flag() {
                 extra_headers: std::collections::HashMap::new(),
                 agent: None,
                 trunk: None,
+                network_profile_id: None,
                 route_originated_calls: None,
                 record: None,
             },
@@ -3290,6 +3447,433 @@ async fn test_queue_assign_agent_success() {
         })
         .await;
     assert!(result.is_ok());
+}
+
+/// Issue #325: two calls routed to `app = "rwi"` (`auto_answer = false`),
+/// answered via RWI `call.answer`, then chained into the same conference via
+/// RWI `app.chain("conference", {"id": "conf-8801"})` must actually join the
+/// conference mixer and exchange audio in both directions.
+#[tokio::test]
+async fn test_rwi_app_chain_conference_joins_mixer_and_exchanges_audio() {
+    use crate::common::e2e_test_server::{E2eTestServer, E2eTestServerInject};
+    use crate::common::rtp_utils::{RtpEndpoint, extract_media_endpoint};
+    use rustpbx::config::ProxyConfig;
+    use rustpbx::proxy::routing::{MatchConditions, RouteAction, RouteRule};
+
+    let mut config = ProxyConfig::default();
+    config.media_proxy = rustpbx::config::MediaProxyMode::All;
+    config.routes = Some(vec![RouteRule {
+        name: "rwi-conf-entry".to_string(),
+        priority: 100,
+        match_conditions: MatchConditions {
+            request_uri_user: Some("^8801$".to_string()),
+            ..Default::default()
+        },
+        action: RouteAction {
+            app: Some("rwi".to_string()),
+            auto_answer: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }]);
+
+    let gateway: Arc<RwLock<RwiGateway>> = Arc::new(RwLock::new(RwiGateway::new()));
+    let inject = E2eTestServerInject {
+        rwi_gateway: Some(gateway.clone()),
+        ..Default::default()
+    };
+    let server = E2eTestServer::start_with_inject(config, inject)
+        .await
+        .expect("start e2e server");
+
+    let processor = RwiCommandProcessor::new(
+        server.server_ref.active_call_registry.clone(),
+        gateway.clone(),
+        server.server_ref.conference_manager.clone(),
+    )
+    .with_sip_server(server.server_ref.clone());
+
+    let conf_id = "conf-8801".to_string();
+    processor
+        .process_command(RwiCommandPayload::ConferenceCreate(
+            ConferenceCreateRequest {
+                conf_id: conf_id.clone(),
+                max_members: Some(20),
+                host_call_id: None,
+                max_duration_secs: None,
+            },
+        ))
+        .await
+        .expect("conference.create must succeed");
+
+    let alice = server.create_ua("alice").await.expect("create alice UA");
+    let bob = server.create_ua("bob").await.expect("create bob UA");
+    let alice_rtp = RtpEndpoint::bind(0).await.expect("bind alice rtp");
+    let bob_rtp = RtpEndpoint::bind(0).await.expect("bind bob rtp");
+    alice_rtp.start_receiving();
+    bob_rtp.start_receiving();
+
+    let alice_sdp =
+        crate::common::test_helpers::pcmu_sdp("127.0.0.1", alice_rtp.local_port().unwrap());
+    let bob_sdp =
+        crate::common::test_helpers::pcmu_sdp("127.0.0.1", bob_rtp.local_port().unwrap());
+
+    async fn dial_answer_and_chain(
+        server_ref: &rustpbx::proxy::server::SipServerRef,
+        processor: &RwiCommandProcessor,
+        ua: &crate::common::test_ua::TestUa,
+        sdp: String,
+        conf_id: &str,
+        expected_count: usize,
+        prev_id: Option<&str>,
+    ) -> (rsipstack::dialog::DialogId, String, std::net::SocketAddr) {
+        let invite_fut = ua.make_call("8801", Some(sdp));
+        let answer_and_chain = async {
+            let call_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let calls = server_ref.active_call_registry.session_ids();
+                    if calls.len() >= expected_count {
+                        if let Some(id) = calls
+                            .into_iter()
+                            .find(|id| prev_id != Some(id.as_str()))
+                        {
+                            return id;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("inbound call must appear in active_call_registry");
+
+            processor
+                .process_command(RwiCommandPayload::Answer {
+                    call_id: call_id.clone(),
+                })
+                .await
+                .expect("call.answer must succeed");
+
+            call_id
+        };
+
+        let (dialog_res, call_id) = tokio::join!(invite_fut, answer_and_chain);
+        let dialog_id = dialog_res.expect("UA call to 8801 must be answered");
+        let remote_sdp = ua
+            .get_negotiated_answer_sdp(&dialog_id)
+            .await
+            .expect("answered call must have remote SDP");
+        let remote_addr =
+            extract_media_endpoint(&remote_sdp).expect("remote SDP must have RTP endpoint");
+
+        processor
+            .process_command(RwiCommandPayload::AppChain {
+                call_id: call_id.clone(),
+                app_name: "conference".to_string(),
+                params: Some(serde_json::json!({ "id": conf_id })),
+            })
+            .await
+            .expect("app.chain to conference must succeed");
+
+        (dialog_id, call_id, remote_addr)
+    }
+
+    let (alice_dialog, alice_call_id, alice_remote) = dial_answer_and_chain(
+        &server.server_ref,
+        &processor,
+        &alice,
+        alice_sdp,
+        &conf_id,
+        1,
+        None,
+    )
+    .await;
+    let (bob_dialog, _bob_call_id, bob_remote) = dial_answer_and_chain(
+        &server.server_ref,
+        &processor,
+        &bob,
+        bob_sdp,
+        &conf_id,
+        2,
+        Some(&alice_call_id),
+    )
+    .await;
+
+    // Wait briefly for both JoinConference commands to establish the mixer bridges.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    // Non-silent PCMU frames (alternating +amplitude / -amplitude µ-law samples).
+    let tone_a: Vec<u8> = (0..160).map(|i| if (i / 8) % 2 == 0 { 0x10 } else { 0x90 }).collect();
+    let tone_b: Vec<u8> = (0..160).map(|i| if (i / 5) % 2 == 0 { 0x20 } else { 0xA0 }).collect();
+    let packets_a = vec![tone_a; 40];
+    let packets_b = vec![tone_b; 40];
+
+    let (res_a, res_b) = tokio::join!(
+        alice_rtp.send_pcmu_blocking(alice_remote, packets_a, 20),
+        bob_rtp.send_pcmu_blocking(bob_remote, packets_b, 20),
+    );
+    res_a.expect("alice send rtp");
+    res_b.expect("bob send rtp");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let alice_rx = alice_rtp.captured_pcmu_payloads();
+    let bob_rx = bob_rtp.captured_pcmu_payloads();
+
+    let has_non_silence = |payloads: &[Vec<u8>]| {
+        payloads.iter().any(|p| {
+            p.iter()
+                .any(|&b| b != 0xFF && b != 0x7F && b != 0xFE && b != 0x7E)
+        })
+    };
+
+    assert!(
+        !alice_rx.is_empty() && has_non_silence(&alice_rx),
+        "alice must receive mixed PCMU audio from bob in conference (got {} packets)",
+        alice_rx.len()
+    );
+    assert!(
+        !bob_rx.is_empty() && has_non_silence(&bob_rx),
+        "bob must receive mixed PCMU audio from alice in conference (got {} packets)",
+        bob_rx.len()
+    );
+
+    let _ = alice.hangup(&alice_dialog).await;
+    let _ = bob.hangup(&bob_dialog).await;
+    alice_rtp.stop();
+    bob_rtp.stop();
+    server.stop();
+}
+
+/// Issue #326: cross-session RWI `supervisor.listen` must:
+/// 1. Bridge EVERY active leg (caller + callee) of the target call into the
+///    supervisor mixer so the original call keeps two-way audio.
+/// 2. Bridge the supervisor's single-leg inbound RWI session (`caller` leg)
+///    into the mixer so the supervisor hears the target call.
+/// 3. Mute the supervisor's uplink in the mixer so neither caller nor callee
+///    hears the supervisor.
+#[tokio::test]
+async fn test_rwi_supervisor_listen_cross_session_preserves_call_audio_and_mutes_supervisor() {
+    use crate::common::e2e_test_server::{E2eTestServer, E2eTestServerInject};
+    use crate::common::rtp_utils::{RtpEndpoint, extract_media_endpoint};
+    use crate::common::test_ua::TestUaEvent;
+    use rustpbx::config::ProxyConfig;
+    use rustpbx::proxy::routing::{MatchConditions, RouteAction, RouteRule};
+
+    let mut config = ProxyConfig::default();
+    config.media_proxy = rustpbx::config::MediaProxyMode::All;
+    config.routes = Some(vec![RouteRule {
+        name: "rwi-supervisor-entry".to_string(),
+        priority: 100,
+        match_conditions: MatchConditions {
+            request_uri_user: Some("^8802$".to_string()),
+            ..Default::default()
+        },
+        action: RouteAction {
+            app: Some("rwi".to_string()),
+            auto_answer: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }]);
+
+    let gateway: Arc<RwLock<RwiGateway>> = Arc::new(RwLock::new(RwiGateway::new()));
+    let inject = E2eTestServerInject {
+        rwi_gateway: Some(gateway.clone()),
+        ..Default::default()
+    };
+    let server = E2eTestServer::start_with_inject(config, inject)
+        .await
+        .expect("start e2e server");
+
+    let processor = RwiCommandProcessor::new(
+        server.server_ref.active_call_registry.clone(),
+        gateway.clone(),
+        server.server_ref.conference_manager.clone(),
+    )
+    .with_sip_server(server.server_ref.clone());
+
+    let alice = server.create_ua("alice").await.expect("create alice UA");
+    let bob = server.create_ua("bob").await.expect("create bob UA");
+    let sup = server.create_ua("charlie").await.expect("create supervisor UA");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let alice_rtp = RtpEndpoint::bind(0).await.expect("bind alice rtp");
+    let bob_rtp = RtpEndpoint::bind(0).await.expect("bind bob rtp");
+    let sup_rtp = RtpEndpoint::bind(0).await.expect("bind supervisor rtp");
+    alice_rtp.start_receiving();
+    bob_rtp.start_receiving();
+    sup_rtp.start_receiving();
+
+    let alice_sdp =
+        crate::common::test_helpers::pcmu_sdp("127.0.0.1", alice_rtp.local_port().unwrap());
+    let bob_sdp =
+        crate::common::test_helpers::pcmu_sdp("127.0.0.1", bob_rtp.local_port().unwrap());
+    let sup_sdp =
+        crate::common::test_helpers::pcmu_sdp("127.0.0.1", sup_rtp.local_port().unwrap());
+
+    // 1. Establish target call: alice -> bob
+    let alice_call_fut = alice.make_call("bob", Some(alice_sdp));
+    let bob_answer_fut = async {
+        for _ in 0..100 {
+            for event in bob.process_dialog_events().await.expect("bob events") {
+                if let TestUaEvent::IncomingCall(id, offer) = event {
+                    bob.answer_call(&id, Some(bob_sdp.clone()))
+                        .await
+                        .expect("bob answers");
+                    return (id, offer);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("bob never received INVITE from alice");
+    };
+    let (alice_dialog_res, (bob_dialog, bob_offer)) = tokio::join!(alice_call_fut, bob_answer_fut);
+    let alice_dialog = alice_dialog_res.expect("alice call answered");
+    let alice_remote = extract_media_endpoint(
+        &alice
+            .get_negotiated_answer_sdp(&alice_dialog)
+            .await
+            .expect("alice answer SDP"),
+    )
+    .expect("alice remote RTP");
+    let bob_remote = extract_media_endpoint(&bob_offer.expect("bob offer SDP"))
+        .expect("bob remote RTP");
+
+    let target_call_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let ids = server.server_ref.active_call_registry.session_ids();
+            if let Some(id) = ids.into_iter().next() {
+                return id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("target call must be registered");
+
+    // 2. Establish supervisor leg via `app = "rwi"` (`auto_answer = false`) + RWI `call.answer`
+    let sup_call_fut = sup.make_call("8802", Some(sup_sdp));
+    let sup_answer_fut = async {
+        let sup_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let ids = server.server_ref.active_call_registry.session_ids();
+                if let Some(id) = ids.into_iter().find(|id| id != &target_call_id) {
+                    return id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("supervisor call must be registered");
+        processor
+            .process_command(RwiCommandPayload::Answer {
+                call_id: sup_id.clone(),
+            })
+            .await
+            .expect("supervisor call.answer must succeed");
+        sup_id
+    };
+    let (sup_dialog_res, sup_call_id) = tokio::join!(sup_call_fut, sup_answer_fut);
+    let sup_dialog = sup_dialog_res.expect("supervisor call answered");
+    let sup_remote = extract_media_endpoint(
+        &sup.get_negotiated_answer_sdp(&sup_dialog)
+            .await
+            .expect("supervisor answer SDP"),
+    )
+    .expect("supervisor remote RTP");
+
+    // 3. Issue cross-session `supervisor.listen`
+    processor
+        .process_command(RwiCommandPayload::SupervisorListen {
+            supervisor_call_id: sup_call_id.clone(),
+            target_call_id: target_call_id.clone(),
+        })
+        .await
+        .expect("supervisor.listen must succeed");
+
+    // Allow JoinMixer command on supervisor session to establish bridge + mute.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let is_non_silence = |payload: &[u8]| {
+        payload
+            .iter()
+            .any(|&b| b != 0xFF && b != 0x7F && b != 0xFE && b != 0x7E)
+    };
+    let tone_a: Vec<u8> = (0..160).map(|i| if (i / 8) % 2 == 0 { 0x10 } else { 0x90 }).collect();
+    let tone_b: Vec<u8> = (0..160).map(|i| if (i / 5) % 2 == 0 { 0x20 } else { 0xA0 }).collect();
+    let tone_sup: Vec<u8> = (0..160).map(|i| if (i / 3) % 2 == 0 { 0x08 } else { 0x88 }).collect();
+    let silence = vec![0xFFu8; 160];
+
+    // Phase 1: alice & bob send audio, supervisor sends silence ->
+    // alice, bob, AND supervisor must all receive non-silent PCMU audio.
+    let (r1, r2, r3) = tokio::join!(
+        alice_rtp.send_pcmu_blocking(alice_remote, vec![tone_a; 35], 20),
+        bob_rtp.send_pcmu_blocking(bob_remote, vec![tone_b; 35], 20),
+        sup_rtp.send_pcmu_blocking(sup_remote, vec![silence.clone(); 35], 20),
+    );
+    r1.expect("alice rtp");
+    r2.expect("bob rtp");
+    r3.expect("sup rtp");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let alice_p1 = alice_rtp.captured_pcmu_payloads();
+    let bob_p1 = bob_rtp.captured_pcmu_payloads();
+    let sup_p1 = sup_rtp.captured_pcmu_payloads();
+    assert!(
+        alice_p1.iter().any(|p| is_non_silence(p)),
+        "alice must still hear bob during supervisor.listen (got {} packets)",
+        alice_p1.len()
+    );
+    assert!(
+        bob_p1.iter().any(|p| is_non_silence(p)),
+        "bob must still hear alice during supervisor.listen (got {} packets)",
+        bob_p1.len()
+    );
+    let confs = server.server_ref.conference_server.list_conferences_detail().await;
+    assert!(
+        sup_p1.iter().any(|p| is_non_silence(p)),
+        "supervisor must hear mixed target call audio (got {} packets); confs={confs:?}",
+        sup_p1.len()
+    );
+
+    // Phase 2: drain mixer jitter buffer with silence from all 3, then ONLY
+    // supervisor sends loud audio -> neither alice nor bob may hear supervisor.
+    let _ = tokio::join!(
+        alice_rtp.send_pcmu_blocking(alice_remote, vec![silence.clone(); 15], 20),
+        bob_rtp.send_pcmu_blocking(bob_remote, vec![silence.clone(); 15], 20),
+        sup_rtp.send_pcmu_blocking(sup_remote, vec![silence.clone(); 15], 20),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let alice_before_p2 = alice_rtp.captured_pcmu_payloads().len();
+    let bob_before_p2 = bob_rtp.captured_pcmu_payloads().len();
+
+    let (r1, r2, r3) = tokio::join!(
+        alice_rtp.send_pcmu_blocking(alice_remote, vec![silence.clone(); 30], 20),
+        bob_rtp.send_pcmu_blocking(bob_remote, vec![silence; 30], 20),
+        sup_rtp.send_pcmu_blocking(sup_remote, vec![tone_sup; 30], 20),
+    );
+    r1.expect("alice silence");
+    r2.expect("bob silence");
+    r3.expect("sup tone");
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let alice_p2 = &alice_rtp.captured_pcmu_payloads()[alice_before_p2..];
+    let bob_p2 = &bob_rtp.captured_pcmu_payloads()[bob_before_p2..];
+    assert!(
+        !alice_p2.iter().any(|p| is_non_silence(p)),
+        "alice must NOT hear muted supervisor during supervisor.listen"
+    );
+    assert!(
+        !bob_p2.iter().any(|p| is_non_silence(p)),
+        "bob must NOT hear muted supervisor during supervisor.listen"
+    );
+
+    let _ = sup.hangup(&sup_dialog).await;
+    let _ = alice.hangup(&alice_dialog).await;
+    let _ = bob.hangup(&bob_dialog).await;
+    alice_rtp.stop();
+    bob_rtp.stop();
+    sup_rtp.stop();
+    server.stop();
 }
 
 
