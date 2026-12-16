@@ -177,6 +177,12 @@ impl Drop for RwiCallRecordGuardInner {
     }
 }
 
+/// Cross-node replication hook for session user data: the e2e harness
+/// simulates the cluster's replication by forwarding every local write to
+/// the peer gateway (`Some(object)` = upsert, `None` = removal). Production
+/// wiring stays node-local (#11) — today only the e2e harness installs this.
+pub type UserDataSyncHook = std::sync::Arc<dyn Fn(&SessionId, Option<serde_json::Value>) + Send + Sync>;
+
 pub struct RwiGateway {
     sessions: HashMap<SessionId, Arc<RwLock<RwiSession>>>,
     /// Per-session WebSocket event senders.
@@ -223,6 +229,8 @@ pub struct RwiGateway {
     /// deployments without the CC addon — priority updates keep their
     /// legacy no-op-success behavior.
     shared_queue_db: Option<sea_orm::DatabaseConnection>,
+    /// Replication plumbing (see [`UserDataSyncHook`]).
+    user_data_sync: Option<UserDataSyncHook>,
 }
 
 #[derive(Debug)]
@@ -275,6 +283,7 @@ impl RwiGateway {
     pub fn with_config(max_cache_size: usize, max_cache_age_secs: u64) -> Self {
         let (event_tap, _) = broadcast::channel(512);
         Self {
+            user_data_sync: None,
             sessions: HashMap::new(),
             session_event_senders: HashMap::new(),
             context_subscriptions: HashMap::new(),
@@ -341,6 +350,14 @@ impl RwiGateway {
     /// Does NOT re-broadcast (avoids a replication storm) and does NOT emit a
     /// `call_userdata_updated` event (peers observe the change silently, then
     /// enrich their own subsequent events with it).
+    /// Install (or clear) the cross-node replication hook: every successful
+    /// [`Self::set_user_data`] / [`Self::remove_user_data`] publishes through
+    /// it. Installed today only by the e2e harness (production keeps user
+    /// data node-local); the hook fires after the local change is applied.
+    pub fn set_user_data_sync(&mut self, hook: Option<UserDataSyncHook>) {
+        self.user_data_sync = hook;
+    }
+
     pub fn apply_remote_user_data(
         &mut self,
         session_id: &SessionId,
@@ -819,6 +836,9 @@ impl RwiGateway {
         }
         self.user_data
             .insert(session_id.clone(), SessionUserData::new(data.clone()));
+        if let Some(hook) = &self.user_data_sync {
+            hook(session_id, Some(serde_json::Value::Object(data.clone())));
+        }
         if notify {
             self.send_to_owner(&crate::rwi::CallUserDataUpdated {
                 call_id: session_id.clone(),
@@ -891,6 +911,9 @@ impl RwiGateway {
     /// receive side exists only for the mixed-version rolling window.
     pub fn remove_user_data(&mut self, session_id: &SessionId) {
         let _existed = self.request_user_data_removal(session_id);
+        if let Some(hook) = &self.user_data_sync {
+            hook(session_id, None);
+        }
     }
 
     fn request_user_data_removal(&mut self, session_id: &SessionId) -> bool {

@@ -364,7 +364,13 @@ When a leg is dispatched to another node (the agent is registered on a
 cluster peer), the dispatching session's object is installed on the
 agent's node as the leg's own object before the leg's first callback — so
 the order above holds without waiting for a replicated copy. This covers
-queue dispatches and consult legs added to a call. A call set up directly
+queue dispatches and consult legs added to a call. Such a leg is a session
+of its own on the agent's node — its `call_id` is never the business root's
+id — with the dispatching session as its `routing_session_id` (when that is
+not the root itself) and the root as `session_id`. The object is installed
+under the leg's own id, so nothing a leg does to its object — an update, or
+its own teardown — reaches the dispatching session's object or the root's.
+A call set up directly
 to an agent on another node (a direct dial, a transfer target) is not
 dispatched from another session: its leg follows the order above with
 replicated copies. An object up to 3500 bytes serialized rides in the INVITE
