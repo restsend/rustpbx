@@ -392,14 +392,22 @@ pub async fn routed_op_on_owner(
         return OwnerOpOutcome::UnknownCall;
     }
 
-    // Prefer the canonical session id when handed a dialog Call-ID alias.
-    let forward_id =
-        crate::call::runtime::resolve_owner_and_session(registry, session_id)
-            .await
-            .map(|(_, sid)| sid)
-            .unwrap_or_else(|| session_id.to_string());
-
-    match locate_owner(registry, session_id).await {
+    // Prefer the canonical session id when handed a dialog Call-ID alias, and
+    // take the owner from the same registry row: one read on the hit path.
+    // A miss or a backend failure keeps the historical second read
+    // (`locate_owner`), so the not-found / unavailable outcomes — and the
+    // fallback to the caller's id — stay exactly what they were.
+    let (forward_id, location) = match registry.lookup_checked(session_id).await {
+        Ok(Some(info)) => (
+            info.canonical_session_id().to_string(),
+            OwnerLocation::Found(info.node_id.clone()),
+        ),
+        _ => (
+            session_id.to_string(),
+            locate_owner(registry, session_id).await,
+        ),
+    };
+    match location {
         OwnerLocation::Unknown => {
             // The registry has no record (per-node backend, noop, or a row
             // lost to TTL/expiry) — but the call may still be ALIVE on a
@@ -552,7 +560,11 @@ async fn fan_out_to_peers(
 ) -> Option<(reqwest::StatusCode, serde_json::Value)> {
     let method = op.method();
     let has_body = method != reqwest::Method::GET;
-    let mut handles = Vec::new();
+    // First non-404 response wins, in COMPLETION order — a slow peer no
+    // longer holds back an answer another peer already delivered. Returning
+    // drops the set, which aborts the remaining lookups (so does the
+    // caller's future being dropped). Bounded: one round, no recursion.
+    let mut in_flight = tokio::task::JoinSet::new();
     for peer in peers {
         let url = format!(
             "{}/{}",
@@ -562,12 +574,12 @@ async fn fan_out_to_peers(
         let client = client.clone();
         let body = op.body(session_id);
         let method = method.clone();
-        handles.push(tokio::spawn(async move {
+        in_flight.spawn(async move {
             forward_json(&client, &url, method, has_body.then_some(&body)).await
-        }));
+        });
     }
-    for handle in handles {
-        if let Ok(Some((status, resp))) = handle.await
+    while let Some(joined) = in_flight.join_next().await {
+        if let Ok(Some((status, resp))) = joined
             && status != reqwest::StatusCode::NOT_FOUND
         {
             return Some((status, resp));

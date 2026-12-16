@@ -225,6 +225,17 @@ pub trait SessionRegistry: Send + Sync + 'static {
 
     /// Full session info for `call_id`.
     async fn lookup(&self, call_id: &str) -> Option<SessionInfo>;
+
+    /// [`Self::lookup`] with the backend's failure kept distinct from "no
+    /// such session" — the same split [`Self::lookup_owner_checked`] gives
+    /// [`Self::lookup_owner`]. A caller that needs the owner AND the
+    /// canonical session id reads the registry once instead of twice.
+    ///
+    /// Default: [`Self::lookup`] (cannot fail). Backends with real failure
+    /// modes (DB) override this.
+    async fn lookup_checked(&self, call_id: &str) -> Result<Option<SessionInfo>, RegistryError> {
+        Ok(self.lookup(call_id).await)
+    }
 }
 
 /// A cheap, Send+Sync, clonable reference to any [`SessionRegistry`].

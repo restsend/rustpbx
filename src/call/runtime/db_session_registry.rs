@@ -429,6 +429,19 @@ impl SessionRegistry for DbSessionRegistry {
             }
         }
     }
+
+    /// DB-backed override: a query failure surfaces as
+    /// [`RegistryError::Unavailable`] instead of collapsing into "not found"
+    /// (the same contract as [`Self::lookup_owner_checked`]).
+    async fn lookup_checked(&self, call_id: &str) -> Result<Option<SessionInfo>, RegistryError> {
+        match Entity::find_by_id(call_id).one(&self.db).await {
+            Ok(row) => Ok(row.map(from_model)),
+            Err(e) => {
+                tracing::error!(call_id, error = %e, "session registry lookup failed");
+                Err(RegistryError::Unavailable(e.to_string()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
