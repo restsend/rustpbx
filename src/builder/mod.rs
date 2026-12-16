@@ -74,6 +74,7 @@ pub async fn drain_and_stop(state: &crate::app::AppState) {
 /// database drivers, parses the CLI, and runs the server with the given
 /// extra addons. A downstream `main` reduces to constructing the addon list.
 pub fn main_with_addons(extra_addons: Vec<Arc<dyn Addon>>) -> Result<()> {
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");

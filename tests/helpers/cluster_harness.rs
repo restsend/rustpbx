@@ -66,7 +66,11 @@ async fn terminal_session_op(
         }
         Err(e) => {
             let status = match &e {
-                CommandError::CallNotFound(_) => axum::http::StatusCode::NOT_FOUND,
+                CommandError::CallNotFound(_) | CommandError::NotRegistered(_) => {
+                    axum::http::StatusCode::NOT_FOUND
+                }
+                CommandError::Forbidden(_) => axum::http::StatusCode::FORBIDDEN,
+                CommandError::Timeout(_) => axum::http::StatusCode::GATEWAY_TIMEOUT,
                 CommandError::CommandFailed(msg) if msg.contains("hop limit") => {
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR
                 }

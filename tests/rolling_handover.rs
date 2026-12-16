@@ -837,6 +837,7 @@ async fn https_manual_accept_loop_serves_rolling_endpoints() -> Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
     // Production installs the ring provider in main_with_addons; the test
     // process builds the app directly and must install it before rustls.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
