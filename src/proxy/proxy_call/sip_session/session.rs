@@ -28,6 +28,10 @@ struct RingTimeoutNotifications(HashMap<LegId, Box<rsipstack::dialog::invitation
 #[derive(Clone, Default)]
 struct DeviceAnswerTargets(HashMap<LegId, Box<rsipstack::dialog::invitation::InviteOption>>);
 
+/// The room a picked-up call is answered into (see `CallCommand::Pickup`).
+#[derive(Clone)]
+struct PickupRoom(String);
+
 /// Merge routed application parameters with caller-provided Step-IVR variables.
 pub(crate) fn merge_ivr_exec_app_params(
     base_params: Option<serde_json::Value>,
@@ -619,6 +623,11 @@ impl SipSessionHandle {
         } else {
             command
         }
+    }
+
+    /// Resolves once the session has stopped taking commands (it ended).
+    pub async fn closed(&self) {
+        self.cmd_tx.closed().await
     }
 
     pub fn send_command(&self, cmd: CallCommand) -> anyhow::Result<()> {
@@ -3265,6 +3274,24 @@ impl SipSession {
                 .await
             {
                 return Ok(());
+            }
+        }
+
+        // Call pickup: the dial was stopped because another phone took the
+        // call; answer the caller into the room the picker joins.
+        if setup_error.is_some()
+            && let Some(PickupRoom(room)) = self.take_pickup_room()
+        {
+            self.reset_callee_for_retry().await;
+            match self.start_conference_app(&room).await {
+                Ok(()) => {
+                    info!(session_id = %self.id, %room, "Call picked up; caller answered into the pickup room");
+                    self.meta.error_code = None;
+                    setup_error = None;
+                }
+                Err(error) => {
+                    warn!(session_id = %self.id, %room, %error, "Call pickup: failed to answer the caller");
+                }
             }
         }
 
@@ -9338,6 +9365,26 @@ if self.meta.transferred
         command: CallCommand,
         callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
     ) -> Option<CalleeError> {
+        let command = match command {
+            CallCommand::Pickup {
+                target_user,
+                room,
+                reply,
+            } => {
+                let accepted = self.accept_pickup(target_user.as_deref(), room);
+                let picked_up = accepted.is_ok();
+                let _ = reply.send(accepted);
+                // Stop dialing: dropping the pending attempts CANCELs every
+                // ringing leg; `run` then answers the caller into the room.
+                return picked_up.then(|| {
+                    into_callee_err(
+                        &StatusCode::RequestTerminated,
+                        Some("Call picked up".to_string()),
+                    )
+                });
+            }
+            command => command,
+        };
         if !Self::is_setup_command(&command) {
             if self.deferred_setup_commands.len() >= CMD_CHANNEL_CAPACITY {
                 warn!(
@@ -9871,7 +9918,7 @@ if self.meta.transferred
                     self.record_attempt_failure(idx, attempt, &last_error, started_at.elapsed());
                     let retry = attempt.retry_policy.as_ref()
                         .is_none_or(|policy| policy.status_codes.contains(&last_error.0));
-                    if self.caller_gone() || !retry {
+                    if self.caller_gone() || self.pickup_pending() || !retry {
                         return Err(last_error);
                     }
                 }
@@ -15003,6 +15050,11 @@ impl SipSession {
                 CommandResult::success()
             }
 
+            CallCommand::Pickup { reply, .. } => {
+                let _ = reply.send(Err("the call is not ringing".to_string()));
+                CommandResult::failure("the call is not ringing".to_string())
+            }
+
             CallCommand::ConferenceEnded {
                 conference_id,
                 transfer_committed,
@@ -19239,6 +19291,49 @@ impl SipSession {
             self.server.presence_manager.get_state(user).status
                 == crate::proxy::presence::PresenceStatus::Dnd
         })
+    }
+
+    /// Accept a pickup request while dialing: some outgoing leg must still
+    /// ring (dialing `target_user`'s extension, when given).
+    fn accept_pickup(
+        &mut self,
+        target_user: Option<&str>,
+        room: String,
+    ) -> std::result::Result<(), String> {
+        if self.pickup_pending() {
+            return Err("the call is already being picked up".to_string());
+        }
+        let ringing = self.legs.iter().any(|(id, leg)| {
+            id.as_str() != "caller"
+                && matches!(
+                    leg.state,
+                    LegState::Initializing | LegState::Ringing | LegState::EarlyMedia
+                )
+                && target_user.is_none_or(|wanted| {
+                    leg.endpoint
+                        .as_deref()
+                        .and_then(|endpoint| rsipstack::sip::Uri::try_from(endpoint).ok())
+                        .and_then(|uri| uri.user().map(str::to_string))
+                        .is_some_and(|user| user == wanted)
+                })
+        });
+        if !ringing {
+            return Err(match target_user {
+                Some(user) => format!("{user} is not ringing in this call"),
+                None => "no leg is ringing".to_string(),
+            });
+        }
+        info!(session_id = %self.id, %room, target = ?target_user, "Call pickup accepted");
+        self.extensions.write().insert(PickupRoom(room));
+        Ok(())
+    }
+
+    fn pickup_pending(&self) -> bool {
+        self.extensions.read().get::<PickupRoom>().is_some()
+    }
+
+    fn take_pickup_room(&self) -> Option<PickupRoom> {
+        self.extensions.write().remove::<PickupRoom>()
     }
 
     async fn handle_send_sip_options_ping(&mut self) -> Result<()> {

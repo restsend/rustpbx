@@ -308,6 +308,14 @@ passthrough_failure = true
 # Queues skip DND agents either way. Hot-reloadable.
 # dnd_action = "ignore"
 
+# Call pickup. Dialing <pickup_prefix><extension> (e.g. **201) answers the
+# call currently ringing at that extension: the ringing phone stops and the
+# caller is connected to the picking phone. Unset (default) disables the
+# feature code. BLF pickup (the phone sends INVITE with Replaces naming the
+# ringing dialog it learned from the dialog event package) works regardless.
+# Hot-reloadable.
+# pickup_prefix = "**"
+
 # Direct extension-to-extension (P2P) calls: when a callee has multiple
 # registered devices, ring ALL of them in parallel and connect the first that
 # answers (the remaining forks are cancelled). Default: true.
