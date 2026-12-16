@@ -673,7 +673,7 @@ pub(crate) async fn encipher_credential_fields(
     if plain.is_empty() {
         return Ok(());
     }
-    let mut encoded = match cipher.encode_many(&plain).await {
+    let encoded = match cipher.encode_many(&plain).await {
         Ok(encoded) => encoded,
         Err(error) => {
             return Err(bad_request(format!(
@@ -681,21 +681,32 @@ pub(crate) async fn encipher_credential_fields(
             )));
         }
     };
+    // `values[i]` maps to `results[i]`: a short batch must be refused, or
+    // the fields after its end would get no ciphertext.
+    if encoded.len() != plain.len() {
+        return Err(bad_request(format!(
+            "cipher service returned {} values for {} credentials",
+            encoded.len(),
+            plain.len()
+        )));
+    }
     if encoded.iter().any(|value| !cipher.is_encoded(value)) {
         return Err(bad_request(
             "cipher service returned a value without the credential envelope",
         ));
     }
+    let mut encoded = encoded.into_iter();
     for field in fields.iter_mut() {
         // Values become ciphertext between the check and the assignment, so
         // decide on the original text and consume the batch in order.
-        if let Some(value) = field.as_deref() {
-            if !value.is_empty() && !cipher.is_encoded(value) {
-                **field = Some(encoded.remove(0));
-            }
+        if let Some(value) = field.as_deref()
+            && !value.is_empty()
+            && !cipher.is_encoded(value)
+        {
+            **field = encoded.next();
         }
     }
-    debug_assert!(encoded.is_empty(), "every plain field consumes one ciphertext");
+    debug_assert!(encoded.next().is_none(), "every plain field consumes one ciphertext");
     Ok(())
 }
 
@@ -1016,7 +1027,6 @@ fn existing_metadata_value(value: &ActiveValue<Option<Value>>) -> Option<Value> 
 #[cfg(test)]
 mod tests {
     use crate::console::handlers::test_helpers::{setup_state, superuser, unprivileged_user};
-
     use super::*;
     use crate::console::middleware::AuthRequired;
     use crate::models::sip_trunk::Model as SipTrunkModel;
@@ -1246,5 +1256,37 @@ mod tests {
         // Nothing was replaced by a half-written value.
         assert_eq!(pass.as_deref(), Some("plain-secret"));
     }
+
+
+        /// A cipher that returns fewer items than it was given violates the
+        /// batch contract: the save must be refused — never a panic, never a
+        /// half-encoded credential (review 2026-12-14 #10).
+        #[tokio::test]
+        async fn trunk_credentials_reject_a_mismatched_cipher_batch() {
+            struct ShortCipher;
+            #[async_trait::async_trait]
+            impl rustpbx_crypto::FieldCipher for ShortCipher {
+                fn is_encoded(&self, value: &str) -> bool {
+                    value.starts_with("e1.cred.")
+                }
+
+                async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+                    Ok(values.iter().take(1).map(|v| format!("e1.cred.{v}")).collect())
+                }
+
+                async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+                    Ok(values.iter().map(|v| v.to_string()).collect())
+                }
+            }
+            let (state, _dir) = console_with(credential_handles(Arc::new(ShortCipher))).await;
+            let (mut user, mut pass) = (
+                Some("plain-user".to_string()),
+                Some("plain-secret".to_string()),
+            );
+            let result = encipher_credential_fields(&state, &mut [&mut user, &mut pass]).await;
+            assert!(result.is_err(), "a short batch must reject the save");
+            assert_eq!(user.as_deref(), Some("plain-user"));
+            assert_eq!(pass.as_deref(), Some("plain-secret"));
+        }
 
 }

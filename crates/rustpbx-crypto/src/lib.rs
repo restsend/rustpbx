@@ -144,14 +144,27 @@ pub trait FieldCipher: Send + Sync {
     }
 
     /// Single-value convenience: a batch of one. Remote implementations still
-    /// complete it in one round-trip.
+    /// complete it in one round-trip. Refuses a batch that does not come
+    /// back as exactly one value.
     async fn encode(&self, value: &str) -> anyhow::Result<String> {
-        Ok(self.encode_many(&[value]).await?.remove(0))
+        let mut encoded = self.encode_many(&[value]).await?;
+        anyhow::ensure!(
+            encoded.len() == 1,
+            "cipher returned {} values for one input",
+            encoded.len()
+        );
+        Ok(encoded.pop().expect("checked length"))
     }
 
     /// Single-value convenience: a batch of one.
     async fn decode(&self, value: &str) -> anyhow::Result<String> {
-        Ok(self.decode_many(&[value]).await?.remove(0))
+        let mut decoded = self.decode_many(&[value]).await?;
+        anyhow::ensure!(
+            decoded.len() == 1,
+            "cipher returned {} values for one input",
+            decoded.len()
+        );
+        Ok(decoded.pop().expect("checked length"))
     }
 }
 

@@ -219,3 +219,25 @@ host = "h"
         Some("mysql://u:KMS_SECRET[a]@h/db")
     );
 }
+/// `values[i]` maps to `results[i]` is a contract: a short batch is
+/// refused and the document stays untouched, in both directions. A
+/// truncated encode used to write back only the settled head and leave
+/// the tail values plaintext in a document believed to be encrypted.
+#[tokio::test]
+async fn a_short_cipher_batch_is_refused_and_leaves_the_document_untouched() {
+    let mut doc = parse_doc();
+    assert!(encode_toml_values(&crate::tests::ShortCipher, &mut doc, &[])
+        .await
+        .is_err());
+    assert_eq!(doc, parse_doc());
+
+    let mut enveloped = parse_doc();
+    encode_toml_values(&RoundTripCipher, &mut enveloped, &[])
+        .await
+        .expect("encode walk");
+    let mut short = enveloped.clone();
+    assert!(decode_toml_values(&crate::tests::ShortCipher, &[], &mut short)
+        .await
+        .is_err());
+    assert_eq!(short, enveloped);
+}
