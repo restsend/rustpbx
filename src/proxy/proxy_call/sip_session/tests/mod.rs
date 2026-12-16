@@ -1743,6 +1743,7 @@ async fn routed_attempts_keep_call_media_path_and_recording() {
 }
 
 mod child_event_tests;
+mod local_merge_resume_tests;
 mod outbound_failure_tests;
 mod session_id_tests;
 mod transfer_target_dialog_tests;

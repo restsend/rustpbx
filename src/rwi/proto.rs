@@ -156,6 +156,23 @@ pub struct CallMeta {
     /// payloads that carry the matching `leg_id`.
     pub leg_sections:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Proxy-internal: the main call awaits the retrieve that belongs to an
+    /// announced client-local merge (see [`MergeResumeMark`]). Never mapped
+    /// into [`EventCallContext`].
+    pub merge_resume_mark: Option<MergeResumeMark>,
+}
+
+/// Left on the MAIN call when a device announces a client-local merge BEFORE
+/// resuming its held main leg: that resume's `call_unheld` is the merge's own
+/// retrieve and reports `unhold_reason`. Spent by the first `call_unheld` of
+/// the call; cleared by any `call_held` ahead of a later retrieve and when the
+/// announced room ends; expires on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeResumeMark {
+    /// The consult connection whose merge announced the retrieve.
+    pub consult_session_id: String,
+    /// Monotonic deadline: the announcing device's own resume budget.
+    pub expires_at: tokio::time::Instant,
 }
 
 impl From<CallMeta> for EventCallContext {
