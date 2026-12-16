@@ -4182,6 +4182,7 @@ pub enum CommandError {
     CommandFailed(String),
     NotRegistered(String),
     Timeout(String),
+    Forbidden(String),
 }
 
 impl CommandError {
@@ -4189,6 +4190,7 @@ impl CommandError {
         match self {
             CommandError::NotRegistered(_) => Some("not_registered"),
             CommandError::Timeout(_) => Some("timeout"),
+            CommandError::Forbidden(_) => Some("forbidden"),
             CommandError::CallNotFound(_) | CommandError::CommandFailed(_) => None,
         }
     }
@@ -4201,6 +4203,7 @@ impl std::fmt::Display for CommandError {
             CommandError::CommandFailed(msg) => write!(f, "Command failed: {}", msg),
             CommandError::NotRegistered(msg) => write!(f, "not_registered: {}", msg),
             CommandError::Timeout(msg) => write!(f, "timeout: {}", msg),
+            CommandError::Forbidden(msg) => write!(f, "forbidden: {}", msg),
         }
     }
 }
