@@ -1817,6 +1817,7 @@ impl PresenceModule {
                         match note.to_ascii_lowercase().as_str() {
                             "ringing" => status = PresenceStatus::Ringing,
                             "wrapup" | "wrap-up" | "wrap_up" => status = PresenceStatus::Wrapup,
+                            note if is_dnd_note(note) => status = PresenceStatus::Dnd,
                             _ => {}
                         }
                         activity_note = Some(note.clone());
@@ -1832,6 +1833,8 @@ impl PresenceModule {
                     status = PresenceStatus::Ringing;
                 } else if lower.contains("wrapup") || lower.contains("wrap-up") {
                     status = PresenceStatus::Wrapup;
+                } else if is_dnd_note(&lower) {
+                    status = PresenceStatus::Dnd;
                 } else if lower.contains("busy") {
                     status = PresenceStatus::Busy;
                 } else if lower.contains("away") {
@@ -1863,6 +1866,8 @@ impl PresenceModule {
                 current.status = PresenceStatus::Ringing;
             } else if lower.contains("wrapup") || lower.contains("wrap-up") {
                 current.status = PresenceStatus::Wrapup;
+            } else if is_dnd_note(&lower) {
+                current.status = PresenceStatus::Dnd;
             } else if lower.contains("busy") {
                 current.status = PresenceStatus::Busy;
             } else if lower.contains("away") {
@@ -2473,8 +2478,14 @@ impl PresenceModule {
     }
 }
 
-
-
+/// Whether a (lowercase) PIDF note or plain-text body announces Do Not
+/// Disturb — the wording desk phones put in `<note>` when DND is switched on.
+fn is_dnd_note(lower: &str) -> bool {
+    lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "dnd")
+        || lower.contains("do not disturb")
+        || lower.contains("do-not-disturb")
+        || lower.contains("donotdisturb")
+}
 
 /// Build a PIDF-XML body (RFC 3863 + RFC 4480 RPID) from a presence state.
 /// Returns a complete XML document with declaration.

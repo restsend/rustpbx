@@ -1758,6 +1758,18 @@ pub use rustpbx_sipflow::config::{
     SipFlowClusterNode, SipFlowConfig, SipFlowSubdirs, SipFlowUploadConfig,
 };
 
+/// What a direct call to an extension in Do-Not-Disturb presence does.
+#[derive(Debug, Deserialize, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DndAction {
+    /// DND is informational only: the phone rings as usual.
+    #[default]
+    Ignore,
+    /// Fail the dial with `486 Busy Here` without ringing the phone, so
+    /// call-forward-on-busy and the voicemail fallback apply.
+    Busy,
+}
+
 #[derive(Debug, Deserialize, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(PartialEq, Default)]
@@ -2438,6 +2450,12 @@ pub struct ProxyConfig {
     pub dialog_auth_cache: Option<AuthCacheConfig>,
     #[serde(default)]
     pub blind_transfer_use_refer: bool,
+    /// Direct calls to an extension whose presence is `dnd`: `ignore`
+    /// (default, ring as usual) or `busy` (486 without ringing, so
+    /// call-forward-on-busy / voicemail take over). Queues skip DND agents
+    /// regardless.
+    #[serde(default)]
+    pub dnd_action: DndAction,
     /// Execute inbound blind REFERs (no Replaces) inside the original session
     /// by swapping the B leg (`CallCommand::Transfer` → blind-transfer B2BUA)
     /// instead of originating a new session. One logical call therefore stays
@@ -3373,6 +3391,7 @@ impl Default for ProxyConfig {
             video_codecs: default_video_codecs(),
             dialog_auth_cache: default_dialog_auth_cache(),
             blind_transfer_use_refer: false,
+            dnd_action: DndAction::Ignore,
             inbound_refer_in_session: true,
             diversion_headers: false,
             history_info: false,
