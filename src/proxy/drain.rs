@@ -31,7 +31,11 @@ use tracing::debug;
 /// Wire Call-IDs tracked per connection. Bounded so the table cannot grow
 /// with every Call-ID ever seen (a long-lived agent connection serves
 /// hundreds of calls); live calls keep their entries hot on every frame.
-const OWNERS_CAPACITY: usize = 1 << 16;
+/// Only INVITE-dialog frames enter the table (`ws::note_call_owner`): a
+/// call that carries media without signaling sends no frame to refresh its
+/// entry, so REGISTER/OPTIONS/presence churn from other connections must
+/// not be allowed to push it out.
+pub(crate) const OWNERS_CAPACITY: usize = 1 << 16;
 
 /// Paced eviction knobs: at most this many connections per round, spread
 /// with a small jitter, so a mass re-homing does not thundering-herd the

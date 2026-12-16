@@ -140,10 +140,39 @@ fn note_call_owner(
     sip_msg: &SipMessage,
 ) {
     if let (Some(drain), Some(conn_id)) = (drain, conn_id)
+        && rides_invite_dialog(sip_msg)
         && let Some(call_id) = sip_msg.call_id_header().ok().map(|c| c.value().to_string())
     {
         drain.note_call(&call_id, conn_id);
     }
+}
+
+/// Whether a frame can carry an INVITE dialog: its CSeq method (the
+/// request line's method, or a response's) is one of the methods that ride
+/// a dialog INVITE created. A call that carries media without signaling
+/// sends no frame to refresh its entry, so REGISTER/OPTIONS/presence churn
+/// from other connections must not be allowed to push it out of the
+/// bounded owner table (review 2026-12-14 #3: keepalive churn used to
+/// evict silent live calls' attributions).
+fn rides_invite_dialog(sip_msg: &SipMessage) -> bool {
+    use rsipstack::sip::Method;
+    sip_msg
+        .cseq_header()
+        .ok()
+        .and_then(|cseq| cseq.value().split_whitespace().next_back())
+        .and_then(|method| method.parse::<Method>().ok())
+        .is_some_and(|method| {
+            matches!(
+                method,
+                Method::Invite
+                    | Method::Ack
+                    | Method::Bye
+                    | Method::Update
+                    | Method::Info
+                    | Method::PRack
+                    | Method::Refer
+            )
+        })
 }
 
 /// The axum upgrade entry for the SIP WebSocket route (shared by the app's

@@ -227,8 +227,10 @@ async fn send_invite(ws: &mut Ws, sip_port: u16, call_id: &str, from: &str, to: 
 
 /// Eviction must close exactly the evicted connection's socket; the other
 /// connection keeps being served. The sniffed Call-ID attribution (read
-/// loop AND write loop — the registrar's responses ride the write loop)
-/// must protect a connection while its Call-ID counts as live.
+/// loop AND write loop) must protect a connection while its Call-ID counts
+/// as live. Only INVITE-dialog frames are attributed, so each connection's
+/// INVITE names it; the registrar-only harness answers the INVITE without
+/// a call module.
 #[tokio::test]
 async fn eviction_closes_its_socket_and_leaves_the_other_served() {
     // Hold the drain-state lock even though this test never flips the
@@ -248,16 +250,25 @@ async fn eviction_closes_its_socket_and_leaves_the_other_served() {
 
     // Both handlers registered their close handles.
     wait_until(|| inner.drain_conns.tracked_conns() == 2, 5).await;
-    // Both frames traversed the read loop AND the registrar's responses
-    // traversed the write loop: the Call-IDs are attributed.
-    wait_until(|| inner.drain_conns.owner_of("drain-reg-a").is_some(), 5).await;
-    wait_until(|| inner.drain_conns.owner_of("drain-reg-b").is_some(), 5).await;
-    let id_a = inner.drain_conns.owner_of("drain-reg-a").unwrap();
-    let id_b = inner.drain_conns.owner_of("drain-reg-b").unwrap();
+    // Dialog traffic is what gets attributed. A REGISTER refresh is not:
+    // it never names a live dialog, and attributing it let keepalive
+    // churn push silent live calls out of the bounded owner table
+    // (review 2026-12-14 #3).
+    send_invite(&mut a, sip_port, "drain-invite-a", "alice", "bob").await;
+    send_invite(&mut b, sip_port, "drain-invite-b", "bob", "alice").await;
+    wait_until(|| inner.drain_conns.owner_of("drain-invite-a").is_some(), 5).await;
+    wait_until(|| inner.drain_conns.owner_of("drain-invite-b").is_some(), 5).await;
+    assert_eq!(
+        inner.drain_conns.owner_of("drain-reg-a"),
+        None,
+        "a REGISTER refresh must not be attributed"
+    );
+    let id_a = inner.drain_conns.owner_of("drain-invite-a").unwrap();
+    let id_b = inner.drain_conns.owner_of("drain-invite-b").unwrap();
 
     // Attribution protects a connection while its Call-ID counts as live —
     // a synthetic live set here (the dialog layer drives the real one).
-    let live: HashSet<String> = ["drain-reg-a".to_string()].into_iter().collect();
+    let live: HashSet<String> = ["drain-invite-a".to_string()].into_iter().collect();
     assert!(
         !inner.drain_conns.evict_one(id_a, &live, false),
         "a connection carrying live work must not be evicted"
@@ -371,10 +382,19 @@ async fn dispatch_invite_marks_the_agents_connection_busy_on_write() {
     assert!(matches!(pre_a, SipMessage::Response(_)));
     let pre_b = register_until_reply(&mut bob, sip_port, "drain-call-b", "bob").await;
     assert!(matches!(pre_b, SipMessage::Response(_)));
+    // Only INVITE-dialog frames are attributed, so a REGISTER no longer
+    // names bob's connection. Name alice's instead with an INVITE of her
+    // own to a user that is not registered (answered locally, never
+    // dispatched to bob); bob's is the other tracked connection.
+    send_invite(&mut alice, sip_port, "drain-marker", "alice", "nobody").await;
+    wait_until(|| inner.drain_conns.owner_of("drain-marker").is_some(), 5).await;
+    let alice_conn = inner.drain_conns.owner_of("drain-marker").unwrap();
     let bob_conn = inner
         .drain_conns
-        .owner_of("drain-call-b")
-        .expect("bob's connection must be attributed by its REGISTER frame");
+        .evict_candidates(&HashSet::new(), 10)
+        .into_iter()
+        .find(|conn| *conn != alice_conn)
+        .expect("bob's connection is the other tracked one");
 
     // Alice places the call; the server dispatches to bob over HIS socket.
     send_invite(&mut alice, sip_port, "drain-invite", "alice", "bob").await;
@@ -392,8 +412,8 @@ async fn dispatch_invite_marks_the_agents_connection_busy_on_write() {
         other => panic!("expected the INVITE request, got {other:?}"),
     };
 
-    // Bob has sent NOTHING since his REGISTER (a different Call-ID): only
-    // the write loop can have attributed the dispatched INVITE.
+    // Bob has sent NOTHING but REGISTERs since he connected (none of them
+    // attributed): only the write loop can have attributed the dispatched
     assert_ne!(invite_call_id, "drain-call-b");
     assert_eq!(
         inner.drain_conns.owner_of(&invite_call_id),
