@@ -353,6 +353,11 @@ pub fn rwi_to_call_command(
             "conference command requires processor-level handling".to_string(),
         )
         .into()),
+
+        RwiCommandPayload::SipMessagePager { .. } => Err(AdapterError::NotSupported(
+            "out-of-dialog pager MESSAGE requires processor-level handling".to_string(),
+        )
+        .into()),
     }
 }
 

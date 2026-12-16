@@ -307,6 +307,21 @@ pub enum RwiCommandPayload {
         #[serde(default)]
         body: String,
     },
+    #[serde(rename = "sip.message.pager")]
+    SipMessagePager {
+        #[serde(default)]
+        aor: String,
+        #[serde(default)]
+        contact: Option<String>,
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default = "default_text_plain")]
+        content_type: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
     #[serde(rename = "sip.notify")]
     SipNotify {
         #[serde(default)]
@@ -533,6 +548,7 @@ impl RwiCommandPayload {
             | RwiCommandPayload::Subscribe { .. }
             | RwiCommandPayload::Unsubscribe { .. }
             | RwiCommandPayload::ListCalls
+            | RwiCommandPayload::SipMessagePager { .. }
             | RwiCommandPayload::SessionResume { .. } => None,
         }
     }

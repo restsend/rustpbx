@@ -488,6 +488,16 @@ fn build_command_result_event(
                     event["status"] = serde_json::json!("success");
                     event["data"] = serde_json::json!({ "user_data": user_data });
                 }
+                CommandResult::PagerMessageSent {
+                    contact,
+                    sip_status,
+                } => {
+                    event["status"] = serde_json::json!("success");
+                    event["data"] = serde_json::json!({
+                        "contact": contact,
+                        "sip_status": sip_status,
+                    });
+                }
             }
             event
         }
@@ -499,6 +509,9 @@ fn build_command_result_event(
                 "action": action,
                 "error": cmd_error.to_string(),
             });
+            if let Some(code) = cmd_error.code() {
+                event["error_code"] = serde_json::json!(code);
+            }
             if let Some(cid) = call_id {
                 event["call_id"] = serde_json::json!(cid);
             }
@@ -560,4 +573,73 @@ fn parse_action(
         serde_json::from_value(json).map_err(|e| e.to_string())?;
     req.payload.normalize();
     Ok(req.payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_action_sip_message_pager() {
+        let params = serde_json::json!({
+            "aor": "sip:1001@pbx.example.org",
+            "contact": "sip:1001@203.0.113.10:60000",
+            "from": "sip:ussd@pbx.example.org",
+            "content_type": "text/plain; charset=utf-8",
+            "body": "Balans 3.09 grn",
+            "timeout_ms": 3000
+        });
+        let cmd = parse_action("sip.message.pager", &params, "act-1").expect("parse pager");
+        match cmd {
+            RwiCommandPayload::SipMessagePager {
+                aor,
+                contact,
+                from,
+                content_type,
+                body,
+                timeout_ms,
+            } => {
+                assert_eq!(aor, "sip:1001@pbx.example.org");
+                assert_eq!(contact.as_deref(), Some("sip:1001@203.0.113.10:60000"));
+                assert_eq!(from.as_deref(), Some("sip:ussd@pbx.example.org"));
+                assert_eq!(content_type, "text/plain; charset=utf-8");
+                assert_eq!(body, "Balans 3.09 grn");
+                assert_eq!(timeout_ms, Some(3000));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_command_result_event_formats_pager_success_and_errors() {
+        let ok = build_command_result_event(
+            "a1",
+            "sip.message.pager",
+            None,
+            Ok(CommandResult::PagerMessageSent {
+                contact: "sip:1001@203.0.113.10:60000".into(),
+                sip_status: 200,
+            }),
+        );
+        assert_eq!(ok["type"], "command_completed");
+        assert_eq!(ok["status"], "success");
+        assert_eq!(ok["data"]["contact"], "sip:1001@203.0.113.10:60000");
+        assert_eq!(ok["data"]["sip_status"], 200);
+
+        let not_reg = build_command_result_event(
+            "a2",
+            "sip.message.pager",
+            None,
+            Err(CommandError::NotRegistered("none".into())),
+        );
+        assert_eq!(not_reg["error_code"], "not_registered");
+
+        let timed_out = build_command_result_event(
+            "a3",
+            "sip.message.pager",
+            None,
+            Err(CommandError::Timeout("expired".into())),
+        );
+        assert_eq!(timed_out["error_code"], "timeout");
+    }
 }
