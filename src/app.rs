@@ -756,6 +756,7 @@ impl AppStateBuilder {
 
         if recording_retry_policy.is_some() {
             let worker = RecordingRetryWorker::with_runtime(recording_upload_runtime.clone())
+                .with_cipher(Some(cipher.cdr.clone()))
                 .with_db(db_conn.clone());
             crate::utils::spawn(async move {
                 worker.serve().await;

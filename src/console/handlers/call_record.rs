@@ -404,8 +404,25 @@ async fn resolve_call_record_by_id_or_call_id(
 async fn download_call_record_cdr_json(
     AxumPath(identifier): AxumPath<String>,
     State(state): State<Arc<ConsoleState>>,
-    AuthRequired(_): AuthRequired,
+    AuthRequired(user): AuthRequired,
+    headers: HeaderMap,
 ) -> Response {
+    // The CDR JSON document carries the decrypted nested bags
+    // (metadata.user_data, leg_timeline, trace) — the same raw-value exit as
+    // sip-flow, so it demands the same dedicated permission and audit trail.
+    if let Err(resp) = state.require_permission(&user, "call_records", "reveal_phone").await {
+        return resp;
+    }
+    let client_ip = client_ip_from(&headers);
+    tracing::info!(
+        target: "audit::reveal_phone",
+        operator_id = user.id,
+        operator_username = %user.username,
+        record_id = %identifier,
+        field = "cdr_json",
+        client_ip = %client_ip,
+        "call-record cdr json downloaded"
+    );
     let mut record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
         Ok(record) => record,
         Err(response) => return response,
@@ -2775,13 +2792,26 @@ fn build_error_payload(metadata: Option<&Value>) -> Value {
 
 /// Extract the call trace timeline from `metadata["trace"]` (a JSON array of
 /// [`crate::call_errors::TraceEvent`] objects). Returns the array, or `Null`
-/// when absent. Only surfaced on the detail page trace tab.
-fn build_trace_payload(metadata: Option<&Value>) -> Value {
-    metadata
+/// when absent. Only surfaced on the detail page trace tab. Number-bearing
+/// leaves (`detail.callee`, and any string leaf when display masking is on)
+/// are masked here — UI display is the only place masking applies.
+fn build_trace_payload(metadata: Option<&Value>, masker: Option<&rustpbx_crypto::masking::DefaultMasker>) -> Value {
+    let mut trace = metadata
         .and_then(|value| value.as_object())
         .and_then(|meta| meta.get("trace"))
         .cloned()
-        .unwrap_or(Value::Null)
+        .unwrap_or(Value::Null);
+    if let (Some(masker), Some(events)) = (masker, trace.as_array_mut()) {
+        for event in events.iter_mut() {
+            if let Some(detail) = event.get_mut("detail").and_then(|d| d.as_object_mut()) {
+                if let Some(callee) = detail.get_mut("callee").and_then(|c| c.as_str()) {
+                    let masked = masker.mask(callee);
+                    detail.insert("callee".to_string(), Value::String(masked));
+                }
+            }
+        }
+    }
+    trace
 }
 
 /// Lifetime applied to presigned URLs when the owning config section is
@@ -3469,7 +3499,13 @@ async fn build_detail_payload(
         "back_url": state.url_for("/call-records"),
         "error_codes_url": state.url_for("/error-codes"),
         "record": record_payload,
-        "trace": build_trace_payload(record.metadata.as_ref()),
+        "trace": build_trace_payload(
+            record.metadata.as_ref(),
+            state
+                .app_state()
+                .as_ref()
+                .and_then(|app| app.core.masking.as_deref()),
+        ),
         //"sip_flow": sip_flow_download,
         "media_metrics": media_metrics,
         "notes": notes.unwrap_or(Value::Null),
@@ -4034,6 +4070,7 @@ pub(crate) mod tests {
                 AxumPath(record.call_id.clone()),
                 State(state.clone()),
                 AuthRequired(superuser()),
+                HeaderMap::new(),
             )
             .await;
             assert_eq!(response.status(), StatusCode::OK);
@@ -4841,14 +4878,14 @@ pub(crate) mod tests {
         .await
         .expect("insert call record");
 
-        let trace = build_trace_payload(record.metadata.as_ref());
+        let trace = build_trace_payload(record.metadata.as_ref(), None);
         let arr = trace.as_array().expect("trace is an array");
         assert_eq!(arr.len(), 4);
         assert_eq!(arr[0]["kind"], "ring");
         assert_eq!(arr[3]["kind"], "end");
         assert_eq!(arr[3]["severity"], "warn");
         // No trace -> Null
-        let no_trace = build_trace_payload(Some(&json!({ "error_code": "proxy.callee_offline" })));
+        let no_trace = build_trace_payload(Some(&json!({ "error_code": "proxy.callee_offline" })), None);
         assert!(no_trace.is_null());
     }
 
@@ -6937,6 +6974,33 @@ mod cipher_view_tests {
         );
         assert!(text.contains("13812348000"), "the row is deciphered: {text}");
         assert!(!text.contains("e1.cdr."), "no envelope may leak: {text}");
+    }
+
+    /// Review 2026-12-16 P1: the cdr-json download carries decrypted nested
+    /// bags, so it demands the same dedicated permission as reveal-phone /
+    /// sip-flow and leaves an audit line (field = "cdr_json") — the gate
+    /// and the audit must never drift from the sip-flow pair.
+    #[tokio::test]
+    async fn cdr_json_download_requires_the_reveal_permission() {
+        use crate::console::middleware::ApiTokenAuth;
+        use axum::{Extension, body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let fixture = CipheredViewFixture::new().await;
+        let router = urls()
+            .with_state(fixture.state.clone())
+            .layer(Extension(ApiTokenAuth(unprivileged_user())));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/call-records/any-call/cdr-json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     /// AppStateBuilder wires the default `Plaintext` write policy onto the

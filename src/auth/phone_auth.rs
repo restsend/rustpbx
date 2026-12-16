@@ -78,11 +78,28 @@ impl PhoneAuth {
     pub fn set_secret(&self, secret: String) {
         if let Ok(mut s) = self.secret.try_write() {
             *s = secret;
+            tracing::info!(
+                secret_fingerprint = %Self::fingerprint_of(&s),
+                "phone-auth secret overridden"
+            );
         }
     }
 
     pub async fn set_secret_async(&self, secret: String) {
+        let fingerprint = Self::fingerprint_of(&secret);
         *self.secret.write().await = secret;
+        tracing::info!(
+            secret_fingerprint = %fingerprint,
+            "phone-auth secret overridden"
+        );
+    }
+
+    /// SHA-256 of the secret, first 8 hex chars — comparable against the
+    /// token issuer's key fingerprint without exposing key material.
+    fn fingerprint_of(secret: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(secret.as_bytes());
+        hasher.finalize().iter().take(4).map(|b| format!("{b:02x}")).collect()
     }
 
     pub fn generate_token(&self, agent_id: &str) -> String {

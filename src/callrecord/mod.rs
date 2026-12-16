@@ -874,22 +874,27 @@ pub async fn decipher_call_record_models(
 ) {
     // Fixed field order per row mirrors the persist path: from, to,
     // rewrite_from, rewrite_to, caller_uri, callee_uri, metadata.user_data
-    // (whole-subtree envelope), leg_timeline (whole-column envelope).
-    let mut slots: Vec<[Option<String>; 8]> = Vec::with_capacity(models.len());
+    // (whole-subtree envelope), leg_timeline (whole-column envelope),
+    // metadata.connected_callee, metadata.trace (whole-array envelope).
+    let mut slots: Vec<[Option<String>; 10]> = Vec::with_capacity(models.len());
     let mut batch: Vec<String> = Vec::new();
     for model in models.iter() {
-        let mut slot: [Option<String>; 8] = Default::default();
-        let user_data_text = model
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("user_data"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|text| !text.is_empty() && cipher.is_encoded(text));
+        let mut slot: [Option<String>; 10] = Default::default();
+        let leaf_text = |key: &str| -> Option<String> {
+            model
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get(key))
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty() && cipher.is_encoded(text))
+                .map(str::to_string)
+        };
         let timeline_text = model
             .leg_timeline
             .as_ref()
             .and_then(serde_json::Value::as_str)
-            .filter(|text| !text.is_empty() && cipher.is_encoded(text));
+            .filter(|text| !text.is_empty() && cipher.is_encoded(text))
+            .map(str::to_string);
         for (position, value) in [
             model.from_number.clone(),
             model.to_number.clone(),
@@ -897,8 +902,10 @@ pub async fn decipher_call_record_models(
             model.rewrite_original_to.clone(),
             model.caller_uri.clone(),
             model.callee_uri.clone(),
-            user_data_text.map(str::to_string),
-            timeline_text.map(str::to_string),
+            leaf_text("user_data"),
+            timeline_text,
+            leaf_text("connected_callee"),
+            leaf_text("trace"),
         ]
         .into_iter()
         .enumerate()
@@ -952,27 +959,37 @@ pub async fn decipher_call_record_models(
                     // the serialized JSON object. A value that does not parse
                     // (legacy string bag) is surfaced as the plain string.
                     if let Some(decoded) = settled {
-                        let restored = match serde_json::from_str::<serde_json::Value>(&decoded) {
-                            Ok(value) => value,
-                            Err(_) => serde_json::Value::String(decoded),
-                        };
+                        insert_metadata_leaf(model, "user_data", decoded);
+                    }
+                }
+                7 => {
+                    // Restore the whole leg_timeline column.
+                    if let Some(decoded) = settled {
+                        insert_timeline(model, decoded);
+                    }
+                }
+                8 => {
+                    // Restore the connected callee (raw string leaf).
+                    if let Some(decoded) = settled {
                         if let Some(map) = model
                             .metadata
                             .get_or_insert_with(Default::default)
                             .as_object_mut()
                         {
-                            map.insert("user_data".to_string(), restored);
+                            map.insert(
+                                "connected_callee".to_string(),
+                                serde_json::Value::String(decoded),
+                            );
                         }
                     }
                 }
-                _ => {
+                9 => {
+                    // Restore the whole trace array into metadata.
                     if let Some(decoded) = settled {
-                        model.leg_timeline = Some(match serde_json::from_str(&decoded) {
-                            Ok(value) => value,
-                            Err(_) => serde_json::Value::String(decoded),
-                        });
+                        insert_metadata_leaf(model, "trace", decoded);
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -2330,4 +2347,34 @@ pub fn mask_call_record(record: &mut CallRecord, masker: &rustpbx_crypto::maskin
             *v = masker.mask(v);
         }
     }
+}
+
+/// Restore a decoded nested bag (object / array) into the row's metadata,
+/// falling back to the plain string when it does not parse (legacy string
+/// bag surfaced as-is).
+fn insert_metadata_leaf(
+    model: &mut rustpbx_models::call_record::Model,
+    key: &str,
+    decoded: String,
+) {
+    let restored = match serde_json::from_str::<serde_json::Value>(&decoded) {
+        Ok(value) => value,
+        Err(_) => serde_json::Value::String(decoded),
+    };
+    if let Some(map) = model
+        .metadata
+        .get_or_insert_with(Default::default)
+        .as_object_mut()
+    {
+        map.insert(key.to_string(), restored);
+    }
+}
+
+/// Restore a decoded whole-column value (array / object) into the row's
+/// `leg_timeline` column, falling back to the plain string.
+fn insert_timeline(model: &mut rustpbx_models::call_record::Model, decoded: String) {
+    model.leg_timeline = Some(match serde_json::from_str(&decoded) {
+        Ok(value) => value,
+        Err(_) => serde_json::Value::String(decoded),
+    });
 }

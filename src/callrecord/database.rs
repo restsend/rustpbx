@@ -17,13 +17,18 @@ pub(crate) struct CdrEnciphered {
     rewrite_original_to: Option<String>,
     caller_uri: Option<String>,
     callee_uri: Option<String>,
-    /// `metadata.user_data` as one envelope string (subtree serialized as
-    /// JSON). `None` keeps whatever the record carries (disabled posture /
-    /// nothing to protect).
-    user_data_json: Option<String>,
-    /// `leg_timeline` as one envelope string (whole column serialized as
-    /// JSON; the column carries per-leg SIP addresses otherwise).
-    leg_timeline_json: Option<String>,
+    /// `metadata.user_data` subtree: one envelope string (enabled posture)
+    /// or the original object (write-policy degrade / disabled posture).
+    user_data_json: Option<serde_json::Value>,
+    /// The whole `leg_timeline` column as one envelope string (enabled) or
+    /// the original JSON (degrade / disabled posture).
+    leg_timeline_json: Option<serde_json::Value>,
+    /// The whole `metadata.trace` array as one envelope string (enabled) or
+    /// the leaf-masked array (degrade posture).
+    trace_json: Option<serde_json::Value>,
+    /// `metadata.connected_callee`: one envelope string (enabled) or the
+    /// original / leaf-masked string (degrade / disabled posture).
+    connected_callee_json: Option<String>,
 }
 
 const FROM_NUMBER_COLUMN_LEN: usize = 64;
@@ -38,33 +43,63 @@ async fn encipher_cdr_fields(
     cipher: &dyn FieldCipher,
 ) -> anyhow::Result<Vec<CdrEnciphered>> {
     // Fixed field order per record: from, to, rewrite_from, rewrite_to,
-    // caller_uri, callee_uri, metadata.user_data, leg_timeline. Only `Some`
-    // values enter the batch; the last two are whole-JSON envelopes with no
-    // column-width limit.
-    let mut slots: Vec<[Option<String>; 8]> = Vec::with_capacity(records.len());
+    // caller_uri, callee_uri, then the nested bags metadata.user_data /
+    // metadata.trace / metadata.connected_callee / leg_timeline. Only `Some`
+    // values enter the batch; the nested bags are whole-JSON envelopes with
+    // no column-width limit, and their ORIGINAL values are kept so a
+    // write-policy degrade can fall back JSON-aware (never a mangled string
+    // in place of the structure).
+    let mut slots: Vec<[Option<String>; 10]> = Vec::with_capacity(records.len());
+    let mut originals: Vec<[Option<serde_json::Value>; 4]> = Vec::with_capacity(records.len());
     let mut batch: Vec<(String, usize)> = Vec::new();
     for record in records {
         let details = &record.details;
-        let mut slot: [Option<String>; 8] = Default::default();
+        let mut slot: [Option<String>; 10] = Default::default();
+        let mut original: [Option<serde_json::Value>; 4] = Default::default();
         let protect_nested = cipher.is_enabled();
-        let user_data_value = if protect_nested {
-            match details.metadata.as_ref().and_then(|m| m.get("user_data")) {
-                // Objects/arrays are serialized and enveloped whole; string
-                // values pass through (an envelope stays itself, plain
-                // strings carry no number-bearing structure).
+
+        let nested_text = |key: &str, value_slot: &mut Option<serde_json::Value>| -> Option<String> {
+            if !protect_nested {
+                return None;
+            }
+            match details.metadata.as_ref().and_then(|m| m.get(key)) {
                 Some(value @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
-                    serde_json::to_string(value).ok().filter(|s| !s.is_empty())
+                    let text = serde_json::to_string(value).ok().filter(|s| !s.is_empty())?;
+                    *value_slot = Some(value.clone());
+                    Some(text)
                 }
                 _ => None,
             }
+        };
+
+        let user_data_text = nested_text("user_data", &mut original[0]);
+        let trace_text = nested_text("trace", &mut original[3]);
+        let leg_timeline_text = if protect_nested && !record.leg_timeline.is_empty() {
+            let value = serde_json::to_value(&record.leg_timeline).ok();
+            let text = value.as_ref().and_then(|v| serde_json::to_string(v).ok()).filter(|s| !s.is_empty());
+            if let (Some(value), Some(_)) = (&value, text.as_ref()) {
+                original[1] = Some(value.clone());
+            }
+            text
         } else {
             None
         };
-        let leg_timeline_value = if protect_nested && !record.leg_timeline.is_empty() {
-            serde_json::to_string(&record.leg_timeline).ok().filter(|s| !s.is_empty())
+        let connected_callee_text = if protect_nested {
+            details
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("connected_callee"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let text = s.to_string();
+                    original[2] = Some(serde_json::Value::String(text.clone()));
+                    text
+                })
         } else {
             None
         };
+
         for (position, value) in [
             details.from_number.clone(),
             details.to_number.clone(),
@@ -74,8 +109,10 @@ async fn encipher_cdr_fields(
                 .then(|| details.rewrite.callee_original.clone()),
             rustpbx_models::call_record::normalize_endpoint_uri(&record.caller),
             rustpbx_models::call_record::normalize_endpoint_uri(&record.callee),
-            user_data_value,
-            leg_timeline_value,
+            user_data_text,
+            leg_timeline_text,
+            connected_callee_text,
+            trace_text,
         ]
         .into_iter()
         .enumerate()
@@ -95,28 +132,63 @@ async fn encipher_cdr_fields(
             }
         }
         slots.push(slot);
+        originals.push(original);
     }
     let refs: Vec<(&str, usize)> = batch.iter().map(|(v, cap)| (v.as_str(), *cap)).collect();
     let encoded = rustpbx_crypto::walk::encode_many_fitting(cipher, &refs).await?;
-    // Redistribute the settled values back into their per-record slots.
     let mut cursor = encoded.into_iter();
     let settled = slots
         .into_iter()
-        .map(|slot| {
+        .zip(originals)
+        .map(|(slot, original)| {
             let mut enciphered = CdrEnciphered::default();
             for (position, value) in slot.into_iter().enumerate() {
-                // The write policy may hand back the original plaintext or a
-                // masked value; both are stored as-is.
                 let settled = value.map(|original| cursor.next().unwrap_or(original));
-                match position {
-                    0 => enciphered.from_number = settled,
-                    1 => enciphered.to_number = settled,
-                    2 => enciphered.rewrite_original_from = settled,
-                    3 => enciphered.rewrite_original_to = settled,
-                    4 => enciphered.caller_uri = settled,
-                    5 => enciphered.callee_uri = settled,
-                    6 => enciphered.user_data_json = settled,
-                    _ => enciphered.leg_timeline_json = settled,
+                if position < 6 {
+                    match position {
+                        0 => enciphered.from_number = settled,
+                        1 => enciphered.to_number = settled,
+                        2 => enciphered.rewrite_original_from = settled,
+                        3 => enciphered.rewrite_original_to = settled,
+                        4 => enciphered.caller_uri = settled,
+                        _ => enciphered.callee_uri = settled,
+                    }
+                    continue;
+                }
+                let bag_index = position - 6;
+                let bag = match &settled {
+                    Some(text) if cipher.is_encoded(text) => {
+                        Some(serde_json::Value::String(text.clone()))
+                    }
+                    Some(text) => {
+                        let degraded = match cipher.on_encode_error() {
+                            rustpbx_crypto::OnEncodeError::Plaintext => original[bag_index]
+                                .clone()
+                                .unwrap_or_else(|| serde_json::Value::String(text.clone())),
+                            rustpbx_crypto::OnEncodeError::Mask => {
+                                let mut value = original[bag_index]
+                                    .clone()
+                                    .unwrap_or_else(|| serde_json::Value::String(text.clone()));
+                                mask_json_value_string_leaves(&mut value);
+                                value
+                            }
+                            rustpbx_crypto::OnEncodeError::FailClosed => {
+                                serde_json::Value::String(text.clone())
+                            }
+                        };
+                        Some(degraded)
+                    }
+                    None => None,
+                };
+                match bag_index {
+                    0 => enciphered.user_data_json = bag,
+                    1 => enciphered.leg_timeline_json = bag,
+                    2 => {
+                        enciphered.connected_callee_json =
+                            bag.as_ref().and_then(serde_json::Value::as_str).map(str::to_string);
+                    }
+                    3 => enciphered.trace_json = bag,
+                    _ => {}
                 }
             }
             enciphered
@@ -124,6 +196,29 @@ async fn encipher_cdr_fields(
         .collect();
 
     Ok(settled)
+}
+
+/// Mask every digit run inside the string leaves of a nested JSON value,
+/// keeping the JSON structure and non-string values intact. Used ONLY by
+/// the `on_encode_error = "mask"` storage degrade path.
+fn mask_json_value_string_leaves(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            let masked = rustpbx_crypto::masking::DefaultMasker.mask(text);
+            *text = masked;
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                mask_json_value_string_leaves(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                mask_json_value_string_leaves(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Retain the canonical root row while storing later, physically disjoint
@@ -337,8 +432,9 @@ async fn build_active_model(
     };
 
     let leg_timeline_json = match &enciphered.leg_timeline_json {
-        // Enabled posture: the whole column as one envelope string.
-        Some(envelope) => Some(serde_json::Value::String(envelope.clone())),
+        // Enabled posture: the whole column as one envelope string; degrade
+        // posture: the leaf-masked original JSON.
+        Some(value) => Some(value.clone()),
         // Disabled posture (or nothing to protect): today's plaintext JSON.
         None => if record.leg_timeline.is_empty() {
             None
@@ -400,15 +496,23 @@ async fn build_active_model(
                     serde_json::Value::String(path.to_string()),
                 );
             }
-            // metadata.user_data (the attached business bag carrying the
-            // customer number) is enveloped whole at persist — review
-            // 2026-12-16 #2: the stored copy used to carry plaintext numbers
-            // next to the encrypted columns.
-            if let Some(envelope) = &enciphered.user_data_json {
-                m.insert(
-                    "user_data".to_string(),
-                    serde_json::Value::String(envelope.clone()),
-                );
+            // Review 2026-12-16 #2: the nested bags carrying the customer
+            // number are enveloped whole at persist — an envelope string for
+            // the enabled posture, the original/masked JSON value for the
+            // write-policy degrade. The connected callee (the answered
+            // business number) and the call trace share the protection.
+            let connected_callee_value = enciphered
+                .connected_callee_json
+                .as_ref()
+                .map(|text| serde_json::Value::String(text.clone()));
+            for (key, value) in [
+                ("user_data", enciphered.user_data_json.as_ref()),
+                ("trace", enciphered.trace_json.as_ref()),
+                ("connected_callee", connected_callee_value.as_ref()),
+            ] {
+                if let Some(value) = value {
+                    m.insert(key.to_string(), value.clone());
+                }
             }
             serde_json::to_value(&m).ok()
         }),
@@ -432,6 +536,83 @@ pub(crate) async fn persist_call_records(
     records: &[CallRecord],
 ) -> anyhow::Result<()> {
     persist_call_records_with_cipher(db, records, &rustpbx_crypto::IdentityCipher).await
+}
+
+/// Append trace events to the persisted CDR row's `metadata["trace"]`.
+///
+/// Cipher-aware: at persist the whole trace array is sealed as one envelope,
+/// so the append decodes the current envelope, appends, and re-seals — under
+/// the same row-locked transaction as the other post-call metadata updates.
+/// No-op without a database handle or call id, and when the row does not
+/// exist. Append degradation: when the cipher cannot re-seal, the events are
+/// dropped with a warn — the trace is diagnostic and must never degrade into
+/// plaintext; the recording URL lives in its own column. Without a cipher
+/// (disabled posture) the events append as a plain array.
+pub async fn append_call_trace(
+    db: &DatabaseConnection,
+    call_id: &str,
+    events: Vec<serde_json::Value>,
+    cipher: Option<&dyn FieldCipher>,
+) -> anyhow::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let cipher = cipher.filter(|cipher| cipher.is_enabled());
+    let events = &events;
+    rustpbx_models::call_record::compose_call_record_metadata(db, call_id, |mut metadata| {
+        let cipher = cipher;
+        let events = events;
+        Box::pin(async move {
+            if let Some(cipher) = cipher {
+                let restored = match metadata.get("trace") {
+                    Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
+                        let decoded = cipher
+                            .decode(text)
+                            .await
+                            .unwrap_or_else(|_| text.to_string());
+                        serde_json::from_str::<serde_json::Value>(&decoded).ok()
+                    }
+                    Some(array @ serde_json::Value::Array(_)) => Some(array.clone()),
+                    Some(other) => {
+                        let other = other.clone();
+                        if let Some(map) = metadata.as_object_mut() {
+                            map.insert("trace".to_string(), other);
+                        }
+                        return Ok(metadata);
+                    }
+                    None => None,
+                };
+                let mut items =
+                    restored.and_then(|value| value.as_array().cloned()).unwrap_or_default();
+                items.extend(events.iter().cloned());
+                let serialized =
+                    serde_json::to_string(&serde_json::Value::Array(items))?;
+                let sealed = cipher.encode(&serialized).await?;
+                if !cipher.is_encoded(&sealed) {
+                    tracing::warn!(
+                        call_id,
+                        "trace append dropped: cipher returned a non-envelope (degraded policy)"
+                    );
+                    return Ok(metadata);
+                }
+                if let Some(map) = metadata.as_object_mut() {
+                    map.insert("trace".to_string(), serde_json::Value::String(sealed));
+                }
+                return Ok(metadata);
+            }
+            // Disabled posture: plain array append.
+            let mut items = match metadata.get("trace") {
+                Some(serde_json::Value::Array(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+            items.extend(events.iter().cloned());
+            if let Some(map) = metadata.as_object_mut() {
+                map.insert("trace".to_string(), serde_json::Value::Array(items));
+            }
+            Ok(metadata)
+        })
+    })
+    .await
 }
 
 /// Persist rows, enciphering sensitive fields through `cipher`. One batched

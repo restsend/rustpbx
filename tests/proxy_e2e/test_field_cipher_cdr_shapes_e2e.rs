@@ -341,6 +341,19 @@ async fn field_cipher_cdr_shapes_end_to_end() -> Result<()> {
         "user_data envelope must survive the fragment update"
     );
 
+    // 4b. The rewrite columns follow the same protection when populated.
+    for (name, value) in [
+        ("rewrite_original_from", row.rewrite_original_from.as_ref()),
+        ("rewrite_original_to", row.rewrite_original_to.as_ref()),
+    ] {
+        if let Some(value) = value {
+            assert!(
+                value.starts_with("e1.cdr.") || value.is_empty(),
+                "{name} must be enveloped when populated: {value}"
+            );
+        }
+    }
+
     // 5. The read path restores the plaintexts.
     let decoded = cipher.decode_many(&[
         row.from_number.as_deref().unwrap(),
@@ -348,6 +361,10 @@ async fn field_cipher_cdr_shapes_end_to_end() -> Result<()> {
             .as_str()
             .unwrap(),
         row.leg_timeline.as_ref().unwrap().as_str().unwrap(),
+        row.metadata.as_ref().unwrap()["connected_callee"]
+            .as_str()
+            .unwrap(),
+        row.metadata.as_ref().unwrap()["trace"].as_str().unwrap(),
     ])
     .await?;
     assert!(decoded[0].contains(CALLER), "{decoded:?}");
@@ -355,6 +372,10 @@ async fn field_cipher_cdr_shapes_end_to_end() -> Result<()> {
     assert_eq!(restored_user_data["kz_ani"], CALLER);
     let restored_timeline: serde_json::Value = serde_json::from_str(&decoded[2])?;
     assert!(restored_timeline["events"].as_array().unwrap().len() > 0);
+    let restored_connected: serde_json::Value = serde_json::from_str(&decoded[3])?;
+    assert!(restored_connected.as_str().is_some());
+    let restored_trace: serde_json::Value = serde_json::from_str(&decoded[4])?;
+    assert!(restored_trace.is_array());
 
     Ok(())
 }

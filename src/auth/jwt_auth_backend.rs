@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use rsipstack::sip::Header;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::call::{TransactionCookie, user::SipUser};
 use crate::proxy::auth::{AuthBackend, AuthError};
@@ -52,8 +52,18 @@ impl AuthBackend for JwtAuthBackend {
 
         let claims = match self.validator.validate(jwt.trim()) {
             Ok(c) => c,
+            // Review 2026-12-16 #1: a run of rejections while the issuer
+            // rotated its signing key is exactly how the pre-release
+            // "invalid signature" incident presented. Log the verifier's
+            // key fingerprint and the rejection class (never the token or
+            // key material) so both ends can compare which key each
+            // resolved.
             Err(e) => {
-                info!(error = %e, "JWT validation failed, falling back to next auth backend");
+                warn!(
+                    reason = %e,
+                    secret_fingerprint = %self.validator.secret_fingerprint(),
+                    "JWT validation rejected a token"
+                );
                 return Ok(None);
             }
         };
@@ -61,7 +71,11 @@ impl AuthBackend for JwtAuthBackend {
         let user_id = match self.validator.extract_user_id(&claims) {
             Some(id) => id,
             None => {
-                info!("JWT valid but missing user_id claim, falling back");
+                warn!(
+                    reason = "missing_user_id",
+                    secret_fingerprint = %self.validator.secret_fingerprint(),
+                    "JWT valid but missing user_id claim"
+                );
                 return Ok(None);
             }
         };

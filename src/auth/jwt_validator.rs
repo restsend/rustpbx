@@ -41,6 +41,20 @@ pub struct JwtValidator {
 }
 
 impl JwtValidator {
+    /// SHA-256 of the verification secret, first 8 hex chars — logged at
+    /// rejection so the two ends of the scheme (this verifier and the token
+    /// issuer, e.g. a KMS-held signing key) can compare which key each side
+    /// resolved without exposing any key material. The 2026-12-16
+    /// pre-release incident was exactly this: the issuer rotated to a
+    /// KMS-held key and every REGISTER 401'd, with nothing on the verifier
+    /// able to say which key it held.
+    pub fn secret_fingerprint(&self) -> String {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&self.secret);
+        hasher.finalize().iter().take(4).map(|b| format!("{b:02x}")).collect()
+    }
+
     pub fn new(config: &JwtAuthConfig) -> Self {
         Self {
             secret: config.secret.as_bytes().to_vec(),
@@ -206,6 +220,22 @@ mod tests {
 
         let result = validator.validate(&token);
         assert!(matches!(result, Err(JwtError::InvalidSignature)));
+    }
+
+    /// The verifier's key fingerprint is stable per secret, differs per
+    /// secret, and never equals the secret: the two ends of the scheme (this
+    /// verifier and the token issuer) compare which key each resolved at a
+    /// rejection without exposing key material.
+    #[test]
+    fn secret_fingerprint_stable_and_secret_dependent() {
+        let validator = JwtValidator::new(&make_config("test-secret", "userId"));
+        let other = JwtValidator::new(&make_config("other-secret", "userId"));
+        let first = validator.secret_fingerprint();
+        assert_eq!(first, validator.secret_fingerprint(), "stable per secret");
+        assert_eq!(first.len(), 8, "first 8 hex chars");
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()), "hex encoded");
+        assert_ne!(first, other.secret_fingerprint(), "differs per secret");
+        assert!(!"test-secret".contains(&first), "no secret material");
     }
 
     #[test]
