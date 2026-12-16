@@ -490,7 +490,7 @@ pub async fn register_post(
             response
         }
         Err(err) => {
-            warn!("failed to create user: {}", err);
+            warn!("failed to create user: {:#}", err);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Registration failed: {}", err),
