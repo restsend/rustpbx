@@ -156,6 +156,13 @@ pub(crate) struct CdrEnciphered {
     rewrite_original_to: Option<String>,
     caller_uri: Option<String>,
     callee_uri: Option<String>,
+    /// `metadata.user_data` as one envelope string (subtree serialized as
+    /// JSON). `None` keeps whatever the record carries (disabled posture /
+    /// nothing to protect).
+    user_data_json: Option<String>,
+    /// `leg_timeline` as one envelope string (whole column serialized as
+    /// JSON; the column carries per-leg SIP addresses otherwise).
+    leg_timeline_json: Option<String>,
 }
 
 const FROM_NUMBER_COLUMN_LEN: usize = 64;
@@ -170,12 +177,33 @@ async fn encipher_cdr_fields(
     cipher: &dyn FieldCipher,
 ) -> anyhow::Result<Vec<CdrEnciphered>> {
     // Fixed field order per record: from, to, rewrite_from, rewrite_to,
-    // caller_uri, callee_uri. Only `Some` values enter the batch.
-    let mut slots: Vec<[Option<String>; 6]> = Vec::with_capacity(records.len());
+    // caller_uri, callee_uri, metadata.user_data, leg_timeline. Only `Some`
+    // values enter the batch; the last two are whole-JSON envelopes with no
+    // column-width limit.
+    let mut slots: Vec<[Option<String>; 8]> = Vec::with_capacity(records.len());
     let mut batch: Vec<(String, usize)> = Vec::new();
     for record in records {
         let details = &record.details;
-        let mut slot: [Option<String>; 6] = Default::default();
+        let mut slot: [Option<String>; 8] = Default::default();
+        let protect_nested = cipher.is_enabled();
+        let user_data_value = if protect_nested {
+            match details.metadata.as_ref().and_then(|m| m.get("user_data")) {
+                // Objects/arrays are serialized and enveloped whole; string
+                // values pass through (an envelope stays itself, plain
+                // strings carry no number-bearing structure).
+                Some(value @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                    serde_json::to_string(value).ok().filter(|s| !s.is_empty())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let leg_timeline_value = if protect_nested && !record.leg_timeline.is_empty() {
+            serde_json::to_string(&record.leg_timeline).ok().filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         for (position, value) in [
             details.from_number.clone(),
             details.to_number.clone(),
@@ -185,6 +213,8 @@ async fn encipher_cdr_fields(
                 .then(|| details.rewrite.callee_original.clone()),
             rustpbx_models::call_record::normalize_endpoint_uri(&record.caller),
             rustpbx_models::call_record::normalize_endpoint_uri(&record.callee),
+            user_data_value,
+            leg_timeline_value,
         ]
         .into_iter()
         .enumerate()
@@ -223,7 +253,9 @@ async fn encipher_cdr_fields(
                     2 => enciphered.rewrite_original_from = settled,
                     3 => enciphered.rewrite_original_to = settled,
                     4 => enciphered.caller_uri = settled,
-                    _ => enciphered.callee_uri = settled,
+                    5 => enciphered.callee_uri = settled,
+                    6 => enciphered.user_data_json = settled,
+                    _ => enciphered.leg_timeline_json = settled,
                 }
             }
             enciphered
@@ -356,10 +388,15 @@ fn build_active_model(
         None
     };
 
-    let leg_timeline_json = if record.leg_timeline.is_empty() {
-        None
-    } else {
-        serde_json::to_value(&record.leg_timeline).ok()
+    let leg_timeline_json = match &enciphered.leg_timeline_json {
+        // Enabled posture: the whole column as one envelope string.
+        Some(envelope) => Some(serde_json::Value::String(envelope.clone())),
+        // Disabled posture (or nothing to protect): today's plaintext JSON.
+        None => if record.leg_timeline.is_empty() {
+            None
+        } else {
+            serde_json::to_value(&record.leg_timeline).ok()
+        },
     };
 
     let active = ActiveModel {
@@ -413,6 +450,16 @@ fn build_active_model(
                 m.insert(
                     "cdr_path".to_string(),
                     serde_json::Value::String(path.to_string()),
+                );
+            }
+            // metadata.user_data (the attached business bag carrying the
+            // customer number) is enveloped whole at persist — review
+            // 2026-12-16 #2: the stored copy used to carry plaintext numbers
+            // next to the encrypted columns.
+            if let Some(envelope) = &enciphered.user_data_json {
+                m.insert(
+                    "user_data".to_string(),
+                    serde_json::Value::String(envelope.clone()),
                 );
             }
             serde_json::to_value(&m).ok()

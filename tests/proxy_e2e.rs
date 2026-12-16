@@ -120,6 +120,9 @@ mod quality_service_e2e;
 #[path = "proxy_e2e/test_siprouted_gateway_e2e.rs"]
 mod test_siprouted_gateway_e2e;
 
+#[path = "proxy_e2e/test_field_cipher_cdr_shapes_e2e.rs"]
+mod test_field_cipher_cdr_shapes_e2e;
+
 #[path = "proxy_e2e/test_cluster_routing_user_data_e2e.rs"]
 mod test_cluster_routing_user_data_e2e;
 

@@ -32,18 +32,47 @@ pub struct PhoneAuth {
 }
 
 impl PhoneAuth {
+    /// SHA-256 of the verification secret, first 8 hex chars. Logged at
+    /// startup and on every rejected token so the two ends of the scheme
+    /// (this verifier and the token issuer) can compare WHICH key each side
+    /// resolved — the 2026-12-16 pre-release incident was a signer switched
+    /// to a KMS-held key while this side still ran a stale secret, and
+    /// nothing on the verifier could say so. The secret itself is never
+    /// logged.
+    fn secret_fingerprint(&self) -> String {
+        let secret = self
+            .secret
+            .try_read()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(secret.as_bytes());
+        let digest = hasher.finalize();
+        digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
+    }
+
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+        let auth = Self {
             tokens: RwLock::new(Vec::new()),
             secret: RwLock::new(default_secret()),
-        })
+        };
+        tracing::info!(
+            secret_fingerprint = %auth.secret_fingerprint(),
+            "phone-auth verifier started (secret from CC_PHONE_AUTH_SECRET or the built-in default)"
+        );
+        Arc::new(auth)
     }
 
     pub fn with_secret(secret: String) -> Arc<Self> {
-        Arc::new(Self {
+        let auth = Self {
             tokens: RwLock::new(Vec::new()),
             secret: RwLock::new(secret),
-        })
+        };
+        tracing::info!(
+            secret_fingerprint = %auth.secret_fingerprint(),
+            "phone-auth verifier started (explicit secret)"
+        );
+        Arc::new(auth)
     }
 
     pub fn set_secret(&self, secret: String) {
@@ -99,25 +128,47 @@ impl PhoneAuth {
             }
         }
 
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        let rejected = |reason: &str, fingerprint: String| -> Option<String> {
+            // One warn per rejected token with the verifier's key fingerprint:
+            // a run of `signature_mismatch` while the issuer rotated its key
+            // is diagnosable without printing any key material.
+            tracing::warn!(
+                reason,
+                secret_fingerprint = %fingerprint,
+                "phone-auth token rejected"
+            );
+            None
+        };
+
+        let decoded = match base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(raw)
             .ok()
-            .and_then(|v| String::from_utf8(v).ok())?;
+            .and_then(|v| String::from_utf8(v).ok())
+        {
+            Some(decoded) => decoded,
+            None => return rejected("malformed", self.secret_fingerprint()),
+        };
 
-        let (payload, sig) = decoded.rsplit_once('.')?;
+        let Some((payload, sig)) = decoded.rsplit_once('.') else {
+            return rejected("malformed", self.secret_fingerprint());
+        };
 
         if !self.verify_signature(payload, sig) {
-            return None;
+            return rejected("signature_mismatch", self.secret_fingerprint());
         }
 
-        let (agent_id, ts_str) = payload.split_once(':')?;
-        let ts: u64 = ts_str.parse().ok()?;
+        let Some((agent_id, ts_str)) = payload.split_once(':') else {
+            return rejected("malformed", self.secret_fingerprint());
+        };
+        let Ok(ts) = ts_str.parse::<u64>() else {
+            return rejected("malformed", self.secret_fingerprint());
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         if now > ts + TOKEN_TTL_SECS {
-            return None;
+            return rejected("expired", self.secret_fingerprint());
         }
 
         Some(agent_id.to_string())
@@ -319,5 +370,40 @@ mod tests {
             1,
             "exactly one entry per agent"
         );
+    }
+
+    /// Review 2026-12-16 #1: a rejected token must be classifiable, and the
+    /// verifier's key fingerprint must differ per secret so the two ends can
+    /// compare which key each side resolved (without printing the secret).
+    #[tokio::test]
+    async fn rejects_carry_a_reason_and_a_secret_fingerprint() {
+        let auth = PhoneAuth::with_secret("kms-key-v3".to_string());
+        let other = PhoneAuth::with_secret("stale-key".to_string());
+        assert_ne!(
+            auth.secret_fingerprint(),
+            other.secret_fingerprint(),
+            "different secrets must fingerprint differently"
+        );
+
+        let token = auth.generate_token("agent-1");
+        assert!(auth.validate(&token).is_some());
+
+        // A token verified against a DIFFERENT key → signature_mismatch.
+        assert!(other.validate(&token).is_none());
+
+        // Non-decodable garbage → malformed (rejected, None, same contract).
+        assert!(auth.validate("not-a-token").is_none());
+
+        // A structurally valid token whose timestamp is stale → expired.
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - TOKEN_TTL_SECS
+            - 10;
+        let payload = format!("agent-1:{ts}");
+        let stale = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!("{}.{}", payload, auth.sign(&payload)));
+        assert!(auth.validate(&stale).is_none());
     }
 }

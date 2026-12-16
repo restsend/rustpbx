@@ -905,11 +905,23 @@ pub async fn decipher_call_record_models(
     cipher: &dyn rustpbx_crypto::FieldCipher,
 ) {
     // Fixed field order per row mirrors the persist path: from, to,
-    // rewrite_from, rewrite_to, caller_uri, callee_uri.
-    let mut slots: Vec<[Option<String>; 6]> = Vec::with_capacity(models.len());
+    // rewrite_from, rewrite_to, caller_uri, callee_uri, metadata.user_data
+    // (whole-subtree envelope), leg_timeline (whole-column envelope).
+    let mut slots: Vec<[Option<String>; 8]> = Vec::with_capacity(models.len());
     let mut batch: Vec<String> = Vec::new();
     for model in models.iter() {
-        let mut slot: [Option<String>; 6] = Default::default();
+        let mut slot: [Option<String>; 8] = Default::default();
+        let user_data_text = model
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("user_data"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty() && cipher.is_encoded(text));
+        let timeline_text = model
+            .leg_timeline
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty() && cipher.is_encoded(text));
         for (position, value) in [
             model.from_number.clone(),
             model.to_number.clone(),
@@ -917,6 +929,8 @@ pub async fn decipher_call_record_models(
             model.rewrite_original_to.clone(),
             model.caller_uri.clone(),
             model.callee_uri.clone(),
+            user_data_text.map(str::to_string),
+            timeline_text.map(str::to_string),
         ]
         .into_iter()
         .enumerate()
@@ -964,7 +978,33 @@ pub async fn decipher_call_record_models(
                 2 => model.rewrite_original_from = settled,
                 3 => model.rewrite_original_to = settled,
                 4 => model.caller_uri = settled,
-                _ => model.callee_uri = settled,
+                5 => model.callee_uri = settled,
+                6 => {
+                    // Restore the user_data subtree: the envelope decodes to
+                    // the serialized JSON object. A value that does not parse
+                    // (legacy string bag) is surfaced as the plain string.
+                    if let Some(decoded) = settled {
+                        let restored = match serde_json::from_str::<serde_json::Value>(&decoded) {
+                            Ok(value) => value,
+                            Err(_) => serde_json::Value::String(decoded),
+                        };
+                        if let Some(map) = model
+                            .metadata
+                            .get_or_insert_with(Default::default)
+                            .as_object_mut()
+                        {
+                            map.insert("user_data".to_string(), restored);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(decoded) = settled {
+                        model.leg_timeline = Some(match serde_json::from_str(&decoded) {
+                            Ok(value) => value,
+                            Err(_) => serde_json::Value::String(decoded),
+                        });
+                    }
+                }
             }
         }
     }
@@ -2370,7 +2410,12 @@ pub fn extract_trunk_media_quality(
 
 /// Mask the sensitive columns of database row views in place. Pure CPU —
 /// runs after deciphering, before the row is surfaced to the console.
-/// Mirror of [`decipher_call_record_models`]: same field set.
+/// Mirror of [`decipher_call_record_models`]: same field set — the six
+/// number/URI columns only. Nesting bags restore raw: `metadata.user_data`
+/// is addressed business data (kz_ani drives screen pop and post-call
+/// business closure) and `leg_timeline` is PBX diagnostic structure —
+/// masking is a UI-display concern for the number columns, not a data-path
+/// transform.
 pub fn mask_call_record_models(
     models: &mut [rustpbx_models::call_record::Model],
     masker: &rustpbx_crypto::masking::DefaultMasker,
