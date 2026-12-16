@@ -224,6 +224,9 @@ pub enum TestUaEvent {
     /// restend consult_state marker relayed on an in-dialog UPDATE
     /// (`User-to-User: consult-state=<phase>`)
     ConsultStateUpdated(DialogId, String),
+    /// In-dialog UPDATE naming the connected party
+    /// (`P-Asserted-Identity` value)
+    ConnectedParty(DialogId, String),
     /// Refer received with target URI
     Referred(DialogId, String),
     /// REFER progress: dialog, sipfrag body, Subscription-State.
@@ -1582,6 +1585,16 @@ impl TestUa {
                             for part in raw.split(';') {
                                 if let Some(p) = part.trim().strip_prefix("consult-state=") {
                                     consult_phase = Some(p.trim().to_string());
+                                }
+                            }
+                        }
+                        if request.method == rsipstack::sip::Method::Update {
+                            for header in request.headers.iter() {
+                                if header.name().eq_ignore_ascii_case("P-Asserted-Identity") {
+                                    events.push(TestUaEvent::ConnectedParty(
+                                        id.clone(),
+                                        header.value().to_string(),
+                                    ));
                                 }
                             }
                         }

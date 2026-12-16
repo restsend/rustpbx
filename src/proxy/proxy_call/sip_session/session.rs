@@ -8799,6 +8799,10 @@ if self.meta.transferred
         };
         self.meta.transfer_in_progress = false;
         if status == 200 {
+            if let Some(dialog) = &pending.dialog {
+                self.announce_transfer_parties(&dialog.id(), target_leg)
+                    .await;
+            }
             if !self.server.session_hooks.is_empty() {
                 let ctx = self.session_hook_ctx();
                 for hook in self.server.session_hooks.iter() {
@@ -14843,6 +14847,23 @@ impl SipSession {
                         "Replaced call record transferred to its successor"
                     );
                 }
+                CommandResult::success()
+            }
+
+            CallCommand::AnnounceConnectedParty {
+                leg_id,
+                identity,
+                reply,
+            } => {
+                let dialog = self.leg_invite_dialog(&leg_id);
+                let own_identity = match &dialog {
+                    Some(dialog) => self.party_identity(dialog).await,
+                    None => None,
+                };
+                if let (Some(dialog), Some(identity)) = (dialog, identity) {
+                    self.announce_connected_party(dialog, identity);
+                }
+                let _ = reply.send(own_identity);
                 CommandResult::success()
             }
 
