@@ -354,7 +354,9 @@ async fn field_cipher_cdr_shapes_end_to_end() -> Result<()> {
         }
     }
 
-    // 5. The read path restores the plaintexts.
+    // 5. The read path restores the plaintexts: connected_callee decodes
+    // back to the raw SIP URI (a plain string, not JSON), the trace to the
+    // event array.
     let decoded = cipher.decode_many(&[
         row.from_number.as_deref().unwrap(),
         row.metadata.as_ref().unwrap()["user_data"]
@@ -372,8 +374,11 @@ async fn field_cipher_cdr_shapes_end_to_end() -> Result<()> {
     assert_eq!(restored_user_data["kz_ani"], CALLER);
     let restored_timeline: serde_json::Value = serde_json::from_str(&decoded[2])?;
     assert!(restored_timeline["events"].as_array().unwrap().len() > 0);
-    let restored_connected: serde_json::Value = serde_json::from_str(&decoded[3])?;
-    assert!(restored_connected.as_str().is_some());
+    assert!(
+        decoded[3].starts_with("sip:") && !decoded[3].contains("e1.cdr."),
+        "connected_callee restored as the raw SIP URI: {}",
+        decoded[3]
+    );
     let restored_trace: serde_json::Value = serde_json::from_str(&decoded[4])?;
     assert!(restored_trace.is_array());
 

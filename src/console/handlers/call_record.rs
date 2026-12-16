@@ -2282,17 +2282,28 @@ async fn query_candidates(
     }
     let mut by_term = std::collections::HashMap::new();
     for value in &terms {
-        let candidates = cipher.encode_for_query(value).await.unwrap_or_default();
+        if by_term.contains_key(value) {
+            continue;
+        }
+        // A failing cipher leaves the plaintext match only: reads never
+        // break because of crypto (the query also serves call-id terms).
+        let candidates = cipher.encode_for_query(value).await.unwrap_or_else(|error| {
+            warn!(%error, term = %value, "cipher could not encode a query term; matching plaintext rows only");
+            Vec::new()
+        });
         by_term.insert(value.clone(), candidates);
     }
+    // The same number may sit in several filters: each keeps a copy of the
+    // candidates (a `remove` handed them to the first filter and left the
+    // others with the plaintext match alone).
     if let Some(q) = term(&filters.q) {
-        out.q = by_term.remove(&q).unwrap_or_default();
+        out.q = by_term.get(&q).cloned().unwrap_or_default();
     }
     if let Some(caller) = term(&filters.caller) {
-        out.caller = by_term.remove(&caller).unwrap_or_default();
+        out.caller = by_term.get(&caller).cloned().unwrap_or_default();
     }
     if let Some(callee) = term(&filters.callee) {
-        out.callee = by_term.remove(&callee).unwrap_or_default();
+        out.callee = by_term.get(&callee).cloned().unwrap_or_default();
     }
     out
 }

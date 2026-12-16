@@ -47,6 +47,11 @@ BASELINE=(
   "X-CRM-Ticket|1"
   "X-CRM-Ticket-Id|1"
   "X-Custom|4"
+  # X-RustPBX-Dispatch-UserData: the 0.5.1 line's dispatch user_data carrier,
+  # appears only as a mixed-version fixture simulating a pre-split old peer
+  # (our line carries user_data on RFC 3326 Reason; header scheduled to die
+  # with the 0.5.1 line).
+  "X-RustPBX-Dispatch-UserData|1"
   "X-Customer-Id|1"
   "X-Duplicate|1"
   "X-E2E-Scenario-ID|2"
