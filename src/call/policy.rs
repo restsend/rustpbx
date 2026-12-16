@@ -64,6 +64,33 @@ pub trait FrequencyLimiter: Send + Sync {
 
 use std::fmt;
 
+
+/// Write one counter-row change in a single statement. `ActiveModelTrait::
+/// update` re-selects the row by primary key after the UPDATE on backends
+/// without RETURNING (MySQL) — an extra round trip inside this transaction —
+/// and the updated model is never used here. `update_without_returning`
+/// itself still maps "0 rows" (row raced with the expired-window cleanup) to
+/// `RecordNotUpdated`, so the error contract is unchanged.
+async fn bump_limit_counter(
+    active: crate::models::frequency_limit::ActiveModel,
+    txn: &sea_orm::DatabaseTransaction,
+) -> Result<()> {
+    active.update_without_returning(txn).await?;
+    Ok(())
+}
+
+/// Insert a fresh counter row in a single statement (same read-back rationale
+/// as [`bump_limit_counter`]; the generated id is never used).
+async fn insert_limit_counter(
+    active: crate::models::frequency_limit::ActiveModel,
+    txn: &sea_orm::DatabaseTransaction,
+) -> Result<()> {
+    crate::models::frequency_limit::Entity::insert(active)
+        .exec_without_returning(txn)
+        .await?;
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PolicyRejection {
     DestinationNotAllowed(String),
@@ -744,6 +771,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
         window_hours: u32,
     ) -> Result<bool> {
         use crate::models::frequency_limit;
+
         let now = Utc::now();
         let policy_id = policy_id.to_string();
         let scope = scope.to_string();
@@ -769,7 +797,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                                 active.window_end =
                                     Set(Some(now + chrono::Duration::hours(window_hours as i64)));
                                 active.updated_at = Set(now);
-                                active.update(txn).await?;
+                                bump_limit_counter(active, txn).await?;
                                 Ok(true)
                             } else {
                                 if model.count >= limit {
@@ -779,7 +807,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                                     let mut active: frequency_limit::ActiveModel = model.into();
                                     active.count = Set(count + 1);
                                     active.updated_at = Set(now);
-                                    active.update(txn).await?;
+                                    bump_limit_counter(active, txn).await?;
                                     Ok(true)
                                 }
                             }
@@ -789,7 +817,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                             active.window_end =
                                 Set(Some(now + chrono::Duration::hours(window_hours as i64)));
                             active.updated_at = Set(now);
-                            active.update(txn).await?;
+                            bump_limit_counter(active, txn).await?;
                             Ok(true)
                         }
                     } else {
@@ -805,7 +833,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                             updated_at: Set(now),
                             ..Default::default()
                         };
-                        active.insert(txn).await?;
+                        insert_limit_counter(active, txn).await?;
                         Ok(true)
                     }
                 })
@@ -856,7 +884,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                                 active.count = Set(1);
                                 active.window_end = Set(Some(today_end));
                                 active.updated_at = Set(now);
-                                active.update(txn).await?;
+                                bump_limit_counter(active, txn).await?;
                                 Ok(true)
                             } else {
                                 if model.count >= limit {
@@ -866,7 +894,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                                     let mut active: frequency_limit::ActiveModel = model.into();
                                     active.count = Set(count + 1);
                                     active.updated_at = Set(now);
-                                    active.update(txn).await?;
+                                    bump_limit_counter(active, txn).await?;
                                     Ok(true)
                                 }
                             }
@@ -875,7 +903,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                             active.count = Set(1);
                             active.window_end = Set(Some(today_end));
                             active.updated_at = Set(now);
-                            active.update(txn).await?;
+                            bump_limit_counter(active, txn).await?;
                             Ok(true)
                         }
                     } else {
@@ -889,7 +917,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                             updated_at: Set(now),
                             ..Default::default()
                         };
-                        active.insert(txn).await?;
+                        insert_limit_counter(active, txn).await?;
                         Ok(true)
                     }
                 })
@@ -935,7 +963,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                             let mut active: frequency_limit::ActiveModel = model.into();
                             active.count = Set(count + 1);
                             active.updated_at = Set(now);
-                            active.update(txn).await?;
+                            bump_limit_counter(active, txn).await?;
                             Ok(true)
                         }
                     } else {
@@ -949,7 +977,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                             updated_at: Set(now),
                             ..Default::default()
                         };
-                        active.insert(txn).await?;
+                        insert_limit_counter(active, txn).await?;
                         Ok(true)
                     }
                 })
@@ -994,7 +1022,7 @@ impl FrequencyLimiter for DbFrequencyLimiter {
                         let mut active: frequency_limit::ActiveModel = model.into();
                         active.count = Set(count - 1);
                         active.updated_at = Set(now);
-                        active.update(txn).await?;
+                        bump_limit_counter(active, txn).await?;
                     }
                     Ok(())
                 })

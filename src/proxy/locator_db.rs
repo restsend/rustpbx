@@ -473,8 +473,17 @@ impl DbLocator {
                 active_model.user_agent = Set(user_agent.clone());
                 active_model.instance_id = Set(location.instance_id.clone());
 
-                match active_model.update(conn).await {
-                    Ok(updated) => updated.id,
+                let row_id_before_update = match &active_model.id {
+                    sea_orm::ActiveValue::Set(v) => *v,
+                    _ => 0,
+                };
+                match active_model.update_without_returning(conn).await {
+                    // Write-only update: MySQL lacks UPDATE RETURNING and the
+                    // ActiveModelTrait variant would re-select the row after
+                    // the write; only the id was used and it is already known.
+                    // RecordNotUpdated on 0 rows keeps the vanished-row
+                    // fallback. The id is read from the model set above.
+                    Ok(_) => row_id_before_update,
                     // The row vanished between the lookup and this UPDATE (a
                     // concurrent goodbye/unregister — the same check-then-act
                     // race as the goodbye's lookup→delete, seen from this
