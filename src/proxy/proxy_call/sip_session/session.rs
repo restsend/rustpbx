@@ -2558,7 +2558,24 @@ impl SipSession {
         // against later rewrites of the routing session (attempt-scoped
         // attribution). An object too large for the INVITE arrives by name
         // and is fetched from its owner here — still before any callback.
-        if let Some(ref gateway) = server.rwi_gateway
+        //
+        // Not for a leg that had to adopt its logical root's id (a
+        // dispatching node that does not split this dial): it shares that key
+        // with the root session on the root's home node, so the object would
+        // be installed under the root's key here, and a later write or the
+        // leg's teardown on this node would reach the root's object there.
+        // Such a leg keeps the replicated copies.
+        let shares_root_key = session.meta.child_leg_role.is_some()
+            && session.meta.root_session_id.as_deref() == Some(session_id.as_str());
+        if shares_root_key {
+            warn!(
+                session_id = %session_id,
+                root = ?session.meta.root_session_id,
+                "dispatch user_data not installed: this leg shares its root's session id (the dispatching node does not split this dial)"
+            );
+        }
+        if !shares_root_key
+            && let Some(ref gateway) = server.rwi_gateway
             && SipSession::from_cluster_peer(&server, &session.context.cookie)
         {
             // Owned copies only: nothing may borrow the request across the fetch.
@@ -19715,15 +19732,24 @@ impl SipSession {
                 | Some(crate::call::domain::LegPurpose::Consult)
         );
         let mut headers = location.headers.clone().unwrap_or_default();
-        let reentry = self
-            .context
-            .dialplan
-            .extensions
-            .get::<crate::proxy::call::TrunkReentryCorrelation>();
-        let split_peer_dispatch = is_agent_facing && route_via_home_proxy && (reentry.is_some()
-            || self.context.dialplan.extensions
-                .get::<Arc<crate::proxy::call::TrunkPrimaryRegistration>>()
-                .is_some());
+        // Every agent-facing dial that leaves for another node is a split
+        // dispatch: the receiving node gives the leg a session id of its own
+        // and takes the dispatching session and the logical root from the
+        // wire. A dial that is not split makes the receiver adopt the logical
+        // root as the leg's OWN session id (`inherited_child_session_id`)
+        // whenever that id is not live there. Two nodes then run a live
+        // session with one id, and whatever the leg does to "its" object
+        // reaches the root's object on its home node (vendor review
+        // 2026-12-16: a cross-node consult leg overwrote the main call's
+        // user_data). This used to require a trunk-rooted dialing session,
+        // which left consult children and every other non-trunk session out.
+        let split_peer_dispatch = is_agent_facing && route_via_home_proxy;
+        eprintln!(
+            "DBG_SPLIT session={} root={} purpose={:?} route_via_home_proxy={route_via_home_proxy} split={split_peer_dispatch} is_agent_facing={is_agent_facing}",
+            self.context.session_id,
+            self.root_session_id_str(),
+            purpose
+        );
         headers.retain(|header| {
             !header.name().eq_ignore_ascii_case(crate::call::session_id::PEER_REENTRY_ROOT_HEADER)
                 && !(split_peer_dispatch && header.name().eq_ignore_ascii_case("Session-ID"))
@@ -19740,7 +19766,10 @@ impl SipSession {
             headers.push(header);
         }
         let bleg_call_id = if is_agent_facing {
-            let base = if reentry.is_some() {
+            // A split dispatch numbers its agent legs from the dialing
+            // session's own id: a child numbering them under the root's id
+            // would mint the same `{root}-r{n}` Call-IDs as the root's legs.
+            let base = if split_peer_dispatch {
                 self.context.session_id.clone()
             } else {
                 self.session_id_for_outgoing_leg()

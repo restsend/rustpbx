@@ -279,12 +279,24 @@ async fn wait_for_event(
     what: &str,
     matches: impl Fn(&RwiEvent) -> bool,
 ) -> Result<RwiEvent> {
+    wait_for_event_since(log, 0, what, matches).await
+}
+
+/// Like [`wait_for_event`], ignoring the first `since` entries: a log shared
+/// by several legs of one session already holds their earlier events.
+async fn wait_for_event_since(
+    log: &TapLog,
+    since: usize,
+    what: &str,
+    matches: impl Fn(&RwiEvent) -> bool,
+) -> Result<RwiEvent> {
     let found = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let found = log
                 .lock()
                 .unwrap()
                 .iter()
+                .skip(since)
                 .map(|entry| entry.event.clone())
                 .find(|event| matches(event));
             if found.is_some() {
@@ -1150,12 +1162,15 @@ fn check_round(payload: &serde_json::Value, want: &serde_json::Value, what: &str
 }
 
 /// Two nodes without trunks or routes: every session is a plain registered
-/// call, so none of them is trunk-rooted.
+/// call, so none of them is trunk-rooted. They share the cluster session
+/// registry (the oversized-object fetch resolves the owner through it), and
+/// `peer_ami_port` is where their peer entry's AMI endpoint lives.
 async fn start_plain_server(
     db_url: &str,
     port: u16,
     peer_port: u16,
     gateway: RwiGatewayRef,
+    peer_ami_port: u16,
 ) -> Result<Arc<rustpbx::proxy::server::SipServer>> {
     let config = Arc::new(ProxyConfig {
         addr: "127.0.0.1".to_string(),
@@ -1165,9 +1180,22 @@ async fn start_plain_server(
         ..Default::default()
     });
     let peer_addr: SocketAddr = format!("127.0.0.1:{}", peer_port).parse().unwrap();
+    let peers = [port, peer_port]
+        .into_iter()
+        .map(|sip_port| ClusterPeer {
+            addr: "127.0.0.1".to_string(),
+            sip_port,
+            ami_port: peer_ami_port,
+        })
+        .collect();
     let server = Arc::new(
         SipServerBuilder::new(config)
             .with_cluster_peers(vec![peer_addr])
+            .with_cluster_config(Some(ClusterConfig {
+                peers,
+                ..Default::default()
+            }))
+            .with_database_connection(rustpbx::models::create_db(db_url, None).await?)
             .with_user_backend(Box::new(MemoryUserBackend::new(None)))
             .with_locator(Box::new(DbLocator::new(db_url.to_string()).await?))
             .with_cancel_token(CancellationToken::new())
@@ -1188,132 +1216,681 @@ async fn start_plain_server(
     Ok(server)
 }
 
-/// A consult leg dialed to an agent on the other node (review 2026-12-14 §B).
-///
-/// The consulting call is a plain registered call — not trunk-rooted — so its
-/// cross-node dial never met the carry's stamping condition. The consulted
-/// leg then had no data of its own and no routing session on its meta: it
-/// fell back to the root's replica, i.e. whatever write had replicated last.
-/// The dispatching session's CURRENT object must ride the dispatch INVITE and
-/// be reported from the consulted leg's first callback to its last.
-#[tokio::test]
-async fn test_cluster_consult_leg_carries_the_dispatching_session_user_data_e2e() -> Result<()> {
+/// A session's resolved object as a JSON value (the gateway hands back a map).
+fn object_of(gateway: &RwiGatewayRef, session_id: &str) -> serde_json::Value {
+    serde_json::Value::Object(gateway.read().get_user_data(&session_id.to_string()))
+}
+
+/// One consult leg in the two-node plain harness.
+struct ConsultCase {
+    tag: &'static str,
+    /// A second phone on the main call's node places the consult call — a
+    /// session of its own whose root is the main call, as a consult through
+    /// a queue would be — and THAT session dials the expert. Otherwise the
+    /// main call dials the expert itself.
+    via_child: bool,
+    /// The expert registers on the main call's node instead of the other one.
+    same_node: bool,
+    /// Node A's owner endpoint answers a fetch: an object over the inline cap
+    /// is pulled from there. Otherwise nothing listens on the peer entry.
+    pull: bool,
+}
+
+/// What [`run_consult_case`] sets up: the main call is up, and so is the
+/// session that will dial the expert. Nothing has been written to the
+/// gateways and no replication is wired yet — each case seeds its own race.
+struct ConsultRig {
+    _db: NamedTempFile,
+    server_a: Arc<rustpbx::proxy::server::SipServer>,
+    server_b: Arc<rustpbx::proxy::server::SipServer>,
+    gateway_a: RwiGatewayRef,
+    gateway_b: RwiGatewayRef,
+    events_a: TapLog,
+    events_b: TapLog,
+    caller: Arc<TestUa>,
+    main_call: rsipstack::dialog::DialogId,
+    expert: TestUa,
+    expert_user: String,
+    sdp: String,
+    /// The consult child: the phone that placed the consult call, that
+    /// call's dialog, and the party it called (kept registered).
+    consult_phone: Option<TestUa>,
+    consult_call: Option<rsipstack::dialog::DialogId>,
+    _peer: Option<TestUa>,
+    same_node: bool,
+    /// The main call, on node A.
+    main: String,
+    /// The session that dials the expert: the main call, or its child.
+    dispatcher: String,
+}
+
+async fn run_consult_case(case: &ConsultCase) -> Result<ConsultRig> {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let temp_db = NamedTempFile::new()?;
-    let db_url = format!("sqlite:{}", temp_db.path().to_string_lossy());
+    let db = NamedTempFile::new()?;
+    let db_url = format!("sqlite:{}", db.path().to_string_lossy());
     let gateway_a = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
     let gateway_b = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+    let owner_ami_port = match case.pull {
+        true => Some(start_owner_stub(gateway_a.clone(), OwnerAnswer::Current).await?),
+        false => None,
+    };
     let port_a = portpicker::pick_unused_port().unwrap_or(16330);
     let port_b = portpicker::pick_unused_port().unwrap_or(16331);
-    let server_a = start_plain_server(&db_url, port_a, port_b, gateway_a.clone()).await?;
-    let server_b = start_plain_server(&db_url, port_b, port_a, gateway_b.clone()).await?;
+    let peer_ami_port = owner_ami_port.unwrap_or(0);
+    let server_a =
+        start_plain_server(&db_url, port_a, port_b, gateway_a.clone(), peer_ami_port).await?;
+    let server_b =
+        start_plain_server(&db_url, port_b, port_a, gateway_b.clone(), peer_ami_port).await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     let proxy_a: SocketAddr = format!("127.0.0.1:{}", port_a).parse()?;
     let proxy_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse()?;
     let ua_port = |seed: u16| portpicker::pick_unused_port().unwrap_or(seed);
-    let caller = Arc::new(create_ua("caller_ct", proxy_a, ua_port(27310)).await?);
-    let advisor = create_ua("advisor_ct", proxy_a, ua_port(27312)).await?;
-    let expert = create_ua("expert_ct", proxy_b, ua_port(27314)).await?;
+    let caller = Arc::new(
+        create_ua(&format!("caller_{}", case.tag), proxy_a, ua_port(27310)).await?,
+    );
+    let advisor_user = format!("advisor_{}", case.tag);
+    let advisor = create_ua(&advisor_user, proxy_a, ua_port(27312)).await?;
+    let expert_user = format!("expert_{}", case.tag);
+    let expert_proxy = if case.same_node { proxy_a } else { proxy_b };
+    let expert = create_ua(&expert_user, expert_proxy, ua_port(27314)).await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
+    let events_a = collect_tap(&gateway_a).await;
     let events_b = collect_tap(&gateway_b).await;
     let registry_a = server_a.get_inner().active_call_registry.clone();
-    let registry_b = server_b.get_inner().active_call_registry.clone();
 
-    // The consulting call: both parties on node A.
+    // The main call: both parties on node A.
     let up = {
         let caller = caller.clone();
         let sdp = sdp.clone();
-        rustpbx::utils::spawn(async move { caller.make_call("advisor_ct", Some(sdp)).await })
+        rustpbx::utils::spawn(async move { caller.make_call(&advisor_user, Some(sdp)).await })
     };
     answer_next_call(&advisor, &sdp).await?;
-    let consulting_call = tokio::time::timeout(Duration::from_secs(5), up)
+    let main_call = tokio::time::timeout(Duration::from_secs(5), up)
         .await
-        .map_err(|_| anyhow!("the consulting call timed out"))?
-        .map_err(|e| anyhow!("the consulting call join: {e:#}"))?
-        .map_err(|e| anyhow!("the consulting call: {e:#}"))?;
-    let consulting = registry_a
-        .get_handle_by_dialog(&consulting_call.call_id)
-        .expect("consulting call handle")
+        .map_err(|_| anyhow!("the main call timed out"))?
+        .map_err(|e| anyhow!("the main call join: {e:#}"))?
+        .map_err(|e| anyhow!("the main call: {e:#}"))?;
+    let main = registry_a
+        .get_handle_by_dialog(&main_call.call_id)
+        .expect("main call handle")
         .session_id()
         .to_string();
 
-    // The application's CURRENT object for the consulting call. The agent
-    // node holds only the replica of an EARLIER write — the race.
-    let current = serde_json::json!({"kz_GVPID": "consult_1700000634", "kz_connid": "conn-ct"});
-    set_user_data(&gateway_a, &consulting, current.clone());
-    gateway_b.write().apply_remote_user_data(
-        &consulting,
-        Some(serde_json::json!({"kz_GVPID": "consult_1700000000", "kz_connid": "conn-ct"})),
-    );
+    // The consult child: a second phone on node A places the consult call,
+    // naming the main call as its root (RFC 7433 UUI leg intent + the
+    // Session-ID header). The proxy keeps that call's session apart from the
+    // main call and records the main call as its root.
+    let (mut consult_phone, mut consult_call, mut peer) = (None, None, None);
+    let dispatcher = if case.via_child {
+        let phone_ua = create_ua(&format!("phone_{}", case.tag), proxy_a, ua_port(27316)).await?;
+        let peer_user = format!("peer_{}", case.tag);
+        let peer_ua = create_ua(&peer_user, proxy_a, ua_port(27318)).await?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let up = {
+            let consult_phone = phone_ua.clone();
+            let sdp = sdp.clone();
+            let peer_user = peer_user.clone();
+            let main = main.clone();
+            rustpbx::utils::spawn(async move {
+                consult_phone
+                    .make_call_with_headers(
+                        &peer_user,
+                        Some(sdp),
+                        vec![
+                            (
+                                "User-to-User".to_string(),
+                                format!(
+                                    "self-dial;encoding=ascii;purpose=call-center;leg=consult;session-id={main}"
+                                ),
+                            ),
+                            ("Session-ID".to_string(), main.clone()),
+                        ],
+                    )
+                    .await
+            })
+        };
+        answer_next_call(&peer_ua, &sdp).await?;
+        let call = tokio::time::timeout(Duration::from_secs(5), up)
+            .await
+            .map_err(|_| anyhow!("the consult call timed out"))?
+            .map_err(|e| anyhow!("the consult call join: {e:#}"))?
+            .map_err(|e| anyhow!("the consult call: {e:#}"))?;
+        let dispatcher = registry_a
+            .get_handle_by_dialog(&call.call_id)
+            .expect("the consult child owns the consulting phone's dialog")
+            .session_id()
+            .to_string();
+        consult_phone = Some(phone_ua);
+        peer = Some(peer_ua);
+        consult_call = Some(call);
+        dispatcher
+    } else {
+        main.clone()
+    };
+    Ok(ConsultRig {
+        _db: db,
+        server_a,
+        server_b,
+        gateway_a,
+        gateway_b,
+        events_a,
+        events_b,
+        caller,
+        main_call,
+        expert,
+        expert_user,
+        sdp,
+        consult_phone,
+        consult_call,
+        _peer: peer,
+        same_node: case.same_node,
+        main,
+        dispatcher,
+    })
+}
 
-    // The consulted leg: dialed by the consulting session to the expert on
-    // node B.
-    registry_a
-        .get_handle(&consulting)
-        .expect("consulting call handle")
-        .send_command(CallCommand::LegAdd {
-            source_leg: Some(LegId::new("callee")),
-            target: "expert_ct".to_string(),
-            leg_id: Some(LegId::new("consult")),
-            headers: Default::default(),
-            purpose: Some(LegPurpose::Consult),
-        })?;
-    let mut expert_dialog = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while expert_dialog.is_none() && std::time::Instant::now() < deadline {
-        for event in expert.process_dialog_events().await? {
-            if let TestUaEvent::IncomingCall(id, _) = event {
-                expert.ring_call(&id).await?;
-                expert_dialog = Some(id);
-                break;
-            }
-        }
-        if expert_dialog.is_none() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+impl ConsultRig {
+    /// Node 0 is the main call's; node 1 is the other one.
+    fn server(&self, node: usize) -> &Arc<rustpbx::proxy::server::SipServer> {
+        if node == 0 {
+            &self.server_a
+        } else {
+            &self.server_b
         }
     }
-    let expert_dialog =
-        expert_dialog.ok_or_else(|| anyhow!("the consult leg never reached the expert"))?;
-    let consulted = registry_b
-        .get_handle_by_dialog(&expert_dialog.call_id)
-        .expect("the registration node owns the consulted leg")
+
+    fn gateway(&self, node: usize) -> RwiGatewayRef {
+        if node == 0 {
+            self.gateway_a.clone()
+        } else {
+            self.gateway_b.clone()
+        }
+    }
+
+    fn events(&self, node: usize) -> &TapLog {
+        if node == 0 {
+            &self.events_a
+        } else {
+            &self.events_b
+        }
+    }
+
+    /// The node hosting the expert: the main call's, or the other one.
+    fn expert_node(&self) -> usize {
+        if self.same_node {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// Whether a node runs a live session with this id.
+    fn hosts(&self, node: usize, id: &str) -> bool {
+        self.server(node)
+            .get_inner()
+            .active_call_registry
+            .get_handle(id)
+            .is_some()
+    }
+
+    /// What the cluster does with a write or a removal on one node: it
+    /// reaches the other node as a replicated change.
+    fn wire_replication(&self) {
+        let (a, b) = (self.gateway_a.clone(), self.gateway_b.clone());
+        self.gateway_a
+            .write()
+            .set_user_data_sync(Some(std::sync::Arc::new(
+                move |id: &String, data: Option<serde_json::Value>| {
+                    b.write().apply_remote_user_data(id, data);
+                },
+            )));
+        self.gateway_b
+            .write()
+            .set_user_data_sync(Some(std::sync::Arc::new(
+                move |id: &String, data: Option<serde_json::Value>| {
+                    a.write().apply_remote_user_data(id, data);
+                },
+            )));
+    }
+
+    /// The dispatching session dials the expert as a consult leg and the
+    /// expert is rung. Returns the expert's dialog and the consulted leg's
+    /// own session id, on the node hosting the expert.
+    async fn dial_expert(&self) -> Result<(rsipstack::dialog::DialogId, String)> {
+        self.server(0)
+            .get_inner()
+            .active_call_registry
+            .get_handle(&self.dispatcher)
+            .expect("the dispatching session is live")
+            .send_command(CallCommand::LegAdd {
+                source_leg: Some(LegId::new("callee")),
+                target: self.expert_user.clone(),
+                leg_id: Some(LegId::new("consult")),
+                headers: Default::default(),
+                purpose: Some(LegPurpose::Consult),
+            })?;
+        let mut dialog = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while dialog.is_none() && std::time::Instant::now() < deadline {
+            for event in self.expert.process_dialog_events().await? {
+                if let TestUaEvent::IncomingCall(id, _) = event {
+                    self.expert.ring_call(&id).await?;
+                    dialog = Some(id);
+                    break;
+                }
+            }
+            if dialog.is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let dialog = dialog.ok_or_else(|| anyhow!("the consult leg never reached the expert"))?;
+        let consulted = self
+            .server(self.expert_node())
+            .get_inner()
+            .active_call_registry
+            .get_handle_by_dialog(&dialog.call_id)
+            .expect("the node hosting the expert owns the consulted leg")
+            .session_id()
+            .to_string();
+        Ok((dialog, consulted))
+    }
+
+    async fn answer_expert(&self, dialog: &rsipstack::dialog::DialogId) -> Result<()> {
+        self.expert.answer_call(dialog, Some(self.sdp.clone())).await?;
+        Ok(())
+    }
+
+    /// The dispatching session releases its consult leg; the main call goes on.
+    fn release_consult_leg(&self) -> Result<()> {
+        self.server(0)
+            .get_inner()
+            .active_call_registry
+            .get_handle(&self.dispatcher)
+            .expect("the dispatching session is live")
+            .send_command(CallCommand::LegRemove {
+                leg_id: LegId::new("consult"),
+                reason: None,
+            })?;
+        Ok(())
+    }
+}
+
+/// A consult through a child session, dispatched to an expert on the other
+/// node (vendor review 2026-12-16: the main call's object was overwritten with
+/// the consult's).
+///
+/// The dispatching session is NOT trunk-rooted, so its dial was never a split
+/// dispatch: the receiving node adopted the main call's id — the logical
+/// root — as the consulted leg's own session id. Two nodes then ran a live
+/// session with one id, and everything the consulted leg did to "its" object
+/// hit the main call's: the dispatched object was installed under the main
+/// call's key, an update of the main call that landed on that node was written
+/// back to the main call's home node with the consult's fields in it.
+///
+/// The consulted leg must be a session of its own: it carries the consult's
+/// object from its first callback to its last, and the main call's object on
+/// its home node is only ever what the application writes there.
+#[tokio::test]
+async fn test_cluster_consult_leg_carries_the_dispatching_session_user_data_e2e() -> Result<()> {
+    let rig = run_consult_case(&ConsultCase {
+        tag: "ct",
+        via_child: true,
+        same_node: false,
+        pull: false,
+    })
+    .await?;
+    assert_ne!(rig.dispatcher, rig.main, "the consult child is a session of its own");
+    assert_eq!(
+        rig.gateway(0)
+            .read()
+            .meta_store
+            .get_sync(&rig.dispatcher)
+            .expect("consult child meta")
+            .session_id
+            .as_deref(),
+        Some(rig.main.as_str()),
+        "the consult child is a child of the main call"
+    );
+
+    // Written before any replication is wired, so the other node can be left
+    // holding the replica of an EARLIER write to the main call.
+    let main_object = serde_json::json!({"test_owner": "main", "main_only": "m1"});
+    let older = serde_json::json!({"test_owner": "main", "main_only": "m0"});
+    let consult_object = serde_json::json!({"test_owner": "consult", "child_only": "c1"});
+    set_user_data(&rig.gateway(0), &rig.main, main_object.clone());
+    set_user_data(&rig.gateway(0), &rig.dispatcher, consult_object.clone());
+    rig.gateway(1)
+        .write()
+        .apply_remote_user_data(&rig.main, Some(older.clone()));
+    rig.wire_replication();
+
+    let mark = rig.events(1).lock().unwrap().len();
+    let (expert_dialog, consulted) = rig.dial_expert().await?;
+    eprintln!(
+        "DBG_CONSULT main={} dispatcher={} consulted={} leg_meta={:?}",
+        rig.main,
+        rig.dispatcher,
+        consulted,
+        rig.gateway(1)
+            .read()
+            .meta_store
+            .get_sync(&consulted)
+            .map(|meta| {
+                (
+                    meta.session_id,
+                    meta.routing_session_id,
+                    meta.consult_parent_session_id,
+                    meta.consult_session_id,
+                )
+            })
+    );
+    // Every property is recorded before any of them is reported, so a
+    // regression names all that it breaks at once.
+    let mut broken = Vec::new();
+    let mut check = |ok: bool, what: &'static str| {
+        if !ok {
+            broken.push(what);
+        }
+    };
+    check(
+        consulted != rig.main,
+        "the consulted leg's session id is the main call's",
+    );
+    check(
+        !rig.hosts(1, &rig.main),
+        "the other node runs a session with the main call's id",
+    );
+    let leg_meta = rig
+        .gateway(1)
+        .read()
+        .meta_store
+        .get_sync(&consulted)
+        .expect("consulted leg meta");
+    check(
+        leg_meta.session_id.as_deref() == Some(rig.main.as_str()),
+        "the consulted leg's root is not the main call",
+    );
+    check(
+        leg_meta.routing_session_id.as_deref() == Some(rig.dispatcher.as_str()),
+        "the consulted leg's routing session is not the consult child",
+    );
+    check(
+        object_of(&rig.gateway(1), &rig.main) == older,
+        "the dispatch wrote under the main call's key on the other node",
+    );
+    let is_leg = |event: &RwiEvent| event.call_id.as_deref() == Some(consulted.as_str());
+    let ringing = wait_for_event_since(
+        rig.events(1),
+        mark,
+        "consulted call_ringing",
+        |event| event.event_type == "call_ringing" && is_leg(event),
+    )
+    .await?;
+    check(
+        ringing.payload.get("user_data") == Some(&consult_object),
+        "the consulted leg's first callback does not carry the consult object",
+    );
+    rig.answer_expert(&expert_dialog).await?;
+    let answered = wait_for_event_since(
+        rig.events(1),
+        mark,
+        "consulted call_answered",
+        |event| event.event_type == "call_answered" && is_leg(event),
+    )
+    .await?;
+    check(
+        answered.payload.get("user_data") == Some(&consult_object),
+        "the consulted leg's answered callback does not carry the consult object",
+    );
+
+    // The application updates the main call's object while the consult is
+    // up. As the console routes it, the request lands on whichever node runs
+    // a session with that id, and is a read-modify-write of what that node
+    // answers.
+    let hosting = if rig.hosts(1, &rig.main) { 1 } else { 0 };
+    let mut seen = object_of(&rig.gateway(hosting), &rig.main);
+    seen["main_update"] = serde_json::json!("u1");
+    set_user_data(&rig.gateway(hosting), &rig.main, seen);
+    let mut main_updated = main_object.clone();
+    main_updated["main_update"] = serde_json::json!("u1");
+    check(
+        object_of(&rig.gateway(0), &rig.main) == main_updated,
+        "an update of the main call during the consult did not leave the main call's own object on its home node",
+    );
+
+    // The consult leg ends while the main call goes on.
+    rig.release_consult_leg()?;
+    let mark = rig.events(1).lock().unwrap().len();
+    let hangup = wait_for_event_since(
+        rig.events(1),
+        mark,
+        "consulted call_hangup",
+        |event| event.event_type == "call_hangup" && is_leg(event),
+    )
+    .await?;
+    check(
+        hangup.payload.get("user_data") == Some(&consult_object),
+        "the consulted leg's last callback does not carry the consult object",
+    );
+    check(
+        rig.hosts(0, &rig.main),
+        "the main call did not outlive the consult leg",
+    );
+    check(
+        object_of(&rig.gateway(0), &rig.main) == main_updated,
+        "the main call's object did not outlive the consult leg",
+    );
+    assert!(broken.is_empty(), "broken: {broken:#?}");
+    rig.caller.hangup(&rig.main_call).await?;
+    Ok(())
+}
+
+/// The consult carry across the codec's boundaries: exactly at the inline
+/// cap, one byte over it (fetched by name), an explicit clear, and nothing
+/// written at all. The consulted leg keeps its own session id throughout.
+#[tokio::test]
+async fn test_cluster_consult_leg_carries_cleared_boundary_and_oversized_objects_e2e() -> Result<()> {
+    // (tag, the dispatching session's object, the fetch road is needed)
+    let cases: [(&'static str, Option<serde_json::Value>, bool); 4] = [
+        ("cap", Some(sized_access(INLINE_CARRY_CAP)), false),
+        ("over", Some(sized_access(INLINE_CARRY_CAP + 1)), true),
+        ("clear", Some(serde_json::json!({})), false),
+        ("unset", None, false),
+    ];
+    for (tag, object, pull) in cases {
+        let rig = run_consult_case(&ConsultCase {
+            tag,
+            via_child: false,
+            same_node: false,
+            pull,
+        })
+        .await?;
+        if let Some(object) = &object {
+            set_user_data(&rig.gateway(0), &rig.dispatcher, object.clone());
+        }
+        rig.wire_replication();
+        let mark = rig.events(1).lock().unwrap().len();
+        let (expert_dialog, consulted) = rig.dial_expert().await?;
+        assert_ne!(consulted, rig.main, "{tag}: the consulted leg's session id is the main call's");
+        let is_leg = |event: &RwiEvent| event.call_id.as_deref() == Some(consulted.as_str());
+        rig.answer_expert(&expert_dialog).await?;
+        let answered = wait_for_event_since(
+            rig.events(1),
+            mark,
+            "consulted call_answered",
+            |event| event.event_type == "call_answered" && is_leg(event),
+        )
+        .await?;
+        assert_eq!(
+            answered.payload.get("user_data"),
+            object.as_ref(),
+            "{tag}: the consulted leg's answered callback"
+        );
+        rig.caller.hangup(&rig.main_call).await?;
+        let hangup = wait_for_event_since(
+            rig.events(1),
+            mark,
+            "consulted call_hangup",
+            |event| event.event_type == "call_hangup" && is_leg(event),
+        )
+        .await?;
+        assert_eq!(
+            hangup.payload.get("user_data"),
+            object.as_ref(),
+            "{tag}: the consulted leg's last callback"
+        );
+    }
+    Ok(())
+}
+
+/// The same consult on one node (the review's control case): nothing leaves
+/// the node, the consulted leg is a leg of the consult session itself, and
+/// it reports that session's object.
+#[tokio::test]
+async fn test_cluster_same_node_consult_leg_stays_a_leg_of_its_session_e2e() -> Result<()> {
+    let rig = run_consult_case(&ConsultCase {
+        tag: "sn",
+        via_child: true,
+        same_node: true,
+        pull: false,
+    })
+    .await?;
+    let main_object = serde_json::json!({"test_owner": "main", "main_only": "m1"});
+    let consult_object = serde_json::json!({"test_owner": "consult", "child_only": "c1"});
+    set_user_data(&rig.gateway(0), &rig.main, main_object.clone());
+    set_user_data(&rig.gateway(0), &rig.dispatcher, consult_object.clone());
+    rig.wire_replication();
+
+    let mark = rig.events(0).lock().unwrap().len();
+    let (expert_dialog, consulted) = rig.dial_expert().await?;
+    assert_eq!(
+        consulted, rig.dispatcher,
+        "on one node the consulted leg is a leg of the consult session itself"
+    );
+    let is_leg = |event: &RwiEvent| {
+        event.call_id.as_deref() == Some(consulted.as_str())
+            && event.payload.get("leg_id").and_then(|id| id.as_str()) == Some("consult")
+    };
+    rig.answer_expert(&expert_dialog).await?;
+    let answered = wait_for_event_since(
+        rig.events(0),
+        mark,
+        "consulted call_answered",
+        |event| event.event_type == "call_answered" && is_leg(event),
+    )
+    .await?;
+    assert_eq!(answered.payload.get("user_data"), Some(&consult_object));
+
+    let mut main_updated = main_object.clone();
+    main_updated["main_update"] = serde_json::json!("u1");
+    set_user_data(&rig.gateway(0), &rig.main, main_updated.clone());
+
+    // The consult call ends while the main call goes on. Its leg faces the
+    // expert's phone: that BYE is only answered while the phone's events
+    // are pumped.
+    rig.consult_phone
+        .as_ref()
+        .expect("via_child")
+        .hangup(rig.consult_call.as_ref().expect("the consult call"))
+        .await?;
+    for _ in 0..50 {
+        rig.expert.process_dialog_events().await?;
+        if !rig.hosts(0, &rig.dispatcher) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!rig.hosts(0, &rig.dispatcher), "the consult child ended");
+    assert!(rig.hosts(0, &rig.main), "the main call outlives the consult");
+    assert_eq!(
+        object_of(&rig.gateway(0), &rig.main),
+        main_updated,
+        "the main call's object is only ever what the application writes there"
+    );
+    rig.caller.hangup(&rig.main_call).await?;
+    Ok(())
+}
+
+/// A dispatching node that does not split this dial (an older version) leaves
+/// the receiving leg no choice but to adopt the logical root's id — the key
+/// the root session uses on its home node. The carried object must not be
+/// installed on such a leg: it would sit under the root's key here, and the
+/// next write on this node would carry it back over the root's object.
+#[tokio::test]
+async fn test_cluster_leg_that_adopted_its_roots_id_takes_no_carried_object_e2e() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let db = NamedTempFile::new()?;
+    let db_url = format!("sqlite:{}", db.path().to_string_lossy());
+    let gateway = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+    let port = portpicker::pick_unused_port().unwrap_or(16360);
+    let server = start_plain_server(&db_url, port, port, gateway.clone(), 0).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let proxy: SocketAddr = format!("127.0.0.1:{}", port).parse()?;
+    let ua_port = |seed: u16| portpicker::pick_unused_port().unwrap_or(seed);
+    let caller = Arc::new(create_ua("caller_ad", proxy, ua_port(27330)).await?);
+    let callee = create_ua("callee_ad", proxy, ua_port(27332)).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
+
+    // A child-leg INVITE the way a node that does not split sends it: the
+    // leg intent and the logical root, the carried object, and no reentry
+    // root header. The caller counts as a cluster peer on the loopback
+    // address, as the harness's nodes do for each other.
+    const ROOT: &str = "0199aaaabbbb4ccc8dddeeeeffff0116";
+    let up = {
+        let caller = caller.clone();
+        let sdp = sdp.clone();
+        rustpbx::utils::spawn(async move {
+            caller
+                .make_call_with_headers(
+                    "callee_ad",
+                    Some(sdp),
+                    vec![
+                        (
+                            "User-to-User".to_string(),
+                            format!(
+                                "self-dial;encoding=ascii;purpose=call-center;leg=consult;session-id={ROOT}"
+                            ),
+                        ),
+                        ("Session-ID".to_string(), ROOT.to_string()),
+                        (
+                            "X-RustPBX-Dispatch-UserData".to_string(),
+                            r#"{"test_owner":"consult"}"#.to_string(),
+                        ),
+                    ],
+                )
+                .await
+        })
+    };
+    answer_next_call(&callee, &sdp).await?;
+    let call = tokio::time::timeout(Duration::from_secs(5), up)
+        .await
+        .map_err(|_| anyhow!("the call timed out"))?
+        .map_err(|e| anyhow!("the call join: {e:#}"))?
+        .map_err(|e| anyhow!("the call: {e:#}"))?;
+    let leg = server
+        .get_inner()
+        .active_call_registry
+        .get_handle_by_dialog(&call.call_id)
+        .expect("the call's session")
         .session_id()
         .to_string();
-    let is_consulted_leg = |event: &RwiEvent| event.call_id.as_deref() == Some(consulted.as_str());
-
-    // First callback: the expert is ringing.
-    let ringing = wait_for_event(&events_b, "consulted call_ringing", |event| {
-        event.event_type == "call_ringing" && is_consulted_leg(event)
-    })
-    .await?;
     assert_eq!(
-        ringing.payload.get("user_data"),
-        Some(&current),
-        "the consulted leg's first callback reports the dispatching session's current object"
+        leg, ROOT,
+        "this harness must reproduce the adoption: the leg takes the logical root's id"
     );
-
-    expert.answer_call(&expert_dialog, Some(sdp.clone())).await?;
-    let answered = wait_for_event(&events_b, "consulted call_answered", |event| {
-        event.event_type == "call_answered" && is_consulted_leg(event)
-    })
-    .await?;
-    assert_eq!(answered.payload.get("user_data"), Some(&current));
-
-    // Last callback: the consulting side hangs up.
-    caller.hangup(&consulting_call).await?;
-    let hangup = wait_for_event(&events_b, "consulted call_hangup", |event| {
-        event.event_type == "call_hangup" && is_consulted_leg(event)
-    })
-    .await?;
-    assert_eq!(
-        hangup.payload.get("user_data"),
-        Some(&current),
-        "the consulted leg keeps the dispatched object until it is gone"
+    assert!(
+        object_of(&gateway, ROOT).as_object().is_none_or(|object| object.is_empty()),
+        "nothing may be installed under the root's key on a leg that shares it: {:?}",
+        object_of(&gateway, ROOT)
     );
+    caller.hangup(&call).await?;
     Ok(())
 }
 
