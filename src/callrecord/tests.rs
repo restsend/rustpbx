@@ -4481,3 +4481,129 @@ async fn mysql_composes_concurrent_postcall_metadata_updates() {
     let restored_trace = model.metadata.as_ref().unwrap().get("trace").unwrap();
     assert!(restored_trace.as_array().unwrap().len() >= 2);
 }
+
+/// Regression test for #2: an unwired caller (cipher = None) appending a trace
+/// event to a row whose `metadata["trace"]` is already a sealed envelope must
+/// never wipe the encrypted trace and replace it with a plaintext array.
+#[tokio::test]
+async fn append_call_trace_without_cipher_must_not_wipe_sealed_trace() {
+    use rustpbx_crypto::FieldCipher;
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+
+    let mut record = make_record();
+    record.call_id = "trace-wipe-no-cipher".to_string();
+    record.details.metadata = Some(HashMap::from([(
+        "trace".to_string(),
+        serde_json::json!([
+            {"kind": "Answer", "message": "Call answered", "detail": {"callee": "13812348000"}}
+        ]),
+    )]));
+
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &RoundTripCipher,
+    )
+    .await
+    .unwrap();
+
+    // Simulate an unwired post-call writer calling append_call_trace with cipher = None.
+    crate::callrecord::database::append_call_trace(
+        &db,
+        &record.call_id,
+        vec![serde_json::json!({"kind": "Recording", "message": "upload done"})],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let row = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq(&record.call_id))
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("row");
+    let raw_trace = row.metadata.as_ref().unwrap().get("trace").unwrap();
+    assert!(
+        raw_trace.as_str().is_some_and(|s| RoundTripCipher.is_encoded(s)),
+        "sealed trace envelope was wiped/downgraded to plaintext: {raw_trace}"
+    );
+
+    let mut models = vec![row];
+    crate::callrecord::decipher_call_record_models(&mut models, &RoundTripCipher).await;
+    let restored = models[0].metadata.as_ref().unwrap()["trace"]
+        .as_array()
+        .expect("restored trace array");
+    assert!(
+        restored.iter().any(|e| e["message"] == "Call answered"),
+        "original trace event was lost: {restored:?}"
+    );
+}
+
+/// Regression test for #4: a transient cipher decode failure during
+/// `append_call_trace` must leave the existing sealed trace intact rather than
+/// falling back to `Vec::new()` and overwriting it with only the new event.
+#[tokio::test]
+async fn append_call_trace_decode_failure_must_not_truncate_sealed_trace() {
+    struct DecodeFailCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for DecodeFailCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            RoundTripCipher.is_encoded(value)
+        }
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            RoundTripCipher.encode_many(values).await
+        }
+        async fn decode_many(&self, _values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Err(anyhow::anyhow!("simulated transient KMS decode failure"))
+        }
+    }
+
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+
+    let mut record = make_record();
+    record.call_id = "trace-wipe-decode-fail".to_string();
+    record.details.metadata = Some(HashMap::from([(
+        "trace".to_string(),
+        serde_json::json!([
+            {"kind": "Answer", "message": "Call answered", "detail": {"callee": "13812348000"}}
+        ]),
+    )]));
+
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &RoundTripCipher,
+    )
+    .await
+    .unwrap();
+
+    let _ = crate::callrecord::database::append_call_trace(
+        &db,
+        &record.call_id,
+        vec![serde_json::json!({"kind": "Recording", "message": "upload done"})],
+        Some(&DecodeFailCipher),
+    )
+    .await;
+
+    let mut models = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq(&record.call_id))
+        .all(&db)
+        .await
+        .unwrap();
+    crate::callrecord::decipher_call_record_models(&mut models, &RoundTripCipher).await;
+    let restored = models[0].metadata.as_ref().unwrap()["trace"]
+        .as_array()
+        .expect("restored trace array");
+    assert!(
+        restored.iter().any(|e| e["message"] == "Call answered"),
+        "original trace event was permanently wiped on decode failure: {restored:?}"
+    );
+}

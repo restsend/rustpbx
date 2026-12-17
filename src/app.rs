@@ -635,7 +635,9 @@ impl AppStateBuilder {
                     recording_upload_runtime.clone(),
                     Some(db_conn.clone()),
                 )?;
-                recording_upload_manager = upload_manager;
+                hook = hook.with_cipher(Some(cipher.cdr.clone()));
+                recording_upload_manager =
+                    upload_manager.map(|m| m.with_cipher(Some(cipher.cdr.clone())));
                 if let Some(ref gw) = rwi_gateway {
                     hook = hook.with_rwi_gateway(gw.clone());
                 }

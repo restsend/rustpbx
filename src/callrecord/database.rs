@@ -718,26 +718,36 @@ pub async fn append_call_trace(
         let events = events;
         Box::pin(async move {
             if let Some(cipher) = cipher {
-                let restored = match metadata.get("trace") {
+                let mut items = match metadata.get("trace") {
                     Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
-                        let decoded = cipher
-                            .decode(text)
-                            .await
-                            .unwrap_or_else(|_| text.to_string());
-                        serde_json::from_str::<serde_json::Value>(&decoded).ok()
-                    }
-                    Some(array @ serde_json::Value::Array(_)) => Some(array.clone()),
-                    Some(other) => {
-                        let other = other.clone();
-                        if let Some(map) = metadata.as_object_mut() {
-                            map.insert("trace".to_string(), other);
+                        let decoded = match cipher.decode(text).await {
+                            Ok(decoded) => decoded,
+                            Err(err) => {
+                                tracing::warn!(
+                                    call_id,
+                                    %err,
+                                    "trace append skipped: cipher could not decode existing trace envelope"
+                                );
+                                return Ok(metadata);
+                            }
+                        };
+                        match serde_json::from_str::<serde_json::Value>(&decoded) {
+                            Ok(serde_json::Value::Array(items)) => items,
+                            _ => {
+                                tracing::warn!(
+                                    call_id,
+                                    "trace append skipped: decoded trace envelope is not a JSON array"
+                                );
+                                return Ok(metadata);
+                            }
                         }
+                    }
+                    Some(serde_json::Value::Array(items)) => items.clone(),
+                    Some(_) => {
                         return Ok(metadata);
                     }
-                    None => None,
+                    None => Vec::new(),
                 };
-                let mut items =
-                    restored.and_then(|value| value.as_array().cloned()).unwrap_or_default();
                 items.extend(events.iter().cloned());
                 let serialized =
                     serde_json::to_string(&serde_json::Value::Array(items))?;
@@ -754,10 +764,19 @@ pub async fn append_call_trace(
                 }
                 return Ok(metadata);
             }
-            // Disabled posture: plain array append.
+            // Disabled posture: plain array append. Leave non-array values
+            // (e.g. an encrypted envelope from an enabled node or hand-edited
+            // metadata) untouched instead of overwriting them.
             let mut items = match metadata.get("trace") {
+                None => Vec::new(),
                 Some(serde_json::Value::Array(items)) => items.clone(),
-                _ => Vec::new(),
+                Some(_) => {
+                    tracing::warn!(
+                        call_id,
+                        "trace append skipped: existing metadata.trace is not an array"
+                    );
+                    return Ok(metadata);
+                }
             };
             items.extend(events.iter().cloned());
             if let Some(map) = metadata.as_object_mut() {

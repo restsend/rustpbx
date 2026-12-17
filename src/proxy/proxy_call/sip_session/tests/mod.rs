@@ -20821,3 +20821,115 @@ async fn local_proxy_inbound_a_leg_preserves_public_external_ip() -> anyhow::Res
 
     Ok(())
 }
+
+/// Regression test for commit d971c4c6 dropping `filter_location_headers` in
+/// `initiate_sip_leg`: registered-extension `Location::headers` carry the
+/// phone's `REGISTER` headers (`Contact`, `Via`, `Call-ID`, `CSeq`, `Expires`).
+/// Without filtering, the outbound dynamic-leg INVITE emits duplicated
+/// `Contact` / `Call-ID` / `CSeq` / `Via` and stale `Expires` headers.
+#[tokio::test]
+async fn initiate_sip_leg_strips_register_headers_from_registered_location() {
+    use rsipstack::sip::{Method, SipMessage};
+    use rsipstack::transport::{SipAddr, channel::ChannelConnection, connection::TransportEvent};
+
+    let (mut session, _commands) = ivr_exec_test_session("strip-register-headers").await;
+    let endpoint = session.server.endpoint.inner.clone();
+    for addr in endpoint.transport_layer.get_addrs() {
+        endpoint.transport_layer.del_transport(&addr);
+    }
+    let mut local =
+        SipAddr::try_from(&"sip:127.0.0.1:5060".parse::<rsipstack::sip::Uri>().unwrap()).unwrap();
+    let mut target =
+        SipAddr::try_from(&"sip:127.0.0.1:5070".parse::<rsipstack::sip::Uri>().unwrap()).unwrap();
+    local.r#type = Some(rsipstack::sip::Transport::Udp);
+    target.r#type = Some(rsipstack::sip::Transport::Udp);
+    let (_incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel();
+    let channel = ChannelConnection::create_connection(incoming_rx, outgoing, local, None)
+        .await
+        .unwrap();
+    endpoint.transport_layer.add_transport(channel.into());
+
+    let leg = LegId::from("registered-agent-leg");
+    session
+        .legs
+        .insert(leg.clone(), crate::call::domain::Leg::new(leg.clone()));
+    let location = crate::call::Location {
+        aor: "sip:8001@127.0.0.1:5070".parse().unwrap(),
+        registered_aor: Some("sip:8001@rustpbx.com".parse().unwrap()),
+        destination: Some(target),
+        headers: Some(vec![
+            rsipstack::sip::Header::Contact("<sip:8001@192.168.110.65:5060>".into()),
+            rsipstack::sip::Header::Expires("3600".into()),
+            rsipstack::sip::Header::CallId("register-call-id-123".into()),
+            rsipstack::sip::Header::Other("Call-Info".into(), "<urn:uuid:keep-me>".into()),
+        ]),
+        ..Default::default()
+    };
+
+    session
+        .initiate_sip_leg(
+            &leg,
+            location,
+            Some(crate::call::domain::LegPurpose::Agent),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let invite = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(TransportEvent::Incoming(SipMessage::Request(request), _, _)) =
+                outgoing_rx.recv().await
+            {
+                if request.method == Method::Invite {
+                    break request;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected outbound INVITE on wire");
+
+    let contacts: Vec<String> = invite
+        .headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("Contact"))
+        .map(|h| h.to_string())
+        .collect();
+    assert_eq!(
+        contacts.len(),
+        1,
+        "outbound INVITE must have exactly 1 Contact header (PBX's own), got: {contacts:?}"
+    );
+    assert!(
+        !contacts[0].contains("192.168.110.65"),
+        "REGISTER phone Contact must not leak into INVITE: {contacts:?}"
+    );
+
+    let call_ids: Vec<String> = invite
+        .headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("Call-ID"))
+        .map(|h| h.to_string())
+        .collect();
+    assert_eq!(
+        call_ids.len(),
+        1,
+        "outbound INVITE must have exactly 1 Call-ID header, got: {call_ids:?}"
+    );
+    assert!(
+        invite
+            .headers
+            .iter()
+            .all(|h| !h.name().eq_ignore_ascii_case("Expires")),
+        "REGISTER Expires header must be stripped from INVITE"
+    );
+    assert!(
+        invite
+            .headers
+            .iter()
+            .any(|h| h.name().eq_ignore_ascii_case("Call-Info")),
+        "non-blocked headers (Call-Info) must still be preserved"
+    );
+}

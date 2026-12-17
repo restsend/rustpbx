@@ -577,7 +577,6 @@ impl PendingTraceBatch {
         let Some(db) = db else {
             return;
         };
-        let count = entries.len();
         // The persisted trace may be a sealed whole-trace envelope: the row-locked
         // compose decodes it, appends, and re-seals through the field cipher.
         for (call_id, events) in entries {
@@ -705,6 +704,12 @@ impl RecordingUploadHook {
         self
     }
 
+    /// Field cipher for the persisted-row trace patch (builder style).
+    pub fn with_cipher(mut self, cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>) -> Self {
+        self.cipher = cipher;
+        self
+    }
+
     /// Re-exported for app wiring that reports the storage type at startup.
     pub fn runtime(&self) -> Arc<RecordingUploadRuntime> {
         self.runtime.clone()
@@ -780,6 +785,12 @@ impl RecordingUploadHook {
 impl RecordingUploadManager {
     pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
         self.cancel_token = token;
+        self
+    }
+
+    /// Field cipher for the persisted-row trace patch (builder style).
+    pub fn with_cipher(mut self, cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>) -> Self {
+        self.cipher = cipher;
         self
     }
 
@@ -3996,20 +4007,12 @@ mod tests {
 
     async fn stored_trace(db: &DatabaseConnection, call_id: &str) -> Vec<serde_json::Value> {
         let row = stored_row(db, call_id).await;
-        let out = row
+        row
             .metadata
             .as_ref()
             .and_then(|meta| meta.get("trace").cloned())
             .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
-        let _ = crate::models::call_record::append_call_trace(
-            db,
-            call_id,
-            vec![serde_json::json!({"code": "probe.manual", "message": "m"})],
-        )
-        .await;
-        let row2 = stored_row(db, call_id).await;
-        out
+            .unwrap_or_default()
     }
 
     fn trace_entry<'a>(trace: &'a [serde_json::Value], code: &str) -> &'a serde_json::Value {
