@@ -917,6 +917,7 @@ impl SipSession {
             }
             info!(session_id = %self.id, peer_session = %owner.session_id(), %local_leg, %remote_leg,
                 room = %room.0, "Attended REFER connected existing participants across sessions");
+            self.announce_room_parties(&owner, &local_leg, &remote_leg).await;
             Ok(())
         }.await;
         self.meta.transfer_in_progress = false;
@@ -1574,11 +1575,249 @@ impl SipSession {
         }
     }
 
+    /// The INVITE dialog behind one of this session's legs.
+    pub(super) fn leg_invite_dialog(&self, leg: &LegId) -> Option<InviteDialog> {
+        if *leg == LegId::from("caller") {
+            return self.caller_dialog.clone();
+        }
+        if let Some(Dialog::Invite(dialog)) = self.legs.get_dialog(leg) {
+            return Some(dialog.clone());
+        }
+        if *leg == LegId::from("callee") {
+            return self.callee_dialogs.iter().find_map(|entry| {
+                match self.server.dialog_layer.get_dialog(entry.key()) {
+                    Some(Dialog::Invite(dialog))
+                        if matches!(dialog.state(), DialogState::Confirmed(..)) =>
+                    {
+                        Some(dialog)
+                    }
+                    _ => None,
+                }
+            });
+        }
+        None
+    }
+
+    /// Who is at the far end of `dialog`, as a `P-Asserted-Identity` value.
+    /// A local user gets the configured display name and the PBX's own
+    /// address as host, whichever way the call was set up; any other party
+    /// keeps the name and URI it sent.
+    pub(super) async fn party_identity(&self, dialog: &InviteDialog) -> Option<String> {
+        let snapshot = dialog.snapshot();
+        let (name, uri) = if snapshot.role == rsipstack::transaction::key::TransactionRole::Client {
+            (snapshot.to.display_name, snapshot.to.uri)
+        } else {
+            (snapshot.from.display_name, snapshot.from.uri)
+        };
+        let user = uri.user()?.to_string();
+        let host = uri.host().to_string();
+        let backend = &self.server.user_backend;
+        let local = match backend.get_user(&user, Some(&host), None).await {
+            Ok(Some(found)) => Some(found),
+            _ => backend.get_user(&user, None, None).await.ok().flatten(),
+        };
+        let Some(local) = local else {
+            return Some(connected_identity(name.as_deref(), &user, &host));
+        };
+        // A UAC leg's To carries the phone's own contact address; a call
+        // back to that would bypass the PBX. Name the PBX instead: its
+        // realm, else the contact it gave the phone in this dialog.
+        let realm = self.server.proxy_config.load().first_realm();
+        let pbx_host = if routable_realm(&realm) {
+            realm
+        } else if let Some(contact) = snapshot.local_contact.as_ref() {
+            contact.host_with_port.to_string()
+        } else {
+            host
+        };
+        Some(connected_identity(
+            local.display_name.or(name).as_deref(),
+            &user,
+            &pbx_host,
+        ))
+    }
+
+    /// Tell the party on `dialog` who it now talks to: an in-dialog UPDATE
+    /// with `P-Asserted-Identity`, which phones use for the remote party on
+    /// their display (Yealink by default). Runs in the background; a party
+    /// that does not take the UPDATE keeps its display and its call.
+    pub(super) fn announce_connected_party(&self, dialog: InviteDialog, identity: String) {
+        crate::utils::spawn(send_connected_party(self.id.to_string(), dialog, identity));
+    }
+
+    /// After a transfer inside this session: tell the transferee who it now
+    /// talks to, and the target who it got. `transferor` is the dialog the
+    /// REFER came in on; that party leaves the call.
+    pub(super) async fn announce_transfer_parties(
+        &self,
+        transferor: &DialogId,
+        target_leg: &LegId,
+    ) {
+        let Some(target) = self.leg_invite_dialog(target_leg) else {
+            return;
+        };
+        let mut transferees: Vec<InviteDialog> = Vec::new();
+        let mut legs = vec![LegId::from("caller"), LegId::from("callee")];
+        legs.extend(self.legs.keys().cloned());
+        for leg in legs.iter().filter(|leg| *leg != target_leg) {
+            let Some(dialog) = self.leg_invite_dialog(leg) else {
+                continue;
+            };
+            let id = dialog.id();
+            if id == *transferor
+                || id == target.id()
+                || !matches!(dialog.state(), DialogState::Confirmed(..))
+                || transferees.iter().any(|known| known.id() == id)
+            {
+                continue;
+            }
+            transferees.push(dialog);
+        }
+        if let Some(identity) = self.party_identity(&target).await {
+            for transferee in &transferees {
+                self.announce_connected_party(transferee.clone(), identity.clone());
+            }
+        }
+        // With one transferee the target learns who it got; with several
+        // (a conference) there is no single party to show.
+        if let [transferee] = transferees.as_slice() {
+            if let Some(identity) = self.party_identity(transferee).await {
+                self.announce_connected_party(target, identity);
+            }
+        }
+    }
+
+    /// After an attended transfer joined our `local_leg` with `remote_leg` of
+    /// the `owner` session: each session tells its own party who is on the
+    /// other side.
+    async fn announce_room_parties(
+        &self,
+        owner: &super::SipSessionHandle,
+        local_leg: &LegId,
+        remote_leg: &LegId,
+    ) {
+        let local_dialog = self.leg_invite_dialog(local_leg);
+        let identity = match &local_dialog {
+            Some(dialog) => self.party_identity(dialog).await,
+            None => None,
+        };
+        let (reply, remote_identity) = oneshot::channel();
+        if let Err(error) = owner.send_command(CallCommand::AnnounceConnectedParty {
+            leg_id: remote_leg.clone(),
+            identity,
+            reply,
+        }) {
+            warn!(session_id = %self.id, %error, "Cannot ask the transfer partner for its party");
+            return;
+        }
+        let Some(local_dialog) = local_dialog else {
+            return;
+        };
+        let session_id = self.id.to_string();
+        crate::utils::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(5), remote_identity).await {
+                Ok(Ok(Some(identity))) => {
+                    send_connected_party(session_id, local_dialog, identity).await
+                }
+                _ => debug!(%session_id, "Transfer partner named no party to announce"),
+            }
+        });
+    }
+}
+
+async fn send_connected_party(session_id: String, dialog: InviteDialog, identity: String) {
+    let headers = vec![rsipstack::sip::Header::Other(
+        "P-Asserted-Identity".into(),
+        identity.clone(),
+    )];
+    match dialog.update(Some(headers), None).await {
+        Ok(Some(response)) => {
+            info!(%session_id, dialog = %dialog.id(), %identity,
+                status = %response.status_code, "Sent connected party after transfer");
+        }
+        Ok(None) => {
+            debug!(%session_id, dialog = %dialog.id(),
+                "Connected party not sent: dialog not established");
+        }
+        Err(error) => {
+            warn!(%session_id, dialog = %dialog.id(), %error,
+                "Failed to send connected party after transfer");
+        }
+    }
+}
+
+/// Whether a configured realm can stand in a URI that phones dial back:
+/// not empty, not a wildcard, not an unspecified or loopback address.
+pub(super) fn routable_realm(realm: &str) -> bool {
+    let realm = realm.trim();
+    if realm.is_empty() || realm == "*" || realm.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let host = realm
+        .strip_prefix('[')
+        .and_then(|rest| rest.split(']').next())
+        .unwrap_or_else(|| match realm.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
+            _ => realm,
+        });
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_unspecified() && !ip.is_loopback(),
+        Err(_) => true,
+    }
+}
+
+/// A `P-Asserted-Identity` value: `"Name" <sip:user@host>`, or
+/// `<sip:user@host>` without a name.
+pub(super) fn connected_identity(name: Option<&str>, user: &str, host: &str) -> String {
+    let uri = format!("sip:{user}@{host}");
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => {
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\" <{uri}>")
+        }
+        None => format!("<{uri}>"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routable_realm_rejects_addresses_phones_cannot_dial_back() {
+        for realm in [
+            "",
+            "*",
+            "localhost",
+            "0.0.0.0",
+            "0.0.0.0:5060",
+            "127.0.0.1",
+            "::",
+            "[::1]:5060",
+        ] {
+            assert!(!routable_realm(realm), "{realm:?} must not be routable");
+        }
+        for realm in [
+            "192.0.2.10",
+            "192.0.2.10:5060",
+            "pbx.example.com",
+            "[2001:db8::1]:5060",
+        ] {
+            assert!(routable_realm(realm), "{realm:?} must be routable");
+        }
+    }
+
+    #[test]
+    fn connected_identity_quotes_and_escapes_the_name() {
+        assert_eq!(
+            connected_identity(Some("Alice \"A\" Example"), "alice", "pbx.example.com"),
+            "\"Alice \\\"A\\\" Example\" <sip:alice@pbx.example.com>"
+        );
+        assert_eq!(
+            connected_identity(Some("  "), "alice", "192.0.2.10"),
+            "<sip:alice@192.0.2.10>"
+        );
+    }
 
     #[test]
     fn rewrite_refer_to_host_repoints_the_target_and_keeps_replaces() {

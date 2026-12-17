@@ -732,6 +732,17 @@ pub enum CallCommand {
     #[serde(skip)]
     RelayedReferTimeout,
 
+    /// Connected line after a transfer that joined parties of two sessions:
+    /// tell the party on `leg_id` who it now talks to (`identity`, a
+    /// `P-Asserted-Identity` value) and reply with the identity of the party
+    /// on `leg_id`, so the other session can tell its own party.
+    #[serde(skip)]
+    AnnounceConnectedParty {
+        leg_id: LegId,
+        identity: Option<String>,
+        reply: oneshot::Sender<Option<String>>,
+    },
+
     /// REFER-Replaces takeover: resolve the replaced session's dialog toward
     /// the transfer target. The target UA faces THIS dialog, so the Replaces
     /// header on the outbound target-leg INVITE must carry its identity for
