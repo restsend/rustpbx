@@ -54,7 +54,35 @@ impl SipSession {
         transaction.reply(StatusCode::Accepted).await?;
         info!(session_id = %self.id, %dialog_id, %refer_to, "Inbound REFER received by session");
         let t_refer = std::time::Instant::now();
-        let (target_uri, replaces_header) = Self::parse_refer_to(&refer_to);
+        let (target_uri, mut replaces_header) = Self::parse_refer_to(&refer_to);
+        // Semi-attended transfer: the transferor completes the transfer while
+        // the consultation still rings. Replaces cannot take over a dialog
+        // that was never answered, so end the consultation and transfer the
+        // call blind to the same target.
+        if let Some(consult) = replaces_header
+            .as_deref()
+            .and_then(|replaces| self.ringing_consultation(replaces))
+        {
+            info!(
+                session_id = %self.id,
+                consult_session = %consult.session_id(),
+                target = %target_uri,
+                "Semi-attended transfer: consultation still ringing; cancelling it and transferring blind"
+            );
+            let hangup = crate::call::domain::HangupCommand::local(
+                "semi_attended_transfer",
+                Some(crate::callrecord::CallRecordHangupReason::BySystem),
+                Some(487),
+            );
+            if let Err(error) = consult
+                .send_command_async(crate::call::domain::CallCommand::Hangup(hangup))
+                .await
+            {
+                warn!(session_id = %self.id, %error, "Failed to cancel the ringing consultation");
+            }
+            refer_to = target_uri.clone();
+            replaces_header = None;
+        }
         let conference_target = self.server.conference_server.list_conferences_detail().await.into_iter()
             .any(|room| room.focus_uri.as_deref() == Some(target_uri.as_str()));
         if conference_target && replaces_header.is_some() {
@@ -1116,6 +1144,37 @@ impl SipSession {
         let base = base.strip_suffix(".toml").unwrap_or(base);
         let base = base.strip_suffix(".generated").unwrap_or(base);
         (!base.is_empty()).then(|| base.to_string())
+    }
+
+    /// The session of a consultation that `replaces` names and that is still
+    /// ringing: a local dialog not yet answered, owned by another session.
+    fn ringing_consultation(&self, replaces: &str) -> Option<super::SipSessionHandle> {
+        let mut fields = replaces.split(';');
+        let call_id = fields.next()?.trim();
+        let (mut to_tag, mut from_tag) = (None, None);
+        for (name, value) in fields.filter_map(|field| field.trim().split_once('=')) {
+            if name.eq_ignore_ascii_case("to-tag") {
+                to_tag = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("from-tag") {
+                from_tag = Some(value.to_string());
+            }
+        }
+        let target = DialogId {
+            call_id: call_id.into(),
+            local_tag: to_tag?,
+            remote_tag: from_tag?,
+        };
+        let state = self.server.dialog_layer.get_dialog(&target)?.state();
+        if !matches!(
+            state,
+            DialogState::Calling(_) | DialogState::Trying(_) | DialogState::Early(..)
+        ) {
+            return None;
+        }
+        self.server
+            .active_call_registry
+            .get_handle_by_dialog(call_id)
+            .filter(|owner| owner.session_id() != self.context.session_id)
     }
 
     /// The URI of a Refer-To header value: `"Anna" <sip:110@pbx>;x=y` yields
