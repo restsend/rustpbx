@@ -978,3 +978,19 @@ subdirs = "daily"  # "none" | "daily" | "hourly"
 # lang = "zh"
 # [realtime.headers]
 # X-Api-Key = "secret"
+#
+# Prompt template variables (substituted when the app starts, every start
+# path): {{caller}}, {{callee}}, {{time}} (server-local) and
+# {{headers.NAME}} (original INVITE header, case-insensitive; missing →
+# empty). Unknown placeholders stay verbatim.
+# instructions = "You are calling about order {{headers.X-Order-Id}}. Now is {{time}}."
+#
+# Tools the AI may invoke (`[realtime.tools.<name>]`). Builtin `hangup`
+# ends the call after the model says goodbye; any other name is reported
+# to the business side as a RWI `function_call` realtime event and
+# acknowledged so the conversation continues.
+# [realtime.tools.hangup]
+# [realtime.tools.create_ticket]
+# description = "Create a support ticket for this caller"
+# [realtime.tools.create_ticket.parameters.properties.summary]
+# type = "string"

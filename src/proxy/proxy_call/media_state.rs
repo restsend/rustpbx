@@ -42,7 +42,7 @@ pub struct MediaState {
     /// Mode-B T.38 UDPTL relay (DEC-6): both relay sockets plus the pump
     /// task, created when the first image m-line is negotiated. Aborted at
     /// session cleanup.
-    pub t38_relay: Option<Arc<crate::proxy::proxy_call::sip_session::t38_relay::T38Relay>>,
+    pub(crate) t38_relay: Option<Arc<crate::proxy::proxy_call::sip_session::t38_relay::T38Relay>>,
 }
 
 impl MediaState {

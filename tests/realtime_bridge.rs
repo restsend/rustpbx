@@ -34,6 +34,7 @@ fn params(port: u16) -> RealtimeParams {
         timeout_ms: Some(2000),
         extra_headers: Vec::new(),
         extra_query: Vec::new(),
+        tools: Vec::new(),
         hangup_on_disconnect: true,
     }
 }
@@ -85,6 +86,8 @@ struct MockServer {
     _uplink: mpsc::Receiver<String>,
     /// `response.cancel` seen?
     cancelled: mpsc::Receiver<()>,
+    /// `conversation.item.create` items (function-call acks).
+    ack_items: mpsc::Receiver<serde_json::Value>,
 }
 
 /// Spawn the scripted mock: reads upgrade headers, emits them for asserts,
@@ -98,6 +101,7 @@ async fn spawn_mock(steps: Vec<MockStep>) -> (u16, MockServer) {
     let (greeting_tx, greeting_rx) = mpsc::channel(4);
     let (uplink_tx, uplink_rx) = mpsc::channel(64);
     let (cancel_tx, cancel_rx) = mpsc::channel(1);
+    let (ack_item_tx, ack_item_rx) = mpsc::channel(8);
 
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
@@ -150,6 +154,9 @@ async fn spawn_mock(steps: Vec<MockStep>) -> (u16, MockServer) {
                                     Some("response.cancel") => {
                                         let _ = cancel_tx.try_send(());
                                     }
+                                    Some("conversation.item.create") => {
+                                        let _ = ack_item_tx.try_send(v["item"].clone());
+                                    }
                                     _ => {}
                                 }
                             }
@@ -179,6 +186,7 @@ async fn spawn_mock(steps: Vec<MockStep>) -> (u16, MockServer) {
             greeting: greeting_rx,
             _uplink: uplink_rx,
             cancelled: cancel_rx,
+            ack_items: ack_item_rx,
         },
     )
 }
@@ -188,6 +196,20 @@ async fn spawn_mock(steps: Vec<MockStep>) -> (u16, MockServer) {
 async fn start_bridge(
     steps: Vec<MockStep>,
     cancel: CancellationToken,
+) -> (
+    MockServer,
+    tokio::sync::oneshot::Receiver<BridgeRun>,
+    mpsc::Receiver<BridgeOutput>,
+    mpsc::UnboundedReceiver<Vec<i16>>,
+    mpsc::UnboundedReceiver<()>,
+) {
+    start_bridge_with_tools(steps, cancel, Vec::new()).await
+}
+
+async fn start_bridge_with_tools(
+    steps: Vec<MockStep>,
+    cancel: CancellationToken,
+    tools: Vec<rustpbx::call::realtime::RealtimeTool>,
 ) -> (
     MockServer,
     tokio::sync::oneshot::Receiver<BridgeRun>,
@@ -205,6 +227,7 @@ async fn start_bridge(
     tokio::spawn(async move {
         let mut p = params(mock_port);
         p.api_key = Some("sk-test-key".into());
+        p.tools = tools;
         let protocol = Box::new(OpenAiRealtime);
         let ws = rustpbx::call::realtime::bridge::connect_realtime_ws(protocol.as_ref(), &p)
             .await
@@ -491,4 +514,104 @@ async fn live_openai_ga_audio_smoke() {
         }
         panic!("OpenAI closed before response completion");
     }).await.expect("live audio check timed out");
+}
+
+#[tokio::test]
+async fn function_call_acks_and_surfaces_tool_call_output() {
+    let cancel = CancellationToken::new();
+    let steps = vec![
+        MockStep::Send(
+            serde_json::json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "name": "create_ticket",
+                    "arguments": "{\"summary\":\"needs help\"}",
+                    "call_id": "call-77",
+                },
+            })
+            .to_string(),
+        ),
+        MockStep::Send(
+            serde_json::json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "name": "hangup",
+                    "arguments": "{}",
+                    "call_id": "call-88",
+                },
+            })
+            .to_string(),
+        ),
+        MockStep::Close,
+    ];
+    let tools = vec![
+        rustpbx::call::realtime::RealtimeTool {
+            name: "create_ticket".into(),
+            description: "Create a support ticket".into(),
+            parameters: None,
+        },
+        rustpbx::call::realtime::RealtimeTool {
+            name: "hangup".into(),
+            description: "End the call".into(),
+            parameters: None,
+        },
+    ];
+    let (mut mock, run_rx, mut out_rx, _written, _mutes) =
+        start_bridge_with_tools(steps, cancel, tools).await;
+
+    // Both function_call events broadcast, both ToolCall outputs surfaced.
+    // Receive with a deadline until both ToolCalls land (the events ride the
+    // same channel and arrive alongside them).
+    let mut saw_ticket_event = false;
+    let mut saw_hangup_event = false;
+    let mut saw_tool_calls = Vec::new();
+    while saw_tool_calls.len() < 2 {
+        let output = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("bridge output in time")
+            .expect("channel alive");
+        match output {
+            BridgeOutput::Event { kind, data } if kind == "function_call" => {
+                if data["name"] == "create_ticket" {
+                    saw_ticket_event = true;
+                }
+                if data["name"] == "hangup" {
+                    saw_hangup_event = true;
+                }
+            }
+            BridgeOutput::ToolCall { name } => saw_tool_calls.push(name),
+            _ => {}
+        }
+    }
+    assert!(saw_ticket_event, "custom tool call broadcast");
+    assert!(saw_hangup_event, "builtin hangup call broadcast");
+    assert_eq!(
+        saw_tool_calls,
+        vec!["create_ticket".to_string(), "hangup".to_string()]
+    );
+
+    // Both acknowledged upstream: item.create with call_id; the custom tool
+    // also resumes (response.create), the terminal hangup does not.
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), mock.ack_items.recv())
+        .await
+        .expect("first ack item")
+        .expect("item");
+    assert_eq!(first["type"], "function_call_output");
+    assert_eq!(first["call_id"], "call-77");
+    assert!(first["output"].as_str().unwrap().contains("reported"));
+    let resumed = tokio::time::timeout(std::time::Duration::from_secs(2), mock.greeting.recv())
+        .await
+        .expect("resume response.create")
+        .expect("greeting");
+    let resumed_v: serde_json::Value = serde_json::from_str(&resumed).expect("resume json");
+    assert_eq!(resumed_v["type"], "response.create");
+    let second = tokio::time::timeout(std::time::Duration::from_secs(2), mock.ack_items.recv())
+        .await
+        .expect("second ack item")
+        .expect("item");
+    assert_eq!(second["call_id"], "call-88");
+    assert!(second["output"].as_str().unwrap().contains("ending"));
+    let _ = run_rx.await;
 }

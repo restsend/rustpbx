@@ -13,7 +13,7 @@ use rsipstack::sip::StatusCode;
 use rustpbx_models::DatabasePoolConfig;
 use rustrtc::IceServer;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::HashMap, net::IpAddr, path::PathBuf};
+use std::{collections::{BTreeMap, HashMap}, net::IpAddr, path::PathBuf};
 
 /// Default AMI HTTP endpoint path.
 pub const DEFAULT_AMI_PATH: &str = "/ami/v1";
@@ -3098,6 +3098,28 @@ pub struct RealtimePreset {
     /// is merged alongside these.
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    /// Tools the AI may invoke during the call, keyed by tool name
+    /// (`[realtime.tools.<name>]`). One builtin is understood: `hangup`
+    /// ends the call. Any other name is an operator-defined tool: the
+    /// model's function call is broadcast to the business side as a RWI
+    /// `realtime_event` (`function_call`) and acknowledged to the model so
+    /// the conversation can continue — the PBX itself executes nothing.
+    /// Config-only on purpose: tool wiring is an operator decision, not
+    /// per-call app-param input.
+    #[serde(default)]
+    pub tools: BTreeMap<String, RealtimeToolConfig>,
+}
+
+/// One tool definition under `[realtime.tools.<name>]`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct RealtimeToolConfig {
+    /// Shown to the model. Builtins get a sensible default when omitted.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// JSON-schema `properties` for the function's arguments; wrapped into
+    /// a full object schema when announced to the provider.
+    #[serde(default)]
+    pub parameters: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl AmiConfig {

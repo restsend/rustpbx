@@ -927,17 +927,10 @@ impl SipSession {
                     .map_err(DownstreamMediaError)?;
             }
             self.ensure_caller_leg().await?;
-            // Mode B (DEC-6): the answer's image m-line is rewritten to the
-            // CALLER relay socket before it goes back to the fax machine.
-            if self.image_relay_enabled() {
-                let relay = crate::proxy::proxy_call::sip_session::t38_relay::T38Relay::acquire(
-                    &mut self.media.t38_relay,
-                    self.cancel_token.child_token(),
-                    self.context.dialplan.media.bind_ip.as_deref(),
-                )
-                .await;
-
-            }
+            // Mode B (DEC-6): anchored mode keeps the rustrtc-owned media
+            // path; a T.38 re-INVITE there needs a media_bridge-level UDPTL
+            // pump (out of scope — see the fax design notes). The answer
+            // goes back verbatim.
             self.media.answer.clone()
         } else {
             // Pass-through answer: it already carries the callee's custom

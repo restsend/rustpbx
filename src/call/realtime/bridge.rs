@@ -41,6 +41,10 @@ pub enum BridgeOutput {
     },
     /// Caller-side DTMF digit reported by the endpoint.
     Dtmf { digit: char },
+    /// The model invoked a tool. The session-side consumer executes
+    /// configured builtins (e.g. `hangup`); everything else stays
+    /// passthrough (already broadcast as a `function_call` event).
+    ToolCall { name: String },
 }
 
 /// Playout sink abstraction so the loop is testable without a MediaBridge.
@@ -203,6 +207,49 @@ pub async fn run_realtime_bridge(
                         DownlinkEvent::Dtmf { digit } => {
                             let _ = output_tx.send(BridgeOutput::Dtmf { digit }).await;
                         }
+                        DownlinkEvent::FunctionCall {
+                            name,
+                            arguments,
+                            call_id,
+                        } => {
+                            // Acknowledge the call so the conversation can
+                            // continue; the builtin hangup is terminal (no
+                            // new response — the call ends via the consumer).
+                            let configured = params.tools.iter().any(|t| t.name == name);
+                            let is_end = configured && name == "hangup";
+                            let result = if is_end {
+                                "The call is ending now."
+                            } else {
+                                "The action was reported to the business system."
+                            };
+                            let mut send_failed = false;
+                            for msg in protocol.function_call_output(
+                                call_id.as_deref(),
+                                &name,
+                                result,
+                                !is_end,
+                            ) {
+                                if send_uplink(&mut ws_write, &msg).await.is_err() {
+                                    send_failed = true;
+                                    break;
+                                }
+                            }
+                            if send_failed {
+                                break 'bridge
+                                    BridgeEndReason::WsError("function call ack send failed".into());
+                            }
+                            let _ = output_tx
+                                .send(BridgeOutput::Event {
+                                    kind: "function_call".into(),
+                                    data: serde_json::json!({
+                                        "name": name,
+                                        "arguments": arguments,
+                                        "call_id": call_id,
+                                    }),
+                                })
+                                .await;
+                            let _ = output_tx.send(BridgeOutput::ToolCall { name }).await;
+                        }
                         other => {
                             let (kind, data) = match other {
                                 DownlinkEvent::SessionReady => ("session_ready", serde_json::json!({})),
@@ -212,14 +259,6 @@ pub async fn run_realtime_bridge(
                                 DownlinkEvent::TranscriptFinal { text } => {
                                     ("transcript_final", serde_json::json!({ "text": text }))
                                 }
-                                DownlinkEvent::FunctionCall { name, arguments, call_id } => (
-                                    "function_call",
-                                    serde_json::json!({
-                                        "name": name,
-                                        "arguments": arguments,
-                                        "call_id": call_id,
-                                    }),
-                                ),
                                 DownlinkEvent::Error { message } => {
                                     ("error", serde_json::json!({ "message": message }))
                                 }

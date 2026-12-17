@@ -90,6 +90,26 @@ impl RealtimeProtocol for OpenAiRealtime {
         if let Some(instructions) = params.instructions.as_deref().filter(|i| !i.is_empty()) {
             session["session"]["instructions"] = serde_json::json!(instructions);
         }
+        if !params.tools.is_empty() {
+            let tools: Vec<serde_json::Value> = params
+                .tools
+                .iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "type": "function",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool
+                            .parameters
+                            .clone()
+                            .unwrap_or_else(|| {
+                                serde_json::json!({ "type": "object", "properties": {} })
+                            }),
+                    })
+                })
+                .collect();
+            session["session"]["tools"] = serde_json::json!(tools);
+        }
         // Start the conversation using the configured session instructions.
         let response = serde_json::json!({
             "type": "response.create",
@@ -133,6 +153,36 @@ impl RealtimeProtocol for OpenAiRealtime {
         Some(UplinkMessage::Text(
             serde_json::json!({ "type": "response.cancel" }).to_string(),
         ))
+    }
+
+    fn function_call_output(
+        &self,
+        call_id: Option<&str>,
+        _name: &str,
+        result: &str,
+        resume: bool,
+    ) -> Vec<UplinkMessage> {
+        let mut item = serde_json::json!({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "function_call_output",
+                "output": result,
+            },
+        });
+        if let Some(id) = call_id.filter(|id| !id.is_empty()) {
+            item["item"]["call_id"] = serde_json::json!(id);
+        }
+        let mut out = vec![UplinkMessage::Text(item.to_string())];
+        if resume {
+            out.push(UplinkMessage::Text(
+                serde_json::json!({
+                    "type": "response.create",
+                    "response": { "output_modalities": ["audio"] },
+                })
+                .to_string(),
+            ));
+        }
+        out
     }
 
     fn decode_text(&self, text: &str) -> Vec<DownlinkEvent> {
@@ -229,6 +279,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::call::realtime::{RealtimeTool, UplinkMessage};
 
     fn params() -> RealtimeParams {
         RealtimeParams {
@@ -242,8 +293,76 @@ mod tests {
             timeout_ms: None,
             extra_headers: Vec::new(),
             extra_query: Vec::new(),
+            tools: Vec::new(),
             hangup_on_disconnect: true,
         }
+    }
+
+    #[test]
+    fn session_update_announces_tools() {
+        let p = OpenAiRealtime;
+        let mut custom = params();
+        custom.tools = vec![RealtimeTool {
+            name: "create_ticket".into(),
+            description: "Create a support ticket".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "summary": { "type": "string" } }
+            })),
+        }];
+        let msgs = p.session_open_messages(&custom);
+        assert_eq!(msgs.len(), 2);
+        let session: serde_json::Value =
+            serde_json::from_str(match &msgs[0] {
+                UplinkMessage::Text(s) => s,
+                _ => panic!("text expected"),
+            })
+            .expect("session.update parses");
+        let tools = session["session"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["name"], "create_ticket");
+        assert_eq!(tools[0]["parameters"]["properties"]["summary"]["type"], "string");
+        // No tools configured → no tools key.
+        let bare = p.session_open_messages(&params());
+        let plain: serde_json::Value = serde_json::from_str(match &bare[0] {
+            UplinkMessage::Text(s) => s,
+            _ => panic!("text expected"),
+        })
+        .unwrap();
+        assert!(plain["session"].get("tools").is_none());
+    }
+
+    #[test]
+    fn function_call_output_acks_and_resumes() {
+        let p = OpenAiRealtime;
+        // Terminal (hangup): item only, no response.create.
+        let acks = p.function_call_output(Some("call-9"), "hangup", "The call is ending now.", false);
+        assert_eq!(acks.len(), 1);
+        let item: serde_json::Value = serde_json::from_str(match &acks[0] {
+            UplinkMessage::Text(s) => s,
+            _ => panic!("text expected"),
+        })
+        .unwrap();
+        assert_eq!(item["type"], "conversation.item.create");
+        assert_eq!(item["item"]["type"], "function_call_output");
+        assert_eq!(item["item"]["call_id"], "call-9");
+        // Non-terminal: item + response.create resume.
+        let acks = p.function_call_output(None, "create_ticket", "Reported.", true);
+        assert_eq!(acks.len(), 2);
+        let second: serde_json::Value = serde_json::from_str(match &acks[1] {
+            UplinkMessage::Text(s) => s,
+            _ => panic!("text expected"),
+        })
+        .unwrap();
+        assert_eq!(second["type"], "response.create");
+        // Missing call_id is omitted, not empty-stringed.
+        let item: serde_json::Value = serde_json::from_str(match &acks[0] {
+            UplinkMessage::Text(s) => s,
+            _ => panic!("text expected"),
+        })
+        .unwrap();
+        assert!(item["item"].get("call_id").is_none());
     }
 
     #[test]

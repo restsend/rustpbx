@@ -100,6 +100,7 @@ mod tests {
             timeout_ms: None,
             extra_headers: vec![("Vendor-Custom".into(), "v".into())],
             extra_query: Vec::new(),
+            tools: Vec::new(),
             hangup_on_disconnect: true,
         }
     }

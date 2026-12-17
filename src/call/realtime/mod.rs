@@ -57,6 +57,42 @@ impl RealtimeProtocolKind {
     }
 }
 
+/// One tool announced to the realtime model (function calling). Builtins
+/// are executed by the PBX (`hangup`); operator-defined tools are broadcast
+/// to the business side as RWI `function_call` events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeTool {
+    pub name: String,
+    pub description: String,
+    /// Full JSON-schema object for the arguments (`{"type":"object",..}`).
+    /// `None` = no arguments schema (provider default applies).
+    pub parameters: Option<serde_json::Value>,
+}
+
+impl RealtimeTool {
+    /// The one builtin the PBX executes itself: end the call.
+    pub fn is_builtin_hangup(&self) -> bool {
+        self.name == "hangup"
+    }
+
+    /// Build from a `[[realtime]]` preset tool entry (`[realtime.tools.<name>]`).
+    pub fn from_config(name: &str, config: &crate::config::RealtimeToolConfig) -> Self {
+        let description = config.description.clone().unwrap_or_else(|| match name {
+            "hangup" => "End the call after saying goodbye to the caller.".to_string(),
+            _ => "Report this action to the business system for processing.".to_string(),
+        });
+        let parameters = config
+            .parameters
+            .as_ref()
+            .map(|props| serde_json::json!({ "type": "object", "properties": props }));
+        Self {
+            name: name.to_string(),
+            description,
+            parameters,
+        }
+    }
+}
+
 /// Fully resolved connection parameters for one realtime session — the
 /// result of merging app params with a `[[realtime]]` config preset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +122,9 @@ pub struct RealtimeParams {
     /// protocol adapter separately.
     #[serde(default)]
     pub extra_query: Vec<(String, String)>,
+    /// Tools announced to the model (config-only, from the preset).
+    #[serde(default)]
+    pub tools: Vec<RealtimeTool>,
     /// Hang the call up when the realtime WebSocket closes (default true).
     /// When false the call continues after a `realtime_disconnected` event.
     #[serde(default = "default_hangup_on_disconnect")]
@@ -142,6 +181,11 @@ impl RealtimeParams {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
+                tools: preset
+                    .tools
+                    .iter()
+                    .map(|(name, cfg)| RealtimeTool::from_config(name, cfg))
+                    .collect(),
                 hangup_on_disconnect: preset.hangup_on_disconnect.unwrap_or(true),
             }
         } else {
@@ -156,6 +200,7 @@ impl RealtimeParams {
                 timeout_ms: None,
                 extra_headers: Vec::new(),
                 extra_query: Vec::new(),
+                tools: Vec::new(),
                 hangup_on_disconnect: true,
             }
         };
@@ -207,6 +252,56 @@ impl RealtimeParams {
             .filter(|k| !k.is_empty())
             .map(|k| k.to_string())
     }
+}
+
+/// Substitute the built-in prompt variables into a realtime `instructions`
+/// template. Supported placeholders (whitespace inside the braces tolerated):
+/// `{{caller}}`, `{{callee}}`, `{{time}}` (preformatted by the caller) and
+/// `{{headers.NAME}}` (case-insensitive INVITE header lookup; missing →
+/// empty). Unknown placeholders are left verbatim — never swallowed.
+pub fn apply_prompt_variables(
+    template: &str,
+    caller: &str,
+    callee: &str,
+    headers: &std::collections::HashMap<String, String>,
+    now: &str,
+) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    loop {
+        let Some(start) = rest.find("{{") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let Some(end_rel) = rest[start..].find("}}") else {
+            // Unclosed marker: keep the remainder verbatim.
+            out.push_str(&rest[start..]);
+            break;
+        };
+        let inner = rest[start + 2..start + end_rel].trim();
+        let replacement = match inner {
+            "caller" => caller.to_string(),
+            "callee" => callee.to_string(),
+            "time" => now.to_string(),
+            _ => {
+                if let Some(name) = inner.strip_prefix("headers.") {
+                    let needle = name.trim().to_ascii_lowercase();
+                    headers
+                        .iter()
+                        .find(|(k, _)| k.to_ascii_lowercase() == needle)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                } else {
+                    // Unknown placeholder stays verbatim.
+                    rest[start..start + end_rel + 2].to_string()
+                }
+            }
+        };
+        out.push_str(&replacement);
+        rest = &rest[start + end_rel + 2..];
+    }
+    out
 }
 
 /// A message to write to the realtime WebSocket.
@@ -269,6 +364,20 @@ pub trait RealtimeProtocol: Send + Sync {
 
     /// Message to send when barge-in mutes playout (None = unsupported).
     fn cancel_response(&self) -> Option<UplinkMessage>;
+
+    /// Acknowledge a model function call so the conversation can continue.
+    /// `resume` = also ask for a new response (false for terminal tools like
+    /// the builtin hangup, where the call is about to end). Default: not
+    /// supported (raw-PCM endpoints have no function-call concept).
+    fn function_call_output(
+        &self,
+        _call_id: Option<&str>,
+        _name: &str,
+        _result: &str,
+        _resume: bool,
+    ) -> Vec<UplinkMessage> {
+        Vec::new()
+    }
 
     /// Decode a TEXT frame from the endpoint.
     fn decode_text(&self, text: &str) -> Vec<DownlinkEvent>;
@@ -354,6 +463,96 @@ mod tests {
     }
 
     #[test]
+    fn prompt_variables_substitute_builtins() {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("Vendor-Crm-Id".to_string(), "8891".to_string());
+        let out = super::apply_prompt_variables(
+            "Caller {{ caller }} dialed {{callee}} at {{time}}; CRM {{headers.vendor-crm-id}}.",
+            "1001",
+            "support",
+            &headers,
+            "2026-12-17 14:30:05",
+        );
+        assert_eq!(
+            out,
+            "Caller 1001 dialed support at 2026-12-17 14:30:05; CRM 8891."
+        );
+    }
+
+    #[test]
+    fn prompt_variables_missing_header_empty_unknown_kept() {
+        let headers = std::collections::HashMap::new();
+        let out = super::apply_prompt_variables(
+            "CRM [{{headers.X-Missing}}] custom {{foo}} unclosed {{oops",
+            "1001",
+            "support",
+            &headers,
+            "t",
+        );
+        assert_eq!(out, "CRM [] custom {{foo}} unclosed {{oops");
+    }
+
+    #[test]
+    fn preset_tools_resolve_with_builtin_defaults() {
+        let mut tools = std::collections::BTreeMap::new();
+        tools.insert(
+            "hangup".to_string(),
+            crate::config::RealtimeToolConfig {
+                description: None,
+                parameters: None,
+            },
+        );
+        tools.insert(
+            "create_ticket".to_string(),
+            crate::config::RealtimeToolConfig {
+                description: Some("Create a support ticket".into()),
+                parameters: Some(
+                    [("summary".to_string(), serde_json::json!({"type": "string"}))]
+                        .into_iter()
+                        .collect(),
+                ),
+            },
+        );
+        let presets = vec![crate::config::RealtimePreset {
+            name: "tools-bot".into(),
+            url: "wss://api.openai.com/v1/realtime".into(),
+            protocol: Some("openai".into()),
+            api_key: Some("sk".into()),
+            model: None,
+            voice: None,
+            instructions: None,
+            sample_rate: None,
+            timeout_ms: None,
+            hangup_on_disconnect: None,
+            query: Default::default(),
+            headers: Default::default(),
+            tools,
+        }];
+        let params = RealtimeParams::resolve(
+            &serde_json::json!({ "preset": "tools-bot" }),
+            Some(&presets),
+        )
+        .expect("tools-bot resolves");
+        assert_eq!(params.tools.len(), 2);
+        let hangup = params
+            .tools
+            .iter()
+            .find(|t| t.is_builtin_hangup())
+            .expect("hangup tool present");
+        assert!(hangup.description.contains("goodbye"));
+        assert!(hangup.parameters.is_none());
+        let ticket = params
+            .tools
+            .iter()
+            .find(|t| t.name == "create_ticket")
+            .expect("ticket tool present");
+        assert_eq!(ticket.description, "Create a support ticket");
+        let schema = ticket.parameters.clone().expect("parameters wrapped");
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["summary"]["type"], "string");
+    }
+
+    #[test]
     fn preset_query_and_headers_resolve_into_params() {
         let presets = vec![crate::config::RealtimePreset {
             name: "plain-ws".into(),
@@ -375,6 +574,7 @@ mod tests {
             headers: [("Vendor-Api-Key".to_string(), "secret".to_string())]
                 .into_iter()
                 .collect(),
+            tools: Default::default(),
         }];
         let params = RealtimeParams::resolve(
             &serde_json::json!({ "preset": "plain-ws" }),
@@ -404,6 +604,7 @@ mod tests {
             hangup_on_disconnect: Some(false),
             query: Default::default(),
             headers: Default::default(),
+            tools: Default::default(),
         }];
         let params = RealtimeParams::resolve(
             &serde_json::json!({
@@ -447,6 +648,7 @@ mod tests {
             hangup_on_disconnect: None,
             query: Default::default(),
             headers: Default::default(),
+            tools: Default::default(),
         }];
         let params = RealtimeParams::resolve(
             &serde_json::json!({"preset": "p", "api_key": "sk-evil"}),

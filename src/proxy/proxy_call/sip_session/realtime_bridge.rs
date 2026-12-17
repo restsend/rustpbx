@@ -194,6 +194,11 @@ impl SipSession {
             let gateway = self.server.rwi_gateway.clone();
             let call_id = self.context.session_id.clone();
             let cmd_tx = self.cmd_tx.clone();
+            let tools: std::collections::HashSet<String> = params
+                .tools
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
             let consumer_cancel = cancel.clone();
             crate::utils::spawn(async move {
                 loop {
@@ -212,6 +217,31 @@ impl SipSession {
                                     kind,
                                     data,
                                 });
+                            }
+                        }
+                        BridgeOutput::ToolCall { name } => {
+                            // Configured builtin: end the call. Everything
+                            // else was already broadcast as a function_call
+                            // event (passthrough).
+                            if name == "hangup" && tools.contains("hangup") {
+                                if let Some(tx) = &cmd_tx {
+                                    let _ = tx
+                                        .send(CallCommand::Hangup(HangupCommand {
+                                            leg_id: None,
+                                            cascade: HangupCascade::All,
+                                            initiator: HangupInitiator::System {
+                                                reason: crate::call::domain::SystemHangupReason::InternalError,
+                                                details: Some("realtime hangup tool invoked".into()),
+                                            },
+                                            reason: Some(
+                                                crate::callrecord::CallRecordHangupReason::BySystem,
+                                            ),
+                                            code: None,
+                                            rtp_timeout_side: None,
+                                            trace_detail: None,
+                                        }))
+                                        .await;
+                                }
                             }
                         }
                         BridgeOutput::Dtmf { digit } => {

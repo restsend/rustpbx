@@ -56,15 +56,30 @@ impl CallApp for RealtimeApp {
     async fn on_enter(
         &mut self,
         ctrl: &mut CallController,
-        _ctx: &ApplicationContext,
+        ctx: &ApplicationContext,
     ) -> anyhow::Result<AppAction> {
         info!(
             protocol = self.params.protocol.as_str(),
             hangup_on_disconnect = self.params.hangup_on_disconnect,
             "Realtime app entering"
         );
+        // Prompt template variables (`{{caller}}` / `{{callee}}` / `{{time}}`
+        // / `{{headers.X}}`) are filled here, where the call context lives.
+        // Every start path (route app, IVR node, campaign on_answer, RWI
+        // app.start, transfer target) funnels through this app's on_enter.
+        let mut params = self.params.clone();
+        if let Some(instructions) = params.instructions.as_deref().filter(|i| i.contains("{{")) {
+            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            params.instructions = Some(crate::call::realtime::apply_prompt_variables(
+                instructions,
+                &ctx.call_info.caller,
+                &ctx.call_info.callee,
+                &ctx.call_info.sip_headers,
+                &now,
+            ));
+        }
         ctrl.answer().await?;
-        ctrl.start_realtime(self.params.clone())?;
+        ctrl.start_realtime(params)?;
         ctrl.record_trace(
             crate::call_errors::TraceEvent::new(
                 crate::call_errors::TraceKind::Ivr,
