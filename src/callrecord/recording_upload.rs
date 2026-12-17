@@ -704,6 +704,12 @@ impl RecordingUploadHook {
         self
     }
 
+    /// Field cipher for the persisted-row trace patch (builder style).
+    pub fn with_cipher(mut self, cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>) -> Self {
+        self.cipher = cipher;
+        self
+    }
+
     /// Re-exported for app wiring that reports the storage type at startup.
     pub fn runtime(&self) -> Arc<RecordingUploadRuntime> {
         self.runtime.clone()
@@ -779,6 +785,12 @@ impl RecordingUploadHook {
 impl RecordingUploadManager {
     pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
         self.cancel_token = token;
+        self
+    }
+
+    /// Field cipher for the persisted-row trace patch (builder style).
+    pub fn with_cipher(mut self, cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>) -> Self {
+        self.cipher = cipher;
         self
     }
 
