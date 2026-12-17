@@ -2288,7 +2288,7 @@ async fn query_candidates(
         // A failing cipher leaves the plaintext match only: reads never
         // break because of crypto (the query also serves call-id terms).
         let candidates = cipher.encode_for_query(value).await.unwrap_or_else(|error| {
-            warn!(%error, term = %value, "cipher could not encode a query term; matching plaintext rows only");
+            warn!(%error, term_len = value.len(), "cipher could not encode a query term; matching plaintext rows only");
             Vec::new()
         });
         by_term.insert(value.clone(), candidates);
