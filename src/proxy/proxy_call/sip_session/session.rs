@@ -17778,7 +17778,10 @@ impl SipSession {
             Some(crate::call::domain::LegPurpose::Agent)
                 | Some(crate::call::domain::LegPurpose::Consult)
         );
-        let mut headers = location.headers.clone().unwrap_or_default();
+        let mut headers = Self::filter_location_headers(&location, route_via_home_proxy);
+        // Diversion / History-Info for forwarded calls reaching dynamic legs
+        // (queue agents, consult legs) through the enricher-supplied headers.
+        self.append_diversion_headers(&mut headers, &callee_uri);
         // Every agent-facing dial that leaves for another node is a split
         // dispatch: the receiving node gives the leg a session id of its own
         // and takes the dispatching session and the logical root from the
