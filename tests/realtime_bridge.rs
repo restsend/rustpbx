@@ -33,6 +33,7 @@ fn params(port: u16) -> RealtimeParams {
         sample_rate: Some(8000),
         timeout_ms: Some(2000),
         extra_headers: Vec::new(),
+        extra_query: Vec::new(),
         hangup_on_disconnect: true,
     }
 }

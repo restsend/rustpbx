@@ -43,6 +43,18 @@ impl RealtimeProtocol for OpenAiRealtime {
             url.push_str("model=");
             url.push_str(model);
         }
+        // Plain-WS routing params: configured `query` entries ride the URL
+        // (urlencoded) after the provider-specific ones.
+        for (key, value) in &params.extra_query {
+            if key.is_empty() {
+                continue;
+            }
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url.push(sep);
+            url.push_str(&urlencoding::encode(key));
+            url.push('=');
+            url.push_str(&urlencoding::encode(value));
+        }
         url
     }
 
@@ -229,8 +241,45 @@ mod tests {
             sample_rate: None,
             timeout_ms: None,
             extra_headers: Vec::new(),
+            extra_query: Vec::new(),
             hangup_on_disconnect: true,
         }
+    }
+
+    #[test]
+    fn url_appends_configured_query_params() {
+        let p = OpenAiRealtime;
+        let mut custom = params();
+        custom.extra_query = vec![
+            ("agent_id".into(), "a 1".into()),
+            ("tenant".into(), "acme".into()),
+        ];
+        custom.model = None;
+        assert_eq!(
+            p.connect_url(&custom),
+            "wss://api.openai.com/v1/realtime?agent_id=a%201&tenant=acme"
+        );
+        // Both model AND query params ride together, model first.
+        let mut both = params();
+        both.extra_query = vec![("dept".into(), "it".into())];
+        assert_eq!(
+            p.connect_url(&both),
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1&dept=it"
+        );
+    }
+
+    #[test]
+    fn upgrade_headers_merge_configured_headers() {
+        let p = OpenAiRealtime;
+        let mut custom = params();
+        custom.extra_headers = vec![("Vendor-Api-Key".into(), "secret".into())];
+        let headers = p.upgrade_headers(&custom);
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n == "Authorization" && v == "Bearer sk-test"));
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n == "Vendor-Api-Key" && v == "secret"));
     }
 
     #[test]

@@ -99,6 +99,7 @@ mod tests {
             sample_rate: Some(rate),
             timeout_ms: None,
             extra_headers: vec![("Vendor-Custom".into(), "v".into())],
+            extra_query: Vec::new(),
             hangup_on_disconnect: true,
         }
     }

@@ -81,6 +81,11 @@ pub struct RealtimeParams {
     /// Extra static upgrade headers (e.g. provider-specific auth schemes).
     #[serde(default)]
     pub extra_headers: Vec<(String, String)>,
+    /// Extra query parameters appended to the connect URL (plain-WS
+    /// endpoints route by query). OpenAI's `?model=` is appended by the
+    /// protocol adapter separately.
+    #[serde(default)]
+    pub extra_query: Vec<(String, String)>,
     /// Hang the call up when the realtime WebSocket closes (default true).
     /// When false the call continues after a `realtime_disconnected` event.
     #[serde(default = "default_hangup_on_disconnect")]
@@ -127,7 +132,16 @@ impl RealtimeParams {
                 instructions: preset.instructions.clone(),
                 sample_rate: preset.sample_rate,
                 timeout_ms: preset.timeout_ms,
-                extra_headers: Vec::new(),
+                extra_headers: preset
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                extra_query: preset
+                    .query
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
                 hangup_on_disconnect: preset.hangup_on_disconnect.unwrap_or(true),
             }
         } else {
@@ -141,6 +155,7 @@ impl RealtimeParams {
                 sample_rate: None,
                 timeout_ms: None,
                 extra_headers: Vec::new(),
+                extra_query: Vec::new(),
                 hangup_on_disconnect: true,
             }
         };
@@ -339,6 +354,42 @@ mod tests {
     }
 
     #[test]
+    fn preset_query_and_headers_resolve_into_params() {
+        let presets = vec![crate::config::RealtimePreset {
+            name: "plain-ws".into(),
+            url: "wss://agent.example.com/call".into(),
+            protocol: Some("pcm".into()),
+            api_key: None,
+            model: None,
+            voice: None,
+            instructions: None,
+            sample_rate: Some(8000),
+            timeout_ms: None,
+            hangup_on_disconnect: None,
+            query: [
+                ("agent_id".to_string(), "a-7".to_string()),
+                ("lang".to_string(), "zh".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            headers: [("Vendor-Api-Key".to_string(), "secret".to_string())]
+                .into_iter()
+                .collect(),
+        }];
+        let params = RealtimeParams::resolve(
+            &serde_json::json!({ "preset": "plain-ws" }),
+            Some(&presets),
+        )
+        .expect("plain-ws resolves");
+        assert!(params.extra_query.contains(&("agent_id".into(), "a-7".into())));
+        assert!(params.extra_query.contains(&("lang".into(), "zh".into())));
+        assert!(params
+            .extra_headers
+            .contains(&("Vendor-Api-Key".into(), "secret".into())));
+        assert_eq!(params.protocol, RealtimeProtocolKind::PcmBridge);
+    }
+
+    #[test]
     fn resolve_preset_merges_with_overrides() {
         let presets = vec![crate::config::RealtimePreset {
             name: "support-bot".into(),
@@ -351,6 +402,8 @@ mod tests {
             sample_rate: None,
             timeout_ms: Some(5000),
             hangup_on_disconnect: Some(false),
+            query: Default::default(),
+            headers: Default::default(),
         }];
         let params = RealtimeParams::resolve(
             &serde_json::json!({
@@ -392,6 +445,8 @@ mod tests {
             sample_rate: None,
             timeout_ms: None,
             hangup_on_disconnect: None,
+            query: Default::default(),
+            headers: Default::default(),
         }];
         let params = RealtimeParams::resolve(
             &serde_json::json!({"preset": "p", "api_key": "sk-evil"}),

@@ -965,3 +965,16 @@ subdirs = "daily"  # "none" | "daily" | "hourly"
 # url = "ws://127.0.0.1:9100"
 # protocol = "pcm"
 # sample_rate = 8000
+#
+# Plain-WebSocket endpoints route by query and authenticate by header — both
+# configurable per preset (merged with the OpenAI model/auth when set):
+# [[realtime]]
+# name = "custom-ws"
+# url = "wss://agent.example.com/call"
+# protocol = "pcm"
+# sample_rate = 8000
+# [realtime.query]
+# agent_id = "a-7"
+# lang = "zh"
+# [realtime.headers]
+# X-Api-Key = "secret"

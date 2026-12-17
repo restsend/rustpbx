@@ -3087,6 +3087,17 @@ pub struct RealtimePreset {
     /// Hang the call up when the realtime WebSocket closes (default true).
     #[serde(default)]
     pub hangup_on_disconnect: Option<bool>,
+    /// Extra query parameters appended to the WebSocket URL (plain-WS
+    /// endpoints route by query — e.g. `agent_id`, `tenant`). OpenAI's
+    /// `model` stays a dedicated field and is appended too.
+    #[serde(default)]
+    pub query: HashMap<String, String>,
+    /// Extra upgrade headers for the WebSocket handshake (plain-WS
+    /// endpoints authenticate by header — e.g. an `X-Api-Key`-style name). The OpenAI
+    /// `Authorization: Bearer` from `api_key` stays a dedicated header and
+    /// is merged alongside these.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
 }
 
 impl AmiConfig {
