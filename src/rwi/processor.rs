@@ -659,6 +659,25 @@ impl RwiCommandProcessor {
             } => {
                 return self.sip_message(call_id, content_type, body).await;
             }
+            RwiCommandPayload::SipMessagePager {
+                aor,
+                contact,
+                from,
+                content_type,
+                body,
+                timeout_ms,
+            } => {
+                return self
+                    .sip_message_pager(
+                        aor,
+                        contact.as_deref(),
+                        from.as_deref(),
+                        content_type,
+                        body,
+                        *timeout_ms,
+                    )
+                    .await;
+            }
             RwiCommandPayload::SipNotify {
                 call_id,
                 event,
@@ -3286,6 +3305,58 @@ impl RwiCommandProcessor {
         }
     }
 
+    async fn sip_message_pager(
+        &self,
+        aor: &str,
+        contact: Option<&str>,
+        from: Option<&str>,
+        content_type: &str,
+        body: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<CommandResult, CommandError> {
+        const DEFAULT_PAGER_TIMEOUT_MS: u64 = 5_000;
+        const MAX_PAGER_TIMEOUT_MS: u64 = 30_000;
+
+        let Some(server) = self.sip_server.as_ref() else {
+            return Err(CommandError::CommandFailed(
+                "SIP server not available".to_string(),
+            ));
+        };
+        let timeout_ms = match timeout_ms {
+            Some(0) => {
+                return Err(CommandError::CommandFailed(
+                    "timeout_ms must be greater than 0".to_string(),
+                ));
+            }
+            Some(ms) => ms.min(MAX_PAGER_TIMEOUT_MS),
+            None => DEFAULT_PAGER_TIMEOUT_MS,
+        };
+        let timeout = std::time::Duration::from_millis(timeout_ms);
+        match crate::call::sip::send_pager_message_to_aor(
+            server,
+            aor,
+            from,
+            contact,
+            content_type,
+            body.as_bytes(),
+            timeout,
+        )
+        .await
+        {
+            Ok(outcome) => Ok(CommandResult::PagerMessageSent {
+                contact: outcome.contact,
+                sip_status: outcome.sip_status,
+            }),
+            Err(crate::call::sip::PagerSendError::NotRegistered(msg)) => {
+                Err(CommandError::NotRegistered(msg))
+            }
+            Err(crate::call::sip::PagerSendError::Timeout(msg)) => Err(CommandError::Timeout(msg)),
+            Err(crate::call::sip::PagerSendError::Failed(msg)) => {
+                Err(CommandError::CommandFailed(msg))
+            }
+        }
+    }
+
     async fn sip_notify(
         &self,
         call_id: &str,
@@ -4055,6 +4126,10 @@ pub enum CommandResult {
     UserData {
         user_data: serde_json::Value,
     },
+    PagerMessageSent {
+        contact: String,
+        sip_status: u16,
+    },
 }
 
 /// Default recorder file for an originated call's `record` option:
@@ -4158,6 +4233,20 @@ pub async fn execute_session_op_local(
 pub enum CommandError {
     CallNotFound(String),
     CommandFailed(String),
+    NotRegistered(String),
+    Timeout(String),
+    Forbidden(String),
+}
+
+impl CommandError {
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            CommandError::NotRegistered(_) => Some("not_registered"),
+            CommandError::Timeout(_) => Some("timeout"),
+            CommandError::Forbidden(_) => Some("forbidden"),
+            CommandError::CallNotFound(_) | CommandError::CommandFailed(_) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for CommandError {
@@ -4165,6 +4254,9 @@ impl std::fmt::Display for CommandError {
         match self {
             CommandError::CallNotFound(id) => write!(f, "Call not found: {}", id),
             CommandError::CommandFailed(msg) => write!(f, "Command failed: {}", msg),
+            CommandError::NotRegistered(msg) => write!(f, "not_registered: {}", msg),
+            CommandError::Timeout(msg) => write!(f, "timeout: {}", msg),
+            CommandError::Forbidden(msg) => write!(f, "forbidden: {}", msg),
         }
     }
 }

@@ -1836,6 +1836,7 @@ pub(crate) fn tls_acceptor_from_config(state: &AppState) -> Option<Arc<tokio_rus
         .flatten()
         .collect();
     let key = PrivateKeyDer::from_pem_file(key).ok()?;
+    #[allow(deprecated)]
     let mut cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)

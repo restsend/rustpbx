@@ -769,14 +769,6 @@ pub(crate) async fn run_tracked_migrations(
 
     for migration in migrations {
         let name = migration.name().to_string();
-        if !name.starts_with(addon_id) {
-            tracing::warn!(
-                addon = addon_id,
-                migration = %name,
-                "migration name does not start with its addon id; expected prefix '{}_'",
-                addon_id
-            );
-        }
         if applied.contains(&name) {
             continue;
         }

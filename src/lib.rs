@@ -60,5 +60,6 @@ pub mod version;
 #[cfg(test)]
 #[ctor::ctor(unsafe)]
 fn init_rustls_crypto_provider() {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

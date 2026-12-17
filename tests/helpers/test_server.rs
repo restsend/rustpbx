@@ -168,7 +168,9 @@ impl TestPbx {
         let rwi_config = RwiConfig {
             tokens: vec![RwiTokenConfig {
                 token: TEST_TOKEN.to_string(),
-                scopes: vec!["call.control".to_string()],
+                // The harness exercises every RWI command family: grant all
+                // scopes (enforcement is pinned by the handler unit test).
+                scopes: vec!["*".to_string()],
                 description: None,
                 }],
             ..Default::default()

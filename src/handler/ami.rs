@@ -3316,7 +3316,10 @@ async fn cluster_session_op(
         }
         Err(e) => {
             let status = match &e {
-                crate::rwi::processor::CommandError::CallNotFound(_) => StatusCode::NOT_FOUND,
+                crate::rwi::processor::CommandError::CallNotFound(_)
+                | crate::rwi::processor::CommandError::NotRegistered(_) => StatusCode::NOT_FOUND,
+                crate::rwi::processor::CommandError::Forbidden(_) => StatusCode::FORBIDDEN,
+                crate::rwi::processor::CommandError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
                 crate::rwi::processor::CommandError::CommandFailed(msg)
                     if msg.contains("hop limit") =>
                 {

@@ -11,7 +11,7 @@
     <title>{% block title %}{{page_title|default('RustPBX Admin')}}{% endblock %}</title>
     <script type="application/json" id="__currentUser">{{ current_user | json | safe }}</script>
     <script type="application/json" id="__locales">{{ available_locales | json | safe }}</script>
-    <script src="{{ api_prefix }}/locales/{{ locale }}.js"></script>
+    <script src="{{ api_prefix }}/locales/{{ locale }}.js?v={{ locale_version }}"></script>
     <link rel="stylesheet" href="{{ static_path | default('/static') }}/css/console.css">
     {% if favicon_url %}<link rel="icon" href="{{ favicon_url }}" />{% endif %}
     {% include "console/_brand_style.html" %}

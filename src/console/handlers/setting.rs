@@ -1370,7 +1370,7 @@ async fn create_user(
         )
             .into_response(),
         Err(err) => {
-            warn!("failed to create user: {}", err);
+            warn!("failed to create user: {:#}", err);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"message": err.to_string()})),

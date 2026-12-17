@@ -37,7 +37,10 @@ pub fn make_auth() -> RwiAuthRef {
     let config = RwiConfig {
         tokens: vec![RwiTokenConfig {
             token: TEST_TOKEN.to_string(),
-            scopes: vec!["call.control".to_string()],
+            // The harness exercises every RWI command family: grant all scopes
+            // (the scope-enforcement itself is pinned by the handler unit test
+            // with explicit per-scope identities).
+            scopes: vec!["*".to_string()],
             description: None,
             }],
         ..Default::default()

@@ -184,6 +184,7 @@ async fn handle_websocket(
     let session_id_clone = session_id.clone();
     let gateway_clone = gateway.clone();
     let ws_tx_clone = ws_tx.clone();
+    let identity_clone = identity.clone();
     let recv_task = crate::utils::spawn(async move {
         while let Some(msg) = ws_receiver.next().await {
             match msg {
@@ -193,6 +194,7 @@ async fn handle_websocket(
                         &text,
                         processor.clone(),
                         &session_id_clone,
+                        &identity_clone,
                         gateway_clone.clone(),
                         &ws_tx_clone,
                     )
@@ -220,6 +222,7 @@ async fn handle_text_message(
     text: &str,
     processor: Arc<RwiCommandProcessor>,
     session_id: &str,
+    identity: &RwiIdentity,
     gateway: RwiGatewayRef,
     ws_tx: &mpsc::UnboundedSender<String>,
 ) {
@@ -296,6 +299,20 @@ async fn handle_text_message(
             return;
         }
     };
+
+    if let Err(reason) = identity.authorize_command(&action, &command) {
+        tracing::warn!(action = %action, reason = %reason, "RWI command rejected by token scope");
+        let event = build_command_result_event(
+            &action_id,
+            &action,
+            command.dispatch_call_id(),
+            Err(CommandError::Forbidden(reason)),
+        );
+        if let Ok(json) = serde_json::to_string(&event) {
+            let _ = ws_tx.send(json);
+        }
+        return;
+    }
 
     match &command {
         RwiCommandPayload::Subscribe { contexts, events } => {
@@ -491,6 +508,16 @@ fn build_command_result_event(
                     event["status"] = serde_json::json!("success");
                     event["data"] = serde_json::json!({ "user_data": user_data });
                 }
+                CommandResult::PagerMessageSent {
+                    contact,
+                    sip_status,
+                } => {
+                    event["status"] = serde_json::json!("success");
+                    event["data"] = serde_json::json!({
+                        "contact": contact,
+                        "sip_status": sip_status,
+                    });
+                }
             }
             event
         }
@@ -502,6 +529,9 @@ fn build_command_result_event(
                 "action": action,
                 "error": cmd_error.to_string(),
             });
+            if let Some(code) = cmd_error.code() {
+                event["error_code"] = serde_json::json!(code);
+            }
             if let Some(cid) = call_id {
                 event["call_id"] = serde_json::json!(cid);
             }
@@ -563,4 +593,154 @@ fn parse_action(
         serde_json::from_value(json).map_err(|e| e.to_string())?;
     req.payload.normalize();
     Ok(req.payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_action_sip_message_pager() {
+        let params = serde_json::json!({
+            "aor": "sip:1001@pbx.example.org",
+            "contact": "sip:1001@203.0.113.10:60000",
+            "from": "sip:ussd@pbx.example.org",
+            "content_type": "text/plain; charset=utf-8",
+            "body": "Balans 3.09 grn",
+            "timeout_ms": 3000
+        });
+        let cmd = parse_action("sip.message.pager", &params, "act-1").expect("parse pager");
+        match cmd {
+            RwiCommandPayload::SipMessagePager {
+                aor,
+                contact,
+                from,
+                content_type,
+                body,
+                timeout_ms,
+            } => {
+                assert_eq!(aor, "sip:1001@pbx.example.org");
+                assert_eq!(contact.as_deref(), Some("sip:1001@203.0.113.10:60000"));
+                assert_eq!(from.as_deref(), Some("sip:ussd@pbx.example.org"));
+                assert_eq!(content_type, "text/plain; charset=utf-8");
+                assert_eq!(body, "Balans 3.09 grn");
+                assert_eq!(timeout_ms, Some(3000));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_command_result_event_formats_pager_success_and_errors() {
+        let ok = build_command_result_event(
+            "a1",
+            "sip.message.pager",
+            None,
+            Ok(CommandResult::PagerMessageSent {
+                contact: "sip:1001@203.0.113.10:60000".into(),
+                sip_status: 200,
+            }),
+        );
+        assert_eq!(ok["type"], "command_completed");
+        assert_eq!(ok["status"], "success");
+        assert_eq!(ok["data"]["contact"], "sip:1001@203.0.113.10:60000");
+        assert_eq!(ok["data"]["sip_status"], 200);
+
+        let not_reg = build_command_result_event(
+            "a2",
+            "sip.message.pager",
+            None,
+            Err(CommandError::NotRegistered("none".into())),
+        );
+        assert_eq!(not_reg["error_code"], "not_registered");
+
+        let timed_out = build_command_result_event(
+            "a3",
+            "sip.message.pager",
+            None,
+            Err(CommandError::Timeout("expired".into())),
+        );
+        assert_eq!(timed_out["error_code"], "timeout");
+    }
+
+    #[tokio::test]
+    async fn handle_text_message_enforces_token_scopes() {
+        let registry = Arc::new(ActiveProxyCallRegistry::new());
+        let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+        let conference_manager = Arc::new(crate::call::runtime::ConferenceManager::new());
+        let processor = Arc::new(RwiCommandProcessor::new(
+            registry,
+            gateway.clone(),
+            conference_manager,
+        ));
+        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+
+        let call_and_session = RwiIdentity {
+            token: "t-call".into(),
+            scopes: vec!["call.control".into(), "session".into()],
+            description: None,
+        };
+
+        // Pager message denied for call.control + session token
+        let pager_msg = serde_json::json!({
+            "action": "sip.message.pager",
+            "action_id": "a-pager",
+            "params": { "aor": "sip:1001@pbx.example.org", "body": "hi" }
+        })
+        .to_string();
+        handle_text_message(
+            &pager_msg,
+            processor.clone(),
+            "sess-1",
+            &call_and_session,
+            gateway.clone(),
+            &ws_tx,
+        )
+        .await;
+        let resp: serde_json::Value =
+            serde_json::from_str(&ws_rx.recv().await.unwrap()).unwrap();
+        assert_eq!(resp["type"], "command_failed");
+        assert_eq!(resp["error_code"], "forbidden");
+
+        // Supervisor listen also denied for call.control + session token
+        let sup_msg = serde_json::json!({
+            "action": "supervisor.listen",
+            "action_id": "a-sup",
+            "params": { "supervisor_call_id": "s1", "target_call_id": "c1" }
+        })
+        .to_string();
+        handle_text_message(
+            &sup_msg,
+            processor.clone(),
+            "sess-1",
+            &call_and_session,
+            gateway.clone(),
+            &ws_tx,
+        )
+        .await;
+        let resp: serde_json::Value =
+            serde_json::from_str(&ws_rx.recv().await.unwrap()).unwrap();
+        assert_eq!(resp["type"], "command_failed");
+        assert_eq!(resp["error_code"], "forbidden");
+
+        // session.list_calls allowed when token has session scope
+        let list_msg = serde_json::json!({
+            "action": "session.list_calls",
+            "action_id": "a-list"
+        })
+        .to_string();
+        handle_text_message(
+            &list_msg,
+            processor,
+            "sess-1",
+            &call_and_session,
+            gateway,
+            &ws_tx,
+        )
+        .await;
+        let resp: serde_json::Value =
+            serde_json::from_str(&ws_rx.recv().await.unwrap()).unwrap();
+        assert_eq!(resp["type"], "command_completed");
+        assert_eq!(resp["status"], "success");
+    }
 }

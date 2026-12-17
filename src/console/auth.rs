@@ -421,19 +421,15 @@ impl ConsoleState {
                 ..Default::default()
             };
             let claim_result = config_entry::Entity::insert(claim)
-                .on_conflict(
-                    sea_orm::sea_query::OnConflict::columns([
-                        config_entry::Column::Category,
-                        config_entry::Column::EntryName,
-                    ])
-                    .do_nothing()
-                    .to_owned(),
-                )
+                .on_conflict_do_nothing_on([
+                    config_entry::Column::Category,
+                    config_entry::Column::EntryName,
+                ])
                 .exec(&tx)
                 .await;
             match claim_result {
-                Ok(_) => is_first_user = true,
-                Err(sea_orm::DbErr::RecordNotInserted) => {
+                Ok(sea_orm::TryInsertResult::Inserted(_)) => is_first_user = true,
+                Ok(sea_orm::TryInsertResult::Conflicted | sea_orm::TryInsertResult::Empty) => {
                     // A stale claim from an earlier installation. Fail safe:
                     // create a regular (unprivileged) account and let the
                     // operator restore admin access via the CLI super-user
