@@ -1633,15 +1633,32 @@ async fn split_trunk_reentry_peer_uses_distinct_control_and_keeps_dispatch_bindi
             .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
             .map(|id| id.0.as_str());
         if trusted && marked {
-            assert_ne!(session.context.session_id, dispatch);
-            assert_eq!(ctx.logical_session_id(), logical_root);
-            assert_eq!(binding, Some(dispatch));
-            assert!(!ctx.owns_statistics, "the dispatcher owns statistics even if the delivery session has its own control ID");
-            assert_eq!(
-                session.record_snapshot().extensions.get::<crate::callrecord::CdrRowOwner>(),
-                Some(&crate::callrecord::CdrRowOwner(true)),
-                "the delivery session owns the CDR identified by its own control ID",
-            );
+            if logical_root == dispatch {
+                // The dispatcher's own id IS the logical root and the wire
+                // still carries it: the agent leg ADOPTS it (`call_id ==
+                // sessionId`). It is not a split delivery — no binding, and
+                // the minting session stays the single writer of the CDR row
+                // (one writer per call_id: an adopted leg never inserts).
+                assert_eq!(session.context.session_id, dispatch);
+                assert_eq!(ctx.logical_session_id(), logical_root);
+                assert_eq!(binding, None, "an adopted leg is not a split delivery");
+                assert!(!ctx.owns_statistics, "the dispatcher owns statistics even if the delivery session rides the same id");
+                assert_eq!(
+                    session.record_snapshot().extensions.get::<crate::callrecord::CdrRowOwner>(),
+                    Some(&crate::callrecord::CdrRowOwner(false)),
+                    "the minting session writes the row; an adopted leg never does",
+                );
+            } else {
+                assert_ne!(session.context.session_id, dispatch);
+                assert_eq!(ctx.logical_session_id(), logical_root);
+                assert_eq!(binding, Some(dispatch));
+                assert!(!ctx.owns_statistics, "the dispatcher owns statistics even if the delivery session has its own control ID");
+                assert_eq!(
+                    session.record_snapshot().extensions.get::<crate::callrecord::CdrRowOwner>(),
+                    Some(&crate::callrecord::CdrRowOwner(true)),
+                    "the delivery session owns the CDR identified by its own control ID",
+                );
+            }
         } else {
             assert_ne!(ctx.logical_session_id(), root);
             if trusted {
@@ -1653,7 +1670,7 @@ async fn split_trunk_reentry_peer_uses_distinct_control_and_keeps_dispatch_bindi
 }
 
 #[tokio::test]
-async fn split_trunk_dispatch_keeps_internal_id_off_the_handset_session_id() {
+async fn trunk_rooted_agent_dispatch_carries_the_logical_root_for_adoption() {
     use crate::call::{DialDirection, Dialplan, TransactionCookie};
     use crate::call::domain::LegPurpose;
     use crate::proxy::tests::common::{create_test_request, create_test_server, create_transaction};
@@ -1729,14 +1746,21 @@ async fn split_trunk_dispatch_keeps_internal_id_off_the_handset_session_id() {
         }
     }).await.expect("dispatch INVITE");
     assert!(
-        invite.headers.iter().all(|h| !h.name().eq_ignore_ascii_case("Session-ID")),
-        "the peer's legacy header passthrough must not see an internal Session-ID"
+        invite
+            .headers
+            .iter()
+            .any(|h| h.name().eq_ignore_ascii_case("Session-ID")),
+        "a queue dispatch's agent leg carries the logical root on the wire (the receiver adopts it as its session id)"
     );
     let uui = crate::call::uui::extract_cc_uui(&invite.headers).expect("dispatch UUI");
-    assert_eq!(uui.session_id, DISPATCH);
+    assert_eq!(uui.session_id, ROOT);
     assert_eq!(uui.queue_id.as_deref(), Some("support"));
     assert_eq!(uui.leg.as_deref(), Some("agent"));
-    assert_eq!(crate::call::session_id::extract_peer_reentry_root(&invite).as_deref(), Some(ROOT));
+    assert_eq!(
+        crate::call::session_id::extract_peer_reentry_root(&invite),
+        None,
+        "an agent dial is not a split dispatch: no split marker rides it"
+    );
 
     // A plain internal relay can have the regular Session-ID switch disabled.
     // Verified peer reentry still has a business root to send to the handset.

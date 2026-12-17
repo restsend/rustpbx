@@ -619,6 +619,11 @@ impl SipSession {
             }
             self.stash_transfer_source(source.clone());
             self.mark_transferred_with(Some(serde_json::json!({"target": target_uri, "kind": "sip"})));
+            // Attended-transfer completion: pair this main-call transfer with
+            // the replaced consult dialog (M, Q, A). Facts already at hand —
+            // the REFER's Replaces names the consult dialog, the stashed
+            // source names the departing agent. No remote queries, no waits.
+            let attended_transfer = self.build_attended_transfer(refer_to, &source);
             let transfer = crate::rwi::CallTransferred {
                 call_id: self.context.session_id.clone(),
                 transfer_target: Some(target_uri),
@@ -638,6 +643,9 @@ impl SipSession {
                     })
                 {
                     event.payload["release_companion"] = serde_json::Value::Bool(true);
+                }
+                if let Some(attended_transfer) = attended_transfer {
+                    event.payload["attended_transfer"] = serde_json::json!(attended_transfer);
                 }
                 gateway.read().send_flat_to_owner(&event);
             }
@@ -659,6 +667,70 @@ impl SipSession {
                     status, "Sent final attended REFER NOTIFY");
             }
         }
+    }
+
+    /// Resolve the attended-transfer pairing from facts already at hand: the
+    /// REFER's Replaces names the consult dialog, the registry (or, when the
+    /// dialog is homed elsewhere, the same derivation a local session would
+    /// take) names its session, and the stashed transfer source names the
+    /// departing agent. Roles are stable regardless of which side sent the
+    /// REFER. `None` keeps the plain `call_transferred` — an unresolvable
+    /// pairing is never synthesized into a success.
+    pub(super) fn build_attended_transfer(
+        &self,
+        refer_to: &str,
+        source: &Option<crate::rwi::TransferSource>,
+    ) -> Option<crate::rwi::event::AttendedTransfer> {
+        let agent_id = source
+            .as_ref()?
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?
+            .to_string();
+        let (_, replaces) = Self::parse_refer_to(refer_to);
+        let replaces_call_id = replaces?
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if replaces_call_id.is_empty() {
+            return None;
+        }
+        let owner_session = || {
+            self.server
+                .active_call_registry
+                .get_handle_by_dialog(&replaces_call_id)
+                .map(|handle| handle.session_id().to_string())
+        };
+        // A consult-side REFER arrives on the consult session: the replaced
+        // dialog IS the main call, so the roles resolve off the replaced
+        // dialog's owner. Unresolvable there keeps the plain callback.
+        let consult_side = self
+            .meta
+            .consult_parent_session_id
+            .as_deref()
+            .is_some_and(|parent| parent != self.context.session_id.as_str());
+        let (main_session_id, consult_session_id) = if consult_side {
+            (owner_session()?, self.context.session_id.clone())
+        } else {
+            let consult_session_id = owner_session()
+                .unwrap_or_else(|| crate::call::session_id::derive_from_call_id(&replaces_call_id));
+            // A Replaces of this session's own dialog is the plain takeover
+            // shape, not an attended consult pairing.
+            if consult_session_id == self.context.session_id.as_str() {
+                return None;
+            }
+            (self.context.session_id.clone(), consult_session_id)
+        };
+        Some(crate::rwi::event::AttendedTransfer {
+            operation_id: uuid::Uuid::new_v4(),
+            main_session_id,
+            consult_session_id,
+            source_agent_id: agent_id,
+            committed_at: chrono::Utc::now(),
+        })
     }
 
     /// Execute the transfer-room fallback for an attended REFER: merge the

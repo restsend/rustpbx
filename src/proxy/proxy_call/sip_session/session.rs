@@ -19,9 +19,23 @@ const RECORDING_STOP_ATTEMPTS: usize = 3;
 const RECORDING_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const RECORDING_STOP_RETRY_DELAY: Duration = Duration::from_millis(100);
 pub(super) const BLIND_RELEASE_HEADER: &str = "X-RustPBX-Blind-Release";
+/// Carries the committed seat-transfer release to the agent leg's home node
+/// on the cluster BYE that clears the leg (API-transfer path). The receiving
+/// child session validates and attaches the same object to its leg hangup.
+pub(super) const SEAT_RELEASE_HEADER: &str = "X-RustPBX-Seat-Release";
 
 #[derive(Clone, Default)]
 struct RingTimeoutNotifications(HashMap<LegId, Box<rsipstack::dialog::invitation::InviteOption>>);
+
+/// A committed seat-transfer release waiting for the transferor leg's own
+/// leg-scoped hangup. Stored per session; consumed exactly once by
+/// `emit_typed_rwi_event` when that leg reports its teardown.
+#[derive(Clone)]
+pub(crate) struct PendingSeatTransferRelease {
+    pub leg_id: LegId,
+    pub lifecycle_id: uuid::Uuid,
+    pub release: crate::rwi::event::SeatTransferRelease,
+}
 
 /// Merge routed application parameters with caller-provided Step-IVR variables.
 fn merge_ivr_exec_app_params(
@@ -1904,9 +1918,20 @@ impl SipSession {
                     .map(str::to_string);
                 let child = if from_peer { declared.clone() } else { None };
                 let dial = if from_peer { None } else { declared };
+                // A split delivery takes the dispatching session as its
+                // binding and the marker's root as its logical root. An
+                // adopted agent dial — its root candidate already IS the
+                // marker's root (`reentry_marker_means_split`) — is NOT a
+                // split delivery: it gets no binding, so it never owns the
+                // CDR row the minting session writes (`CdrRowOwner`).
                 let root = if child.is_some()
                     && let Some(dispatch_id) = root.as_ref()
                     && let Some(logical_root) = crate::call::session_id::extract_peer_reentry_root(&request)
+                    && crate::call::session_id::reentry_marker_means_split(
+                        child.as_deref(),
+                        dispatch_id,
+                        &logical_root,
+                    )
                 {
                     peer_dispatch_id = Some(dispatch_id.clone());
                     Some(logical_root)
@@ -2570,18 +2595,24 @@ impl SipSession {
         // attribution). An object too large for the INVITE arrives by name
         // and is fetched from its owner here — still before any callback.
         //
-        // Not for a leg that had to adopt its logical root's id (a
-        // dispatching node that does not split this dial): it shares that key
-        // with the root session on the root's home node, so the object would
-        // be installed under the root's key here, and a later write or the
-        // leg's teardown on this node would reach the root's object there.
-        // Such a leg keeps the replicated copies.
-        let shares_root_key = session.shares_root_session_key(&session_id);
+        // Not for an adopted CONSULT leg (a dispatching node that does not
+        // split its consult dial — the mixed-version shape): it shares the
+        // main call's key, so the object would be installed under the main
+        // call's key here, and a later write or the leg's teardown on this
+        // node would reach the main call's object there (vendor review
+        // 2026-12-16). An adopted AGENT leg (a queue dispatch) KEEPS the
+        // install — the carry is what keeps its user_data reads race-free
+        // (production 2026-12-11, empty kz_GVPID), its teardown is
+        // separately guarded from broadcasting, and the routing session
+        // stays the data owner (its writes replicate over the installed
+        // copy). Such a leg without an install keeps the replicated copies.
+        let shares_root_key = session.meta.child_leg_role.as_deref() == Some("consult")
+            && session.meta.root_session_id.as_deref() == Some(session_id.as_str());
         if shares_root_key {
             warn!(
                 session_id = %session_id,
                 root = ?session.meta.root_session_id,
-                "dispatch user_data not installed: this leg shares its root's session id (the dispatching node does not split this dial)"
+                "dispatch user_data not installed: an adopted consult leg shares the main call's session id"
             );
         }
         if !shares_root_key
@@ -5654,6 +5685,95 @@ impl SipSession {
             .get_extension::<crate::call::CallerPeerContext>()
             .and_then(|peer| peer.0.parse::<std::net::SocketAddr>().ok())
             .is_some_and(|peer| server.cluster_peer_ips.contains(&peer.ip()))
+    }
+
+    fn remote_seat_release(&self) -> Option<crate::rwi::event::SeatTransferRelease> {
+        use base64::Engine as _;
+
+        if self.meta.child_leg_role.as_deref() != Some("agent") {
+            return None;
+        }
+        let (request, source) = self.caller_dialog.as_ref()?.remote_termination_request()?;
+        let source: std::net::IpAddr = source?.addr.host.try_into().ok()?;
+        if !self.server.cluster_peer_ips.contains(&source) {
+            return None;
+        }
+        let mut facts = request.headers.iter().filter_map(|header| match header {
+            rsipstack::sip::Header::Other(name, value) if name.eq_ignore_ascii_case(SEAT_RELEASE_HEADER) => {
+                Some(value.trim())
+            }
+            _ => None,
+        });
+        let encoded = facts.next()?;
+        if facts.next().is_some() {
+            return None;
+        }
+        let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
+        let release: crate::rwi::event::SeatTransferRelease = serde_json::from_slice(&data).ok()?;
+        // The dispatch node built the release from ITS transferor leg; accept
+        // it only for this logical call and this agent. Anything else keeps
+        // the plain hangup (the real reason is never replaced by a guess).
+        if self.meta.root_session_id.as_deref() != Some(release.root_session_id.as_str())
+            || self.pinned_agent_id().as_deref() != Some(release.source_agent_id.as_str())
+        {
+            return None;
+        }
+        Some(release)
+    }
+
+    /// Commit the seat-transfer release at the transfer-success edge: build
+    /// the object from already-obtained session facts, stash it for the
+    /// transferor leg's own hangup, and return it for the transfer callback.
+    /// Only an agent-attributed transferor leg is a seat transfer — IVR /
+    /// queue-initiated hand-offs have no seat to release.
+    pub(super) fn commit_seat_transfer(
+        &self,
+        transferor_leg: &LegId,
+        transfer: &crate::rwi::CallTransferred,
+    ) -> Option<crate::rwi::event::SeatTransferRelease> {
+        let leg = self.legs.get(transferor_leg)?;
+        let agent_id = leg.agent_id.clone().filter(|id| !id.is_empty())?;
+        let target = transfer.transfer_target.clone()?;
+        let target_type = transfer.transfer_target_type.clone()?;
+        let release = crate::rwi::event::SeatTransferRelease {
+            operation_id: uuid::Uuid::new_v4(),
+            root_session_id: self.root_session_id_str(),
+            source_leg_uid: leg.lifecycle_id,
+            source_leg_id: transferor_leg.to_string(),
+            source_agent_id: agent_id,
+            target_type,
+            target,
+            committed_at: chrono::Utc::now(),
+        };
+        self.extensions.write().insert(PendingSeatTransferRelease {
+            leg_id: transferor_leg.clone(),
+            lifecycle_id: leg.lifecycle_id,
+            release: release.clone(),
+        });
+        Some(release)
+    }
+
+    /// Consume the stashed seat release when the named leg reports its
+    /// leg-scoped hangup. The lifecycle guard keeps a re-dialed leg in the
+    /// same slot from inheriting a previous instance's release; a session
+    /// -scoped event (no leg id) or another leg's teardown never matches.
+    fn take_pending_seat_release(
+        &self,
+        leg_id: Option<&str>,
+    ) -> Option<crate::rwi::event::SeatTransferRelease> {
+        let mut extensions = self.extensions.write();
+        let pending = extensions.get::<PendingSeatTransferRelease>()?;
+        if pending.leg_id.as_str() != leg_id? {
+            return None;
+        }
+        if let Some(leg) = self.legs.get(&pending.leg_id)
+            && leg.lifecycle_id != pending.lifecycle_id
+        {
+            return None;
+        }
+        let release = pending.release.clone();
+        extensions.remove::<PendingSeatTransferRelease>();
+        Some(release)
     }
 
     fn remote_blind_release(&self) -> Option<crate::rwi::event::BlindTransferRelease> {
@@ -14279,6 +14399,13 @@ impl SipSession {
                 hangup,
                 blind_transfer_release,
             });
+        } else if hangup.leg_role.as_deref() == Some("agent")
+            && let Some(seat_transfer_release) = self.remote_seat_release()
+        {
+            self.emit_typed_rwi_event(&crate::rwi::event::SeatTransferLegHangup {
+                hangup,
+                seat_transfer_release,
+            });
         } else {
             self.emit_typed_rwi_event(&hangup);
         }
@@ -18569,7 +18696,7 @@ impl SipSession {
     /// failure whose leg never carried media. On dial/consult legs WE are the
     /// UAC, so `UasBye` = the remote party hung up and `UacBye` = we tore the
     /// leg down ourselves.
-    fn emit_rwi_leg_hangup(&self, id: &LegId, reason: Option<String>) {
+    pub(super) fn emit_rwi_leg_hangup(&self, id: &LegId, reason: Option<String>) {
         // A teardown consequence: the session-scoped `call_hangup` (with
         // `hangup_by` + `duration_secs`) tells the whole story — and
         // `cleanup()` additionally emits leg-scoped events for established
@@ -18869,6 +18996,21 @@ impl SipSession {
             }
             _ => None,
         };
+        // A committed seat-transfer release rides ONLY the transferor leg's
+        // own leg-scoped `call_hangup` — never the session-scoped teardown,
+        // other legs', or the whole-call event. Consumed once.
+        let seat_release = if E::TYPE == "call_hangup" {
+            let probe = crate::rwi::RwiEvent::from_spec(event, None);
+            let scope_leg = probe.payload.get("scope").and_then(serde_json::Value::as_str) == Some("leg");
+            if scope_leg {
+                let leg_id = probe.payload.get("leg_id").and_then(serde_json::Value::as_str);
+                self.take_pending_seat_release(leg_id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(ref gw) = self.server.rwi_gateway {
             let g = gw.read();
             let retained = self.retained_transfer.as_ref().filter(|_| {
@@ -18887,7 +19029,7 @@ impl SipSession {
             // reuses it unchanged.
             let merged_marker = self.local_three_way_merged.load(std::sync::atomic::Ordering::SeqCst)
                 && matches!(E::TYPE, "call_hangup" | "call_consultation_origin");
-            if merged_marker || retained.is_some() || peer_dialog.is_some() || merge_resume.is_some() {
+            if merged_marker || retained.is_some() || peer_dialog.is_some() || merge_resume.is_some() || seat_release.is_some() {
                 let mut flat = crate::rwi::RwiEvent::from_spec(event, None);
                 let leg_id = flat
                     .payload
@@ -18928,6 +19070,9 @@ impl SipSession {
                     flat.payload["media_resumed_at"] =
                         serde_json::json!(chrono::Utc::now().to_rfc3339());
                     flat.payload["conference_mode"] = serde_json::json!("client_local");
+                }
+                if let Some(release) = seat_release {
+                    flat.payload["seat_transfer_release"] = serde_json::json!(release);
                 }
                 g.send_flat_to_owner(&flat);
                 return;
@@ -19750,13 +19895,19 @@ impl SipSession {
         // and takes the dispatching session and the logical root from the
         // wire. A dial that is not split makes the receiver adopt the logical
         // root as the leg's OWN session id (`inherited_child_session_id`)
-        // whenever that id is not live there. Two nodes then run a live
-        // session with one id, and whatever the leg does to "its" object
-        // reaches the root's object on its home node (vendor review
-        // 2026-12-16: a cross-node consult leg overwrote the main call's
-        // user_data). This used to require a trunk-rooted dialing session,
-        // which left consult children and every other non-trunk session out.
-        let split_peer_dispatch = is_agent_facing && route_via_home_proxy;
+        // whenever that id is not live there.
+        //
+        // Only a CONSULT dial splits (2026-12-17 decision, restoring the
+        // 2026-11-24 correlation contract): a queue dispatch's agent leg must
+        // ADOPT the logical root so its callbacks ride the queue call's id
+        // (`call_id == sessionId` for the consumer). Its cross-node user_data
+        // safety is the 2026-12-11 dispatch carry plus the adopted-leg
+        // teardown guard, not the id split. The consult split stays: its
+        // adopted leg shared the main call's key and overwrote the main
+        // call's user_data (vendor review 2026-12-16).
+        let split_peer_dispatch = is_agent_facing
+            && route_via_home_proxy
+            && matches!(purpose, Some(crate::call::domain::LegPurpose::Consult));
         headers.retain(|header| {
             !header.name().eq_ignore_ascii_case(crate::call::session_id::PEER_REENTRY_ROOT_HEADER)
                 && !(split_peer_dispatch && header.name().eq_ignore_ascii_case("Session-ID"))
@@ -19832,8 +19983,42 @@ impl SipSession {
                     crate::call::uui::build_uui_header(dispatch, None, None, None, Some(role))
                 }
             } else {
-                let root = self.meta.root_session_id.as_deref().unwrap_or(&base);
-                crate::call::uui::build_uui_header(root, None, None, None, Some(role))
+                // An adopted dial rewrites the FIRST call-center UUI in place:
+                // the logical root anchors the leg's session id and the
+                // declared role rides it, while the business params the
+                // location carried (queue id) survive. A non-call-center UUI
+                // (the trunk's ISDN data) passes untouched.
+                let root = self.meta.root_session_id.as_deref().unwrap_or(&base).to_string();
+                let mut existing = None;
+                headers.retain(|header| {
+                    if !header.name().eq_ignore_ascii_case(crate::call::uui::UUI_HEADER_NAME) {
+                        return true;
+                    }
+                    let value = header.value();
+                    // parse_uui only accepts call-center UUIs: the trunk's
+                    // ISDN data passes untouched.
+                    let parsed = crate::call::uui::parse_uui(&value);
+                    if parsed.is_none() {
+                        return true;
+                    }
+                    if existing.is_none() {
+                        existing = Some(value.to_string());
+                    }
+                    false
+                });
+                if let Some(existing) = existing {
+                    let mut value = format!("{root};leg={role}");
+                    for param in existing.split(';').skip(1) {
+                        let key = param.split('=').next().unwrap_or_default().trim();
+                        if !key.eq_ignore_ascii_case("leg") {
+                            value.push(';');
+                            value.push_str(param);
+                        }
+                    }
+                    rsipstack::sip::Header::Other(crate::call::uui::UUI_HEADER_NAME.into(), value)
+                } else {
+                    crate::call::uui::build_uui_header(&root, None, None, None, Some(role))
+                }
             };
             headers.push(uui);
             // Every agent-facing dial that leaves for another node — not only

@@ -364,12 +364,22 @@ When a leg is dispatched to another node (the agent is registered on a
 cluster peer), the dispatching session's object is installed on the
 agent's node as the leg's own object before the leg's first callback — so
 the order above holds without waiting for a replicated copy. This covers
-queue dispatches and consult legs added to a call. Such a leg is a session
-of its own on the agent's node — its `call_id` is never the business root's
-id — with the dispatching session as its `routing_session_id` (when that is
-not the root itself) and the root as `session_id`. The object is installed
-under the leg's own id, so nothing a leg does to its object — an update, or
-its own teardown — reaches the dispatching session's object or the root's.
+queue dispatches and consult legs added to a call. The two shapes differ in
+the leg's session id:
+
+- A **queue-dispatched agent leg** adopts the business root's id as its own
+  session id (`call_id == sessionId == the queue call's id`) so every
+  callback of the leg correlates with the call the consumer already tracks.
+  The install lands under that shared key; the leg's teardown never removes
+  or broadcasts it, and the routing session stays the data owner — its
+  writes replicate over the installed copy.
+- A **consult leg** is a session of its own on the agent's node — its
+  `call_id` is never the business root's id — with the dispatching session
+  as its `routing_session_id` (when that is not the root itself) and the
+  root as `session_id`. The object is installed under the leg's own id, so
+  nothing a leg does to its object — an update, or its own teardown —
+  reaches the dispatching session's object or the root's.
+
 A call set up directly
 to an agent on another node (a direct dial, a transfer target) is not
 dispatched from another session: its leg follows the order above with

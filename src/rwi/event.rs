@@ -527,6 +527,90 @@ impl RwiEventSpec for BlindTransferDispatched {
     }
 }
 
+/// The committed release of a serving agent's seat: the handover to the
+/// successor (satisfaction IVR / route point / next queue) succeeded, and the
+/// agent has left the original service relationship. The SAME object rides
+/// the `call_transferred` callback and the original agent leg's own
+/// leg-scoped `call_hangup` — consumers correlate the pair by `operation_id`
+/// and count the seat release exactly once, regardless of callback order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SeatTransferRelease {
+    /// Unique per transfer operation; retries and replays reuse the value, a
+    /// re-initiated operation after a failure takes a new one.
+    pub operation_id: uuid::Uuid,
+    /// Logical root session — stable across nodes, child sessions and later
+    /// cleanup.
+    pub root_session_id: String,
+    /// Instance id of the original agent leg. Survives slot changes; a
+    /// re-built leg takes a new one (`Leg::lifecycle_id`).
+    pub source_leg_uid: uuid::Uuid,
+    /// The original agent leg's id on the node that confirmed the transfer.
+    /// Diagnostic only — never a dedup key on its own.
+    pub source_leg_id: String,
+    /// The agent who actually served the customer before the transfer.
+    pub source_agent_id: String,
+    /// Same vocabulary as `CallTransferred::transfer_target_type`.
+    pub target_type: String,
+    /// Same value as `CallTransferred::transfer_target`.
+    pub target: String,
+    /// When the PBX confirmed the business handover. Hangups and resends
+    /// keep the original value (RFC 3339 with timezone).
+    pub committed_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SeatTransferDispatched {
+    #[serde(flatten)]
+    pub transfer: CallTransferred,
+    pub seat_transfer_release: SeatTransferRelease,
+}
+
+impl RwiEventSpec for SeatTransferDispatched {
+    const TYPE: &'static str = CallTransferred::TYPE;
+
+    fn call_id(&self) -> Option<&str> {
+        self.transfer.call_id()
+    }
+}
+
+/// Physical teardown of the agent leg whose seat release belongs to the
+/// committed transfer (see [`SeatTransferRelease`]).
+#[derive(Serialize)]
+pub(crate) struct SeatTransferLegHangup {
+    #[serde(flatten)]
+    pub hangup: CallHangup,
+    pub seat_transfer_release: SeatTransferRelease,
+}
+
+impl RwiEventSpec for SeatTransferLegHangup {
+    const TYPE: &'static str = CallHangup::TYPE;
+
+    fn call_id(&self) -> Option<&str> {
+        self.hangup.call_id()
+    }
+}
+
+/// The confirmed pairing of a successful attended transfer: WHICH main call
+/// and WHICH answered consult completed the transfer. Roles never swap with
+/// the REFER's initiating side — `main_session_id` is always the customer
+/// call, `consult_session_id` the consult that actually took part.
+#[derive(Debug, Clone, Serialize)]
+pub struct AttendedTransfer {
+    /// Unique per confirmed transfer operation; replays keep the value.
+    pub operation_id: uuid::Uuid,
+    /// The main call M — matches the consult side's
+    /// `consult_parent_session_id`.
+    pub main_session_id: String,
+    /// The consult Q that actually participated — matches the consult side's
+    /// `consult_session_id` (`call_consultation_origin` released).
+    pub consult_session_id: String,
+    /// The agent leaving both conversations.
+    pub source_agent_id: String,
+    /// When the PBX confirmed the final success (RFC 3339 with timezone).
+    /// Replays keep the original value.
+    pub committed_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// The retained agent now owns the customer conversation on this leg.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct CallTransferRetained {

@@ -1031,3 +1031,131 @@ async fn test_network_conference_emits_rwi_and_cdr_surface() {
     assert!(answered.len() >= 2, "both migrated calls must close CDR rows: {answered:?}");
     server.stop();
 }
+
+/// Vendor scenario (RWI `attended_transfer`, V1.1): agent A dials customer U
+/// (main call M), consults external B (consult Q), then completes the
+/// attended transfer with a REFER(Replaces) on her main dialog. The confirmed
+/// success carries the M↔Q pairing with the departing agent, so the consumer
+/// can tell this apart from a plain SIP transfer and release each role once.
+/// Roles stay stable for the caller-leg (agent-dialed outbound) shape.
+#[tokio::test]
+async fn test_attended_refer_publishes_the_m_q_a_pairing() {
+    use crate::common::agent_registry::StaticRegistry;
+
+    let _ = tracing_subscriber::fmt::try_init();
+    let port = portpicker::pick_unused_port().unwrap();
+    let mut config = crate::common::test_helpers::test_proxy_config(port);
+    config.media_proxy = MediaProxyMode::All;
+    let mut users = crate::common::test_helpers::standard_test_users();
+    for user in &mut users { user.is_support_webrtc = false; }
+    let gateway = rustpbx::rwi::gateway::RwiGateway::new();
+    let mut rwi_events = gateway.subscribe_events();
+    let server = Arc::new(E2eTestServer::start_with_inject(config, E2eTestServerInject {
+        users,
+        agent_registry: Some(StaticRegistry::with_agents(&[("alice", "Agent A")])),
+        rwi_gateway: Some(Arc::new(parking_lot::RwLock::new(gateway))),
+        ..Default::default()
+    }).await.unwrap());
+    let alice = server.create_ua("alice").await.unwrap();
+    let bob = server.create_ua("bob").await.unwrap();
+    let charlie = server.create_ua("charlie").await.unwrap();
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 23456 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
+    let mut original = Vec::new();
+    // call1: alice (agent, caller) -> charlie (customer); call2: alice -> bob (consult Q).
+    for (caller, callee, name) in [(alice.clone(), charlie.clone(), "charlie"), (alice.clone(), bob.clone(), "bob")] {
+        let dial = rustpbx::utils::spawn({ let caller = caller.clone(); let sdp = sdp.clone(); async move { caller.make_call(name, Some(sdp)).await.unwrap() } });
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for event in callee.process_dialog_events().await.unwrap() {
+                    if let TestUaEvent::IncomingCall(id, _) = event {
+                        callee.answer_call(&id, Some(sdp.clone())).await.unwrap();
+                        return id;
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let sent = dial.await.unwrap();
+        caller.set_answer_sdp(&sent, &sdp).await;
+        callee.set_answer_sdp(&received, &sdp).await;
+        original.push((sent, received));
+    }
+    let registry = &server.server_ref.active_call_registry;
+    let main = registry.get_handle_by_dialog(&original[0].0.call_id).unwrap();
+    let consult = registry.get_handle_by_dialog(&original[1].0.call_id).unwrap();
+    assert_ne!(main.session_id(), consult.session_id(), "consult must be a separate session");
+
+    // A wrong-tag Replaces fails the transfer: no transfer callback, no pairing.
+    let bad_replaces = format!("{};to-tag=wrong-tag;from-tag={}", original[1].0.call_id, original[1].0.local_tag);
+    let bad_target = format!("sip:bob@{}?Replaces={}", server.proxy_addr, urlencoding::encode(&bad_replaces));
+    assert_eq!(alice.send_refer(&original[0].0, &bad_target).await.unwrap(), 202);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            for event in alice.process_dialog_events().await.unwrap() {
+                if let TestUaEvent::ReferNotify(_, body, state) = event {
+                    if state.starts_with("terminated") {
+                        assert!(body.contains("SIP/2.0 481"), "{body}");
+                        return;
+                    }
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let mut transfers = Vec::new();
+    while let Ok(entry) = rwi_events.try_recv() {
+        if entry.event.event_type == "call_transferred" { transfers.push(entry.event); }
+    }
+    assert!(transfers.iter().all(|event| event.payload.get("attended_transfer").is_none()),
+        "a failed attended transfer never synthesizes the pairing: {transfers:?}");
+
+    // The real attended REFER: Replaces names the consult dialog.
+    let replaces = format!("{};to-tag={};from-tag={}", original[1].0.call_id, original[1].0.remote_tag, original[1].0.local_tag);
+    let target = format!("sip:bob@{}?Replaces={}", server.proxy_addr, urlencoding::encode(&replaces));
+    assert_eq!(alice.send_refer(&original[0].0, &target).await.unwrap(), 202);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            for event in alice.process_dialog_events().await.unwrap() {
+                if let TestUaEvent::ReferNotify(_, body, state) = event {
+                    if state.starts_with("terminated") {
+                        assert!(body.contains("SIP/2.0 200"), "attended transfer must succeed: {body}");
+                        return;
+                    }
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("final NOTIFY must arrive");
+
+    let mut pairing = None;
+    while let Ok(entry) = rwi_events.try_recv() {
+        if entry.event.event_type == "call_transferred" {
+            pairing = entry.event.payload.get("attended_transfer").cloned();
+        }
+    }
+    let pairing = pairing.expect("confirmed attended transfer carries the M↔Q pairing");
+    assert_eq!(pairing["main_session_id"], main.session_id(), "main is the customer call M");
+    assert_eq!(pairing["consult_session_id"], consult.session_id(), "consult is the replaced dialog's session Q");
+    assert_eq!(pairing["source_agent_id"], "alice");
+    assert!(pairing["operation_id"].as_str().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()));
+    assert!(pairing["committed_at"].as_str().is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok()));
+
+    // A leaves with her own BYEs; U and B keep talking in the transfer room.
+    alice.hangup(&original[0].0).await.unwrap();
+    alice.hangup(&original[1].0).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if registry.count() == 2 { break; }
+            alice.process_dialog_events().await.unwrap();
+            charlie.process_dialog_events().await.unwrap();
+            bob.process_dialog_events().await.unwrap();
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("transferor legs must be released after hand-off");
+    let room = server.server_ref.conference_server.list_conferences_detail().await.into_iter()
+        .find(|room| room.participant_count() == 2)
+        .expect("transfer room bridges the surviving parties");
+    assert!(room.focus_uri.is_none());
+    charlie.hangup(&original[0].1).await.unwrap();
+    server.stop();
+}

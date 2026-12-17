@@ -1507,7 +1507,7 @@ impl SipSession {
 
         let result = self
             .handle_blind_transfer_inner(
-                leg_id,
+                leg_id.clone(),
                 target,
                 disposition,
                 callee_state_rx,
@@ -1531,13 +1531,21 @@ impl SipSession {
             // consumers see the hand-off in the event stream. A missing
             // transfer_source is synthesized centrally by the RWI gateway
             // enrichment (agent attribution from CallMeta).
-            self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
+            let transfer = crate::rwi::CallTransferred {
                 call_id: self.context.session_id.to_string(),
                 transfer_target: Some(target_for_event),
                 transfer_target_type: target_type,
                 transfer_source,
                 direction: self.transfer_event_direction(),
-            });
+            };
+            if let Some(seat_transfer_release) = self.commit_seat_transfer(&leg_id, &transfer) {
+                self.emit_typed_rwi_event(&crate::rwi::event::SeatTransferDispatched {
+                    transfer,
+                    seat_transfer_release,
+                });
+            } else {
+                self.emit_typed_rwi_event(&transfer);
+            }
         }
         if result.is_ok() {
             let customer_leg = self.app_media_leg.read().clone();
@@ -1879,9 +1887,9 @@ impl SipSession {
                         self.mark_transferred_with(Some(
                             serde_json::json!({ "target": name, "kind": "route_point" }),
                         ));
-                        self.handle_remove_leg(leg_id, None).await?;
+                        self.handle_remove_leg(leg_id.clone(), None).await?;
                     }
-                    self.emit_blind_transfer_app_event(&format!("toivr:{name}"), "route_point");
+                    self.emit_blind_transfer_app_event(&leg_id, &format!("toivr:{name}"), "route_point");
                 } else if let Err(error) = &result {
                     self.fail_suspended_ivr_handoff(
                         "handoff_start_failed",
@@ -2186,7 +2194,7 @@ impl SipSession {
                         // departing agent's attribution stops here (it lives
                         // on in the stashed transfer source).
                         self.clear_agent_attribution();
-                        self.emit_blind_transfer_app_event(uri, "queue");
+                        self.emit_blind_transfer_app_event(&leg_id, uri, "queue");
                     }
                     return result;
                 }
@@ -2220,7 +2228,7 @@ impl SipSession {
                         // Same as the queue exit: the app owns the call's
                         // next stage — stop carrying the departing agent.
                         self.clear_agent_attribution();
-                        self.emit_blind_transfer_app_event(uri, target_type);
+                        self.emit_blind_transfer_app_event(&leg_id, uri, target_type);
                     }
                     return result;
                 }
@@ -2417,7 +2425,13 @@ impl SipSession {
                     // departing agent's attribution stops here (it lives on
                     // in the stashed transfer source).
                     self.clear_agent_attribution();
-                    self.emit_blind_transfer_app_event(target, "queue");
+                    let seat_release =
+                        self.emit_blind_transfer_app_event(&agent_leg, target, "queue");
+                    // Cluster deployment: the release rides the cluster BYE
+                    // that clears the agent leg, so the leg-home node reports
+                    // the SAME object on its hangup (one seat release, either
+                    // callback order).
+                    self.register_seat_release_bye(&agent_leg, seat_release);
                     self.release_api_transfer_agent_leg(agent_leg).await;
                 }
                 result
@@ -2448,7 +2462,9 @@ impl SipSession {
                     // Same as the queue exit: stop carrying the departing
                     // agent on the app-owned next stage.
                     self.clear_agent_attribution();
-                    self.emit_blind_transfer_app_event(target, target_type);
+                    let seat_release =
+                        self.emit_blind_transfer_app_event(&agent_leg, target, target_type);
+                    self.register_seat_release_bye(&agent_leg, seat_release);
                     self.release_api_transfer_agent_leg(agent_leg).await;
                 }
                 result
@@ -2676,6 +2692,12 @@ impl SipSession {
             self.emit_typed_rwi_event(&crate::rwi::event::IvrJumpTransferred {
                 transfer,
                 handoff_id: id,
+            });
+        } else if let Some(seat_transfer_release) = self.commit_seat_transfer(&pending.agent_leg, &transfer) {
+            self.register_seat_release_bye(&pending.agent_leg, Some(seat_transfer_release.clone()));
+            self.emit_typed_rwi_event(&crate::rwi::event::SeatTransferDispatched {
+                transfer,
+                seat_transfer_release,
             });
         } else {
             self.emit_typed_rwi_event(&transfer);
@@ -3014,15 +3036,59 @@ impl SipSession {
 
     /// Emit `call_transferred` for a blind transfer completed via an
     /// in-session routed application hand-off, enriched with the flow origin
-    /// stashed at transfer start.
-    fn emit_blind_transfer_app_event(&self, target_uri: &str, target_type: &str) {
-        self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
+    /// stashed at transfer start. An agent-attributed transferor leg commits
+    /// the seat-transfer release: the callback carries it and the leg's own
+    /// hangup will repeat it (one seat release per transfer, order-free).
+    pub(super) fn emit_blind_transfer_app_event(
+        &self,
+        transferor_leg: &LegId,
+        target_uri: &str,
+        target_type: &str,
+    ) -> Option<crate::rwi::event::SeatTransferRelease> {
+        let transfer = crate::rwi::CallTransferred {
             call_id: self.context.session_id.to_string(),
             transfer_target: Some(target_uri.to_string()),
             transfer_target_type: Some(target_type.to_string()),
             transfer_source: self.stashed_transfer_source(),
             direction: self.transfer_event_direction(),
-        });
+        };
+        if let Some(seat_transfer_release) = self.commit_seat_transfer(transferor_leg, &transfer) {
+            self.emit_typed_rwi_event(&crate::rwi::event::SeatTransferDispatched {
+                transfer,
+                seat_transfer_release: seat_transfer_release.clone(),
+            });
+            Some(seat_transfer_release)
+        } else {
+            self.emit_typed_rwi_event(&transfer);
+            None
+        }
+    }
+
+    /// Register the committed seat release on the agent leg's cluster BYE so
+    /// the leg-home node reports the identical object on its hangup. Same
+    /// -node or already-terminated dialogs skip silently.
+    pub(super) fn register_seat_release_bye(
+        &mut self,
+        agent_leg: &LegId,
+        release: Option<crate::rwi::event::SeatTransferRelease>,
+    ) {
+        let Some(release) = release else { return };
+        let Some(dialog) = self.legs.get_dialog(agent_leg) else {
+            return;
+        };
+        if dialog.state().is_terminated() {
+            return;
+        }
+        let Ok(body) = serde_json::to_vec(&release) else {
+            return;
+        };
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body);
+        let headers = vec![rsipstack::sip::headers::make_header(
+            super::session::SEAT_RELEASE_HEADER,
+            encoded,
+        )];
+        self.blind_release_byes.insert(dialog.id(), (dialog.clone(), headers));
     }
 
     /// Read back the flow-origin snapshot stashed on the RWI call meta at

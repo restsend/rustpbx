@@ -788,19 +788,39 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         agent_leg == routing_session,
         "a same-node dispatch is a leg of the routing session; a cross-node dispatch is a session of its own"
     );
+    // Correlation contract (2026-11-24, restored 2026-12-17): a queue
+    // dispatch's agent leg rides the LOGICAL ROOT as its session id — its
+    // callbacks reach the consumer under the queue call's id, never under a
+    // per-dispatch generated one. Only a CONSULT dial splits.
+    if !variant.same_node_agent {
+        assert_eq!(
+            agent_leg, ROOT,
+            "a cross-node queue dispatch's agent leg must adopt the logical root's id (call_id == sessionId)"
+        );
+    }
 
-    // The shape the fix relies on: the leg's root is the logical root and
-    // its routing session is the queue session that holds the current access.
+    // The shape the fix relies on: the leg's root is the logical root. A
+    // split (consult) child takes the routing session from the wire; an
+    // ADOPTED queue leg shares the root's key — its user_data chain resolves
+    // through the root (the dispatch carry rides the same key), so its meta
+    // has no routing hop (the historical adopted-leg shape).
     let leg_meta = agent_gateway
         .read()
         .meta_store
         .get_sync(&agent_leg)
         .expect("agent leg meta");
     assert_eq!(leg_meta.session_id.as_deref(), Some(ROOT));
-    assert_eq!(
-        leg_meta.routing_session_id.as_deref(),
-        Some(routing_session.as_str())
-    );
+    if variant.same_node_agent {
+        assert_eq!(
+            leg_meta.routing_session_id.as_deref(),
+            Some(routing_session.as_str())
+        );
+    } else {
+        assert_eq!(
+            leg_meta.routing_session_id, None,
+            "an adopted queue leg shares the root's key and carries no routing hop"
+        );
+    }
 
     let queue_side = wait_for_event(
         &events_a,
@@ -843,7 +863,14 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         |event| event.event_type == "call_answered" && is_agent_callback(event),
     )
     .await?;
-    assert_eq!(agent_answer.payload["routing_session_id"], routing_session);
+    if variant.same_node_agent {
+        assert_eq!(agent_answer.payload["routing_session_id"], routing_session);
+    } else {
+        assert_eq!(
+            agent_answer.payload.get("routing_session_id"), None,
+            "an adopted queue leg's callbacks carry no routing hop (the root's id is their own)"
+        );
+    }
     assert_eq!(
         agent_answer.payload.get("user_data"),
         variant.expect_answered.as_ref(),
@@ -1032,12 +1059,13 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
         "round-1 call_answered",
         |event| {
             event.event_type == "call_answered"
-                && event
-                    .payload
-                    .get("routing_session_id")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(ra1.as_str())
+                // An adopted queue leg rides the root's id; the round is
+                // identified by the dispatched agent's attribution.
+                && event.call_id.as_deref() == Some(ROOT)
                 && event.payload.get("leg_role").and_then(serde_json::Value::as_str) == Some("agent")
+                // The round is identified by the value it must carry: a
+                // cross-group leak (v0 / the other round) never matches.
+                && event.payload.get("user_data") == Some(&v1)
         },
     )
     .await?;
@@ -1055,12 +1083,9 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
         "round-1 call_hangup",
         |event| {
             event.event_type == "call_hangup"
-                && event
-                    .payload
-                    .get("routing_session_id")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(ra1.as_str())
+                && event.call_id.as_deref() == Some(ROOT)
                 && event.payload.get("leg_role").and_then(serde_json::Value::as_str) == Some("agent")
+                && event.payload.get("user_data") == Some(&v1)
         },
     )
     .await?;
@@ -1092,12 +1117,9 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
         "round-2 call_answered",
         |event| {
             event.event_type == "call_answered"
-                && event
-                    .payload
-                    .get("routing_session_id")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(ra2.as_str())
+                && event.call_id.as_deref() == Some(ROOT)
                 && event.payload.get("leg_role").and_then(serde_json::Value::as_str) == Some("agent")
+                && event.payload.get("user_data") == Some(&v2)
         },
     )
     .await?;
@@ -1136,12 +1158,9 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
         "round-2 call_hangup",
         |event| {
             event.event_type == "call_hangup"
-                && event
-                    .payload
-                    .get("routing_session_id")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(ra2.as_str())
+                && event.call_id.as_deref() == Some(ROOT)
                 && event.payload.get("leg_role").and_then(serde_json::Value::as_str) == Some("agent")
+                && event.payload.get("user_data") == Some(&v2)
         },
     )
     .await?;

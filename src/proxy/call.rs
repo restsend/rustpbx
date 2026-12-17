@@ -738,7 +738,13 @@ impl CallModule {
             // `session_id_header`) — the bounded charset keeps it wire-safe.
             // The standard `Session-ID` header channel stays hex-gated.
             .or_else(|| crate::call::session_id::normalize_custom(&cc_uui.session_id))?;
-        if crate::call::session_id::extract_peer_reentry_root(original).is_some() {
+        if let Some(logical_root) = crate::call::session_id::extract_peer_reentry_root(original)
+            && crate::call::session_id::reentry_marker_means_split(
+                cc_uui.leg.as_deref(),
+                &root,
+                &logical_root,
+            )
+        {
             return Some(crate::call::session_id::generate());
         }
         if server.active_call_registry.get(&root).is_some() {
