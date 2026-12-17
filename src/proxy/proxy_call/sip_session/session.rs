@@ -5076,6 +5076,18 @@ impl SipSession {
             offer_sdp.to_string()
         };
 
+        // M0 fax safety (DEC-6): the relayed re-INVITE offer must not carry a
+        // live T.38 image m-line into an anchored leg — the target would
+        // answer it while this PBX has no UDPTL relay (mode B pending). The
+        // image m-line goes inactive so the re-INVITE stays audio-only.
+        let offer_body = if !self.image_relay_enabled()
+            && let Some(stripped) =
+                crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(&offer_body)
+        {
+            stripped
+        } else {
+            offer_body
+        };
         let response = self
             .send_mid_dialog_request_to_side(
                 target_side,
@@ -10603,6 +10615,12 @@ if self.meta.transferred
             let mut answer = leg.prepare_answer().await?.to_sdp_string();
             if !self.video_relay_enabled()
                 && let Some(stripped) = crate::media::negotiate::MediaNegotiator::strip_video_from_sdp(&answer)
+            {
+                answer = stripped;
+            }
+            if !self.image_relay_enabled()
+                && let Some(stripped) =
+                    crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(&answer)
             {
                 answer = stripped;
             }
@@ -17343,6 +17361,11 @@ impl SipSession {
             let mut answer = peer.prepare_answer().await?.to_sdp_string();
             if !self.video_relay_enabled()
                 && let Some(stripped) = MediaNegotiator::strip_video_from_sdp(&answer)
+            {
+                answer = stripped;
+            }
+            if !self.image_relay_enabled()
+                && let Some(stripped) = MediaNegotiator::strip_image_from_sdp(&answer)
             {
                 answer = stripped;
             }

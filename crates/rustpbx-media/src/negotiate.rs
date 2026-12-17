@@ -1432,6 +1432,30 @@ impl MediaNegotiator {
         }
     }
 
+    /// M0 fax safety (DEC-6): an anchored answer must never hand a live port
+    /// to the T.38 image m-line — rustrtc would answer it with a real port and
+    /// a crypto format the far end may switch to, while the PBX has no UDPTL
+    /// relay yet (the "T.38 into a black hole" failure). The image m-line goes
+    /// inactive so both ends stay on the negotiated audio codec.
+    pub fn strip_image_from_sdp(sdp: &str) -> Option<String> {
+        let mut desc = SessionDescription::parse(SdpType::Offer, sdp)
+            .or_else(|_| SessionDescription::parse(SdpType::Answer, sdp))
+            .ok()?;
+        let mut found_image = false;
+        for section in desc.media_sections.iter_mut() {
+            if section.kind == MediaKind::Image {
+                section.port = 0;
+                section.direction = rustrtc::Direction::Inactive;
+                found_image = true;
+            }
+        }
+        if found_image {
+            Some(desc.to_sdp_string())
+        } else {
+            None
+        }
+    }
+
     pub fn build_codec_list_from_offer(
         offer_sdp: &str,
         preferred_codecs: &[CodecType],
@@ -2604,6 +2628,44 @@ a=rtpmap:96 VP8/90000\r\n";
     }
 
     #[test]
+    #[test]
+    fn strip_image_from_sdp_forces_t38_mline_inactive() {
+        let offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 5000 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\nm=image 5002 udptl t38\r\na=T38FaxVersion:0\r\n";
+        let stripped = MediaNegotiator::strip_image_from_sdp(offer)
+            .expect("image m-line present");
+        assert!(stripped.contains("m=audio 5000 RTP/AVP"), "audio untouched");
+        let image_port_zero = stripped
+            .lines()
+            .find(|l| l.starts_with("m=image"))
+            .expect("image m-line kept inactive");
+        assert!(image_port_zero.contains(" 0 "), "port zeroed: {image_port_zero}");
+        assert!(stripped.contains("a=inactive"), "direction inactive");
+    }
+
+    #[test]
+    fn strip_image_from_sdp_returns_none_when_no_image() {
+        let offer = "v=0\r\nm=audio 5000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+        assert!(MediaNegotiator::strip_image_from_sdp(offer).is_none());
+    }
+
+    #[test]
+    fn strip_image_from_sdp_answers_too() {
+        let answer = "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 127.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 6000 RTP/AVP 0\r\n\
+m=image 6002 udptl t38\r\n";
+        let stripped = MediaNegotiator::strip_image_from_sdp(answer)
+            .expect("image m-line present");
+        assert!(stripped
+            .lines()
+            .find(|l| l.starts_with("m=image"))
+            .expect("image line")
+            .contains(" 0 "));
+    }
+
     fn strip_video_from_sdp_returns_none_when_no_video() {
         let sdp = "v=0\r\nm=audio 4000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
         assert!(MediaNegotiator::strip_video_from_sdp(sdp).is_none());
