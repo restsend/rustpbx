@@ -524,6 +524,7 @@ async fn create_extension(
         login_disabled: Set(payload.login_disabled.unwrap_or(false)),
         voicemail_disabled: Set(payload.voicemail_disabled.unwrap_or(true)),
         allow_guest_calls: Set(payload.allow_guest_calls.unwrap_or(false)),
+        do_not_disturb: Set(payload.do_not_disturb.unwrap_or(false)),
         notes: Set(payload.notes),
         created_at: Set(now),
         updated_at: Set(now),
@@ -554,6 +555,10 @@ async fn create_extension(
             model.id, err
         );
         return internal_error(err.to_string());
+    }
+
+    if model.do_not_disturb {
+        project_dnd(&state, &model.extension, true).await;
     }
 
     // Notify addons that an extension was created.
@@ -761,6 +766,7 @@ async fn update_extension(
 
     // Capture the original extension before model is consumed.
     let current_ext = model.extension.clone();
+    let stored_dnd = model.do_not_disturb;
 
     let mut payload = payload;
     if let Err(response) = encipher_extension_password(&state, &mut payload.sip_password).await {
@@ -800,6 +806,9 @@ async fn update_extension(
     if let Some(allow_guest_calls) = payload.allow_guest_calls {
         active.allow_guest_calls = Set(allow_guest_calls);
     }
+    if let Some(do_not_disturb) = payload.do_not_disturb {
+        active.do_not_disturb = Set(do_not_disturb);
+    }
     active.updated_at = Set(chrono::Utc::now());
 
     if let Err(err) = active.update(db).await {
@@ -821,8 +830,17 @@ async fn update_extension(
             .into_response();
     }
 
-    // Notify addons that an extension was updated.
     let ext = payload.extension.clone().unwrap_or(current_ext);
+    // Only a change of the stored flag touches presence: the console sends
+    // the field on every save, which must not clear a DND the phone set.
+    if let Some(do_not_disturb) = payload.do_not_disturb
+        && do_not_disturb != stored_dnd
+        && !ext.is_empty()
+    {
+        project_dnd(&state, &ext, do_not_disturb).await;
+    }
+
+    // Notify addons that an extension was updated.
     if !ext.is_empty() {
         if let Some(app_state) = state.app_state() {
             app_state
@@ -833,6 +851,15 @@ async fn update_extension(
     }
 
     Json(json!({"status": "ok"})).into_response()
+}
+
+/// Show an extension's DND flag in presence right away (BLF keys,
+/// `dnd_action`). Without a running SIP server the flag is only stored; the
+/// phone's next registration picks it up.
+async fn project_dnd(state: &ConsoleState, extension: &str, on: bool) {
+    if let Some(server) = state.sip_server() {
+        server.presence_manager.apply_dnd_flag(extension, on).await;
+    }
 }
 
 async fn delete_extension(
@@ -1332,6 +1359,69 @@ mod tests {
         };
         let resp = create_extension(State(state), AuthRequired(user), Json(payload)).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn do_not_disturb_is_stored_on_create_and_update() {
+        let state = setup_state().await;
+        let payload = ExtensionPayload {
+            extension: Some("5004".into()),
+            do_not_disturb: Some(true),
+            ..Default::default()
+        };
+        let resp = create_extension(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(payload),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let stored = |ext: &'static str| {
+            let db = state.db().clone();
+            async move {
+                ExtensionEntity::find()
+                    .filter(ExtensionColumn::Extension.eq(ext))
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .expect("extension stored")
+            }
+        };
+        let created = stored("5004").await;
+        assert!(created.do_not_disturb);
+
+        let patch = |dnd: Option<bool>| ExtensionPayload {
+            do_not_disturb: dnd,
+            ..Default::default()
+        };
+        for (dnd, expected) in [(Some(false), false), (None, false), (Some(true), true)] {
+            let resp = update_extension(
+                AxumPath(created.id),
+                State(state.clone()),
+                AuthRequired(superuser()),
+                Json(patch(dnd)),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                stored("5004").await.do_not_disturb,
+                expected,
+                "after {dnd:?}"
+            );
+        }
+
+        // Without the field a new extension starts without DND.
+        let payload = ExtensionPayload {
+            extension: Some("5005".into()),
+            ..Default::default()
+        };
+        create_extension(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(payload),
+        )
+        .await;
+        assert!(!stored("5005").await.do_not_disturb);
     }
 
     #[tokio::test]
