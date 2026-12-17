@@ -294,6 +294,14 @@ passthrough_failure = true
 # Use SIP REFER for blind transfers (default: false, uses re-INVITE)
 # blind_transfer_use_refer = false
 
+# Direct calls to an extension whose presence is "dnd" (set by the phone via
+# SIP PUBLISH, e.g. a PIDF note "Do Not Disturb", or by the CC addon):
+#   "ignore" (default) - DND is informational only, the phone rings.
+#   "busy"             - fail with 486 Busy Here without ringing, so
+#                        call-forward-on-busy and the voicemail fallback apply.
+# Queues skip DND agents either way. Hot-reloadable.
+# dnd_action = "ignore"
+
 # Direct extension-to-extension (P2P) calls: when a callee has multiple
 # registered devices, ring ALL of them in parallel and connect the first that
 # answers (the remaining forks are cancelled). Default: true.

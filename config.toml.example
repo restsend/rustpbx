@@ -304,6 +304,14 @@ media_proxy = "auto"
 # the PBX automatically falls back to the B2BUA path. Transfers issued with
 # wait_for_result=true always use B2BUA. Hot-reloadable.
 # blind_transfer_use_refer = false
+
+# Direct calls to an extension whose presence is "dnd" (set by the phone via
+# SIP PUBLISH, e.g. a PIDF note "Do Not Disturb", or by the CC addon):
+#   "ignore" (default) - DND is informational only, the phone rings.
+#   "busy"             - fail with 486 Busy Here without ringing, so
+#                        call-forward-on-busy and the voicemail fallback apply.
+# Queues skip DND agents either way. Hot-reloadable.
+# dnd_action = "ignore"
 # Base directory for generated routing/trunk/ACL files
 generated_dir = "./config"
 routes_files = ["config/routes/*.toml"]
