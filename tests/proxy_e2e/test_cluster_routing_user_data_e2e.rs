@@ -1570,24 +1570,6 @@ async fn test_cluster_consult_leg_carries_the_dispatching_session_user_data_e2e(
 
     let mark = rig.events(1).lock().unwrap().len();
     let (expert_dialog, consulted) = rig.dial_expert().await?;
-    eprintln!(
-        "DBG_CONSULT main={} dispatcher={} consulted={} leg_meta={:?}",
-        rig.main,
-        rig.dispatcher,
-        consulted,
-        rig.gateway(1)
-            .read()
-            .meta_store
-            .get_sync(&consulted)
-            .map(|meta| {
-                (
-                    meta.session_id,
-                    meta.routing_session_id,
-                    meta.consult_parent_session_id,
-                    meta.consult_session_id,
-                )
-            })
-    );
     // Every property is recorded before any of them is reported, so a
     // regression names all that it breaks at once.
     let mut broken = Vec::new();
@@ -1891,6 +1873,134 @@ async fn test_cluster_leg_that_adopted_its_roots_id_takes_no_carried_object_e2e(
         object_of(&gateway, ROOT)
     );
     caller.hangup(&call).await?;
+    Ok(())
+}
+
+/// Case 096 review P1-2, the mixed-version shape: a leg that adopted its
+/// logical root's id on this node (an old dispatching node's wire) must not,
+/// at its own teardown, clear the root's replica here nor broadcast
+/// `(root, None)` to the peers — the root's home node owns that lifecycle.
+/// After the leg's hangup the root stays readable and writable.
+#[tokio::test]
+async fn test_cluster_leg_that_adopted_its_roots_id_broadcasts_no_root_removal_e2e() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let db = NamedTempFile::new()?;
+    let db_url = format!("sqlite:{}", db.path().to_string_lossy());
+    let gateway = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+    let port = portpicker::pick_unused_port().unwrap_or(16361);
+    let server = start_plain_server(&db_url, port, port, gateway.clone(), 0).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let proxy: SocketAddr = format!("127.0.0.1:{}", port).parse()?;
+    let ua_port = |seed: u16| portpicker::pick_unused_port().unwrap_or(seed);
+    let caller = Arc::new(create_ua("caller_ad2", proxy, ua_port(27334)).await?);
+    let callee = create_ua("callee_ad2", proxy, ua_port(27336)).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n".to_string();
+
+    // A child-leg INVITE the way a node that does not split sends it: the
+    // leg intent and the logical root, no carried object, no reentry root
+    // header. The caller counts as a cluster peer on the loopback address.
+    const ROOT: &str = "0199aaaabbbb4ccc8dddeeeeffff0217";
+    // The receiver already holds a replica of the root's object, the way a
+    // previous dispatch left it.
+    gateway.write().apply_remote_user_data(
+        &ROOT.to_string(),
+        Some(serde_json::json!({"kz_GVPID": "s_main"})),
+    );
+
+    // Record the outgoing sync wire: the forbidden request is
+    // `(root, None)` landing on the main call's home node.
+    let sync_log = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let log_hook = sync_log.clone();
+    gateway.write().set_user_data_sync(Some(Arc::new(
+        move |id: &String, data: Option<serde_json::Value>| {
+            log_hook.lock().push((id.clone(), data));
+        },
+    )));
+
+    let up = {
+        let caller = caller.clone();
+        let sdp = sdp.clone();
+        rustpbx::utils::spawn(async move {
+            caller
+                .make_call_with_headers(
+                    "callee_ad2",
+                    Some(sdp),
+                    vec![
+                        (
+                            "User-to-User".to_string(),
+                            format!(
+                                "self-dial;encoding=ascii;purpose=call-center;leg=consult;session-id={ROOT}"
+                            ),
+                        ),
+                        ("Session-ID".to_string(), ROOT.to_string()),
+                    ],
+                )
+                .await
+        })
+    };
+    answer_next_call(&callee, &sdp).await?;
+    let call = tokio::time::timeout(Duration::from_secs(5), up)
+        .await
+        .map_err(|_| anyhow!("the call timed out"))?
+        .map_err(|e| anyhow!("the call join: {e:#}"))?
+        .map_err(|e| anyhow!("the call: {e:#}"))?;
+    let leg = server
+        .get_inner()
+        .active_call_registry
+        .get_handle_by_dialog(&call.call_id)
+        .expect("the call's session")
+        .session_id()
+        .to_string();
+    assert_eq!(leg, ROOT, "the harness must reproduce the adoption");
+    assert_eq!(
+        object_of(&gateway, ROOT),
+        serde_json::json!({"kz_GVPID": "s_main"}),
+        "the pre-seeded replica must be untouched while the leg lives"
+    );
+
+    caller.hangup(&call).await?;
+    // Wait until the leg's teardown ran, then let the guard's async drop land.
+    for _ in 0..40 {
+        if server
+            .get_inner()
+            .active_call_registry
+            .get_handle_by_dialog(&call.call_id)
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let removals = sync_log
+        .lock()
+        .iter()
+        .filter(|(id, data)| id == ROOT && data.is_none())
+        .count();
+    assert_eq!(
+        removals, 0,
+        "an adopted leg's teardown must not broadcast (root, None): {:?}",
+        sync_log.lock()
+    );
+    assert_eq!(
+        object_of(&gateway, ROOT),
+        serde_json::json!({"kz_GVPID": "s_main"}),
+        "the root's data must survive the adopted leg's teardown here"
+    );
+    // The root stays writable — its home-node lifecycle is intact.
+    gateway.write().apply_remote_user_data(
+        &ROOT.to_string(),
+        Some(serde_json::json!({"kz_GVPID": "s_main", "phase": "after-consult"})),
+    );
+    assert_eq!(
+        object_of(&gateway, ROOT)["phase"],
+        "after-consult",
+        "the root's data must remain writable after the consult leg ended"
+    );
     Ok(())
 }
 

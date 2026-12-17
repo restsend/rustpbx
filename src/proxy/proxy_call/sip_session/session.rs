@@ -754,6 +754,17 @@ impl SipSession {
     const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
     const CALLER_REJECTION_ACK_TIMEOUT: Duration = Duration::from_secs(3);
     const MID_DIALOG_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Whether this session had to adopt its logical root's session id as
+    /// its OWN (the dispatching node did not split the dial): it shares the
+    /// root's gateway keys with the root session on the root's home node, so
+    /// neither carried-object installs nor root-key user-data removals may
+    /// run here (case 096 review P1-2).
+    fn shares_root_session_key(&self, session_id: &str) -> bool {
+        self.meta.child_leg_role.is_some()
+            && self.meta.root_session_id.as_deref() == Some(session_id)
+    }
+
     /// Bound for relaying a consult-state marker to the opposite side.
     /// Registered endpoints and cluster hops answer within milliseconds;
     /// external trunk legs never answer a marker UPDATE at all, and the
@@ -2414,8 +2425,7 @@ impl SipSession {
         // be installed under the root's key here, and a later write or the
         // leg's teardown on this node would reach the root's object there.
         // Such a leg keeps the replicated copies.
-        let shares_root_key = session.meta.child_leg_role.is_some()
-            && session.meta.root_session_id.as_deref() == Some(session_id.as_str());
+        let shares_root_key = session.shares_root_session_key(&session_id);
         if shares_root_key {
             warn!(
                 session_id = %session_id,
@@ -12565,6 +12575,7 @@ if self.meta.transferred
                         self.context.session_id.clone(),
                         &self.server.active_call_registry,
                         self.registry_instance,
+                        !self.shares_root_session_key(&self.context.session_id),
                     )
                 })
         } else {
@@ -17933,8 +17944,6 @@ impl SipSession {
         // user_data). This used to require a trunk-rooted dialing session,
         // which left consult children and every other non-trunk session out.
         let split_peer_dispatch = is_agent_facing && route_via_home_proxy;
-        // Ours carries the re-entry root as a UUI parameter (no header to strip);
-        // a split dispatch must not hand the child the root's Session-ID.
         headers.retain(|header| {
             !(split_peer_dispatch && header.name().eq_ignore_ascii_case("Session-ID"))
         });
@@ -19501,7 +19510,16 @@ impl Drop for SipSession {
         if !self.event_progress.cdr_sent.load(std::sync::atomic::Ordering::Relaxed) {
             if let Some(reporter) = &self.reporter {
                 let snapshot = self.record_snapshot();
-                reporter.report(snapshot);
+                let guard = self.server.rwi_gateway.as_ref().map(|gateway| {
+                    crate::rwi::RwiCallRecordGuard::for_session(
+                        gateway,
+                        self.context.session_id.clone(),
+                        &self.server.active_call_registry,
+                        self.registry_instance,
+                        !self.shares_root_session_key(&self.context.session_id),
+                    )
+                });
+                reporter.report_with_rwi_guard(snapshot, guard);
                 self.event_progress.cdr_sent
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 debug!(session_id = %self.context.session_id, "CDR sent from Drop safety net");

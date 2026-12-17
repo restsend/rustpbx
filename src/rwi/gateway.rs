@@ -115,6 +115,13 @@ struct RwiCallRecordGuardInner {
     )>,
     /// An old physical session must not clear a successor that reused its key.
     cleanup_allowed: bool,
+    /// False for a session that had to adopt its logical root's id (a
+    /// dispatching node that does not split the dial): its teardown shares
+    /// the root's key, so it must not clear the local replica nor ask peers
+    /// to drop theirs — the main call's home node owns that lifecycle
+    /// (case 096 review P1-2: a consult leg's hangup broadcast `(M, None)`
+    /// and the home node dropped the live main call's data).
+    remove_user_data: bool,
 }
 
 impl RwiCallRecordGuard {
@@ -125,16 +132,20 @@ impl RwiCallRecordGuard {
                 call_id,
                 owner: None,
                 cleanup_allowed: true,
+                remove_user_data: true,
             }),
         }
     }
 
     /// An old physical session must not clear a successor that reused its key.
+    /// `remove_user_data=false` marks a session that merely adopted its
+    /// logical root's session id: its finish must not touch `user_data[root]`.
     pub(crate) fn for_session(
         gateway: &RwiGatewayRef,
         call_id: CallId,
         registry: &StdArc<crate::proxy::active_call_registry::ActiveProxyCallRegistry>,
         instance: uuid::Uuid,
+        remove_user_data: bool,
     ) -> Self {
         let cleanup_allowed = registry
             .get_handle(&call_id)
@@ -145,6 +156,7 @@ impl RwiCallRecordGuard {
                 call_id,
                 owner: Some((std::sync::Arc::downgrade(registry), instance)),
                 cleanup_allowed,
+                remove_user_data,
             }),
         }
     }
@@ -172,7 +184,9 @@ impl Drop for RwiCallRecordGuardInner {
             return;
         }
         if let Some(gateway) = self.gateway.upgrade() {
-            gateway.write().call_finished(&self.call_id);
+            gateway
+                .write()
+                .call_finished_inner(&self.call_id, self.remove_user_data);
         }
     }
 }
@@ -537,6 +551,14 @@ impl RwiGateway {
     /// Remove all gateway-owned state after the call-record completion guard
     /// is dropped, or immediately when ownership is explicitly detached.
     pub fn call_finished(&mut self, call_id: &CallId) -> bool {
+        self.call_finished_inner(call_id, true)
+    }
+
+    /// `remove_user_data=false`: a session that merely adopted its logical
+    /// root's session id finishes — the root's data on this node and its
+    /// peers' replicas belong to the root's home node lifecycle, not to
+    /// this leg.
+    fn call_finished_inner(&mut self, call_id: &CallId, remove_user_data: bool) -> bool {
         let owner_id = self.call_ownership.remove(call_id);
         let released = owner_id
             .as_ref()
@@ -545,7 +567,9 @@ impl RwiGateway {
 
         self.remove_call_vars(call_id);
         self.meta_store.remove(call_id);
-        self.remove_user_data(call_id);
+        if remove_user_data {
+            self.remove_user_data(call_id);
+        }
         self.dtmf_taps.remove(call_id);
         // A child may be the final local consumer of a deferred root removal.
         self.user_data.retain(|session_id, entry| {
@@ -2094,6 +2118,51 @@ mod tests {
         assert_eq!(event["user_data"]["context"], "context_test");
         gw.call_finished(&session_id);
         assert!(gw.get_user_data(&session_id).is_empty());
+    }
+
+    /// Case 096 review P1-2: a session that adopted its logical root's id
+    /// must not clear `user_data[root]` nor broadcast the removal to peers
+    /// when it finishes — the root's home node owns that lifecycle.
+    #[tokio::test]
+    async fn adopted_root_key_session_finish_keeps_user_data_and_broadcasts_nothing() {
+        let mut gw = RwiGateway::new();
+        let _rx = setup_owned_call(&mut gw, "root-m");
+        let session_id = "root-m".to_string();
+        let log = StdArc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook_log = log.clone();
+        gw.set_user_data_sync(Some(StdArc::new(move |sid: &SessionId, data| {
+            hook_log.lock().push((sid.clone(), data));
+        })));
+        gw.set_user_data(
+            &session_id.clone(),
+            serde_json::json!({"kz_GVPID": "s_1"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+
+        // The finish path itself carries the gate (the guard passes it).
+        gw.call_finished_inner(&session_id, false);
+        let entries = log.lock();
+        assert!(
+            entries.iter().all(|(_, data)| data.is_some()),
+            "no removal sync may be broadcast for the shared root key: {entries:?}"
+        );
+        drop(entries);
+        assert!(
+            gw.user_data.contains_key(&session_id),
+            "the root's data must survive an adopted leg's finish"
+        );
+
+        // The root's own finish removes and broadcasts exactly once.
+        gw.call_finished(&session_id);
+        assert!(gw.get_user_data(&session_id).is_empty());
+        let entries = log.lock();
+        assert!(
+            entries.iter().any(|(sid, data)| *sid == session_id && data.is_none()),
+            "the root's own finish still broadcasts the removal"
+        );
     }
 
     #[tokio::test]
