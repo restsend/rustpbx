@@ -45,6 +45,8 @@ impl MigratorTrait for Migrator {
             Box::new(super::add_sip_trunk_register_username::Migration),
             Box::new(super::audit_log::Migration),
             Box::new(super::route_direction_any::Migration),
+            // Before call_record_created_at_index: its tests roll back the last migration.
+            Box::new(super::m20261211_000001_extension_do_not_disturb::Migration),
             Box::new(super::call_record_created_at_index::Migration),
             // The queue addon migration is registered in the addon's own migrator.
         ]
