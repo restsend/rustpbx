@@ -617,6 +617,75 @@ CC addon 的独立呼叫生命周期事件已移除。坐席归因改由核心�
   发起转接坐席的 `agent_id` / `agent_name`，其后续事件
   （`call_answered` / `call_hangup` 等）继续携带坐席上下文。
 
+#### seat_transfer_release（`call_transferred` 与 `call_hangup` 上的可选对象）
+
+**承诺**（每条对应测试，见 `sip_session/tests/seat_transfer_tests.rs`）：
+
+- 坐席归因的转接（`transfer_source` 携带 `agent_id`，转接方腿有坐席归属）
+  转到应用目标（满意度 IVR / 其他 IVR / 路由点 / 下一队列）确认成功后，
+  `call_transferred` 携带 `seat_transfer_release` 对象
+  （测试 `seat_release_rides_the_agent_transfer_callback`）。
+- 原坐席腿自身的 leg 级 `call_hangup`（scope=leg）携带**完全相同**的对象，
+  `operation_id` / `source_leg_uid` / `committed_at` 与转接回调一致；
+  真实挂机原因（`reason` / `hangup_by`）保持原样
+  （测试 `transferors_bye_repeats_the_identical_release_exactly_once`、
+  `customer_first_hangup_cleanup_carries_the_release`）。
+- 整通挂机（scope=call）与其它腿的挂机**不携带**该对象，也不消费它
+  （测试 `release_spreads_to_no_session_event_or_other_leg`）。
+- 无坐席归因的转出（IVR/队列自身发起）不产生该对象，后续普通挂机同样干净
+  （测试 `non_agent_transferor_commits_no_release`）。
+- 原腿重新建腿（同一槽位新 `lifecycle_id`）不继承此前实例的对象；新一次
+  转出使用新的 `source_leg_uid` 与 `operation_id`
+  （测试 `re_dialed_leg_in_the_same_slot_inherits_no_release`）。
+- 跨节点 API 转接路径：调度节点把已提交对象随集群 BYE 传给坐席归属节点，
+  仅归属节点上报原坐席腿挂机；根不匹配、坐席不匹配或非集群来源的 BYE
+  保持普通挂机（测试
+  `cluster_bye_carries_the_seat_release_to_the_leg_home_node`）。
+- 转接失败 / 取消不产生对象；此后正常挂机不会被识别为转接释放
+  （对象仅在既有转接成功回调的同一时刻提交，失败路径无提交点）。
+- 回放 / 重发复用原对象（对象在发射时随事件缓存，见 `RwiEvent` 缓存路径）。
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `operation_id` | UUID | 每次转接操作唯一；重发与回放复用原值，失败后重新发起另取新值 |
+| `root_session_id` | String | 逻辑根会话，跨节点 / 子会话 / 后续清理保持一致 |
+| `source_leg_uid` | UUID | 原坐席腿实例唯一标识（`Leg::lifecycle_id`）；换槽位保持不变，重新建腿更换 |
+| `source_leg_id` | String | 转出前原坐席腿在确认节点上的 `leg_id`（排查用，不单独作为去重依据） |
+| `source_agent_id` | String | 转出前实际服务客户的坐席 |
+| `target_type` | String | 与该事件 `transfer_target_type` 一致 |
+| `target` | String | 与该事件 `transfer_target` 一致 |
+| `committed_at` | String | PBX 确认交接成功的时间（RFC 3339 带时区）；后续挂机与重发保留原值 |
+
+#### attended_transfer（`call_transferred` 上的可选对象，外呼咨询转外线）
+
+**承诺**（每条对应测试）：
+
+- 外呼咨询接通后 REFER(Replaces) 完成的确认成功（最终 NOTIFY 200）在
+  `call_transferred` 上携带 `attended_transfer`，指向主通 M、本轮实际
+  参与的咨询 Q 与坐席 A；与咨询侧 `call_consultation_origin`
+  （`consultation_stage=released`）的 `consult_parent_session_id=M`、
+  `consult_session_id=Q` 配对（测试
+  `attended_refer_success_pairs_main_with_the_replaced_consult`）。
+- 角色不随 REFER 发起侧互换：咨询侧发起时 main 仍是被替换对话的归属、
+  consult 仍是咨询会话（测试 `consult_side_refer_keeps_roles_stable`）。
+- 多轮咨询只关联 Replaces 实际指向的那一轮（测试
+  `attended_pairing_points_at_the_replaced_round_only`）。
+- 失败 / 取消不发布（测试 `attended_refer_failure_carries_no_pairing`）；
+  无 Replaces 的普通盲转与无法解析的配对保持普通 `call_transferred`，
+  不合成成功（测试 `unpairable_transfers_keep_the_plain_callback`）。
+- 跨节点说明：配对优先取本节点注册表中 Replaces 对话的归属会话 id；
+  对话归属在远端节点时退化为该对话 Call-ID 的会话派生值（与
+  `derive_from_call_id` 同源）。此时与咨询侧 released 事件的配对可能
+  失败——按原逻辑完成通话、保留原回调，不合成成功。
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `operation_id` | UUID | 本次确认成功的转接操作；重发与回放复用原值 |
+| `main_session_id` | String | 主通 M，与咨询侧 `consult_parent_session_id` 一致 |
+| `consult_session_id` | String | 实际参与转接的咨询 Q，与咨询侧 `consult_session_id` 一致 |
+| `source_agent_id` | String | 两个会话的转出坐席 A（与咨询发起方一致） |
+| `committed_at` | String | PBX 确认最终成功的时间（RFC 3339 带时区）；重发不改写 |
+
 #### call_transfer_failed
 
 分发：call_owner

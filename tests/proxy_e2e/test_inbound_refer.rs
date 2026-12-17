@@ -437,11 +437,7 @@ async fn test_inbound_refer_to_queue_route() {
         E2eTestServer::start_with_inject(
             config,
             E2eTestServerInject {
-            bans: None,
-                realtime_presets: None,
-                queue_enricher: None,
-                rtp_config: None,
-                users: vec![
+            users: vec![
                     SipUser {
                         id: 1,
                         username: "alice".to_string(),
@@ -470,6 +466,10 @@ async fn test_inbound_refer_to_queue_route() {
                         ..Default::default()
                     },
                 ],
+                bans: None,
+                realtime_presets: None,
+                queue_enricher: None,
+                rtp_config: None,
                 session_hook: None,
                 agent_registry: None,
                 rwi_gateway: with_gateway.then_some(gateway),
@@ -1937,4 +1937,316 @@ async fn assert_refer_agent_identity(target_kinds: &[u8], inherited_roots: &[Opt
             server.stop();
         }
     }
+}
+
+/// Vendor scenario (RWI `seat_transfer_release`, V1.1): a queue agent hands
+/// the customer to a satisfaction IVR via SIP REFER and then leaves with her
+/// own BYE. The transfer callback and the agent leg's leg-scoped hangup carry
+/// the IDENTICAL release object (correlated by `operation_id`); the
+/// whole-call teardown stays clean. Single-node shape: the queue dispatch
+/// stamps the dialed agent leg's identity (core registry lookup), so the
+/// transferor leg is agent-attributed at REFER time.
+#[tokio::test]
+async fn test_agent_refer_to_ivr_publishes_the_seat_transfer_release() {
+    use crate::common::agent_registry::StaticRegistry;
+
+    let _ = tracing_subscriber::fmt::try_init();
+
+    const QUEUE_NAME: &str = "seat_entry_queue";
+    const ENTRY_NUMBER: &str = "8001";
+    const IVR_NUMBER: &str = "888";
+    const WEBHOOK_EVENTS: &[&str] = &[
+        "call_created",
+        "call_answered",
+        "call_transferred",
+        "queue_joined",
+        "queue_agent_connected",
+        "call_hangup",
+    ];
+
+    let capture = WebhookCapture::start().await;
+    let gateway: RwiGatewayRef = Arc::new(parking_lot::RwLock::new({
+        let mut gw = RwiGateway::new();
+        gw.set_webhook_tx(start_rwi_webhook_handler(
+            LocatorWebhookConfig {
+                url: capture.url.clone(),
+                events: WEBHOOK_EVENTS.iter().map(|s| s.to_string()).collect(),
+                headers: None,
+                timeout_ms: Some(5000),
+                retries: None,
+                track_queue_latency: None,
+                require_event_ack: None,
+            },
+            rustpbx::rwi::webhook::WEBHOOK_CHANNEL_SIZE,
+        ));
+        gw
+    }));
+
+    let mut config = ProxyConfig {
+        addr: "127.0.0.1".to_string(),
+        udp_port: Some(portpicker::pick_unused_port().unwrap_or(15060)),
+        modules: Some(vec![
+            "auth".to_string(),
+            "registrar".to_string(),
+            "call".to_string(),
+        ]),
+        media_proxy: MediaProxyMode::All,
+        ..Default::default()
+    };
+    config.route_originated_calls = false;
+    config.queues.insert(
+        QUEUE_NAME.to_string(),
+        RouteQueueConfig {
+            name: Some(QUEUE_NAME.to_string()),
+            strategy: RouteQueueStrategyConfig {
+                targets: vec![RouteQueueTargetConfig {
+                    uri: "sip:agent@127.0.0.1".to_string(),
+                    label: Some("Seat Agent".to_string()),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let ivr = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+    std::fs::write(ivr.path(), r#"
+[ivr]
+name = "satisfaction_ivr"
+ivr_mode = "tree"
+[ivr.root]
+greeting = "fixtures/sample.wav"
+timeout_ms = 60000
+max_retries = 10
+timeout_action = { type = "repeat" }
+"#).unwrap();
+    config.routes = Some(vec![
+        RouteRule {
+            name: "seat_entry".to_string(),
+            priority: 10,
+            match_conditions: MatchConditions {
+                to_user: Some(ENTRY_NUMBER.to_string()),
+                ..Default::default()
+            },
+            action: RouteAction {
+                queue: Some(QUEUE_NAME.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        RouteRule {
+            name: "satisfaction_ivr".to_string(),
+            priority: 10,
+            match_conditions: MatchConditions {
+                to_user: Some(IVR_NUMBER.to_string()),
+                ..Default::default()
+            },
+            action: RouteAction {
+                app: Some("ivr".to_string()),
+                app_params: Some(serde_json::json!({"file": ivr.path().to_str().unwrap()})),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ]);
+
+    let server = Arc::new(
+        E2eTestServer::start_with_inject(
+            config,
+            E2eTestServerInject {
+                queue_enricher: None,
+                bans: None,
+                realtime_presets: None,
+                rtp_config: None,
+                register_acl: false,
+                users: vec![
+                    SipUser {
+                        id: 1,
+                        username: "alice".to_string(),
+                        password: Some("password123".to_string()),
+                        enabled: true,
+                        realm: Some("127.0.0.1".to_string()),
+                        ..Default::default()
+                    },
+                    SipUser {
+                        id: 2,
+                        username: "agent".to_string(),
+                        password: Some("password".to_string()),
+                        enabled: true,
+                        realm: Some("127.0.0.1".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                session_hook: None,
+                agent_registry: Some(StaticRegistry::with_agents(&[("agent", "Seat Agent")])),
+                rwi_gateway: Some(gateway),
+                #[cfg(feature = "addon-cc")]
+                cc_policy_db: None,
+            },
+        )
+        .await
+        .expect("E2E server start failed"),
+    );
+
+    let alice = server.create_ua("alice").await.expect("create alice failed");
+    let agent = server.create_ua("agent").await.expect("create agent failed");
+
+    let alice_sdp = "v=0\r\n\
+        o=- 123456 123456 IN IP4 127.0.0.1\r\n\
+        s=-\r\n\
+        c=IN IP4 127.0.0.1\r\n\
+        t=0 0\r\n\
+        m=audio 12347 RTP/AVP 0 101\r\n\
+        a=rtpmap:0 PCMU/8000\r\n\
+        a=rtpmap:101 telephone-event/8000\r\n\
+        a=sendrecv\r\n"
+        .to_string();
+    let agent_sdp = "v=0\r\n\
+        o=- 789014 789014 IN IP4 127.0.0.1\r\n\
+        s=-\r\n\
+        c=IN IP4 127.0.0.1\r\n\
+        t=0 0\r\n\
+        m=audio 33335 RTP/AVP 0 101\r\n\
+        a=rtpmap:0 PCMU/8000\r\n\
+        a=rtpmap:101 telephone-event/8000\r\n\
+        a=sendrecv\r\n"
+        .to_string();
+
+    // The customer enters the queue; the dispatched agent answers.
+    let caller_handle = rustpbx::utils::spawn({
+        let a = alice.clone();
+        let sdp = alice_sdp.clone();
+        async move { a.make_call(ENTRY_NUMBER, Some(sdp)).await }
+    });
+    let agent_answer = rustpbx::utils::spawn({
+        let agent = agent.clone();
+        let sdp = agent_sdp.clone();
+        async move {
+            for _ in 0..150 {
+                for event in agent.process_dialog_events().await.unwrap() {
+                    if let TestUaEvent::IncomingCall(id, _) = event {
+                        agent.answer_call(&id, Some(sdp)).await.expect("agent answer failed");
+                        return id;
+                    }
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            panic!("queue dispatch must reach the agent");
+        }
+    });
+    let agent_dialog = tokio::time::timeout(Duration::from_secs(10), agent_answer)
+        .await
+        .expect("agent answer timeout")
+        .expect("agent answer task failed");
+    let alice_dialog = tokio::time::timeout(Duration::from_secs(5), caller_handle)
+        .await
+        .expect("caller timeout")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = capture.received.lock().unwrap().clone();
+            if events.iter().any(|v| v["event_type"] == "queue_agent_connected") { break; }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("queue must report the agent connection");
+
+    // The agent hands the customer to the satisfaction IVR and leaves.
+    let refer_target = format!("sip:{}@{}", IVR_NUMBER, server.proxy_addr);
+    assert_eq!(
+        agent.send_refer(&agent_dialog, &refer_target).await.unwrap(),
+        202
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            for event in agent.process_dialog_events().await.unwrap() {
+                if let TestUaEvent::ReferNotify(_, body, state) = event {
+                    if state.starts_with("terminated") {
+                        assert!(body.starts_with("SIP/2.0 200"), "{body}");
+                        return;
+                    }
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("satisfaction IVR handoff final NOTIFY");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = capture.received.lock().unwrap().clone();
+            if events.iter().any(|v| v["event_type"] == "call_transferred") { break; }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("webhook must receive call_transferred for the seat transfer");
+    let transferred = {
+        let events = capture.received.lock().unwrap().clone();
+        events.iter().find(|v| v["event_type"] == "call_transferred").cloned().unwrap()
+    };
+    let release = transferred["event"]["seat_transfer_release"]
+        .as_object()
+        .expect("the agent-attributed IVR transfer carries the seat release")
+        .clone();
+    assert_eq!(release["source_agent_id"], "agent");
+    assert_eq!(
+        release["target_type"], transferred["event"]["transfer_target_type"],
+        "target_type mirrors the transfer callback's vocabulary (a routed app target reports route_point)",
+    );
+    assert_eq!(release["target_type"], "route_point");
+    assert!(
+        release["target"].as_str().unwrap_or("").contains(IVR_NUMBER),
+        "target keeps the dialed number: {release:?}",
+    );
+    assert!(
+        release["operation_id"].as_str().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
+        "operation_id is a UUID: {release:?}",
+    );
+    assert_eq!(
+        release["root_session_id"], transferred["event"]["call_id"],
+        "root_session_id is the logical root of the queue call: {release:?}",
+    );
+
+    // The transferor leaves with her own BYE: the leg hangup repeats the
+    // IDENTICAL object and keeps the real reason.
+    agent.hangup(&agent_dialog).await.unwrap();
+    let leg_hangup = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = capture.received.lock().unwrap().clone();
+            if let Some(ev) = events.iter().find(|v|
+                v["event_type"] == "call_hangup" && v["event"]["scope"] == "leg"
+                && v["event"].get("seat_transfer_release").is_some())
+            {
+                return Some(ev.clone());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("agent leg hangup must carry the seat release")
+    .expect("the matching hangup existed");
+    assert_eq!(leg_hangup["event"]["reason"], "UasBye", "real reason preserved");
+    assert_eq!(leg_hangup["event"]["hangup_by"], "agent");
+    assert_eq!(
+        leg_hangup["event"]["seat_transfer_release"],
+        serde_json::Value::Object(release.clone()),
+        "E2 carries the same object as E1",
+    );
+
+    // The customer ends the satisfaction call: the whole-call teardown is clean.
+    alice.hangup(&alice_dialog).await.unwrap();
+    let call_hangup = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = capture.received.lock().unwrap().clone();
+            if let Some(ev) = events.iter().find(|v|
+                v["event_type"] == "call_hangup" && v["event"]["scope"] == "call")
+            {
+                return Some(ev.clone());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("whole-call teardown must arrive")
+    .expect("the session teardown existed");
+    assert!(
+        call_hangup["event"].get("seat_transfer_release").is_none(),
+        "the whole-call hangup never carries a seat release: {:?}",
+        call_hangup["event"],
+    );
+
+    server.stop();
 }

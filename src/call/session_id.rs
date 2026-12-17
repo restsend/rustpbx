@@ -425,6 +425,26 @@ pub(crate) fn extract_peer_reentry_root(request: &Request) -> Option<String> {
     normalize_custom(&root)
 }
 
+/// Whether a peer child-leg INVITE carrying the reentry marker is a SPLIT
+/// wire — the leg gets a session id of its own — or an ADOPTED agent dial:
+/// the leg takes the marker's root as its session id. A consult dial always
+/// splits. Otherwise the wire is split exactly when its root candidate (the
+/// dispatching session's id) is NOT the root the marker names. Shared by
+/// the receiver's id decision (`inherited_child_session_id`) and its
+/// delivery bookkeeping (`SipSession::new_inner`), so the two cannot
+/// disagree about which legs are split deliveries.
+pub(crate) fn reentry_marker_means_split(
+    leg: Option<&str>,
+    root_candidate: &str,
+    logical_root: &str,
+) -> bool {
+    if leg == Some("consult") {
+        return true;
+    }
+    let logical = normalize_inherited(logical_root).unwrap_or_else(|| logical_root.to_string());
+    root_candidate != logical
+}
+
 /// Stamp the logical root onto the CC UUI header for a peer-dispatched
 /// trunk leg (the producer side of [`extract_peer_reentry_root`]). The
 /// From marker is the caller's job (it must be on the generated From).

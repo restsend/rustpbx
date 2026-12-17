@@ -146,6 +146,9 @@ async fn attended_consultation_reports_the_initiating_agents_lifecycle() {
     }
 }
 
+mod seat_transfer_tests;
+
+
 #[tokio::test]
 async fn attended_partner_hangs_up_while_the_peer_update_is_pending() {
     use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
