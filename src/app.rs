@@ -634,6 +634,7 @@ impl AppStateBuilder {
                 let (mut hook, upload_manager, _) = RecordingUploadHook::with_runtime_and_db(
                     recording_upload_runtime.clone(),
                     Some(db_conn.clone()),
+                    cipher.cdr.clone(),
                 )?;
                 hook = hook.with_cipher(Some(cipher.cdr.clone()));
                 recording_upload_manager =

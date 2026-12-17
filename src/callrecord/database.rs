@@ -718,32 +718,48 @@ pub async fn append_call_trace(
         let events = events;
         Box::pin(async move {
             if let Some(cipher) = cipher {
-                let mut items = match metadata.get("trace") {
+                let restored = match metadata.get("trace") {
                     Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
                         let decoded = match cipher.decode(text).await {
                             Ok(decoded) => decoded,
-                            Err(err) => {
+                            Err(error) => {
                                 tracing::warn!(
                                     call_id,
-                                    %err,
-                                    "trace append skipped: cipher could not decode existing trace envelope"
+                                    %error,
+                                    "trace append dropped: the sealed trace could not be decoded"
                                 );
                                 return Ok(metadata);
                             }
                         };
                         match serde_json::from_str::<serde_json::Value>(&decoded) {
-                            Ok(serde_json::Value::Array(items)) => items,
-                            _ => {
+                            Ok(value) => Some(value),
+                            Err(error) => {
                                 tracing::warn!(
                                     call_id,
-                                    "trace append skipped: decoded trace envelope is not a JSON array"
+                                    %error,
+                                    "trace append dropped: the decoded trace is not valid JSON"
                                 );
                                 return Ok(metadata);
                             }
                         }
                     }
-                    Some(serde_json::Value::Array(items)) => items.clone(),
-                    Some(_) => {
+                    Some(array @ serde_json::Value::Array(_)) => Some(array.clone()),
+                    Some(other) => {
+                        let other = other.clone();
+                        if let Some(map) = metadata.as_object_mut() {
+                            map.insert("trace".to_string(), other);
+                        }
+                        return Ok(metadata);
+                    }
+                    None => None,
+                };
+                let mut items = match restored {
+                    Some(serde_json::Value::Array(items)) => items,
+                    Some(other) => {
+                        tracing::warn!(
+                            call_id,
+                            "trace append dropped: the decoded trace is not an array ({other})"
+                        );
                         return Ok(metadata);
                     }
                     None => Vec::new(),
@@ -764,19 +780,23 @@ pub async fn append_call_trace(
                 }
                 return Ok(metadata);
             }
-            // Disabled posture: plain array append. Leave non-array values
-            // (e.g. an encrypted envelope from an enabled node or hand-edited
-            // metadata) untouched instead of overwriting them.
+            // Disabled posture: plain array append. A sealed trace here means
+            // the persisting saver runs with a cipher this caller lacks —
+            // appending would destroy the history and downgrade it to
+            // plaintext, so the events are dropped with a warn instead (case
+            // 096: 19 trace events became 1 recording event).
             let mut items = match metadata.get("trace") {
-                None => Vec::new(),
                 Some(serde_json::Value::Array(items)) => items.clone(),
-                Some(_) => {
+                Some(serde_json::Value::String(text))
+                    if text.starts_with(rustpbx_crypto::ENVELOPE_PREFIX) =>
+                {
                     tracing::warn!(
                         call_id,
-                        "trace append skipped: existing metadata.trace is not an array"
+                        "trace append dropped: the row's trace is sealed but this caller has no field cipher"
                     );
                     return Ok(metadata);
                 }
+                _ => Vec::new(),
             };
             items.extend(events.iter().cloned());
             if let Some(map) = metadata.as_object_mut() {

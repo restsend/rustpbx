@@ -745,6 +745,26 @@ async fn collect_record_json_values(
         }
         _ => {}
     }
+    // `legTimeline` rides with the metadata bag: the database row seals the
+    // whole column (its events carry raw SIP URIs), so the file — which has
+    // no SQL consumers — must not ship them in plaintext either (review
+    // 2026-12-17 P1-3).
+    match value.get("legTimeline") {
+        Some(serde_json::Value::Object(object)) if encode => {
+            if object
+                .get("events")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|events| !events.is_empty())
+            {
+                let blob = serde_json::to_string(value.get("legTimeline").expect("legTimeline"))?;
+                batch.push(("legTimeline".to_string(), blob));
+            }
+        }
+        Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
+            batch.push(("legTimeline".to_string(), text.clone()));
+        }
+        _ => {}
+    }
     Ok(batch)
 }
 
@@ -785,6 +805,22 @@ async fn apply_record_json_values(
                 match serde_json::from_str::<serde_json::Value>(&applied) {
                     Ok(parsed) => *slot = parsed,
                     Err(_) => tracing::warn!("cipher returned a non-object metadata blob"),
+                }
+            }
+            ("legTimeline", Some(slot)) if encode && slot.is_object() => {
+                // Same contract as the metadata bag: an enveloped blob
+                // replaces the object; a degraded write leaves the object in
+                // place so the file still parses as a `CallRecord`.
+                if cipher.is_encoded(&applied) {
+                    *slot = serde_json::Value::String(applied);
+                } else if cipher.on_encode_error() == rustpbx_crypto::OnEncodeError::Mask {
+                    mask_string_leaves(slot, &rustpbx_crypto::masking::DefaultMasker);
+                }
+            }
+            ("legTimeline", Some(slot)) if !encode && slot.is_string() => {
+                match serde_json::from_str::<serde_json::Value>(&applied) {
+                    Ok(parsed) => *slot = parsed,
+                    Err(_) => tracing::warn!("cipher returned a non-object legTimeline blob"),
                 }
             }
             (_, Some(slot)) if slot.is_string() => *slot = serde_json::Value::String(applied),
