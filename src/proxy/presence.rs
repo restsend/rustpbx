@@ -84,6 +84,9 @@ struct RpidActivities {
     busy: Option<RpidEmpty>,
     #[serde(rename = "on-the-phone", default)]
     on_the_phone: Option<RpidEmpty>,
+    /// RFC 4480 `<rpid:other>` custom activity (e.g. Linphone sends `<rpid:other>dnd</rpid:other>`).
+    #[serde(rename = "other", default)]
+    other: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1765,12 +1768,19 @@ impl PresenceModule {
             // Share expiry/logout ordering without entering manual CC admission.
             let publication_lock = self.manager.publication_lock(&identity);
             let _publication = publication_lock.lock().await;
-            let status = if self.manager.renew_publication(&identity, expires) {
-                rsipstack::sip::StatusCode::OK
+            if self.manager.renew_publication(&identity, expires) {
+                tx.reply_with(
+                    rsipstack::sip::StatusCode::OK,
+                    publish_ok_headers(&tx.original, expires),
+                    None,
+                )
+                .await
+                .ok();
             } else {
-                rsipstack::sip::StatusCode::ConditionalRequestFailed
-            };
-            tx.reply(status).await.ok();
+                tx.reply(rsipstack::sip::StatusCode::ConditionalRequestFailed)
+                    .await
+                    .ok();
+            }
             return Ok(());
         }
 
@@ -1796,20 +1806,11 @@ impl PresenceModule {
                     status = PresenceStatus::Idle;
 
                     // Try to refine status from RPID activities
-                    if let Some(activities) = &tuple.activities {
-                        if activities.busy.is_some() || activities.on_the_phone.is_some() {
-                            status = PresenceStatus::Busy;
-                        } else if activities.away.is_some() {
-                            // RPID <rpid:away/> implies an away state; the
-                            // <note> carries the break detail. Accept both the
-                            // canonical "away:<detail>" and legacy bare detail.
-                            let note = tuple.note.clone().unwrap_or_default();
-                            let detail = note
-                                .strip_prefix("away:")
-                                .or_else(|| note.strip_prefix("custom:"))
-                                .unwrap_or(&note);
-                            status = PresenceStatus::Away(detail.to_string());
-                        }
+                    if let Some(activities) = &tuple.activities
+                        && let Some(refined) =
+                            status_from_rpid_activities(activities, tuple.note.as_deref())
+                    {
+                        status = refined;
                     }
                     // Allow clients to signal call-related states via the
                     // PIDF <note> element (e.g. "ringing", "wrapup").
@@ -1824,6 +1825,19 @@ impl PresenceModule {
                     }
                     break;
                 }
+            }
+
+            // RFC 4479/4480: refine status from `<dm:person><rpid:activities>`
+            // (e.g. Linphone sends `<rpid:other>dnd</rpid:other>` here).
+            if matches!(status, PresenceStatus::Idle | PresenceStatus::Busy)
+                && let Some(refined) = pidf
+                    .persons
+                    .iter()
+                    .filter_map(|p| p.activities.as_ref())
+                    .find_map(|a| status_from_rpid_activities(a, None))
+                && (status == PresenceStatus::Idle || refined == PresenceStatus::Dnd)
+            {
+                status = refined;
             }
 
             if status == PresenceStatus::Offline && pidf.tuples.is_empty() {
@@ -1922,7 +1936,13 @@ impl PresenceModule {
         if consumed {
             // The addon owns this publication (e.g. ring-timeout ack). It is
             // not a manual state: acknowledge SIP but do not mirror/store it.
-            tx.reply(rsipstack::sip::StatusCode::OK).await.ok();
+            tx.reply_with(
+                rsipstack::sip::StatusCode::OK,
+                publish_ok_headers(&tx.original, expires),
+                None,
+            )
+            .await
+            .ok();
             return Ok(());
         }
 
@@ -1967,18 +1987,18 @@ impl PresenceModule {
                 .await;
         }
 
+        let mut ok_headers = publish_ok_headers(&tx.original, expires);
         if let Some(body) = confirmation {
-            tx.reply_with(
-                rsipstack::sip::StatusCode::OK,
-                vec![rsipstack::sip::Header::ContentType(
-                    PRESENCE_RESULT_TYPE.into(),
-                )],
-                Some(body),
-            )
-            .await
-            .ok();
+            ok_headers.push(rsipstack::sip::Header::ContentType(
+                PRESENCE_RESULT_TYPE.into(),
+            ));
+            tx.reply_with(rsipstack::sip::StatusCode::OK, ok_headers, Some(body))
+                .await
+                .ok();
         } else {
-            tx.reply(rsipstack::sip::StatusCode::OK).await.ok();
+            tx.reply_with(rsipstack::sip::StatusCode::OK, ok_headers, None)
+                .await
+                .ok();
         }
 
         Ok(())
@@ -2475,6 +2495,59 @@ impl PresenceModule {
             Ok(Err(e)) => Err(anyhow!("{:?}", e)),
             Err(_) => Err(anyhow!("dialog NOTIFY timed out")),
         }
+    }
+}
+
+/// Build RFC 3903 §4.1 response headers (`Expires` and `SIP-ETag`) for `200 OK`
+/// to `PUBLISH`. Echoes `SIP-If-Match` when present so refresh/modify flows keep
+/// a stable entity-tag, or generates a fresh tag for initial publications.
+fn publish_ok_headers(
+    request: &rsipstack::sip::Request,
+    expires: u32,
+) -> Vec<rsipstack::sip::Header> {
+    let mut headers = vec![rsipstack::sip::Header::Expires(expires.into())];
+    if expires > 0 {
+        let etag = request
+            .headers
+            .iter()
+            .find_map(|h| match h {
+                rsipstack::sip::Header::Other(name, value)
+                    if name.eq_ignore_ascii_case("SIP-If-Match") && !value.trim().is_empty() =>
+                {
+                    Some(value.trim().to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| format!("pbx-{}", uuid::Uuid::new_v4().simple()));
+        headers.push(rsipstack::sip::Header::Other("SIP-ETag".into(), etag));
+    }
+    headers
+}
+
+/// Map RFC 4480 `<rpid:activities>` (from either `<tuple>` or `<dm:person>`)
+/// to a presence status.
+fn status_from_rpid_activities(
+    activities: &RpidActivities,
+    note: Option<&str>,
+) -> Option<PresenceStatus> {
+    if activities
+        .other
+        .iter()
+        .chain(activities.notes.iter())
+        .any(|s| is_dnd_note(&s.to_ascii_lowercase()))
+    {
+        Some(PresenceStatus::Dnd)
+    } else if activities.busy.is_some() || activities.on_the_phone.is_some() {
+        Some(PresenceStatus::Busy)
+    } else if activities.away.is_some() {
+        let note = note.unwrap_or_default();
+        let detail = note
+            .strip_prefix("away:")
+            .or_else(|| note.strip_prefix("custom:"))
+            .unwrap_or(note);
+        Some(PresenceStatus::Away(detail.to_string()))
+    } else {
+        None
     }
 }
 
