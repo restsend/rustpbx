@@ -58,6 +58,7 @@ async fn build(section: &str, bans: Option<BanConfig>) -> (Router, AppState) {
     );
     let state = AppStateBuilder::new()
         .with_config(config)
+        .with_skip_sip_bind()
         .build()
         .await
         .expect("build test app state");
@@ -347,6 +348,7 @@ async fn addon_is_not_mounted_unless_listed() {
         .insert(ADDON_ID.to_string(), toml::Value::Table(Default::default()));
     let state = AppStateBuilder::new()
         .with_config(config)
+        .with_skip_sip_bind()
         .build()
         .await
         .expect("build test app state");
