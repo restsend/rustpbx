@@ -558,25 +558,22 @@ impl RecordingUploadHook {
     pub fn with_runtime(
         runtime: Arc<RecordingUploadRuntime>,
     ) -> Result<(Self, Option<RecordingUploadManager>, Option<Storage>)> {
-        Self::with_runtime_and_db(runtime, None)
+        // No DB handle: the trace patch never runs, so the cipher value is
+        // irrelevant — identity keeps the required-parameter shape.
+        Self::with_runtime_and_db(runtime, None, Arc::new(rustpbx_crypto::IdentityCipher))
     }
 
     /// Like [`Self::with_runtime`] with a main-DB handle for post-save CDR
     /// trace patches and HTTP `recording_url` write-back.
+    ///
+    /// The field cipher is required, not optional: the CDR saver seals the
+    /// whole `metadata.trace` array with it, so a hook built without one
+    /// could not append (its appends degrade to a no-op on sealed rows).
+    /// Pass the identity cipher when field encryption is off.
     pub fn with_runtime_and_db(
         runtime: Arc<RecordingUploadRuntime>,
         db: Option<sea_orm::DatabaseConnection>,
-    ) -> Result<(Self, Option<RecordingUploadManager>, Option<Storage>)> {
-        Self::with_runtime_db_cipher(runtime, db, None)
-    }
-
-    /// Same as [`Self::with_runtime_and_db`], with the field cipher for the
-    /// persisted-row trace patch (decoded, appended to, re-sealed under the
-    /// row lock).
-    pub fn with_runtime_db_cipher(
-        runtime: Arc<RecordingUploadRuntime>,
-        db: Option<sea_orm::DatabaseConnection>,
-        cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+        cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
     ) -> Result<(Self, Option<RecordingUploadManager>, Option<Storage>)> {
         // Validate at startup: S3 storage construction errors must fail fast
         // (historical behavior), and the storage clone seeds the console's
@@ -596,7 +593,7 @@ impl RecordingUploadHook {
                     runtime: runtime.clone(),
                     receiver,
                     db: db.clone(),
-                    cipher: cipher.clone(),
+                    cipher: Some(cipher.clone()),
                 }),
             )
         } else {
@@ -609,7 +606,7 @@ impl RecordingUploadHook {
                 rwi_gateway: None,
                 s3_upload_sender,
                 db,
-                cipher,
+                cipher: Some(cipher),
             },
             upload_manager,
             upload_storage,
@@ -4121,6 +4118,317 @@ mod tests {
         .expect("no-op for missing row");
     }
 
+    /// Sealing round-trip fake for cross-shape tests: `e1.cdr.<payload>`.
+    struct SealRoundTripCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for SealRoundTripCipher {
+        fn is_encoded(&self, value: &str) -> bool {
+            value.starts_with("e1.cdr.")
+        }
+
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values.iter().map(|v| format!("e1.cdr.{v}")).collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix("e1.cdr.")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+    }
+
+    /// Seed the row the way the saver leaves it: the whole trace array
+    /// sealed as one envelope string under [`SealRoundTripCipher`]. Returns
+    /// the sealed string as stored.
+    async fn seed_sealed_trace(db: &DatabaseConnection, call_id: &str) -> String {
+        let history = serde_json::json!([
+            {"kind": "dialplan", "ts": 0},
+            {"kind": "answer", "ts": 15},
+            {"kind": "end", "ts": 27000},
+        ]);
+        let serialized = serde_json::to_string(&history).unwrap();
+        let sealed = format!("e1.cdr.{serialized}");
+        let mut active: crate::models::call_record::ActiveModel =
+            stored_row(db, call_id).await.into();
+        active.metadata = Set(Some(serde_json::json!({"trace": sealed})));
+        active.updated_at = Set(chrono::Utc::now());
+        sea_orm::ActiveModelTrait::update(active, db)
+            .await
+            .expect("seed metadata");
+        sealed
+    }
+
+    /// Open a sealed trace string and return its event array (the sealing
+    /// fake does not transform the payload, so no un-reversing here).
+    fn open_sealed_trace(sealed: &str) -> Vec<serde_json::Value> {
+        let payload = sealed
+            .strip_prefix("e1.cdr.")
+            .expect("trace must stay a sealed string");
+        serde_json::from_str::<serde_json::Value>(payload)
+            .expect("sealed payload must decode to the trace array")
+            .as_array()
+            .expect("trace array")
+            .clone()
+    }
+
+    /// Case 096 through the hook's own seam: the saver sealed the trace, the
+    /// upload hook runs without the cipher, and its append must degrade to a
+    /// no-op instead of writing a fresh one-event array over the history.
+    #[tokio::test]
+    async fn cipherless_upload_append_never_clobbers_a_sealed_trace() {
+        let db = trace_test_db("sealed-append").await;
+        let sealed = seed_sealed_trace(&db, "sealed-append").await;
+
+        append_recording_trace_db(
+            None,
+            Some(&db),
+            Some("sealed-append"),
+            &[recording_trace_event(
+                ErrSeverity::Info,
+                recording_trace_codes::UPLOADED,
+                "uploaded",
+                None,
+                serde_json::Value::Null,
+            )],
+        )
+        .await;
+
+        let row = stored_row(&db, "sealed-append").await;
+        let trace = row.metadata.expect("metadata present")["trace"].clone();
+        let stored = trace
+            .as_str()
+            .expect("trace must stay a sealed string, not a plain array")
+            .to_string();
+        assert_eq!(
+            stored, sealed,
+            "a cipherless hook append must not clobber the sealed history"
+        );
+    }
+
+    /// Vendor acceptance (case 096 follow-up): the HTTP upload FAILURE path
+    /// with the cipher wired must keep the sealed history and append the
+    /// failure event INTO the envelope — not overwrite it.
+    #[tokio::test]
+    async fn upload_failure_preserves_a_sealed_trace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fail-sealed.wav");
+        tokio::fs::write(&path, b"wav-bytes").await.expect("write recording");
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            url: Some("http://127.0.0.1:1/recording".to_string()),
+            ..Default::default()
+        };
+        let db = trace_test_db("fail-sealed").await;
+        let sealed = seed_sealed_trace(&db, "fail-sealed").await;
+        let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy)));
+        let (hook, _, _) = RecordingUploadHook::with_runtime_and_db(
+            runtime,
+            Some(db.clone()),
+            Arc::new(SealRoundTripCipher),
+        )
+        .expect("hook with db");
+        let now = chrono::Utc::now();
+        let mut record = CallRecord {
+            call_id: "fail-sealed".to_string(),
+            start_time: now - chrono::Duration::seconds(5),
+            answer_time: Some(now - chrono::Duration::seconds(4)),
+            end_time: now,
+            recorder: vec![CallRecordMedia {
+                unique_id: None,
+                track_id: "mixed".to_string(),
+                path: path.to_string_lossy().into_owned(),
+                size: 9,
+                extra: None,
+            }],
+            details: CallDetails::default(),
+            ..Default::default()
+        };
+        hook.on_record_completed(std::slice::from_mut(&mut record))
+            .await
+            .expect("hook should not fail hard");
+
+        let row = stored_row(&db, "fail-sealed").await;
+        let stored = row.metadata.expect("metadata present")["trace"]
+            .as_str()
+            .expect("trace must stay sealed after the failed upload")
+            .to_string();
+        assert_ne!(stored, sealed, "the failure event must be appended");
+        let items = open_sealed_trace(&stored);
+        assert_eq!(items.len(), 4, "history plus the failure event");
+        assert_eq!(items[0]["kind"], "dialplan");
+        assert_eq!(items[3]["code"], "recording.upload_failed");
+    }
+
+    /// Vendor acceptance (case 096 follow-up): the HTTP upload SUCCESS path
+    /// — the shape the customer actually hit — must append into the sealed
+    /// envelope and write the recording URL back.
+    #[tokio::test]
+    async fn upload_success_preserves_a_sealed_trace() {
+        const UPLOADED_URL: &str = "https://recordings.example/sealed-success.wav";
+        let requests = Arc::new(AtomicUsize::new(0));
+        let request_count = requests.clone();
+        let app = axum::Router::new().route(
+            "/recording",
+            axum::routing::post(move |_body: axum::body::Bytes| {
+                let request_count = request_count.clone();
+                async move {
+                    request_count.fetch_add(1, Ordering::Relaxed);
+                    axum::Json(json!({
+                        "status": "success",
+                        "download_url_https": UPLOADED_URL,
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        crate::utils::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sealed-success.wav");
+        tokio::fs::write(&path, b"wav-bytes").await.expect("write");
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            url: Some(format!("http://{address}/recording")),
+            method: Some("POST".to_string()),
+            file_field: Some("filecontent".to_string()),
+            file_name: Some("{key}".to_string()),
+            content_type: Some("application/octet-stream".to_string()),
+            response_url_path: Some("download_url_https".to_string()),
+            response_success: Some(crate::storage::SuccessRule {
+                path: "status".to_string(),
+                equals: json!("success"),
+            }),
+            ..Default::default()
+        };
+        let db = trace_test_db("success-sealed").await;
+        let sealed = seed_sealed_trace(&db, "success-sealed").await;
+        let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy)));
+        let (hook, _, _) = RecordingUploadHook::with_runtime_and_db(
+            runtime,
+            Some(db.clone()),
+            Arc::new(SealRoundTripCipher),
+        )
+        .expect("hook with db");
+        let now = chrono::Utc::now();
+        let mut record = CallRecord {
+            call_id: "success-sealed".to_string(),
+            session_id: Some("success-sealed".to_string()),
+            start_time: now - chrono::Duration::seconds(8),
+            answer_time: Some(now - chrono::Duration::seconds(7)),
+            end_time: now,
+            recorder: vec![CallRecordMedia {
+                unique_id: None,
+                track_id: "mixed".to_string(),
+                path: path.to_string_lossy().into_owned(),
+                size: 9,
+                extra: None,
+            }],
+            details: CallDetails::default(),
+            ..Default::default()
+        };
+        hook.on_record_completed(std::slice::from_mut(&mut record))
+            .await
+            .expect("hook");
+
+        assert_eq!(requests.load(Ordering::Relaxed), 1, "one upload");
+        let row = stored_row(&db, "success-sealed").await;
+        assert_eq!(row.recording_url.as_deref(), Some(UPLOADED_URL));
+        let stored = row.metadata.expect("metadata present")["trace"]
+            .as_str()
+            .expect("trace must stay sealed after the upload")
+            .to_string();
+        assert_ne!(stored, sealed, "the uploaded event must be appended");
+        let items = open_sealed_trace(&stored);
+        assert_eq!(items.len(), 4, "history plus the uploaded event");
+        assert_eq!(items[3]["code"], "recording.uploaded");
+    }
+
+    /// Vendor acceptance (case 096 follow-up): the RETRY worker uses the
+    /// same cipher; a retry success on a sealed row appends into the
+    /// envelope and keeps the history.
+    #[tokio::test]
+    async fn retry_success_preserves_a_sealed_trace() {
+        use axum::{Router, body::Bytes, routing::post};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("retry-sealed.wav");
+        tokio::fs::write(&path, b"wav-bytes").await.expect("write");
+        let marker = crate::callrecord::upload_failed_marker_path(&path);
+        let body = serde_json::json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "address": "http://placeholder",
+            "duration_ms": 1,
+            "error": "previous failure",
+            "attempts": 1,
+            "call_id": "retry-sealed-call",
+        });
+        tokio::fs::write(&marker, serde_json::to_vec_pretty(&body).unwrap())
+            .await
+            .expect("write marker");
+
+        let app = Router::new().route(
+            "/recording",
+            post(|_body: Bytes| async { axum::http::StatusCode::OK }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let db = trace_test_db("retry-sealed-call").await;
+        let sealed = seed_sealed_trace(&db, "retry-sealed-call").await;
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            url: Some(format!("http://{addr}/recording")),
+            retry_interval_secs: Some(60),
+            ..Default::default()
+        };
+        let worker = RecordingRetryWorker::with_runtime(Arc::new(
+            RecordingUploadRuntime::for_policy(Some(policy)),
+        ))
+        .with_db(db.clone())
+        .with_cipher(Some(Arc::new(SealRoundTripCipher)));
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+
+        assert!(!marker.exists(), "marker cleared after retry success");
+        let row = stored_row(&db, "retry-sealed-call").await;
+        assert_eq!(
+            row.recording_url.as_deref(),
+            Some(format!("http://{addr}/recording").as_str()),
+            "retry success must write the final URL back"
+        );
+        let stored = row.metadata.expect("metadata present")["trace"]
+            .as_str()
+            .expect("trace must stay sealed after the retry")
+            .to_string();
+        assert_ne!(stored, sealed, "the retry event must be appended");
+        let items = open_sealed_trace(&stored);
+        assert_eq!(items.len(), 4, "history plus the retry event");
+        assert_eq!(items[3]["code"], "recording.retry_succeeded");
+        assert_eq!(items[3]["detail"]["attempts"], 2);
+    }
+
     #[tokio::test]
     async fn http_upload_failure_appends_trace_to_cdr_row() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4137,8 +4445,9 @@ mod tests {
         };
         let db = trace_test_db("upload-fail-trace").await;
         let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy)));
-        let (hook, _, _) = RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()))
-            .expect("hook with db");
+        let (hook, _, _) =
+            RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()), Arc::new(rustpbx_crypto::IdentityCipher))
+                .expect("hook with db");
         let now = chrono::Utc::now();
         let mut record = CallRecord {
             call_id: "upload-fail-trace".to_string(),
@@ -4231,8 +4540,9 @@ mod tests {
             .await
             .expect("in-memory CDR database");
         let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy)));
-        let (hook, _, _) = RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()))
-            .expect("hook with db");
+        let (hook, _, _) =
+            RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()), Arc::new(rustpbx_crypto::IdentityCipher))
+                .expect("hook with db");
         let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
         let mut events = gateway.read().subscribe_events();
         let hook = hook.with_rwi_gateway(gateway);
@@ -4423,8 +4733,12 @@ mod tests {
         // receiver alive, so `try_send` succeeds — while never serving it
         // means the upload itself never runs, which is exactly the scenario
         // this event covers (queued but never uploaded).
-        let (hook, _manager, _) = RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()))
-            .expect("hook with db");
+        let (hook, _manager, _) = RecordingUploadHook::with_runtime_and_db(
+            runtime,
+            Some(db.clone()),
+            Arc::new(rustpbx_crypto::IdentityCipher),
+        )
+        .expect("hook with db");
         let now = chrono::Utc::now();
         let mut record = CallRecord {
             call_id: "s3-queued-trace".to_string(),

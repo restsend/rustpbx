@@ -4052,3 +4052,239 @@ async fn mysql_composes_concurrent_postcall_metadata_updates() {
     let restored_trace = model.metadata.as_ref().unwrap().get("trace").unwrap();
     assert!(restored_trace.as_array().unwrap().len() >= 2);
 }
+
+// ── Trace append × cipher cross shapes (case 096, 2026-12-17) ───────────
+//
+// The saver seals the whole `metadata.trace` array as one envelope; the
+// recording upload hook appends to that row afterwards and may run without
+// the cipher or against a decode it cannot open. The history must survive
+// every cross shape: a cipherless caller degrades to a no-op, an
+// undecodable trace is never rebuilt over, and the happy path appends and
+// re-seals.
+
+/// Decode returns the stored text verbatim while encode still seals: the
+/// row's trace cannot be opened, which must not turn into a rebuild from
+/// an empty array.
+struct GarbageDecodeCipher;
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for GarbageDecodeCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| format!("e1.cdr.{v}")).collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| v.to_string()).collect())
+    }
+}
+
+/// Persist a row whose trace the saver has sealed, and return the sealed
+/// string exactly as stored.
+async fn sealed_trace_row(db: &DatabaseConnection, call_id: &str) -> String {
+    let mut record = make_record();
+    record.call_id = call_id.to_string();
+    record.details.metadata = Some(HashMap::from([(
+        "trace".to_string(),
+        serde_json::json!([
+            {"kind": "dialplan", "ts": 0},
+            {"kind": "answer", "ts": 15},
+            {"kind": "end", "ts": 27000},
+        ]),
+    )]));
+    crate::callrecord::database::persist_call_records_with_cipher(
+        db,
+        std::slice::from_ref(&record),
+        OpaqueCdrCipher::new().as_ref(),
+    )
+    .await
+    .unwrap();
+    let row = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq(call_id))
+        .one(db)
+        .await
+        .unwrap()
+        .expect("row persisted");
+    row.metadata.expect("metadata present")["trace"]
+        .as_str()
+        .expect("trace sealed as one envelope string")
+        .to_string()
+}
+
+async fn stored_trace_value(db: &DatabaseConnection, call_id: &str) -> serde_json::Value {
+    CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq(call_id))
+        .one(db)
+        .await
+        .unwrap()
+        .expect("row persisted")
+        .metadata
+        .expect("metadata present")["trace"]
+        .clone()
+}
+
+/// Case 096: the recording upload hook ran without the field cipher while
+/// the saver had sealed the trace — the append treated the envelope string
+/// as "no trace yet" and wrote a fresh one-event array over 19 events.
+/// A cipherless caller must degrade to a no-op, never clobber.
+#[tokio::test]
+async fn append_call_trace_without_a_cipher_keeps_a_sealed_trace() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let call_id = "trace-append-nocipher";
+    let sealed = sealed_trace_row(&db, call_id).await;
+
+    crate::callrecord::database::append_call_trace(
+        &db,
+        call_id,
+        vec![serde_json::json!({"kind": "recording", "ts": 27645})],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let trace = stored_trace_value(&db, call_id).await;
+    let stored = trace
+        .as_str()
+        .expect("trace must stay a sealed string, not a plain array")
+        .to_string();
+    assert_eq!(
+        stored, sealed,
+        "a cipherless append must not clobber the sealed history"
+    );
+}
+
+/// An envelope the cipher cannot open (decode passes the envelope through,
+/// the parsed restore fails) must not become an empty-array rebuild either.
+#[tokio::test]
+async fn append_call_trace_undecodable_trace_keeps_the_row_untouched() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let call_id = "trace-append-undecodable";
+    let sealed = sealed_trace_row(&db, call_id).await;
+
+    crate::callrecord::database::append_call_trace(
+        &db,
+        call_id,
+        vec![serde_json::json!({"kind": "recording", "ts": 27645})],
+        Some(&GarbageDecodeCipher),
+    )
+    .await
+    .unwrap();
+
+    let trace = stored_trace_value(&db, call_id).await;
+    let stored = trace
+        .as_str()
+        .expect("trace must stay a sealed string")
+        .to_string();
+    assert_eq!(
+        stored, sealed,
+        "an undecodable trace must not be rebuilt from an empty array"
+    );
+}
+
+/// Happy path sentinel: with the cipher the append decodes, extends and
+/// re-seals; one read restores the full history including the new event.
+#[tokio::test]
+async fn append_call_trace_with_a_cipher_appends_and_reseals() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let call_id = "trace-append-reseal";
+    let sealed_before = sealed_trace_row(&db, call_id).await;
+    let cipher = OpaqueCdrCipher::new();
+
+    crate::callrecord::database::append_call_trace(
+        &db,
+        call_id,
+        vec![serde_json::json!({"kind": "recording", "ts": 27645})],
+        Some(cipher.as_ref()),
+    )
+    .await
+    .unwrap();
+
+    let trace = stored_trace_value(&db, call_id).await;
+    let stored = trace
+        .as_str()
+        .expect("trace must stay sealed after the append")
+        .to_string();
+    assert_ne!(
+        stored, sealed_before,
+        "the recording event must be appended into the envelope"
+    );
+    let mut models = CallRecordEntity::find().all(&db).await.unwrap();
+    crate::callrecord::decipher_call_record_models(&mut models, cipher.as_ref()).await;
+    let restored = models[0]
+        .metadata
+        .as_ref()
+        .unwrap()
+        .get("trace")
+        .unwrap()
+        .as_array()
+        .expect("trace restored as the raw array");
+    assert_eq!(restored.len(), 4, "history plus the recording event");
+    assert_eq!(restored[0]["kind"], "dialplan");
+    assert_eq!(restored[3]["kind"], "recording");
+}
+
+/// Review 2026-12-17 P1-3: the file CDR must seal `legTimeline` the way the
+/// database row seals the column — its events carry raw SIP URIs — and the
+/// authorized read must restore the event structure.
+#[tokio::test]
+async fn cdr_json_file_seals_leg_timeline_and_restores_it() {
+    let mut record = make_record();
+    record.call_id = "cipher-file-legtl".into();
+    record.leg_timeline.add_event(
+        "leg-1".to_string(),
+        crate::callrecord::LegTimelineEventType::Added,
+        None,
+        Some(serde_json::json!({"uri": "sip:13812340000@host"})),
+    );
+
+    // Opaque envelopes only: a `e1.cdr.<plaintext>` fake would self-match
+    // the leak assertion (the 2026-12-15 self-review list).
+    let cipher = OpaqueCdrCipher::new();
+    let content = crate::callrecord::format_call_record_ciphered(&record, cipher.as_ref())
+        .await
+        .unwrap();
+    assert!(
+        !content.contains("sip:13812340000"),
+        "legTimeline leaked plaintext into the file"
+    );
+    assert!(
+        content.contains("\"legTimeline\":\"e1.cdr."),
+        "the timeline must travel as one envelope blob"
+    );
+
+    let parsed = crate::callrecord::parse_call_record_ciphered(&content, cipher.as_ref())
+        .await
+        .unwrap();
+    let event = parsed
+        .leg_timeline
+        .events
+        .iter()
+        .find(|event| {
+            event
+                .details
+                .as_ref()
+                .is_some_and(|details| details.get("uri").is_some())
+        })
+        .expect("the timeline event must be restored");
+    assert_eq!(event.details.as_ref().unwrap()["uri"], "sip:13812340000@host");
+    assert_eq!(event.leg_id, "leg-1");
+
+    // Legacy plaintext files parse unchanged through the same entry point.
+    let plain = crate::callrecord::format_call_record(&record).unwrap();
+    let parsed_plain = crate::callrecord::parse_call_record_ciphered(&plain, &RoundTripCipher)
+        .await
+        .unwrap();
+    assert_eq!(parsed_plain.leg_timeline.events.len(), 1);
+}

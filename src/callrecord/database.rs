@@ -566,11 +566,28 @@ pub async fn append_call_trace(
             if let Some(cipher) = cipher {
                 let restored = match metadata.get("trace") {
                     Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
-                        let decoded = cipher
-                            .decode(text)
-                            .await
-                            .unwrap_or_else(|_| text.to_string());
-                        serde_json::from_str::<serde_json::Value>(&decoded).ok()
+                        let decoded = match cipher.decode(text).await {
+                            Ok(decoded) => decoded,
+                            Err(error) => {
+                                tracing::warn!(
+                                    call_id,
+                                    %error,
+                                    "trace append dropped: the sealed trace could not be decoded"
+                                );
+                                return Ok(metadata);
+                            }
+                        };
+                        match serde_json::from_str::<serde_json::Value>(&decoded) {
+                            Ok(value) => Some(value),
+                            Err(error) => {
+                                tracing::warn!(
+                                    call_id,
+                                    %error,
+                                    "trace append dropped: the decoded trace is not valid JSON"
+                                );
+                                return Ok(metadata);
+                            }
+                        }
                     }
                     Some(array @ serde_json::Value::Array(_)) => Some(array.clone()),
                     Some(other) => {
@@ -582,8 +599,17 @@ pub async fn append_call_trace(
                     }
                     None => None,
                 };
-                let mut items =
-                    restored.and_then(|value| value.as_array().cloned()).unwrap_or_default();
+                let mut items = match restored {
+                    Some(serde_json::Value::Array(items)) => items,
+                    Some(other) => {
+                        tracing::warn!(
+                            call_id,
+                            "trace append dropped: the decoded trace is not an array ({other})"
+                        );
+                        return Ok(metadata);
+                    }
+                    None => Vec::new(),
+                };
                 items.extend(events.iter().cloned());
                 let serialized =
                     serde_json::to_string(&serde_json::Value::Array(items))?;
@@ -600,9 +626,22 @@ pub async fn append_call_trace(
                 }
                 return Ok(metadata);
             }
-            // Disabled posture: plain array append.
+            // Disabled posture: plain array append. A sealed trace here means
+            // the persisting saver runs with a cipher this caller lacks —
+            // appending would destroy the history and downgrade it to
+            // plaintext, so the events are dropped with a warn instead (case
+            // 096: 19 trace events became 1 recording event).
             let mut items = match metadata.get("trace") {
                 Some(serde_json::Value::Array(items)) => items.clone(),
+                Some(serde_json::Value::String(text))
+                    if text.starts_with(rustpbx_crypto::ENVELOPE_PREFIX) =>
+                {
+                    tracing::warn!(
+                        call_id,
+                        "trace append dropped: the row's trace is sealed but this caller has no field cipher"
+                    );
+                    return Ok(metadata);
+                }
                 _ => Vec::new(),
             };
             items.extend(events.iter().cloned());
