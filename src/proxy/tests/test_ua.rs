@@ -77,6 +77,8 @@ pub struct TestUa {
     /// Inbound RTP collector (plaintext, post-SRTP-unprotect) for the
     /// WebRTC PeerConnection. Attached via [`TestUa::attach_webrtc_rx_tap`].
     webrtc_rx: Option<Arc<WebRtcRxTap>>,
+    /// Status answered to an incoming REFER, see [`TestUa::set_refer_status`].
+    refer_status: Arc<std::sync::atomic::AtomicU16>,
 }
 
 /// One inbound RTP packet observed on a WebRTC PeerConnection after SRTP
@@ -285,7 +287,14 @@ impl TestUa {
             negotiated_answer_sdps: Arc::new(Mutex::new(HashMap::new())),
             webrtc_pc,
             webrtc_rx,
+            refer_status: Arc::new(std::sync::atomic::AtomicU16::new(202)),
         }
+    }
+
+    /// Answer incoming REFERs with `status` instead of 202.
+    pub fn set_refer_status(&self, status: u16) {
+        self.refer_status
+            .store(status, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return the local SIP port this UA is bound to.
@@ -1077,18 +1086,23 @@ impl TestUa {
     /// Send SIP REFER request on an established dialog.
     /// Returns the status code of the REFER response (typically 202 Accepted).
     pub async fn send_refer(&self, dialog_id: &DialogId, refer_to: &str) -> Result<u16> {
+        let refer_to_uri = rsipstack::sip::Uri::try_from(refer_to)
+            .map_err(|e| anyhow!("Invalid Refer-To URI: {:?}", e))?;
+        self.send_refer_value(dialog_id, &format!("<{refer_to_uri}>"))
+            .await
+    }
+
+    /// [`Self::send_refer`] with a verbatim Refer-To header value.
+    pub async fn send_refer_value(&self, dialog_id: &DialogId, refer_to: &str) -> Result<u16> {
         let dialog_layer = self
             .dialog_layer
             .as_ref()
             .ok_or_else(|| anyhow!("TestUa not started"))?;
 
-        let refer_to_uri = rsipstack::sip::Uri::try_from(refer_to)
-            .map_err(|e| anyhow!("Invalid Refer-To URI: {:?}", e))?;
-
         if let Some(dialog) = dialog_layer.get_dialog(dialog_id) {
             let resp = match dialog {
                 Dialog::Invite(d) => d
-                    .refer(refer_to_uri, None, None)
+                    .refer(refer_to.to_string(), None, None)
                     .await
                     .map_err(|e| e.into_anyhow())?,
                 _ => return Err(anyhow!("Dialog does not support REFER request")),
@@ -1251,6 +1265,7 @@ impl TestUa {
         refer_to: &str,
         sdp_offer: Option<String>,
     ) -> Result<DialogId> {
+        let refer_to = refer_to.trim_start_matches('<').trim_end_matches('>');
         // Split the Refer-To into the target URI and the Replaces query.
         let (target, query) = match refer_to.split_once('?') {
             Some((t, q)) => (t.to_string(), q.to_string()),
@@ -1550,9 +1565,12 @@ impl TestUa {
                             }
                         }
                         if let Some(target) = target {
-                            // Accept the REFER (202 Accepted)
+                            // Accept the REFER (202 unless the test chose otherwise)
+                            let status = self
+                                .refer_status
+                                .load(std::sync::atomic::Ordering::Relaxed);
                             tx_handle
-                                .respond(rsipstack::sip::StatusCode::Accepted, None, None)
+                                .respond(rsipstack::sip::StatusCode::from(status), None, None)
                                 .await
                                 .ok();
                             events.push(TestUaEvent::Referred(id.clone(), target));

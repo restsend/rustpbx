@@ -1575,7 +1575,7 @@ impl SipSession {
     /// Map a REFER status code to a human-readable reason string.
     pub(super) fn refer_reason_for_status(status: u16) -> Option<&'static str> {
         match status {
-            202 | 100..=199 => None,
+            100..=299 => None,
             405 | 420 | 501 => Some("refer_not_supported"),
             _ if status >= 400 => Some("refer_rejected"),
             _ => Some("unexpected_response"),

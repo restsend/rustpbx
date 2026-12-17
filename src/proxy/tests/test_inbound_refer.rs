@@ -375,6 +375,19 @@ async fn attended_transfer_hold_reaches_customer_via_partner_session() {
 /// (consult) session releases, and A↔C stay in call.
 #[tokio::test]
 async fn attended_transfer_relayed_via_refer_replaces_without_room() {
+    relay_attended_transfer(|uri| format!("<{uri}>")).await;
+}
+
+/// Display name, header parameter and a second embedded header must not end
+/// up in the target or in the Replaces dialog identity.
+#[tokio::test]
+async fn attended_transfer_accepts_a_full_name_addr_refer_to() {
+    relay_attended_transfer(|uri| format!("\"Charlie <Lager>\" <{uri}&Require=replaces>;x=y"))
+        .await;
+}
+
+/// `refer_to` turns the target URI into the Refer-To value the transferor sends.
+async fn relay_attended_transfer(refer_to: fn(&str) -> String) {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .try_init();
@@ -486,7 +499,11 @@ let server = E2eTestServer::start_with_config(config).await.unwrap();
         "sip:charlie@wss-only-realm.example.com?Replaces={}",
         urlencoding::encode(&replaces)
     );
-    assert_eq!(bob.send_refer(&calls[0].1, &target).await.unwrap(), 202);
+    let status = bob
+        .send_refer_value(&calls[0].1, &refer_to(&target))
+        .await
+        .unwrap();
+    assert_eq!(status, 202);
 
     // The REFER must be RELAYED to the customer's UA (the transferee).
     let referred = timeout(Duration::from_secs(8), async {
@@ -507,6 +524,10 @@ let server = E2eTestServer::start_with_config(config).await.unwrap();
     assert!(
         referred.contains("charlie") && referred.contains("Replaces="),
         "Refer-To must point at the transfer target with Replaces: {referred}"
+    );
+    assert!(
+        referred.starts_with("<sip:charlie@") && referred.ends_with('>'),
+        "RFC 8217: a Refer-To URI with `?` must be in angle brackets: {referred}"
     );
     assert!(
         referred.contains(&server.proxy_addr.to_string()),
@@ -627,4 +648,152 @@ let server = E2eTestServer::start_with_config(config).await.unwrap();
     .await
     .expect("all transferred sessions must release after the replacement ends");
     server.stop();
+}
+
+/// Two registered phones, alice calling bob. Returns their dialogs.
+async fn established_call(
+    config: ProxyConfig,
+) -> (
+    super::e2e_test_server::E2eTestServer,
+    super::test_ua::TestUa,
+    super::test_ua::TestUa,
+    rsipstack::dialog::DialogId,
+    rsipstack::dialog::DialogId,
+) {
+    use super::test_ua::TestUaEvent;
+    use std::time::Duration;
+
+    let server = super::e2e_test_server::E2eTestServer::start_with_config(config)
+        .await
+        .unwrap();
+    for mut user in super::test_helpers::standard_test_users() {
+        user.is_support_webrtc = false;
+        server
+            .server_ref
+            .user_backend
+            .create_user(user)
+            .await
+            .unwrap();
+    }
+    let alice = server.create_ua("alice").await.unwrap();
+    let bob = server.create_ua("bob").await.unwrap();
+    let dial = {
+        let alice = alice.clone();
+        crate::utils::spawn(async move {
+            alice
+                .make_call("bob", Some(REFER_TEST_SDP.to_string()))
+                .await
+                .unwrap()
+        })
+    };
+    let bob_dialog = next_event(&bob, Duration::from_secs(5), |event| match event {
+        TestUaEvent::IncomingCall(id, _) => Some(id),
+        _ => None,
+    })
+    .await
+    .expect("bob must ring");
+    bob.answer_call(&bob_dialog, Some(REFER_TEST_SDP.to_string()))
+        .await
+        .unwrap();
+    let alice_dialog = dial.await.unwrap();
+    (server, alice, bob, alice_dialog, bob_dialog)
+}
+
+const REFER_TEST_SDP: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 23456 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n";
+
+/// First event of `ua` that `pick` accepts.
+async fn next_event<T>(
+    ua: &super::test_ua::TestUa,
+    within: std::time::Duration,
+    pick: impl Fn(super::test_ua::TestUaEvent) -> Option<T>,
+) -> Option<T> {
+    let mut poll = tokio::time::interval(std::time::Duration::from_millis(20));
+    tokio::time::timeout(within, async {
+        loop {
+            poll.tick().await;
+            for event in ua.process_dialog_events().await.unwrap() {
+                if let Some(found) = pick(event) {
+                    return found;
+                }
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+/// Blind transfer with the Refer-To form desk phones send: the target rings.
+#[tokio::test]
+async fn blind_refer_accepts_display_name_and_header_parameters() {
+    use super::test_ua::TestUaEvent;
+    use std::time::Duration;
+
+    let (server, _alice, bob, _, bob_dialog) = established_call(ProxyConfig::default()).await;
+    let charlie = server.create_ua("charlie").await.unwrap();
+    let refer_to = format!("\"Charlie\" <sip:charlie@{}>;x=y", server.proxy_addr);
+    let status = bob.send_refer_value(&bob_dialog, &refer_to).await.unwrap();
+    assert_eq!(status, 202);
+
+    next_event(&charlie, Duration::from_secs(5), |event| {
+        matches!(event, TestUaEvent::IncomingCall(..)).then_some(())
+    })
+    .await
+    .expect("the Refer-To target must ring");
+    server.stop();
+}
+
+/// RFC 7647 deprecates 202: a phone may accept our REFER with 200. Both mean
+/// the same, a 603 still fails the transfer.
+#[tokio::test]
+async fn outgoing_refer_is_accepted_with_200_or_202() {
+    use super::test_ua::TestUaEvent;
+    use crate::call::domain::{CallCommand, LegId};
+    use std::time::Duration;
+
+    for (status, accepted) in [(200, true), (202, true), (603, false)] {
+        let config = ProxyConfig {
+            blind_transfer_use_refer: true,
+            ..Default::default()
+        };
+        let (server, alice, _bob, _, _) = established_call(config).await;
+        alice.set_refer_status(status);
+
+        let session_id = server
+            .wait_for_active_call(Duration::from_secs(5))
+            .await
+            .expect("active call");
+        let handle = server.registry.get_handle(&session_id).unwrap();
+        // The session refuses the transfer until it has processed alice's ACK.
+        let mut retry = tokio::time::interval(Duration::from_millis(50));
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                retry.tick().await;
+                let (completion, result) = tokio::sync::oneshot::channel();
+                handle
+                    .send_command(CallCommand::TransferWithCompletion {
+                        leg_id: LegId::from("caller"),
+                        target: "sip:charlie@example.com".to_string(),
+                        headers: Default::default(),
+                        completion: Some(completion),
+                    })
+                    .unwrap();
+                match result.await.unwrap() {
+                    Err(error) if error.contains("invalid state Initializing") => continue,
+                    result => return result,
+                }
+            }
+        })
+        .await
+        .expect("transfer must complete");
+
+        let referred = next_event(&alice, Duration::from_secs(5), |event| match event {
+            TestUaEvent::Referred(_, refer_to) => Some(refer_to),
+            _ => None,
+        })
+        .await
+        .expect("alice must get the REFER");
+        assert_eq!(referred, "<sip:charlie@example.com>");
+        assert_eq!(result.is_ok(), accepted, "{status}: {result:?}");
+        server.stop();
+    }
 }
