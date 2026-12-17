@@ -62,6 +62,24 @@ impl T38Relay {
         })
     }
 
+    /// Get-or-create: acquires the relay on the existing slot (Option in the
+    /// session's media state) so every rewrite in one call shares the pair.
+    pub(crate) async fn acquire(
+        slot: &mut Option<Arc<T38Relay>>,
+        cancel: CancellationToken,
+        bind_ip: Option<&str>,
+    ) -> anyhow::Result<Arc<T38Relay>> {
+        if let Some(relay) = slot {
+            return Ok(relay.clone());
+        }
+        let ip = bind_ip
+            .and_then(|ip| ip.parse().ok())
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let relay = Arc::new(Self::new(ip, cancel).await?);
+        *slot = Some(relay.clone());
+        Ok(relay)
+    }
+
     pub(crate) fn caller_port(&self) -> u16 {
         self.caller.advertised_port()
     }

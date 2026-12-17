@@ -11508,6 +11508,51 @@ if self.meta.transferred
     /// Transport mode for the caller (UAS) leg, derived from the caller's offer
     /// so we answer with a matching media profile (e.g. answer an `RTP/SAVP`
     /// offer with `RTP/SAVP`, never downgrade SDES-SRTP to plain `RTP/AVP`).
+    /// Bypass-flow relay acquisition: get-or-create the session relay and
+    /// rewrite the image m-line to the CALLEE relay socket.
+    async fn rewrite_image_relay_for_bypass(&mut self, sdp_offer: &str) -> String {
+        let relay = match self.media.t38_relay.clone() {
+            Some(relay) => relay,
+            None => {
+                let bind_ip = self
+                    .context
+                    .dialplan
+                    .media
+                    .bind_ip
+                    .clone()
+                    .and_then(|ip| ip.parse().ok())
+                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                match crate::proxy::proxy_call::sip_session::t38_relay::T38Relay::new(
+                    bind_ip,
+                    self.cancel_token.child_token(),
+                )
+                .await
+                {
+                    Ok(relay) => {
+                        let relay = Arc::new(relay);
+                        self.media.t38_relay = Some(relay.clone());
+                        relay
+                    }
+                    Err(error) => {
+                        warn!(session_id = %self.context.session_id, %error, "t38 relay bind failed; offer forwarded verbatim");
+                        return sdp_offer.to_string();
+                    }
+                }
+            }
+        };
+        let ip = sdp_offer
+            .lines()
+            .find(|line| line.starts_with("c=IN IP4 "))
+            .and_then(|line| line.split("IN IP4 ").nth(1).map(str::to_string))
+            .unwrap_or_else(|| "0.0.0.0".to_string());
+        crate::media::negotiate::MediaNegotiator::rewrite_image_relay(
+            sdp_offer,
+            &ip,
+            relay.callee_port(),
+        )
+        .unwrap_or_else(|| sdp_offer.to_string())
+    }
+
     /// Mode-B relay: rewrite `sdp`'s image m-line to this session's relay
     /// socket (created on first use, one socket per side). `caller_side`
     /// picks which of the two sockets the far end will talk to.
@@ -18060,6 +18105,15 @@ impl SipSession {
         if self.resolve_support_prack(&location) {
             headers.push(rsipstack::sip::Header::Supported(PRACK_TAG.into()));
         }
+        // Mode B (DEC-6): when the trunk enables the T.38 relay, the caller's
+        // forwarded offer carries the image m-line rewritten to the CALLEE
+        // relay socket; the answer coming back is rewritten to the CALLER
+        // relay socket on its way out.
+        let sdp_offer = if self.image_relay_enabled() {
+            self.rewrite_image_relay_for_bypass(&sdp_offer).await
+        } else {
+            sdp_offer
+        };
         let invite_option = rsipstack::dialog::invitation::InviteOption {
             callee: callee_uri.clone(),
             caller: caller.clone(),

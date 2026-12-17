@@ -1598,6 +1598,7 @@ pub fn merge_trunk_media_hints(hints: &mut Option<DialplanHints>, trunk: &TrunkC
         && trunk.diversion_headers.is_none()
         && trunk.history_info.is_none()
         && trunk.support_prack.is_none()
+        && trunk.t38_relay.is_none()
     {
         return;
     }
@@ -1608,6 +1609,9 @@ pub fn merge_trunk_media_hints(hints: &mut Option<DialplanHints>, trunk: &TrunkC
     }
     if let Some(v) = trunk.support_prack {
         hints.support_prack = Some(v);
+    }
+    if let Some(v) = trunk.t38_relay {
+        hints.t38_relay = Some(v);
     }
     if trunk.diversion_headers.is_some() || trunk.history_info.is_some() {
         let policy = hints
