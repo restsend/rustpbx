@@ -1456,6 +1456,31 @@ impl MediaNegotiator {
         }
     }
 
+    /// Mode B relay rewrite: point the `m=image` UDPTL m-line at the PBX's
+    /// relay socket (`ip:port`) so both far ends send their UDPTL datagrams
+    /// to the PBX, which pumps them between the legs. The audio m-line is
+    /// untouched.
+    pub fn rewrite_image_relay(sdp: &str, ip: &str, port: u16) -> Option<String> {
+        let mut desc = SessionDescription::parse(SdpType::Offer, sdp)
+            .or_else(|_| SessionDescription::parse(SdpType::Answer, sdp))
+            .ok()?;
+        let mut found_image = false;
+        for section in desc.media_sections.iter_mut() {
+            if section.kind == MediaKind::Image {
+                section.port = port;
+                section.connection = Some(rustrtc::sdp::connection_address(ip.parse().unwrap_or(core::net::IpAddr::V4(
+                    core::net::Ipv4Addr::UNSPECIFIED,
+                ))));
+                found_image = true;
+            }
+        }
+        if found_image {
+            Some(desc.to_sdp_string())
+        } else {
+            None
+        }
+    }
+
     pub fn build_codec_list_from_offer(
         offer_sdp: &str,
         preferred_codecs: &[CodecType],

@@ -222,6 +222,13 @@ pub struct TrunkConfig {
     pub media_mode: Option<MediaMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_policy: Option<VideoPolicy>,
+    /// Relay T.38 fax (the `m=image` UDPTL m-line) through this trunk's
+    /// anchored media: the PBX terminates both image m-lines on relay UDP
+    /// sockets and pumps datagrams between the far ends (the T.30 session
+    /// itself runs end to end). Unset/false strips the image m-line from
+    /// anchored answers (M0 safety — no relay, both ends stay on audio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t38_relay: Option<bool>,
     /// Per-trunk override for the IP advertised in SDP `c=`/`o=` lines and ICE
     /// candidates. When set, this trunk's legs use this address instead of the
     /// global `rtp_config.external_ip`. Useful when some trunks terminate on an
@@ -612,6 +619,7 @@ impl Default for TrunkConfig {
         Self {
             dest: String::new(),
             backup_dest: None,
+            t38_relay: None,
             outbound_proxy: None,
             username: None,
             auth_username: None,

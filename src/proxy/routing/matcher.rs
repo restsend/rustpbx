@@ -1629,6 +1629,9 @@ pub fn merge_trunk_media_hints(hints: &mut Option<DialplanHints>, trunk: &TrunkC
     if let Some(video_policy) = trunk.video_policy.clone() {
         hints.video_policy = Some(video_policy);
     }
+    if let Some(t38_relay) = trunk.t38_relay {
+        hints.t38_relay = Some(t38_relay);
+    }
     if let Some(recording) = trunk.recording.clone() {
         hints.recording = Some(recording);
     }

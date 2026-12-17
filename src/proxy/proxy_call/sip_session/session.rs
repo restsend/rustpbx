@@ -5076,13 +5076,14 @@ impl SipSession {
             offer_sdp.to_string()
         };
 
-        // M0 fax safety (DEC-6): the relayed re-INVITE offer must not carry a
-        // live T.38 image m-line into an anchored leg — the target would
-        // answer it while this PBX has no UDPTL relay (mode B pending). The
-        // image m-line goes inactive so the re-INVITE stays audio-only.
-        let offer_body = if !self.image_relay_enabled()
-            && let Some(stripped) =
-                crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(&offer_body)
+        // Mode B (DEC-6): rewrite the offer's image m-line to the TARGET
+        // side's relay socket; rewrite the ANSWER's image m-line back to the
+        // ORIGINAL side's socket. M0 stripping applies when the relay is off.
+        let offer_body = if self.image_relay_enabled() {
+            self.rewrite_image_relay_for(&offer_body, target_side == DialogSide::Caller)
+                .await
+        } else if let Some(stripped) =
+            crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(&offer_body)
         {
             stripped
         } else {
@@ -5099,7 +5100,18 @@ impl SipSession {
             .ok_or_else(|| anyhow!("{} timed out", method))?;
 
         let status = response.status_code.clone();
-        let answer_sdp = Self::extract_sdp(response.body());
+        let mut answer_sdp = Self::extract_sdp(response.body());
+        if let Some(ref mut sdp) = answer_sdp {
+            if self.image_relay_enabled() {
+                *sdp = self
+                    .rewrite_image_relay_for(sdp, target_side == DialogSide::Caller)
+                    .await;
+            } else if let Some(stripped) =
+                crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(sdp)
+            {
+                *sdp = stripped;
+            }
+        }
 
         // Persist the relayed negotiation on success, mirroring what the
         // initial INVITE flow stores. Without this, session-timer refreshes
@@ -10618,9 +10630,10 @@ if self.meta.transferred
             {
                 answer = stripped;
             }
-            if !self.image_relay_enabled()
-                && let Some(stripped) =
-                    crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(&answer)
+            if self.image_relay_enabled() {
+                answer = self.rewrite_image_relay_for(&answer, true).await;
+            } else if let Some(stripped) =
+                crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(&answer)
             {
                 answer = stripped;
             }
@@ -11495,6 +11508,58 @@ if self.meta.transferred
     /// Transport mode for the caller (UAS) leg, derived from the caller's offer
     /// so we answer with a matching media profile (e.g. answer an `RTP/SAVP`
     /// offer with `RTP/SAVP`, never downgrade SDES-SRTP to plain `RTP/AVP`).
+    /// Mode-B relay: rewrite `sdp`'s image m-line to this session's relay
+    /// socket (created on first use, one socket per side). `caller_side`
+    /// picks which of the two sockets the far end will talk to.
+    pub(crate) async fn rewrite_image_relay_for(
+        &mut self,
+        sdp: &str,
+        caller_side: bool,
+    ) -> String {
+        let relay = match self.media.t38_relay.clone() {
+            Some(relay) => relay,
+            None => {
+                let bind_ip = self
+                    .context
+                    .dialplan
+                    .media
+                    .bind_ip
+                    .clone()
+                    .and_then(|ip| ip.parse().ok())
+                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                let relay = match crate::proxy::proxy_call::sip_session::t38_relay::T38Relay::new(
+                    bind_ip,
+                    self.cancel_token.child_token(),
+                )
+                .await
+                {
+                    Ok(relay) => Arc::new(relay),
+                    Err(error) => {
+                        warn!(session_id = %self.id, %error, "t38 relay bind failed; stripping image m-line");
+                        return crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(sdp)
+                            .unwrap_or_else(|| sdp.to_string());
+                    }
+                };
+                self.media.t38_relay = Some(relay.clone());
+                relay
+            }
+        };
+        let port = if caller_side {
+            relay.caller_port()
+        } else {
+            relay.callee_port()
+        };
+        // Advertise the same IP the audio m-line already advertises (the
+        // relay socket binds the same reachability class).
+        let ip = sdp
+            .lines()
+            .find(|line| line.starts_with("c=IN IP4 "))
+            .and_then(|line| line.split("IN IP4 ").nth(1).map(str::to_string))
+            .unwrap_or_else(|| "0.0.0.0".to_string());
+        crate::media::negotiate::MediaNegotiator::rewrite_image_relay(sdp, &ip, port)
+            .unwrap_or_else(|| sdp.to_string())
+    }
+
     fn caller_transport_mode(&self) -> crate::media::TransportMode {
         if let Some(ref offer) = self.media.caller_offer {
             Self::sdp_transport_mode(offer)
@@ -12291,6 +12356,12 @@ if self.meta.transferred
         // until the session object is dropped — a leak window between cleanup
         // and Drop.
         self.cancel_token.cancel();
+        // The mode-B T.38 relay pump rides the session token's child, so the
+        // cancel above already stops it; aborting again is belt-and-braces
+        // for the sockets it holds.
+        if let Some(relay) = self.media.t38_relay.as_ref() {
+            relay.abort();
+        }
 
         // Stop inspection connections and emit transcript_ended.
         self.stop_live_quality("call_ended").await;
@@ -17364,9 +17435,9 @@ impl SipSession {
             {
                 answer = stripped;
             }
-            if !self.image_relay_enabled()
-                && let Some(stripped) = MediaNegotiator::strip_image_from_sdp(&answer)
-            {
+            if self.image_relay_enabled() {
+                answer = self.rewrite_image_relay_for(&answer, false).await;
+            } else if let Some(stripped) = MediaNegotiator::strip_image_from_sdp(&answer) {
                 answer = stripped;
             }
             peer.commit_local_answer(&answer, rustrtc::SdpType::Answer)

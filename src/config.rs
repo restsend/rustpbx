@@ -2740,6 +2740,8 @@ pub struct DialplanHints {
     pub media_mode: Option<MediaProxyMode>,
     /// Video policy from trunk config
     pub video_policy: Option<crate::proxy::routing::VideoPolicy>,
+    /// T.38 UDPTL relay (mode B) override from the trunk config.
+    pub t38_relay: Option<bool>,
     /// Per-trunk override for the advertised external IP (SDP c=/o= and ICE).
     pub external_ip: Option<String>,
     /// Per-trunk override for the local bind IP.

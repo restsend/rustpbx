@@ -115,12 +115,13 @@ impl SipSession {
         )
     }
 
-    /// M0 fax safety (DEC-6): the T.38 image m-line is never relayed yet —
-    /// the UDPTL relay (mode B) is not built, so anchored answers strip the
-    /// image m-line to port 0 and both ends stay on the negotiated audio
-    /// codec. Mode B flips this to config-driven.
+    /// Mode B fax relay (DEC-6): when the trunk enables `t38_relay`, the
+    /// `m=image` UDPTL m-line is terminated on PBX relay sockets and pumped
+    /// to the far end (the T.30 session runs end to end). Unset strips the
+    /// image m-line from anchored answers (M0 safety — both ends stay on the
+    /// negotiated audio codec).
     pub(crate) fn image_relay_enabled(&self) -> bool {
-        false
+        self.context.dialplan.media.t38_relay == Some(true)
     }
 
     pub(crate) fn video_caps_from_sdp(&self, sdp: &str) -> Vec<rustrtc::VideoCapability> {

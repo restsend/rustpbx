@@ -8,6 +8,7 @@ pub(crate) mod session_hold;
 pub(crate) mod session_media;
 pub(crate) mod session_app;
 pub(crate) mod session_recording;
+pub(crate) mod t38_relay;
 mod builtin_app_factory;
 mod realtime_bridge;
 pub(crate) mod session;

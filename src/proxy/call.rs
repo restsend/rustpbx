@@ -1586,6 +1586,9 @@ impl CallModule {
             if let Some(video_policy) = hints.video_policy {
                 dialplan.media.video_policy = Some(video_policy);
             }
+            if let Some(t38_relay) = hints.t38_relay {
+                dialplan.media.t38_relay = Some(t38_relay);
+            }
             if hints.network_profile_id.is_some()
                 || hints.external_ip.is_some()
                 || hints.bind_ip.is_some()

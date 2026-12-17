@@ -1190,6 +1190,8 @@ pub struct MediaConfig {
     pub enable_latching: bool,
     pub probation_max_packets: Option<u8>,
     /// Video policy: pass-through or strip video from SDP
+    /// T.38 UDPTL relay (mode B) override from the trunk config.
+    pub t38_relay: Option<bool>,
     pub video_policy: Option<VideoPolicy>,
     /// Emit low-level comfort noise instead of digital silence when a leg's
     /// egress has no source (defaults to true). Disable to keep true digital
@@ -1257,6 +1259,7 @@ impl Default for MediaConfig {
 impl MediaConfig {
     pub fn new() -> Self {
         Self {
+            t38_relay: None,
             proxy_mode: MediaProxyMode::Auto,
             external_ip: None,
             bind_ip: None,

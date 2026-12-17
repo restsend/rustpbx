@@ -442,6 +442,12 @@ type = "extension"
 # Set per-trunk via trunk.video_policy, or globally here.
 # video_policy = "pass_through"
 
+# T.38 fax relay (mode B, DEC-6): per-trunk `trunk.t38_relay = true` terminates
+# the `m=image` UDPTL m-line on PBX relay sockets and pumps datagrams between
+# the far ends (the T.30 session runs end to end; the PBX stays datagram-level).
+# Unset/false strips the image m-line from anchored answers (M0 safety): both
+# ends keep the negotiated audio codec instead of dying into a T.38 black hole.
+
 # ── Recording ─────────────────────────────────────────────────────────────────
 # [recording].enabled is the master switch for whether media is recorded.
 # `type` selects WHERE media is captured:

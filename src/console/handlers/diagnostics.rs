@@ -703,6 +703,7 @@ fn trunk_config_from_model(model: &sip_trunk::Model) -> Option<routing::TrunkCon
     Some(routing::TrunkConfig {
         refer_replaces: true,
         dest,
+        t38_relay: None,
         outbound_proxy: backup_dest.clone(),
         backup_dest,
         username: model.register_username.clone().filter(|user| !user.trim().is_empty())

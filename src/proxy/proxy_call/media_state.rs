@@ -1,4 +1,5 @@
 use crate::media::media_bridge::MediaBridge;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// Which external (WebSocket) media bridge a handle belongs to.
@@ -38,6 +39,10 @@ pub struct MediaState {
     pub callee_answer_sdp: Option<String>,
     pub bridge: Option<MediaBridge>,
     pub recording: crate::media::media_recorder::RecordingSession,
+    /// Mode-B T.38 UDPTL relay (DEC-6): both relay sockets plus the pump
+    /// task, created when the first image m-line is negotiated. Aborted at
+    /// session cleanup.
+    pub t38_relay: Option<Arc<crate::proxy::proxy_call::sip_session::t38_relay::T38Relay>>,
 }
 
 impl MediaState {
@@ -52,6 +57,7 @@ impl MediaState {
             callee_answer_sdp: None,
             bridge: None,
             recording: Default::default(),
+            t38_relay: None,
         }
     }
 }
