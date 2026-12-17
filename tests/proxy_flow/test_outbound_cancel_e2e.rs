@@ -560,6 +560,7 @@ async fn test_setup_answer_then_hangup_defers_caller_bye_until_ack() -> Result<(
             ..Default::default()
         },
         E2eTestServerInject {
+            realtime_presets: None,
             users,
             ..Default::default()
         },

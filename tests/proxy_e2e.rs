@@ -130,3 +130,5 @@ mod test_cluster_routing_user_data_e2e;
 mod test_prefix_routing_e2e;
 #[path = "proxy_e2e/test_fax_trunk_e2e.rs"]
 mod test_fax_trunk_e2e;
+#[path = "proxy_e2e/test_realtime_app_e2e.rs"]
+mod test_realtime_app_e2e;

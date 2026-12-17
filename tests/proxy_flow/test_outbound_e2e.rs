@@ -125,6 +125,7 @@ async fn test_outbound_enqueue_starts_queue_and_rings_agent() -> Result<()> {
         E2eTestServer::start_with_inject(
             cfg,
             E2eTestServerInject {
+            realtime_presets: None,
                 bans: None,
                 queue_enricher: None,
                 rwi_gateway: Some(gateway.clone()),
@@ -266,6 +267,7 @@ async fn test_outbound_click_to_dial_rings_own_phone_then_destination() -> Resul
         E2eTestServer::start_with_inject(
             cfg,
             E2eTestServerInject {
+            realtime_presets: None,
                 rwi_gateway: Some(gateway.clone()),
                 ..Default::default()
             },

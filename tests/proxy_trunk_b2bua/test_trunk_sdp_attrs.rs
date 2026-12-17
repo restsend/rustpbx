@@ -122,6 +122,7 @@ async fn run_trunk_call(
         E2eTestServer::start_with_inject(
             config,
             E2eTestServerInject {
+            realtime_presets: None,
                 register_acl: true,
                 ..Default::default()
             },

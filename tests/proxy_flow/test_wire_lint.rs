@@ -199,6 +199,7 @@ async fn wire_lint_refer_flow_carries_no_custom_headers() -> Result<()> {
         E2eTestServer::start_with_inject(
             config,
             E2eTestServerInject {
+            realtime_presets: None,
                 bans: None,
                 queue_enricher: None,
                 users,

@@ -263,6 +263,7 @@ async fn start_harness_with_trunk(
     E2eTestServer::start_with_inject(
         proxy_config,
         E2eTestServerInject {
+            realtime_presets: None,
             users,
             rwi_gateway: Some(gateway),
             // The trunk's TrunkContext is attached by the ACL module, which

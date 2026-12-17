@@ -36,6 +36,7 @@ async fn bad_credentials_ban_the_source_and_release_restores_service() {
     let server = E2eTestServer::start_with_inject(
         ProxyConfig::default(),
         E2eTestServerInject {
+            realtime_presets: None,
             bans: Some(store.clone()),
             ..Default::default()
         },

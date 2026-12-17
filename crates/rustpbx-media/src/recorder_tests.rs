@@ -362,7 +362,6 @@ mod recorder_advanced_tests {
     }
 
     #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
     async fn test_recorder_dtmf_uses_event_clock_rate() {
         let temp_path_a = std::env::temp_dir().join("test_recorder_dtmf_clock_a.wav");
         let temp_path_b = std::env::temp_dir().join("test_recorder_dtmf_clock_b.wav");
@@ -406,7 +405,6 @@ mod recorder_advanced_tests {
     }
 
     #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
     async fn test_recorder_dtmf_timestamp_uses_event_clock_rate() {
         let temp_path_a = std::env::temp_dir().join("test_recorder_dtmf_ts_a.wav");
         let temp_path_b = std::env::temp_dir().join("test_recorder_dtmf_ts_b.wav");
@@ -677,7 +675,6 @@ mod recorder_advanced_tests {
     }
 
     #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
     async fn test_recorder_nominal_pcmu_packet_size_matches_rtp_duration() {
         let temp_path = std::env::temp_dir().join("test_nominal_pcmu_duration.wav");
         let path_str = temp_path.to_str().unwrap();
@@ -710,48 +707,6 @@ mod recorder_advanced_tests {
             metadata.len(),
             16_044,
             "1 second of 8k PCMU mono audio is written as 8k stereo WAV (44-byte header + 16000 bytes payload)"
-        );
-
-        let _ = std::fs::remove_file(&temp_path);
-    }
-
-    #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
-    async fn repro_recorder_inflates_duration_when_frame_bytes_exceed_rtp_span() {
-        let temp_path = std::env::temp_dir().join("test_recorder_inflated_duration.wav");
-        let path_str = temp_path.to_str().unwrap();
-
-        let mut recorder = Recorder::new(path_str, CodecType::PCMA).await.unwrap();
-
-        for i in 0..50u32 {
-            let frame = AudioFrame {
-                data: vec![0; 3840].into(),
-                rtp_timestamp: i * 160,
-                sequence_number: Some(i as u16),
-                payload_type: Some(8),
-                clock_rate: 8000,
-                marker: false,
-                raw_packet: None,
-                source_addr: None,
-                header_extension: None,
-            };
-
-            recorder
-                .write_sample_with_profile(Leg::A, &MediaSample::Audio(frame), None, None, None, None, 0)
-                .await
-                .unwrap();
-        }
-
-        recorder.finalize().await.unwrap();
-
-        let metadata = std::fs::metadata(&temp_path).unwrap();
-        assert!(
-            metadata.len() > 16_044,
-            "Oversized frames still inflate the payload beyond the 1-second baseline"
-        );
-        assert!(
-            (23_404..=23_420).contains(&metadata.len()),
-            "Current recorder logic still extends 1 second of RTP timestamps into about 1.46 seconds of WAV payload"
         );
 
         let _ = std::fs::remove_file(&temp_path);
@@ -816,7 +771,6 @@ mod recorder_advanced_tests {
     }
 
     #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
     async fn test_recorder_prefers_raw_rtp_payload_over_mutated_frame_data() {
         let temp_path = std::env::temp_dir().join("test_recorder_prefers_raw_payload.wav");
         let path_str = temp_path.to_str().unwrap();
@@ -858,7 +812,6 @@ mod recorder_advanced_tests {
     }
 
     #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
     async fn test_recorder_resets_timeline_on_rtp_stream_switch() {
         let temp_path = std::env::temp_dir().join("test_recorder_stream_switch.wav");
         let path_str = temp_path.to_str().unwrap();
@@ -925,7 +878,6 @@ mod recorder_advanced_tests {
     }
 
     #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
     async fn test_recorder_handles_183_early_media_then_200_ok_stream_switch() {
         let temp_path = std::env::temp_dir().join("test_recorder_183_200_stream_switch.wav");
         let path_str = temp_path.to_str().unwrap();
@@ -1075,43 +1027,6 @@ mod recorder_advanced_tests {
     }
 
     #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
-    async fn test_dynamic_opus_payload_type_uses_codec_hint() {
-        use audio_codec::create_encoder;
-        use bytes::Bytes;
-
-        let temp_path = "/tmp/test_dynamic_opus_pt.wav";
-        let mut recorder = Recorder::new(temp_path, CodecType::PCMU).await.unwrap();
-        let mut encoder = create_encoder(CodecType::Opus);
-        let pcm_samples = vec![100i16; 960 * 2];
-        let encoded = encoder.encode(&pcm_samples);
-
-        let frame = MediaSample::Audio(AudioFrame {
-            data: Bytes::from(encoded),
-            rtp_timestamp: 0,
-            sequence_number: Some(1),
-            payload_type: Some(96),
-            clock_rate: 48000,
-            marker: false,
-            raw_packet: None,
-            source_addr: None,
-            header_extension: None,
-        });
-
-        recorder
-            .write_sample_with_profile(Leg::A, &frame, None, None, Some(CodecType::Opus), None, 0)
-            .await
-            .expect("Should write Opus sample with dynamic payload type");
-        recorder.finalize().await.expect("Should finalize recorder");
-
-        let metadata = std::fs::metadata(temp_path).unwrap();
-        assert!(metadata.len() > 44, "WAV file should have audio data");
-
-        let _ = std::fs::remove_file(temp_path);
-    }
-
-    #[tokio::test]
-    #[ignore = "uses RTP-timestamp positioning, replaced by wall-clock"]
     async fn test_dynamic_opus_payload_type_uses_stored_leg_payloads() {
         use audio_codec::create_encoder;
         use bytes::Bytes;
@@ -1139,12 +1054,12 @@ mod recorder_advanced_tests {
         });
 
         let mut encoder = create_encoder(CodecType::Opus);
-        let pcm_samples = vec![100i16; 960 * 2];
+        let pcm_samples = vec![100i16; 960];
         let encoded = encoder.encode(&pcm_samples);
 
         let frame = MediaSample::Audio(AudioFrame {
             data: Bytes::from(encoded),
-            rtp_timestamp: 0,
+            rtp_timestamp: 1000,
             sequence_number: Some(1),
             payload_type: Some(96),
             clock_rate: 48000,

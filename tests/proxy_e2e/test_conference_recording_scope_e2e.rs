@@ -106,6 +106,7 @@ async fn conference_under(scopes: &[(&str, bool)]) -> (Arc<E2eTestServer>, Sessi
         E2eTestServer::start_with_inject(
             config,
             E2eTestServerInject {
+            realtime_presets: None,
                 bans: None,
                 queue_enricher: None,
                 users,

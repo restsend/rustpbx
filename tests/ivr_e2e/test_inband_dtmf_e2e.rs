@@ -232,6 +232,7 @@ async fn start_harness(capture: &WebhookCapture, ivr_file: &Path) -> Result<E2eT
     E2eTestServer::start_with_inject(
         proxy_config,
         E2eTestServerInject {
+            realtime_presets: None,
             users,
             rwi_gateway: Some(gateway),
             // `inband_dtmf` defaults to `off` (2c2aa574); this scenario needs

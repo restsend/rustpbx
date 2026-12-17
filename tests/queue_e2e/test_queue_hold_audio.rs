@@ -152,6 +152,7 @@ async fn test_queue_custom_hold_audio_reaches_caller_and_loops() -> Result<()> {
             &hold_audio,
         ),
         E2eTestServerInject {
+            realtime_presets: None,
             bans: None,
             queue_enricher: None,
             users: vec![SipUser {

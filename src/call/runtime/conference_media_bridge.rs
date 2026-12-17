@@ -1542,7 +1542,7 @@ mod resampler_probe_tests {
     /// debug-only pass does not prove the release path. Run with:
     /// cargo test --release resampler_probe -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "release-mode diagnostic probe (SIMD dispatch differs from debug): run explicitly with cargo test --release resampler_probe -- --ignored --nocapture"]
     fn resampler_probe() {
         use crate::call::runtime::resample_fir_into;
         let mut r: Option<(u32, u32, audio_codec::BoxedResampler)> = None;

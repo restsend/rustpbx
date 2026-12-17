@@ -1265,6 +1265,7 @@ async fn test_originate_agent_click_to_call_emits_agent_attributed_call_events()
     let mut tap = gateway.read().subscribe_events();
 
     let inject = E2eTestServerInject {
+            realtime_presets: None,
             queue_enricher: None,
         session_hook: Some(hook),
         agent_registry: Some(adapter),
@@ -3479,6 +3480,7 @@ async fn test_rwi_app_chain_conference_joins_mixer_and_exchanges_audio() {
 
     let gateway: Arc<RwLock<RwiGateway>> = Arc::new(RwLock::new(RwiGateway::new()));
     let inject = E2eTestServerInject {
+            realtime_presets: None,
         rwi_gateway: Some(gateway.clone()),
         ..Default::default()
     };
@@ -3677,6 +3679,7 @@ async fn test_rwi_supervisor_listen_cross_session_preserves_call_audio_and_mutes
 
     let gateway: Arc<RwLock<RwiGateway>> = Arc::new(RwLock::new(RwiGateway::new()));
     let inject = E2eTestServerInject {
+            realtime_presets: None,
         rwi_gateway: Some(gateway.clone()),
         ..Default::default()
     };

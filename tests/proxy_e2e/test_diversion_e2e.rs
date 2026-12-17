@@ -235,6 +235,7 @@ async fn call_forward_on_busy_appends_diversion_hop() -> Result<()> {
         E2eTestServer::start_with_inject(
             config,
             E2eTestServerInject {
+            realtime_presets: None,
                 users: vec![
                     SipUser {
                         id: 1,
