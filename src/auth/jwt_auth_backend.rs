@@ -104,6 +104,7 @@ impl AuthBackend for JwtAuthBackend {
             Err(e) => {
                 warn!(
                     reason = %e,
+                    carrier,
                     secret_fingerprint = %self.validator.secret_fingerprint(),
                     "JWT validation rejected a token"
                 );
@@ -116,6 +117,7 @@ impl AuthBackend for JwtAuthBackend {
             None => {
                 warn!(
                     reason = "missing_user_id",
+                    carrier,
                     secret_fingerprint = %self.validator.secret_fingerprint(),
                     "JWT valid but missing user_id claim"
                 );

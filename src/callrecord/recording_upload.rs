@@ -577,7 +577,6 @@ impl PendingTraceBatch {
         let Some(db) = db else {
             return;
         };
-        let count = entries.len();
         // The persisted trace may be a sealed whole-trace envelope: the row-locked
         // compose decodes it, appends, and re-seals through the field cipher.
         for (call_id, events) in entries {
@@ -3996,20 +3995,12 @@ mod tests {
 
     async fn stored_trace(db: &DatabaseConnection, call_id: &str) -> Vec<serde_json::Value> {
         let row = stored_row(db, call_id).await;
-        let out = row
+        row
             .metadata
             .as_ref()
             .and_then(|meta| meta.get("trace").cloned())
             .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
-        let _ = crate::models::call_record::append_call_trace(
-            db,
-            call_id,
-            vec![serde_json::json!({"code": "probe.manual", "message": "m"})],
-        )
-        .await;
-        let row2 = stored_row(db, call_id).await;
-        out
+            .unwrap_or_default()
     }
 
     fn trace_entry<'a>(trace: &'a [serde_json::Value], code: &str) -> &'a serde_json::Value {
