@@ -2816,12 +2816,34 @@ fn build_error_payload(metadata: Option<&Value>) -> Value {
     })
 }
 
+fn mask_json_string_leaves(value: &mut Value, masker: &rustpbx_crypto::masking::DefaultMasker) {
+    match value {
+        Value::String(text) => {
+            *text = masker.mask(text);
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                mask_json_string_leaves(item, masker);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                mask_json_string_leaves(item, masker);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Extract the call trace timeline from `metadata["trace"]` (a JSON array of
 /// [`crate::call_errors::TraceEvent`] objects). Returns the array, or `Null`
 /// when absent. Only surfaced on the detail page trace tab. Number-bearing
-/// leaves (`detail.callee`, and any string leaf when display masking is on)
-/// are masked here — UI display is the only place masking applies.
-fn build_trace_payload(metadata: Option<&Value>, masker: Option<&rustpbx_crypto::masking::DefaultMasker>) -> Value {
+/// leaves (`detail` subtree and `message`, when display masking is on) are
+/// masked here — UI display is the only place masking applies.
+fn build_trace_payload(
+    metadata: Option<&Value>,
+    masker: Option<&rustpbx_crypto::masking::DefaultMasker>,
+) -> Value {
     let mut trace = metadata
         .and_then(|value| value.as_object())
         .and_then(|meta| meta.get("trace"))
@@ -2829,11 +2851,11 @@ fn build_trace_payload(metadata: Option<&Value>, masker: Option<&rustpbx_crypto:
         .unwrap_or(Value::Null);
     if let (Some(masker), Some(events)) = (masker, trace.as_array_mut()) {
         for event in events.iter_mut() {
-            if let Some(detail) = event.get_mut("detail").and_then(|d| d.as_object_mut()) {
-                if let Some(callee) = detail.get_mut("callee").and_then(|c| c.as_str()) {
-                    let masked = masker.mask(callee);
-                    detail.insert("callee".to_string(), Value::String(masked));
-                }
+            if let Some(detail) = event.get_mut("detail") {
+                mask_json_string_leaves(detail, masker);
+            }
+            if let Some(message) = event.get_mut("message") {
+                mask_json_string_leaves(message, masker);
             }
         }
     }
@@ -5023,6 +5045,41 @@ pub(crate) mod tests {
         // No trace -> Null
         let no_trace = build_trace_payload(Some(&json!({ "error_code": "proxy.callee_offline" })), None);
         assert!(no_trace.is_null());
+    }
+
+    #[test]
+    fn build_trace_payload_masks_all_number_bearing_detail_leaves() {
+        let meta = json!({
+            "trace": [
+                {
+                    "kind": "dialplan",
+                    "message": "Dialing sip:13812348000@pbx.local",
+                    "detail": {
+                        "direction": "inbound",
+                        "caller": "13900001234",
+                        "callee": "sip:13812348000@10.0.0.1",
+                        "extension": "1001",
+                        "targets": [
+                            { "aor": "sip:13711112222@10.0.0.2:5060", "trunk": "carrier-a" }
+                        ]
+                    }
+                }
+            ]
+        });
+        let masker = rustpbx_crypto::masking::DefaultMasker;
+        let masked = build_trace_payload(Some(&meta), Some(&masker));
+        let ev = &masked.as_array().unwrap()[0];
+        assert_eq!(ev["kind"], "dialplan");
+        assert_eq!(ev["message"], "Dialing sip:138****8000@pbx.local");
+        assert_eq!(ev["detail"]["direction"], "inbound");
+        assert_eq!(ev["detail"]["caller"], "139****1234");
+        assert_eq!(ev["detail"]["callee"], "sip:138****8000@10.0.0.1");
+        assert_eq!(ev["detail"]["extension"], "1001");
+        assert_eq!(
+            ev["detail"]["targets"][0]["aor"],
+            "sip:137****2222@10.0.0.2:5060"
+        );
+        assert_eq!(ev["detail"]["targets"][0]["trunk"], "carrier-a");
     }
 
     #[tokio::test]
