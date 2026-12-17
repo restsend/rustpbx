@@ -30,6 +30,10 @@ pub struct Model {
     pub call_forwarding_mode: Option<String>,
     pub call_forwarding_destination: Option<String>,
     pub call_forwarding_timeout: Option<i32>,
+    /// Do-Not-Disturb, set through the REST API or the console. Persistent,
+    /// unlike the volatile presence status it is projected into.
+    #[sea_orm(default_value = false)]
+    pub do_not_disturb: bool,
     #[sea_orm(column_type = "DateTime")]
     pub registered_at: Option<DateTimeUtc>,
     pub notes: Option<String>,
@@ -139,6 +143,7 @@ impl MigrationTrait for Migration {
                     .col(string_len_null(Column::CallForwardingMode, 32))
                     .col(string_len_null(Column::CallForwardingDestination, 160))
                     .col(integer_null(Column::CallForwardingTimeout))
+                    .col(boolean(Column::DoNotDisturb).default(false))
                     .col(timestamp_null(Column::RegisteredAt))
                     .col(text_null(Column::Notes))
                     .col(timestamp(Column::CreatedAt).default(Expr::current_timestamp()))

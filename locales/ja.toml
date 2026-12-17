@@ -326,6 +326,8 @@ portal_login_hint = "ソフトフォンや Web クライアントからのサイ
 voicemail_hint = "応答のなかった通話に対して、ボイスメールの録音を許可します。"
 public_calls_hint = "匿名の SIP INVITE がこの内線に到達することを許可します。"
 public_calls_note = "外部からの着信を許可していても、登録には認証情報が必要です。"
+do_not_disturb = "おやすみモード"
+dnd_hint = "プレゼンス「dnd」として表示されます。dnd_action = \"busy\" の場合、直接の着信は呼び出さずに話中になります。電話機の再起動後も保持されます。"
 forwarding_configure_hint = "転送先とタイムアウトを設定します。転送がオフの場合、無効な項目は無視されます。"
 forwarding_disabled_hint = "転送先を設定するには、上の転送モードを有効にしてください。"
 destination_type = "宛先の種類"
