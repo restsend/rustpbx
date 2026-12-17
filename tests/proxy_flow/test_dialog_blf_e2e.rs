@@ -242,3 +242,80 @@ async fn dialog_subscribe_without_a_compatible_accept_is_not_acceptable() -> Res
     server.stop();
     Ok(())
 }
+
+/// The caller hangs up while the callee rings: once the session is gone the
+/// callee's BLF must not show it ringing. Teardown used to report the still
+/// ringing callee leg again after the session had already ended its
+/// dialogs, and nothing ever ended that report.
+#[tokio::test]
+async fn cancelled_call_does_not_keep_the_callee_ringing() -> Result<()> {
+    use crate::common::rtp_utils::RtpReceiver;
+    use crate::common::test_helpers::make_sdp;
+    use crate::common::test_ua::TestUaEvent;
+    use crate::common::wait::{wait_for_value, wait_until};
+    use rustpbx::proxy::dialog_event::DialogInfoState;
+
+    let _ = tracing_subscriber::fmt::try_init();
+    let server = blf_server().await?;
+    let alice = server.create_ua("alice").await?;
+    let bob = server.create_ua("bob").await?;
+    let rtp = RtpReceiver::bind(0).await?;
+    let events = server.server_ref.presence_manager.dialog_events().clone();
+    let open_dialogs = || {
+        events
+            .dialogs_of("bob")
+            .into_iter()
+            .filter(|entry| entry.dialog.state != DialogInfoState::Terminated)
+            .count()
+    };
+
+    let call = alice.make_call("bob", Some(make_sdp(rtp.port()?)));
+    let cancel = async {
+        let bob_id = wait_for_value(TIMEOUT, || async {
+            bob.process_dialog_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|event| match event {
+                    TestUaEvent::IncomingCall(id, _) => Some(id),
+                    _ => None,
+                })
+        })
+        .await
+        .expect("callee should receive the INVITE");
+        bob.send_ringing(&bob_id, None).await?;
+        let alice_id = wait_for_value(TIMEOUT, || async {
+            alice
+                .process_dialog_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|event| match event {
+                    TestUaEvent::CallRinging(id) => Some(id),
+                    _ => None,
+                })
+        })
+        .await
+        .expect("caller should hear ringing");
+        wait_until(TIMEOUT, || async { open_dialogs() == 1 })
+            .await
+            .expect("the ringing callee is reported");
+        tokio::time::timeout(TIMEOUT, alice.cancel_call(&alice_id)).await??;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, cancel) = tokio::join!(tokio::time::timeout(TIMEOUT * 3, call), cancel);
+    cancel?;
+    assert_eq!(
+        result?.unwrap_err().to_string(),
+        "Call failed: 487 Request Terminated"
+    );
+
+    wait_until(TIMEOUT, || async {
+        server.server_ref.active_call_registry.count() == 0
+    })
+    .await
+    .expect("the session is torn down");
+    assert_eq!(open_dialogs(), 0, "no dialog of bob outlives the session");
+    server.stop();
+    Ok(())
+}
