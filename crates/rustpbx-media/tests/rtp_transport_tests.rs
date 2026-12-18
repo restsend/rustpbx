@@ -2303,8 +2303,8 @@ async fn reinvite_profile_resyncs_egress_codec_and_sender_pt() {
 
 #[tokio::test]
 async fn reinvite_with_same_codec_rebuilds_relay_payload_mapping() {
-    // The default harness installs a video sender. Start with audio-only
-    // legs so a relay rearm requesting video has to wait for a transport.
+    // Start with audio-only legs so a same-peer rearm requesting unconfigured
+    // video fails fast without tearing down the active audio route.
     let codec = MediaNegotiator::codec_info_for_type(CodecType::Opus);
     let config = LegConfig {
         codecs: vec![codec.clone()],
@@ -2330,28 +2330,34 @@ async fn reinvite_with_same_codec_rebuilds_relay_payload_mapping() {
     let initial = test_b.recv_audio(2000).await.expect("original relay packet");
     assert_eq!(initial.payload_type, Some(original.payload_type));
 
-    // A rearm that adds video can wait for its transport even though the
-    // existing audio route is ready. Keep sending audio over that route.
+    // A same-peer rearm requesting an unconfigured video transport fails fast
+    // without tearing down the active audio route.
     let before = {
-        let rearm = leg_b.set_egress_source(EgressSource::RewriteRelay {
-            peer_pc: leg_a.pc().clone(),
-            options: Default::default(),
-            routes: vec![
-                (rustrtc::MediaKind::Audio, Vec::new()),
-                (rustrtc::MediaKind::Video, Vec::new()),
-            ],
-            on_arm_failed: None,
-        });
-        tokio::pin!(rearm);
-        tokio::select! {
-            biased;
-            result = &mut rearm => panic!("expected the video transport to still be pending: {result:?}"),
-            _ = tokio::task::yield_now() => {}
-        }
+        let rearm = leg_b
+            .set_egress_source(EgressSource::RewriteRelay {
+                peer_pc: leg_a.pc().clone(),
+                options: Default::default(),
+                routes: vec![
+                    (rustrtc::MediaKind::Audio, Vec::new()),
+                    (rustrtc::MediaKind::Video, Vec::new()),
+                ],
+                on_arm_failed: None,
+            })
+            .await;
+        assert!(
+            rearm.is_err(),
+            "expected rearm with unconfigured video transport to fail fast"
+        );
         test_a.send_audio(voice[0].clone(), 960);
-        let during = test_b.recv_audio(2000).await.expect("relay packet while video is pending");
+        let during = test_b
+            .recv_audio(2000)
+            .await
+            .expect("relay packet after failed video rearm");
         assert_eq!(during.payload_type, initial.payload_type);
-        assert_eq!(during.sequence_number, initial.sequence_number.map(|seq| seq.wrapping_add(1)));
+        assert_eq!(
+            during.sequence_number,
+            initial.sequence_number.map(|seq| seq.wrapping_add(1))
+        );
         during
     };
 
