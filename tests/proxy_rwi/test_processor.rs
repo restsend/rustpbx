@@ -1313,16 +1313,15 @@ async fn test_originate_provisionals_emit_call_ringing_with_early_media_flag() {
     use crate::common::e2e_test_server::{E2eTestServer, E2eTestServerInject};
     use crate::common::rtp_utils::RtpPacket;
     use futures::StreamExt;
-    use rustpbx::call::quality::{QualityConfig, QualityStartWhen};
+    use rustpbx::call::quality::QualityConfig;
     use crate::common::test_ua::TestUaEvent;
     use rustpbx::config::ProxyConfig;
 
     let quality_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = ProxyConfig {
-        quality: Some(QualityConfig {
+        early_quality: Some(QualityConfig {
             enabled: true,
             url: format!("ws://{}", quality_listener.local_addr().unwrap()),
-            start_when: QualityStartWhen::EarlyMedia,
             ..Default::default()
         }),
         ..Default::default()

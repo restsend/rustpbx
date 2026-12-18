@@ -2167,6 +2167,9 @@ pub struct ProxyConfig {
     /// External realtime inspection service; offline transcript addon is independent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<crate::call::quality::QualityConfig>,
+    /// Separate 183 early-media realtime inspection service (starts on 183, stops on 200 OK).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_quality: Option<crate::call::quality::QualityConfig>,
     #[serde(default = "default_generated_config_dir")]
     pub generated_dir: String,
     #[serde(default)]
@@ -3121,6 +3124,7 @@ impl Default for ProxyConfig {
             ivr_fallback: None,
             recording: None,
             quality: None,
+            early_quality: None,
             generated_dir: default_generated_config_dir(),
             generated_db: false,
             nat_fix: true,

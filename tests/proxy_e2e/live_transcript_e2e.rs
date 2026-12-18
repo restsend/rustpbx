@@ -72,6 +72,13 @@ impl Drop for TestEnv {
 }
 
 async fn start_transcript_server(remote: QualityConfig) -> Result<TestEnv> {
+    start_transcript_server_opts(Some(remote), None).await
+}
+
+async fn start_transcript_server_opts(
+    quality: Option<QualityConfig>,
+    early_quality: Option<QualityConfig>,
+) -> Result<TestEnv> {
     let port = portpicker::pick_unused_port().unwrap_or(15080);
     let mut proxy_config = test_helpers::test_proxy_config(port);
     // All: anchor media through the MediaBridge — transcription taps decoded
@@ -79,7 +86,8 @@ async fn start_transcript_server(remote: QualityConfig) -> Result<TestEnv> {
     proxy_config.media_proxy = MediaProxyMode::All;
     proxy_config.ensure_user = Some(false);
     proxy_config.enable_latching = false;
-    proxy_config.quality = Some(remote);
+    proxy_config.quality = quality;
+    proxy_config.early_quality = early_quality;
 
     let gateway: RwiGatewayRef = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
 
@@ -870,16 +878,24 @@ async fn test_quality_service_messages_keep_both_sides_alive() -> Result<()> {
     Ok(())
 }
 
-/// Provisional SDP starts inspection only when opted in; answer never duplicates it.
+/// Provisional SDP starts inspection only when `early_quality` is enabled;
+/// post-answer `quality` waits for 200 OK, and `early_quality` stops on 200 OK.
 #[tokio::test]
 async fn test_quality_start_when_early_media_or_accepted() -> Result<()> {
-    use rustpbx::call::quality::{QualitySides, QualityStartWhen};
-    for start_when in [QualityStartWhen::default(), QualityStartWhen::EarlyMedia] {
+    use rustpbx::call::quality::QualitySides;
+    for early_only in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let env = start_transcript_server(QualityConfig {
-            url: format!("ws://{}", listener.local_addr()?), enabled: true,
-            sides: QualitySides::Callee, start_when, ..Default::default()
-        }).await?;
+        let cfg = QualityConfig {
+            url: format!("ws://{}", listener.local_addr()?),
+            enabled: true,
+            sides: QualitySides::Callee,
+            ..Default::default()
+        };
+        let env = if early_only {
+            start_transcript_server_opts(None, Some(cfg)).await?
+        } else {
+            start_transcript_server(cfg).await?
+        };
         let alice = Arc::new(create_ua(env.port, "alice", "password123").await?);
         let bob = create_ua(env.port, "bob", "password456").await?;
         let mut tap = env.gateway.read().subscribe_events();
@@ -902,20 +918,19 @@ async fn test_quality_start_when_early_media_or_accepted() -> Result<()> {
             "plain ringing must not start quality");
         let sdp = test_helpers::pcmu_sdp("127.0.0.1", 21010);
         bob.send_ringing(&dialog, Some(sdp.clone())).await?;
-        if start_when == QualityStartWhen::EarlyMedia {
+        if early_only {
             wait_for_event(&mut tap, |e| e.event_type == "transcript_started", Duration::from_secs(5)).await
-                .expect("early media must start inspection before answer");
+                .expect("early_quality must start inspection before answer");
             assert!(!calling.is_finished(), "call must still be unanswered");
         } else {
             assert!(wait_for_event(&mut tap, |e| e.event_type == "transcript_started", Duration::from_millis(300)).await.is_none(),
-                "default policy must wait for answer");
+                "post-answer quality must wait for answer");
             assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
         }
-        // In early-media mode verify the actual WebSocket starts before answering.
-        if start_when == QualityStartWhen::Accepted {
+        if !early_only {
             bob.answer_call(&dialog, Some(sdp.clone())).await?;
             wait_for_event(&mut tap, |e| e.event_type == "transcript_started", Duration::from_secs(5)).await
-                .expect("default policy starts on answer");
+                .expect("post-answer quality starts on answer");
         }
         let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
         let mut ws = tokio_tungstenite::accept_async(socket).await?;
@@ -923,12 +938,14 @@ async fn test_quality_start_when_early_media_or_accepted() -> Result<()> {
         let start: serde_json::Value = serde_json::from_str(message.to_text()?)?;
         assert_eq!(start["type"], "start");
         assert_eq!(start["side"], "callee");
-        if start_when == QualityStartWhen::EarlyMedia {
+        if early_only {
             bob.answer_call(&dialog, Some(sdp)).await?;
+            wait_for_event(&mut tap, |e| e.event_type == "transcript_ended", Duration::from_secs(5)).await
+                .expect("early_quality must stop on 200 OK");
         }
         tokio::time::timeout(Duration::from_secs(5), calling).await???;
         assert!(wait_for_event(&mut tap, |e| e.event_type == "transcript_started", Duration::from_millis(300)).await.is_none(),
-            "answer must not restart inspection");
+            "answer must not open a duplicate quality connection");
         assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(),
             "answer must not open a duplicate quality connection");
         alice.stop();

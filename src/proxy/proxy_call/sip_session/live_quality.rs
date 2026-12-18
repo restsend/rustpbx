@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use tokio_util::sync::CancellationToken;
 
 use super::SipSession;
-use crate::call::quality::{QualitySide, TranscriptSegment};
+use crate::call::quality::{QualityPhase, QualitySide, TranscriptSegment};
 use crate::media::media_bridge::LegSide;
 use crate::rwi::{TranscriptEnded, TranscriptFinal, TranscriptSegmentEvent, TranscriptStarted};
 
@@ -57,11 +57,26 @@ impl LiveQuality {
     }
 
     async fn stop_all(&mut self) {
+        self.cancel.cancel();
         for conn in self.connections.drain(..) {
-            conn.cancel.cancel();
             let _ = tokio::time::timeout(Duration::from_secs(2), conn.task).await;
         }
     }
+
+    /// Cancel all connections immediately without blocking on their WS close
+    /// handshakes (used on 183 -> 200 OK transition so answer setup never stalls).
+    fn stop_detached(&mut self) {
+        self.cancel.cancel();
+        self.connections.clear();
+    }
+}
+
+/// How a quality connection acts when the service sends `{"type": "hangup", ...}`.
+#[derive(Debug, Clone)]
+struct QualityHangupPolicy {
+    hangup_reason: crate::callrecord::CallRecordHangupReason,
+    reject_code: Option<u16>,
+    phase: QualityPhase,
 }
 
 /// Owns the decoded allocation for the WebSocket's PCM16LE byte view.
@@ -104,6 +119,10 @@ struct ServiceHangupDetail {
     reason: String,
     side: QualitySide,
     detail: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<QualityPhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reject_code: Option<u16>,
 }
 
 /// Wire responses contain no side; the connection carries it alongside the event.
@@ -236,8 +255,8 @@ fn dispatch_quality_command(
 }
 
 impl SipSession {
-    /// Connect the effective per-call quality endpoint and attach decoded PCM taps.
-    pub(super) async fn start_live_quality(&mut self) -> Result<Vec<QualitySide>> {
+    /// Connect the effective per-call quality endpoint for `phase` and attach decoded PCM taps.
+    pub(super) async fn start_quality(&mut self, phase: QualityPhase) -> Result<Vec<QualitySide>> {
         // Explicit commands on a cluster child leg fail with a clear reason —
         // the root session at the dispatching node owns the inspection.
         if self
@@ -249,28 +268,42 @@ impl SipSession {
         {
             bail!("cluster child leg: quality inspection is owned by the root session");
         }
-        if self.live_quality.is_some() {
-            bail!("quality inspection already running");
+        if self.quality_slot_mut(phase).is_some() {
+            bail!("quality inspection already running ({phase:?})");
         }
-        let (config, routing) = self.effective_quality_config()?;
-        let target = quality_target_legs(&config.sides);
-        self.live_quality = Some(LiveQuality {
+        let (config, routing) = self.effective_quality_config(phase)?;
+        let target: &[LegSide] = match phase {
+            QualityPhase::Accepted => quality_target_legs(&config.sides),
+            // Early media is hardcoded to the single dialed callee leg
+            // (`LegSide::B` for B2BUA calls; `LegSide::A` for UAC originate).
+            QualityPhase::EarlyMedia => {
+                if self.primary_leg_uac {
+                    &[LegSide::A]
+                } else {
+                    &[LegSide::B]
+                }
+            }
+        };
+        *self.quality_slot_mut(phase) = Some(LiveQuality {
             cancel: self.cancel_token.child_token(),
             connections: Vec::new(),
         });
-        let sides = match self.apply_quality_sides(&config, routing, target).await {
+        let sides = match self
+            .apply_quality_sides(phase, &config, routing, target)
+            .await
+        {
             Ok(sides) => sides,
             Err(error) => {
                 // Tear the skeleton down so a later start can retry cleanly.
-                self.live_quality.take();
+                self.quality_slot_mut(phase).take();
                 return Err(error);
             }
         };
         if sides.is_empty() {
             // Drop cancels the parent token; no connections were spawned.
-            self.live_quality.take();
+            self.quality_slot_mut(phase).take();
             return Err(anyhow!(
-                "no leg with negotiated media for quality inspection"
+                "no leg with negotiated media for quality inspection ({phase:?})"
             ));
         }
         self.emit_transcript_rwi_event(&TranscriptStarted {
@@ -281,41 +314,73 @@ impl SipSession {
         Ok(sides)
     }
 
-    /// Effective per-call quality settings: endpoint config overlaid with the
-    /// routing addon's per-call plan, validated.
+    /// Connect the post-answer quality endpoint (used by explicit admin commands).
+    pub(super) async fn start_live_quality(&mut self) -> Result<Vec<QualitySide>> {
+        self.start_quality(QualityPhase::Accepted).await
+    }
+
+    /// Load `[proxy.quality]` / `[proxy.early_quality]` overlaid with its
+    /// per-call routing plan (`QualityPlan` / `EarlyQualityPlan`).
+    pub(super) fn load_quality_config(
+        &self,
+        phase: QualityPhase,
+    ) -> (
+        crate::call::quality::QualityConfig,
+        crate::call::quality::QualityRoutingContext,
+    ) {
+        let proxy_cfg = self.server.proxy_config.load();
+        let mut config = match phase {
+            QualityPhase::Accepted => proxy_cfg.quality.clone(),
+            QualityPhase::EarlyMedia => proxy_cfg.early_quality.clone(),
+        }
+        .unwrap_or_default();
+        let mut routing = crate::call::quality::QualityRoutingContext::default();
+        let plan = match phase {
+            QualityPhase::Accepted => self
+                .context
+                .dialplan
+                .extensions
+                .get::<crate::call::quality::QualityPlan>(),
+            QualityPhase::EarlyMedia => self
+                .context
+                .dialplan
+                .extensions
+                .get::<crate::call::quality::EarlyQualityPlan>()
+                .map(|p| &p.0),
+        };
+        if let Some(plan) = plan {
+            config.apply(plan);
+            routing = plan.routing.clone();
+        }
+        (config, routing)
+    }
+
+    /// Validated quality settings for the given phase (`Accepted` or `EarlyMedia`).
     fn effective_quality_config(
         &self,
+        phase: QualityPhase,
     ) -> Result<(
         crate::call::quality::QualityConfig,
         crate::call::quality::QualityRoutingContext,
     )> {
-        let mut config = self
-            .server
-            .proxy_config
-            .load()
-            .quality
-            .clone()
-            .unwrap_or_default();
-        let mut routing = crate::call::quality::QualityRoutingContext::default();
-        if let Some(plan) = self
-            .context
-            .dialplan
-            .extensions
-            .get::<crate::call::quality::QualityPlan>()
-        {
-            config.apply(plan);
-            routing = plan.routing.clone();
-        }
+        let (config, routing) = self.load_quality_config(phase);
         if !config.enabled {
-            bail!("quality disabled for this call");
+            bail!("quality disabled for this call ({phase:?})");
         }
         if config.url.is_empty() {
-            bail!("quality service not configured ([proxy.quality])");
+            bail!("quality service not configured ({phase:?})");
         }
         anyhow::ensure!(
             config.receive_timeout_secs > 0,
             "quality receive_timeout_secs must be positive"
         );
+        if phase == QualityPhase::EarlyMedia {
+            let reject_code = config.effective_early_reject_code();
+            anyhow::ensure!(
+                (400..=699).contains(&reject_code),
+                "early quality reject_code must be a 4xx-6xx SIP status code"
+            );
+        }
         let url = url::Url::parse(&config.url)?;
         if !matches!(url.scheme(), "ws" | "wss") {
             bail!("quality URL must use ws or wss");
@@ -332,10 +397,18 @@ impl SipSession {
         if self.live_quality.is_none() {
             bail!("quality inspection is not running");
         }
-        let (config, routing) = self.effective_quality_config()?;
+        let (config, routing) = self.effective_quality_config(QualityPhase::Accepted)?;
         let target = quality_target_legs(&sides);
-        self.apply_quality_sides(&config, routing, target).await?;
+        self.apply_quality_sides(QualityPhase::Accepted, &config, routing, target)
+            .await?;
         Ok(())
+    }
+
+    fn quality_slot_mut(&mut self, slot: QualityPhase) -> &mut Option<LiveQuality> {
+        match slot {
+            QualityPhase::Accepted => &mut self.live_quality,
+            QualityPhase::EarlyMedia => &mut self.early_quality,
+        }
     }
 
     /// Diff the connection set toward `target` legs. Missing media peers are
@@ -343,10 +416,17 @@ impl SipSession {
     /// can be retried as the call progresses.
     async fn apply_quality_sides(
         &mut self,
+        slot: QualityPhase,
         config: &crate::call::quality::QualityConfig,
         routing: crate::call::quality::QualityRoutingContext,
         target: &[LegSide],
     ) -> Result<Vec<QualitySide>> {
+        let hangup_policy = QualityHangupPolicy {
+            hangup_reason: config.effective_hangup_reason(),
+            reject_code: (slot == QualityPhase::EarlyMedia)
+                .then(|| config.effective_early_reject_code()),
+            phase: slot,
+        };
         let mut request = config.url.as_str().into_client_request()?;
         for (name, value) in &config.headers {
             request
@@ -363,7 +443,7 @@ impl SipSession {
         // Phase 1: stop removed sides, plan the missing ones (parent token
         // children so a whole-teardown still reaches every connection).
         let missing: Vec<(LegSide, CancellationToken)> = {
-            let Some(live) = self.live_quality.as_mut() else {
+            let Some(live) = self.quality_slot_mut(slot).as_mut() else {
                 bail!("quality inspection is not running");
             };
             live.retain_sides(target).await;
@@ -407,6 +487,7 @@ impl SipSession {
                 routing: routing.clone(),
                 parameters: config.parameters.clone(),
                 receive_timeout,
+                hangup_policy: hangup_policy.clone(),
             };
             let task = spawn_quality_connection(
                 request.clone(),
@@ -424,7 +505,7 @@ impl SipSession {
         }
 
         // Phase 3: publish the new connections.
-        let Some(live) = self.live_quality.as_mut() else {
+        let Some(live) = self.quality_slot_mut(slot).as_mut() else {
             bail!("quality inspection is not running");
         };
         live.connections.extend(connected);
@@ -456,19 +537,39 @@ impl SipSession {
         None
     }
 
-    /// Stop quality connections and emit
-    /// `transcript_ended`. No-op when not running.
-    pub(super) async fn stop_live_quality(&mut self, reason: &str) {
-        if let Some(mut inspection) = self.live_quality.take() {
-            // Connections close concurrently; their handshake deadline is independent
-            // of the already-cancelled session token. Join before releasing the owner.
-            inspection.stop_all().await;
+    /// Stop early-media quality connections without blocking 200 OK setup.
+    /// No-op when not running.
+    pub(super) fn stop_early_quality_detached(&mut self, reason: &str) {
+        if let Some(mut inspection) = self.early_quality.take() {
+            inspection.stop_detached();
             if !self.cancel_token.is_cancelled() {
                 self.emit_transcript_rwi_event(&TranscriptEnded {
                     call_id: self.context.session_id.clone(),
                     reason: reason.to_string(),
                 });
             }
+        }
+    }
+
+    /// Stop quality connections (both early-media and post-answer) and emit
+    /// `transcript_ended`. No-op when neither is running.
+    pub(super) async fn stop_live_quality(&mut self, reason: &str) {
+        let mut stopped = false;
+        if let Some(mut inspection) = self.early_quality.take() {
+            inspection.stop_all().await;
+            stopped = true;
+        }
+        if let Some(mut inspection) = self.live_quality.take() {
+            // Connections close concurrently; their handshake deadline is independent
+            // of the already-cancelled session token. Join before releasing the owner.
+            inspection.stop_all().await;
+            stopped = true;
+        }
+        if stopped && !self.cancel_token.is_cancelled() {
+            self.emit_transcript_rwi_event(&TranscriptEnded {
+                call_id: self.context.session_id.clone(),
+                reason: reason.to_string(),
+            });
         }
     }
 }
@@ -482,6 +583,7 @@ struct ConnectionSpec {
     routing: crate::call::quality::QualityRoutingContext,
     parameters: serde_json::Map<String, Value>,
     receive_timeout: Duration,
+    hangup_policy: QualityHangupPolicy,
 }
 
 /// Target legs selected by a sides setting, in stable A-then-B order.
@@ -510,6 +612,7 @@ fn spawn_quality_connection(
     let side = spec.side;
     let call_id = spec.call_id;
     let receive_timeout = spec.receive_timeout;
+    let hangup_policy = spec.hangup_policy;
     let start = QualityStart {
         version: 1,
         sample_rate: source_rate,
@@ -617,15 +720,30 @@ fn spawn_quality_connection(
                                         }
                                     }
                                     QualityEvent::Hangup { reason, detail } => {
-                                        tracing::info!(%call_id, ?side, %reason, "quality service requested hangup");
+                                        if cancel.is_cancelled() {
+                                            break;
+                                        }
+                                        tracing::info!(
+                                            %call_id,
+                                            ?side,
+                                            %reason,
+                                            phase = ?hangup_policy.phase,
+                                            reject_code = ?hangup_policy.reject_code,
+                                            "quality service requested hangup"
+                                        );
                                         if let Some(tx) = &cmd_tx {
                                             let mut command = HangupCommand::local(
                                                 "realtime_quality",
-                                                Some(crate::callrecord::CallRecordHangupReason::Autohangup),
-                                                None,
+                                                Some(hangup_policy.hangup_reason.clone()),
+                                                hangup_policy.reject_code,
                                             );
                                             command.trace_detail = Some(serde_json::to_value(ServiceHangupDetail {
-                                                source: "realtime_quality", reason, side, detail,
+                                                source: "realtime_quality",
+                                                reason,
+                                                side,
+                                                detail,
+                                                phase: Some(hangup_policy.phase),
+                                                reject_code: hangup_policy.reject_code,
                                             })?);
                                             if let Err(error) = tx.try_send(CallCommand::Hangup(command)) {
                                                 tracing::warn!(%call_id, ?side, %error, "quality hangup command dropped");

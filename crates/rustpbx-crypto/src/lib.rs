@@ -119,6 +119,11 @@ pub trait FieldCipher: Send + Sync {
     async fn decode(&self, value: &str) -> anyhow::Result<String> {
         Ok(self.decode_many(&[value]).await?.remove(0))
     }
+
+    /// Whether this cipher actively transforms values (`false` for [`IdentityCipher`]).
+    fn is_enabled(&self) -> bool {
+        true
+    }
 }
 
 /// Passthrough cipher used when encryption is not configured. Every value
@@ -134,6 +139,10 @@ impl FieldCipher for IdentityCipher {
 
     async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
         Ok(values.iter().map(|v| v.to_string()).collect())
+    }
+
+    fn is_enabled(&self) -> bool {
+        false
     }
 }
 

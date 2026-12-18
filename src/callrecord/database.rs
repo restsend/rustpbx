@@ -174,6 +174,9 @@ async fn encipher_cdr_fields(
             .map(|record| CdrEnciphered::from_record(record))
             .collect::<Vec<_>>()
     };
+    if !cipher.is_enabled() {
+        return identity();
+    }
     // Fixed field order per record: from, to, rewrite_from, rewrite_to,
     // caller_uri, callee_uri. Only `Some` values enter the batch.
     let mut slots: Vec<[Option<String>; 6]> = Vec::with_capacity(records.len());

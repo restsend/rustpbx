@@ -129,6 +129,7 @@ struct AssignRolesPayload {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ProxySettingsPayload {
     pub quality: Option<crate::call::quality::QualityConfig>,
+    pub early_quality: Option<crate::call::quality::QualityConfig>,
     pub realms: Option<Vec<String>>,
     pub registrar_expires: Option<u32>,
     pub max_registrar_expires: Option<u32>,
@@ -578,6 +579,7 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
             },
             "user_backends": config.proxy.user_backends.clone(),
             "quality": config.proxy.quality.clone().unwrap_or_default(),
+            "early_quality": config.proxy.early_quality.clone().unwrap_or_default(),
             "locator_webhook": config.proxy.locator_webhook.clone(),
             "rwi_webhook": config.rwi_webhook.clone(),
             "http_router": config.proxy.http_router.clone(),
@@ -2399,8 +2401,41 @@ pub(crate) async fn update_proxy_settings(
                 return json_error(StatusCode::BAD_REQUEST, "Invalid quality request header");
             }
         }
+        if let Some(code) = quality.reject_code {
+            if !(400..=699).contains(&code) {
+                return json_error(StatusCode::BAD_REQUEST, "Quality reject_code must be 400..=699");
+            }
+        }
         match serialize_to_item(&quality, "quality") {
             Ok(item) => table["quality"] = item,
+            Err(resp) => return resp,
+        }
+        modified = true;
+    }
+
+    if let Some(early_quality) = payload.early_quality {
+        if early_quality.receive_timeout_secs == 0 {
+            return json_error(StatusCode::BAD_REQUEST, "Early quality receive timeout must be positive");
+        }
+        if let Some(code) = early_quality.reject_code {
+            if !(400..=699).contains(&code) {
+                return json_error(StatusCode::BAD_REQUEST, "Early quality reject_code must be 400..=699");
+            }
+        }
+        if early_quality.enabled || !early_quality.url.is_empty() {
+            match url::Url::parse(&early_quality.url) {
+                Ok(url) if matches!(url.scheme(), "ws" | "wss") && url.host_str().is_some() => {},
+                _ => return json_error(StatusCode::BAD_REQUEST, "Early quality URL must be a ws:// or wss:// endpoint"),
+            }
+        }
+        for (name, value) in &early_quality.headers {
+            if axum::http::HeaderName::try_from(name.as_str()).is_err()
+                || axum::http::HeaderValue::try_from(value.as_str()).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, "Invalid early quality request header");
+            }
+        }
+        match serialize_to_item(&early_quality, "early_quality") {
+            Ok(item) => table["early_quality"] = item,
             Err(resp) => return resp,
         }
         modified = true;
@@ -4886,7 +4921,7 @@ mod tests {
         let state = setup_state().await;
         state.set_app_state(Some(Arc::downgrade(&app)));
         let quality = json!({"enabled":true, "url":"ws://127.0.0.1:8095/v1/quality",
-            "sides":"callee", "start_when":"early_media", "receive_timeout_secs":15, "headers":[["Authorization","Bearer example"]],
+            "sides":"callee", "receive_timeout_secs":15, "headers":[["Authorization","Bearer example"]],
             "parameters":{"beep_enabled":true,"asr_languages":["en","id"]}});
         let response = update_proxy_settings(State(state.clone()), AuthRequired(superuser()),
             Json(serde_json::from_value(json!({"quality":quality})).unwrap())).await;

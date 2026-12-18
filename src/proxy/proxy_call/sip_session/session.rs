@@ -570,6 +570,9 @@ pub struct SipSession {
     /// Inspection state, owned by call policy or explicit administrative commands.
     pub(crate) live_quality: Option<live_quality::LiveQuality>,
 
+    /// Separate 183 early-media inspection state; stopped on 200 OK answer.
+    pub(crate) early_quality: Option<live_quality::LiveQuality>,
+
     /// Mid-call / auto recording state: the active recording (if any) plus
     /// completed segment history feeding CDR / `recording_segments` metadata.
     pub(crate) recording: RecordingState,
@@ -577,7 +580,7 @@ pub struct SipSession {
     /// Whether this session was constructed in UAC mode (RWI/CC originate).
     /// The caller (A) media leg is then the *dialed destination*, not an
     /// inbound caller — required by stereo `external_left` resolution.
-    primary_leg_uac: bool,
+    pub(super) primary_leg_uac: bool,
 }
 #[derive(Clone)]
 pub struct SipSessionHandle {
@@ -1267,8 +1270,7 @@ impl SipSession {
     }
 
     /// Effective enable policy owns inspection; subtitle subscriptions are passive.
-    pub(crate) async fn maybe_autostart_live_quality(&mut self, at: crate::call::quality::QualityStartWhen) {
-        if self.live_quality.is_some() { return; }
+    pub(crate) async fn maybe_autostart_live_quality(&mut self, phase: crate::call::quality::QualityPhase) {
         // Cluster child legs never inspect: the root session at the
         // dispatching node already streams both sides — a second tap here
         // would double-bill ASR and duplicate transcripts under one id.
@@ -1276,18 +1278,26 @@ impl SipSession {
             debug!(session_id = %self.id, "cluster child leg: quality inspection stays on the root session");
             return;
         }
-        let mut config = self.server.proxy_config.load().quality.clone().unwrap_or_default();
-        if let Some(plan) = self.context.dialplan.extensions.get::<crate::call::quality::QualityPlan>() {
-            config.apply(plan);
+        if phase == crate::call::quality::QualityPhase::Accepted {
+            // Separate 183 early-media inspection ends on 200 OK so late 183
+            // decisions cannot drop the answered call and post-answer inspection
+            // attaches cleanly to the final 200 OK codec/SDP.
+            self.stop_early_quality_detached("answered");
         }
-        if !config.enabled { return; }
-        if at == crate::call::quality::QualityStartWhen::EarlyMedia
-            && config.start_when != crate::call::quality::QualityStartWhen::EarlyMedia
-        { return; }
-        if let Err(error) = self.start_live_quality().await {
-            warn!(session_id = %self.id, ?at, %error, "Auto start quality inspection failed");
+        let (config, _) = self.load_quality_config(phase);
+        let already_running = match phase {
+            crate::call::quality::QualityPhase::Accepted => self.live_quality.is_some(),
+            crate::call::quality::QualityPhase::EarlyMedia => self.early_quality.is_some(),
+        };
+        if already_running || !config.enabled {
+            return;
+        }
+        if let Err(error) = self.start_quality(phase).await {
+            warn!(session_id = %self.id, ?phase, %error, "Auto start quality inspection failed");
             self.emit_transcript_rwi_event(&crate::rwi::TranscriptError {
-                call_id: self.context.session_id.clone(), side: None, error: error.to_string(),
+                call_id: self.context.session_id.clone(),
+                side: None,
+                error: error.to_string(),
             });
         }
     }
@@ -2056,6 +2066,7 @@ impl SipSession {
             dialog_registry_guards: HashMap::new(),
             active_plays: std::collections::HashMap::new(),
             live_quality: None,
+            early_quality: None,
             recording: RecordingState::default(),
             primary_leg_uac,
         };
@@ -3726,7 +3737,7 @@ impl SipSession {
 
         self.set_auto_recorder_traced(None).await;
         self.arm_inband_dtmf_on_legs();
-        self.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::Accepted)
+        self.maybe_autostart_live_quality(crate::call::quality::QualityPhase::Accepted)
             .await;
         // The caller dialog is already answered when it is attached. Its
         // Confirmed state may have been consumed by the originate setup loop
@@ -10982,7 +10993,7 @@ if self.meta.transferred
                                             self.media.answer = caller_sdp.clone();
                                         }
                                         self.activate_callee_media(true).await?;
-                                        self.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::EarlyMedia).await;
+                                        self.maybe_autostart_live_quality(crate::call::quality::QualityPhase::EarlyMedia).await;
                                         Ok::<_, anyhow::Error>(caller_sdp)
                                     }.await
                                     {
@@ -11664,7 +11675,7 @@ if self.meta.transferred
 
         // PCM taps need the committed caller profile, not the provisional offer.
         self.arm_inband_dtmf_on_legs();
-        self.maybe_autostart_live_quality(crate::call::quality::QualityStartWhen::Accepted).await;
+        self.maybe_autostart_live_quality(crate::call::quality::QualityPhase::Accepted).await;
 
         // A call has been answered (real callee or app) — any in-progress
         // blind transfer is over. Reconcile the watchdog: it is suppressed
@@ -16013,16 +16024,31 @@ impl SipSession {
                 self.pending_hangup.insert(dialog.id());
             }
         }
-        // The caller dialog is tracked on the session (not necessarily via
-        // the leg registry) — queue it too when the caller leg ended. For
-        // UAC sessions the caller dialog id falls back to the primary callee
-        // dialog, which is the correct BYE target as well.
+        // Caller teardown: reject with `cmd.code` (4xx-6xx) if still unanswered,
+        // otherwise queue BYE on the caller dialog (or primary callee dialog for UAC).
         if ended_legs.iter().any(|id| id.0 == "caller")
             || self.legs.values().all(|leg| leg.state == LegState::Ended)
         {
-            let caller_dialog_id = self.caller_dialog_id();
-            if !self.bye_sent.contains(&caller_dialog_id) {
-                self.pending_hangup.insert(caller_dialog_id);
+            match self.caller_dialog.as_ref() {
+                Some(dialog) if dialog.state().is_terminated() => {}
+                Some(dialog)
+                    if !dialog.state().is_confirmed()
+                        && !dialog.state().waiting_ack()
+                        && cmd.code.is_some_and(|c| (400..=699).contains(&c)) =>
+                {
+                    let code = cmd.code.unwrap();
+                    if let Err(e) = dialog.reject(Some(StatusCode::from(code)), None) {
+                        warn!(session_id = %self.id, status_code = code, error = %e, "Failed to reject unanswered caller dialog");
+                    } else {
+                        self.meta.invite_final_status.get_or_insert(code);
+                    }
+                }
+                _ => {
+                    let id = self.caller_dialog_id();
+                    if !self.bye_sent.contains(&id) {
+                        self.pending_hangup.insert(id);
+                    }
+                }
             }
         }
 

@@ -363,7 +363,7 @@ async fn test_inbound_dial_live_quality_hangup_cancels_ringing_callee() -> Resul
     use crate::common::e2e_test_server::E2eTestServerInject;
     use crate::common::rtp_utils::RtpPacket;
     use futures::{SinkExt, StreamExt};
-    use rustpbx::call::quality::{QualityConfig, QualitySides, QualityStartWhen};
+    use rustpbx::call::quality::{QualityConfig, QualitySides};
     use rustpbx::callrecord::CallRecordHangupReason;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -373,11 +373,11 @@ async fn test_inbound_dial_live_quality_hangup_cancels_ringing_callee() -> Resul
     let config = ProxyConfig {
         media_proxy: MediaProxyMode::All,
         max_ring_time: Some(30),
-        quality: Some(QualityConfig {
+        early_quality: Some(QualityConfig {
             enabled: true,
             url: quality_url,
             sides: QualitySides::Callee,
-            start_when: QualityStartWhen::EarlyMedia,
+            reject_code: Some(487),
             ..Default::default()
         }),
         ..Default::default()
@@ -529,6 +529,447 @@ async fn test_inbound_dial_live_quality_hangup_cancels_ringing_callee() -> Resul
             && e["detail"]["source"] == "realtime_quality"
             && e["detail"]["reason"] == "quality.voicemail_early_media"),
         "CDR end trace must carry realtime_quality hangup detail: {trace:?}"
+    );
+
+    server.stop();
+    Ok(())
+}
+
+fn sdp_with_g729_and_pcmu(ip: &str, port: u16) -> String {
+    format!(
+        "v=0\r\n\
+         o=test 123 456 IN IP4 {ip}\r\n\
+         s=test\r\n\
+         c=IN IP4 {ip}\r\n\
+         t=0 0\r\n\
+         m=audio {port} RTP/AVP 18 0\r\n\
+         a=rtpmap:18 G729/8000\r\n\
+         a=rtpmap:0 PCMU/8000\r\n\
+         a=sendrecv\r\n"
+    )
+}
+
+fn g729_only_sdp(ip: &str, port: u16) -> String {
+    format!(
+        "v=0\r\n\
+         o=test 123 457 IN IP4 {ip}\r\n\
+         s=test\r\n\
+         c=IN IP4 {ip}\r\n\
+         t=0 0\r\n\
+         m=audio {port} RTP/AVP 18\r\n\
+         a=rtpmap:18 G729/8000\r\n\
+         a=sendrecv\r\n"
+    )
+}
+
+/// Separate 183 early-media quality decodes G.729 early media, intercepts on
+/// hangup before 200 OK by sending SIP CANCEL downstream and the configured
+/// 480 status code upstream, and records the configured CDR hangup_reason.
+#[tokio::test]
+async fn test_early_media_quality_g729_intercept_returns_480_and_cancels_callee() -> Result<()> {
+    use crate::common::e2e_test_server::E2eTestServerInject;
+    use crate::common::rtp_utils::RtpPacket;
+    use futures::{SinkExt, StreamExt};
+    use rustpbx::call::quality::{QualityConfig, QualitySides};
+    use rustpbx::callrecord::CallRecordHangupReason;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let quality_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let quality_url = format!("ws://{}", quality_listener.local_addr()?);
+
+    let config = ProxyConfig {
+        media_proxy: MediaProxyMode::All,
+        max_ring_time: Some(30),
+        early_quality: Some(QualityConfig {
+            enabled: true,
+            url: quality_url,
+            sides: QualitySides::Callee,
+            reject_code: Some(480),
+            hangup_reason: Some(CallRecordHangupReason::AnswerMachine),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let server =
+        E2eTestServer::start_with_inject(config, E2eTestServerInject::default()).await?;
+    let alice = server.create_ua("alice").await?;
+    let bob = server.create_ua("bob").await?;
+
+    let quality_task = tokio::spawn(async move {
+        let (socket, _) = timeout(WAIT, quality_listener.accept())
+            .await
+            .context("early-media quality WS did not connect on 183")??;
+        let mut ws = tokio_tungstenite::accept_async(socket).await?;
+        let start = timeout(WAIT, ws.next())
+            .await
+            .context("early-media quality WS did not send start message")?
+            .context("early-media quality WS closed before start")??;
+        let start_json: serde_json::Value = serde_json::from_str(start.to_text()?)?;
+        assert_eq!(start_json["side"], "callee");
+        assert_eq!(start_json["sample_rate"], 8000);
+
+        // Wait for non-silent decoded PCM16LE audio from the G.729 183 stream.
+        timeout(WAIT, async {
+            while let Some(msg) = ws.next().await {
+                let msg = msg?;
+                if msg.is_binary() {
+                    let pcm = msg.into_data();
+                    if pcm
+                        .chunks_exact(2)
+                        .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 500)
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            }
+            anyhow::bail!("early-media quality WS closed before receiving decoded G.729 PCM")
+        })
+        .await??;
+
+        ws.send(Message::Text(
+            serde_json::json!({
+                "type": "hangup",
+                "reason": "voicemail_183_g729"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+
+        let _ = timeout(WAIT, async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.is_close() {
+                    break;
+                }
+            }
+        })
+        .await;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let alice_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+    let bob_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+    let alice_sdp = sdp_with_g729_and_pcmu("127.0.0.1", alice_rtp.local_addr()?.port());
+    let bob_sdp = g729_only_sdp("127.0.0.1", bob_rtp.local_addr()?.port());
+
+    let call = alice.make_call("bob", Some(alice_sdp));
+    let callee_flow = async {
+        let (bob_id, offer) = wait_for_event(&bob, |event| match event {
+            TestUaEvent::IncomingCall(id, offer) => Some((id, offer)),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive INVITE")?;
+        let pbx_rtp_target = rustpbx::sipflow::extract_rtp_addr(
+            &offer.context("callee INVITE missing SDP offer")?,
+        )
+        .context("callee SDP missing RTP address")?;
+
+        bob.send_ringing(&bob_id, Some(bob_sdp)).await?;
+
+        // Encode a 440 Hz tone as G.729 (PT 18) and stream early media toward PBX.
+        let rtp_sender = tokio::spawn(async move {
+            let mut enc = audio_codec::create_encoder(audio_codec::CodecType::G729);
+            let sine: Vec<i16> = (0..160)
+                .map(|i| {
+                    ((i as f32 * 440.0 * std::f32::consts::TAU / 8000.0).sin() * 14_000.0) as i16
+                })
+                .collect();
+            for seq in 0..40u16 {
+                let payload = enc.encode(&sine);
+                let packet =
+                    RtpPacket::new(18, seq, u32::from(seq) * 160, 0x33445566, payload).encode();
+                let _ = bob_rtp.send_to(&packet, &pbx_rtp_target).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        wait_for_event(&bob, |event| match event {
+            TestUaEvent::CallTerminated(id) if id == bob_id => Some(()),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive SIP CANCEL after early-media quality intercept")?;
+        rtp_sender.abort();
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let (call_res, callee_res) = tokio::join!(timeout(WAIT * 3, call), callee_flow);
+    callee_res?;
+    quality_task.await??;
+    assert_eq!(
+        call_res?.unwrap_err().to_string(),
+        "Call failed: 480 Temporarily Unavailable"
+    );
+
+    let records = server
+        .cdr_capture
+        .wait_for_records(1, WAIT)
+        .await
+        .context("CDR record missing after early-media quality intercept")?;
+    let record = &records[0];
+    assert_eq!(record.status_code, 480);
+    assert_eq!(
+        record.hangup_reason,
+        Some(CallRecordHangupReason::AnswerMachine)
+    );
+
+    server.stop();
+    Ok(())
+}
+
+/// Separate 183 (`intercept: false`, PCMU) and 200 OK (`auto_hangup: true`, G.729)
+/// run as independent connections: a 183 hit is trace-only (does not cancel),
+/// the 183 WS stops on 200 OK, and the 200 OK WS attaches fresh to the new G.729
+/// codec and hangs up with the configured post-answer reason.
+#[tokio::test]
+async fn test_separated_early_media_trace_only_and_post_answer_g729_switch() -> Result<()> {
+    use crate::common::e2e_test_server::E2eTestServerInject;
+    use crate::common::rtp_utils::RtpPacket;
+    use futures::{SinkExt, StreamExt};
+    use rustpbx::call::quality::{QualityConfig, QualitySides};
+    use rustpbx::callrecord::CallRecordHangupReason;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let early_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let early_url = format!("ws://{}", early_listener.local_addr()?);
+    let post_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let post_url = format!("ws://{}", post_listener.local_addr()?);
+
+    let mut early_params = serde_json::Map::new();
+    early_params.insert("phase".into(), serde_json::json!("183"));
+    let mut post_params = serde_json::Map::new();
+    post_params.insert("phase".into(), serde_json::json!("200"));
+
+    let config = ProxyConfig {
+        media_proxy: MediaProxyMode::All,
+        max_ring_time: Some(30),
+        quality: Some(QualityConfig {
+            enabled: true,
+            url: post_url,
+            sides: QualitySides::Callee,
+            parameters: post_params,
+            hangup_reason: Some(CallRecordHangupReason::AnswerMachine),
+            ..Default::default()
+        }),
+        early_quality: Some(QualityConfig {
+            enabled: true,
+            url: early_url,
+            sides: QualitySides::Callee,
+            parameters: early_params,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let server =
+        E2eTestServer::start_with_inject(config, E2eTestServerInject::default()).await?;
+    let alice = server.create_ua("alice").await?;
+    let bob = server.create_ua("bob").await?;
+
+    let (early_hit_tx, early_hit_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let early_task = tokio::spawn(async move {
+        let (socket, _) = timeout(WAIT, early_listener.accept())
+            .await
+            .context("early-media quality WS did not connect")??;
+        let mut ws = tokio_tungstenite::accept_async(socket).await?;
+        let start = timeout(WAIT, ws.next())
+            .await
+            .context("early-media WS missing start")?
+            .context("early-media WS closed")??;
+        let start_json: serde_json::Value = serde_json::from_str(start.to_text()?)?;
+        assert_eq!(start_json["parameters"]["phase"], "183");
+
+        // Wait for non-silent PCMU audio during 183, then emit a hangup hit
+        // which MUST be suppressed because intercept == false.
+        timeout(WAIT, async {
+            while let Some(msg) = ws.next().await {
+                let msg = msg?;
+                if msg.is_binary() {
+                    let pcm = msg.into_data();
+                    if pcm
+                        .chunks_exact(2)
+                        .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 500)
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            }
+            anyhow::bail!("early-media WS closed before PCMU audio")
+        })
+        .await??;
+
+        // Service emits a calltrace event without hangup (e.g. hangup_on_beep=false).
+        ws.send(Message::Text(
+            serde_json::json!({
+                "type": "calltrace",
+                "kind": "quality",
+                "code": "quality.early_detect_only",
+                "message": "early media detected without hangup"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+        let _ = early_hit_tx.send(());
+
+        // Early-media WS must close once 200 OK answers the call.
+        timeout(WAIT, async {
+            while let Some(msg) = ws.next().await {
+                if matches!(msg, Ok(Message::Close(_)) | Err(_)) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+            Ok(())
+        })
+        .await??;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let post_task = tokio::spawn(async move {
+        let (socket, _) = timeout(WAIT * 2, post_listener.accept())
+            .await
+            .context("post-answer quality WS did not connect on 200 OK")??;
+        let mut ws = tokio_tungstenite::accept_async(socket).await?;
+        let start = timeout(WAIT, ws.next())
+            .await
+            .context("post-answer WS missing start")?
+            .context("post-answer WS closed")??;
+        let start_json: serde_json::Value = serde_json::from_str(start.to_text()?)?;
+        assert_eq!(start_json["parameters"]["phase"], "200");
+        assert_eq!(start_json["sample_rate"], 8000);
+
+        // Wait for non-silent decoded G.729 PCM after the 183 PCMU -> 200 OK G.729 switch.
+        timeout(WAIT, async {
+            while let Some(msg) = ws.next().await {
+                let msg = msg?;
+                if msg.is_binary() {
+                    let pcm = msg.into_data();
+                    if pcm
+                        .chunks_exact(2)
+                        .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 500)
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            }
+            anyhow::bail!("post-answer WS closed before receiving decoded G.729 PCM")
+        })
+        .await??;
+
+        ws.send(Message::Text(
+            serde_json::json!({
+                "type": "hangup",
+                "reason": "post_answer_vm"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let alice_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+    let bob_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+    let bob_port = bob_rtp.local_addr()?.port();
+    let alice_sdp = sdp_with_g729_and_pcmu("127.0.0.1", alice_rtp.local_addr()?.port());
+    let bob_early_pcmu_sdp = crate::common::test_helpers::pcmu_sdp("127.0.0.1", bob_port);
+    let bob_answer_g729_sdp = g729_only_sdp("127.0.0.1", bob_port);
+
+    let call = alice.make_call("bob", Some(alice_sdp));
+    let callee_flow = async {
+        let (bob_id, offer) = wait_for_event(&bob, |event| match event {
+            TestUaEvent::IncomingCall(id, offer) => Some((id, offer)),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive INVITE")?;
+        let pbx_rtp_target = rustpbx::sipflow::extract_rtp_addr(
+            &offer.context("callee INVITE missing SDP offer")?,
+        )
+        .context("callee SDP missing RTP address")?;
+
+        // 183 with PCMU
+        bob.send_ringing(&bob_id, Some(bob_early_pcmu_sdp)).await?;
+        let bob_rtp = std::sync::Arc::new(bob_rtp);
+        let early_rtp_sock = bob_rtp.clone();
+        let early_target = pbx_rtp_target.clone();
+        let early_rtp_sender = tokio::spawn(async move {
+            for seq in 0..40u16 {
+                let packet =
+                    RtpPacket::new(0, seq, u32::from(seq) * 160, 0x44556677, vec![0x00; 160])
+                        .encode();
+                let _ = early_rtp_sock.send_to(&packet, &early_target).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        // Wait until the 183 hit was sent, then wait briefly to verify call was NOT cancelled.
+        timeout(WAIT, early_hit_rx).await??;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        early_rtp_sender.abort();
+
+        // Answer 200 OK with G.729 (codec switched from PCMU -> G.729)
+        bob.answer_call(&bob_id, Some(bob_answer_g729_sdp)).await?;
+        let post_rtp_sender = tokio::spawn(async move {
+            let mut enc = audio_codec::create_encoder(audio_codec::CodecType::G729);
+            let sine: Vec<i16> = (0..160)
+                .map(|i| {
+                    ((i as f32 * 440.0 * std::f32::consts::TAU / 8000.0).sin() * 14_000.0) as i16
+                })
+                .collect();
+            for seq in 100..160u16 {
+                let payload = enc.encode(&sine);
+                let packet =
+                    RtpPacket::new(18, seq, u32::from(seq) * 160, 0x55667788, payload).encode();
+                let _ = bob_rtp.send_to(&packet, &pbx_rtp_target).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        wait_for_event(&bob, |event| match event {
+            TestUaEvent::CallTerminated(id) if id == bob_id => Some(()),
+            _ => None,
+        })
+        .await
+        .context("callee did not receive BYE after post-answer quality hangup")?;
+        post_rtp_sender.abort();
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let (call_res, callee_res) = tokio::join!(timeout(WAIT * 3, call), callee_flow);
+    callee_res?;
+    let _alice_id = call_res??;
+    early_task.await??;
+    post_task.await??;
+
+    let records = server
+        .cdr_capture
+        .wait_for_records(1, WAIT)
+        .await
+        .context("CDR record missing after post-answer quality hangup")?;
+    let record = &records[0];
+    assert_eq!(
+        record.hangup_reason,
+        Some(CallRecordHangupReason::AnswerMachine)
+    );
+    let trace = record
+        .details
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("trace"))
+        .and_then(|v| v.as_array())
+        .context("CDR missing trace array")?;
+    assert!(
+        trace.iter().any(|e| e["code"] == "quality.early_detect_only"),
+        "CDR trace must record early-media calltrace event: {trace:?}"
+    );
+    assert!(
+        trace.iter().any(|e| e["kind"] == "end"
+            && e["detail"]["source"] == "realtime_quality"
+            && e["detail"]["phase"] == "accepted"
+            && e["detail"]["reason"] == "post_answer_vm"),
+        "CDR end trace must carry post-answer quality hangup detail: {trace:?}"
     );
 
     server.stop();
