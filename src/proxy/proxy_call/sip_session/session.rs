@@ -5532,6 +5532,21 @@ impl SipSession {
         transferor_leg: &LegId,
         transfer: &crate::rwi::CallTransferred,
     ) -> Option<crate::rwi::event::SeatTransferRelease> {
+        // One release per transfer: the internal hand-off path and the routed
+        // jump can both reach a commit for the SAME confirmed transfer — the
+        // pending stash wins, so the callback and the leg's BYE carry the
+        // IDENTICAL object (operation_id correlation). Minting a second id
+        // here would break the correlation the tests pin. The stash applies
+        // only to the SAME leg instance: a rebuilt leg (new lifecycle) in the
+        // same slot starts a fresh transfer identity.
+        if let Some(leg) = self.legs.get(transferor_leg) {
+            let pending = self.extensions.read().get::<PendingSeatTransferRelease>().cloned();
+            if let Some(pending) = pending {
+                if pending.leg_id == *transferor_leg && pending.lifecycle_id == leg.lifecycle_id {
+                    return Some(pending.release.clone());
+                }
+            }
+        }
         let leg = self.legs.get(transferor_leg)?;
         let agent_id = leg.agent_id.clone().filter(|id| !id.is_empty())?;
         let target = transfer.transfer_target.clone()?;
@@ -18266,7 +18281,6 @@ impl SipSession {
                 // location carried (queue id) survive. A non-call-center UUI
                 // (the trunk's ISDN data) passes untouched.
                 let root = self.meta.root_session_id.as_deref().unwrap_or(&base).to_string();
-                let mut existing: Option<String> = None;
                 let rewritten = {
                     let mut found: Option<String> = None;
                     headers.retain(|header| {

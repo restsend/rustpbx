@@ -3726,9 +3726,6 @@ impl SipSession {
         if dialog.state().is_terminated() {
             return;
         }
-        let Ok(body) = serde_json::to_vec(&release) else {
-            return;
-        };
         self.seat_release_byes.insert(dialog.id(), release);
     }
 
