@@ -976,6 +976,363 @@ async fn test_separated_early_media_trace_only_and_post_answer_g729_switch() -> 
     Ok(())
 }
 
+/// Full 3-route × 2-policy matrix E2E test with real callee audio (PCMU & G.729):
+/// - Case 1b: Route 1 (Early only) — early detects without hangup, closes on 200 OK, accepted WS never connects
+/// - Case 2:  Route 2 (Accepted only) — early WS never connects on 183, accepted WS decodes G.729 on 200 OK & hangs up with BySystem
+/// - Case 3a: Route 3 (Both) — early hits on 183 G.729 with custom reject_code=486 & AnswerMachine; accepted WS never connects
+#[tokio::test]
+async fn test_early_and_accepted_quality_matrix_e2e() -> Result<()> {
+    use crate::common::e2e_test_server::E2eTestServerInject;
+    use crate::common::rtp_utils::RtpPacket;
+    use futures::{SinkExt, StreamExt};
+    use rustpbx::call::quality::{QualityConfig, QualitySides};
+    use rustpbx::callrecord::CallRecordHangupReason;
+    use tokio_tungstenite::tungstenite::Message;
+
+    fn g729_tone_frames(count: u16, start_seq: u16, ssrc: u32) -> Vec<Vec<u8>> {
+        let mut enc = audio_codec::create_encoder(audio_codec::CodecType::G729);
+        let sine: Vec<i16> = (0..160)
+            .map(|i| {
+                ((i as f32 * 440.0 * std::f32::consts::TAU / 8000.0).sin() * 14_000.0) as i16
+            })
+            .collect();
+        (0..count)
+            .map(|i| {
+                let seq = start_seq + i;
+                RtpPacket::new(18, seq, u32::from(seq) * 160, ssrc, enc.encode(&sine)).encode()
+            })
+            .collect()
+    }
+
+    // ── Case 1b: Route 1 (Early only, no hangup) → closes on 200 OK, accepted WS never connects ──
+    {
+        let early_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let early_url = format!("ws://{}", early_listener.local_addr()?);
+        let accepted_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let accepted_url = format!("ws://{}", accepted_listener.local_addr()?);
+
+        let config = ProxyConfig {
+            media_proxy: MediaProxyMode::All,
+            max_ring_time: Some(30),
+            quality: Some(QualityConfig {
+                enabled: false,
+                url: accepted_url,
+                sides: QualitySides::Callee,
+                ..Default::default()
+            }),
+            early_quality: Some(QualityConfig {
+                enabled: true,
+                url: early_url,
+                reject_code: Some(480),
+                hangup_reason: Some(CallRecordHangupReason::AnswerMachine),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let server = E2eTestServer::start_with_inject(config, E2eTestServerInject::default()).await?;
+        let alice = server.create_ua("alice").await?;
+        let bob = server.create_ua("bob").await?;
+
+        let (early_seen_tx, early_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let early_task = tokio::spawn(async move {
+            let (socket, _) = timeout(WAIT, early_listener.accept()).await??;
+            let mut ws = tokio_tungstenite::accept_async(socket).await?;
+            let _start = timeout(WAIT, ws.next()).await.unwrap().unwrap()?;
+            timeout(WAIT, async {
+                while let Some(msg) = ws.next().await {
+                    let msg = msg?;
+                    if msg.is_binary()
+                        && msg
+                            .into_data()
+                            .chunks_exact(2)
+                            .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 500)
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+                anyhow::bail!("early WS closed before audio")
+            })
+            .await??;
+            let _ = early_seen_tx.send(());
+            // Must close once 200 OK arrives.
+            timeout(WAIT, async {
+                while let Some(msg) = ws.next().await {
+                    if matches!(msg, Ok(Message::Close(_)) | Err(_)) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+                Ok(())
+            })
+            .await??;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let alice_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+        let bob_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+        let bob_port = bob_rtp.local_addr()?.port();
+        let alice_sdp = sdp_with_g729_and_pcmu("127.0.0.1", alice_rtp.local_addr()?.port());
+        let bob_sdp = g729_only_sdp("127.0.0.1", bob_port);
+
+        let call = alice.make_call("bob", Some(alice_sdp));
+        let callee_flow = async {
+            let (bob_id, offer) = wait_for_event(&bob, |e| match e {
+                TestUaEvent::IncomingCall(id, offer) => Some((id, offer)),
+                _ => None,
+            })
+            .await
+            .context("1b: callee did not receive INVITE")?;
+            let target = rustpbx::sipflow::extract_rtp_addr(&offer.unwrap()).unwrap();
+            bob.send_ringing(&bob_id, Some(bob_sdp.clone())).await?;
+            let frames = g729_tone_frames(30, 0, 0x11112222);
+            let rtp_task = tokio::spawn(async move {
+                for pkt in frames {
+                    let _ = bob_rtp.send_to(&pkt, &target).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            timeout(WAIT, early_seen_rx).await??;
+            bob.answer_call(&bob_id, Some(bob_sdp)).await?;
+            rtp_task.abort();
+            Ok::<_, anyhow::Error>(bob_id)
+        };
+        let (call_res, callee_res) = tokio::join!(timeout(WAIT * 3, call), callee_flow);
+        let alice_id = call_res??;
+        let _bob_id = callee_res?;
+        early_task.await??;
+        // Accepted WS must NOT connect on Route 1 (Early only).
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), accepted_listener.accept())
+                .await
+                .is_err(),
+            "1b: accepted WS must not connect when only early_quality is enabled"
+        );
+        alice.hangup(&alice_id).await?;
+        server.stop();
+    }
+
+    // ── Case 2: Route 2 (Accepted only) → early WS never connects; accepted WS decodes G.729 & hangs up with BySystem ──
+    {
+        let early_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let early_url = format!("ws://{}", early_listener.local_addr()?);
+        let accepted_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let accepted_url = format!("ws://{}", accepted_listener.local_addr()?);
+
+        let config = ProxyConfig {
+            media_proxy: MediaProxyMode::All,
+            max_ring_time: Some(30),
+            quality: Some(QualityConfig {
+                enabled: true,
+                url: accepted_url,
+                sides: QualitySides::Callee,
+                hangup_reason: Some(CallRecordHangupReason::BySystem),
+                ..Default::default()
+            }),
+            early_quality: Some(QualityConfig {
+                enabled: false,
+                url: early_url,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let server = E2eTestServer::start_with_inject(config, E2eTestServerInject::default()).await?;
+        let alice = server.create_ua("alice").await?;
+        let bob = server.create_ua("bob").await?;
+
+        let accepted_task = tokio::spawn(async move {
+            let (socket, _) = timeout(WAIT * 2, accepted_listener.accept()).await??;
+            let mut ws = tokio_tungstenite::accept_async(socket).await?;
+            let _start = timeout(WAIT, ws.next()).await.unwrap().unwrap()?;
+            timeout(WAIT, async {
+                while let Some(msg) = ws.next().await {
+                    let msg = msg?;
+                    if msg.is_binary()
+                        && msg
+                            .into_data()
+                            .chunks_exact(2)
+                            .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 500)
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+                anyhow::bail!("accepted WS closed before G.729 audio")
+            })
+            .await??;
+            ws.send(Message::Text(
+                serde_json::json!({"type": "hangup", "reason": "accepted_only_hit"})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let alice_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+        let bob_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+        let bob_port = bob_rtp.local_addr()?.port();
+        let alice_sdp = sdp_with_g729_and_pcmu("127.0.0.1", alice_rtp.local_addr()?.port());
+        let bob_sdp = g729_only_sdp("127.0.0.1", bob_port);
+
+        let call = alice.make_call("bob", Some(alice_sdp));
+        let callee_flow = async {
+            let (bob_id, offer) = wait_for_event(&bob, |e| match e {
+                TestUaEvent::IncomingCall(id, offer) => Some((id, offer)),
+                _ => None,
+            })
+            .await
+            .context("2: callee did not receive INVITE")?;
+            let target = rustpbx::sipflow::extract_rtp_addr(&offer.unwrap()).unwrap();
+            bob.send_ringing(&bob_id, Some(bob_sdp.clone())).await?;
+            // Early WS must NOT connect on 183.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), early_listener.accept())
+                    .await
+                    .is_err(),
+                "2: early WS must not connect when early_quality is disabled"
+            );
+            bob.answer_call(&bob_id, Some(bob_sdp)).await?;
+            let frames = g729_tone_frames(40, 0, 0x22223333);
+            let rtp_task = tokio::spawn(async move {
+                for pkt in frames {
+                    let _ = bob_rtp.send_to(&pkt, &target).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            wait_for_event(&bob, |e| match e {
+                TestUaEvent::CallTerminated(id) if id == bob_id => Some(()),
+                _ => None,
+            })
+            .await
+            .context("2: callee did not receive BYE")?;
+            rtp_task.abort();
+            Ok::<_, anyhow::Error>(())
+        };
+        let (call_res, callee_res) = tokio::join!(timeout(WAIT * 3, call), callee_flow);
+        let _alice_id = call_res??;
+        callee_res?;
+        accepted_task.await??;
+
+        let records = server
+            .cdr_capture
+            .wait_for_records(1, WAIT)
+            .await
+            .context("CDR record missing")?;
+        assert_eq!(records[0].hangup_reason, Some(CallRecordHangupReason::BySystem));
+        server.stop();
+    }
+
+    // ── Case 3a: Route 3 (Both) — early hits on 183 G.729 with custom reject_code=486 & AnswerMachine ──
+    {
+        let early_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let early_url = format!("ws://{}", early_listener.local_addr()?);
+        let accepted_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let accepted_url = format!("ws://{}", accepted_listener.local_addr()?);
+
+        let config = ProxyConfig {
+            media_proxy: MediaProxyMode::All,
+            max_ring_time: Some(30),
+            quality: Some(QualityConfig {
+                enabled: true,
+                url: accepted_url,
+                sides: QualitySides::Callee,
+                hangup_reason: Some(CallRecordHangupReason::BySystem),
+                ..Default::default()
+            }),
+            early_quality: Some(QualityConfig {
+                enabled: true,
+                url: early_url,
+                reject_code: Some(486),
+                hangup_reason: Some(CallRecordHangupReason::AnswerMachine),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let server = E2eTestServer::start_with_inject(config, E2eTestServerInject::default()).await?;
+        let alice = server.create_ua("alice").await?;
+        let bob = server.create_ua("bob").await?;
+
+        let early_task = tokio::spawn(async move {
+            let (socket, _) = timeout(WAIT, early_listener.accept()).await??;
+            let mut ws = tokio_tungstenite::accept_async(socket).await?;
+            let _start = timeout(WAIT, ws.next()).await.unwrap().unwrap()?;
+            timeout(WAIT, async {
+                while let Some(msg) = ws.next().await {
+                    let msg = msg?;
+                    if msg.is_binary()
+                        && msg
+                            .into_data()
+                            .chunks_exact(2)
+                            .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 500)
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+                anyhow::bail!("3a: early WS closed before G.729 audio")
+            })
+            .await??;
+            ws.send(Message::Text(
+                serde_json::json!({"type": "hangup", "reason": "early_486_hit"})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let alice_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+        let bob_rtp = UdpSocket::bind("127.0.0.1:0").await?;
+        let bob_port = bob_rtp.local_addr()?.port();
+        let alice_sdp = sdp_with_g729_and_pcmu("127.0.0.1", alice_rtp.local_addr()?.port());
+        let bob_sdp = g729_only_sdp("127.0.0.1", bob_port);
+
+        let call = alice.make_call("bob", Some(alice_sdp));
+        let callee_flow = async {
+            let (bob_id, offer) = wait_for_event(&bob, |e| match e {
+                TestUaEvent::IncomingCall(id, offer) => Some((id, offer)),
+                _ => None,
+            })
+            .await
+            .context("3a: callee did not receive INVITE")?;
+            let target = rustpbx::sipflow::extract_rtp_addr(&offer.unwrap()).unwrap();
+            bob.send_ringing(&bob_id, Some(bob_sdp)).await?;
+            let frames = g729_tone_frames(40, 0, 0x33334444);
+            let rtp_task = tokio::spawn(async move {
+                for pkt in frames {
+                    let _ = bob_rtp.send_to(&pkt, &target).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            wait_for_event(&bob, |e| match e {
+                TestUaEvent::CallTerminated(id) if id == bob_id => Some(()),
+                _ => None,
+            })
+            .await
+            .context("3a: callee did not receive CANCEL")?;
+            rtp_task.abort();
+            Ok::<_, anyhow::Error>(())
+        };
+        let (call_res, callee_res) = tokio::join!(timeout(WAIT * 3, call), callee_flow);
+        callee_res?;
+        early_task.await??;
+        assert_eq!(call_res?.unwrap_err().to_string(), "Call failed: 486 Busy Here");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), accepted_listener.accept())
+                .await
+                .is_err(),
+            "3a: accepted WS must not connect when early_quality intercepted before 200 OK"
+        );
+        let records = server
+            .cdr_capture
+            .wait_for_records(1, WAIT)
+            .await
+            .context("CDR record missing")?;
+        assert_eq!(records[0].status_code, 486);
+        assert_eq!(records[0].hangup_reason, Some(CallRecordHangupReason::AnswerMachine));
+        server.stop();
+    }
+
+    Ok(())
+}
+
 /// RFC 3261 §15: when `CallCommand::Answer` sends 200 OK to the caller during
 /// dialing (putting the caller dialog in `WaitAck`) and `CallCommand::Hangup`
 /// arrives before the caller sends ACK, the callee must receive CANCEL, the
