@@ -713,10 +713,20 @@ impl SipSession {
             .as_deref()
             .is_some_and(|parent| parent != self.context.session_id.as_str());
         let (main_session_id, consult_session_id) = if consult_side {
-            (owner_session()?, self.context.session_id.clone())
+            let main_session_id = owner_session()?;
+            if main_session_id == self.context.session_id.as_str() {
+                return None;
+            }
+            (main_session_id, self.context.session_id.clone())
         } else {
-            let consult_session_id = owner_session()
-                .unwrap_or_else(|| crate::call::session_id::derive_from_call_id(&replaces_call_id));
+            // Main-side REFER: the replaced dialog must be resolvable on
+            // this node. A dialog the registry cannot see (a cross-node
+            // consult, one already cleaned up) is no basis for a pairing —
+            // never synthesize an id from its Call-ID (a generated id or a
+            // shape-derived one matches no consult record downstream):
+            // publish the plain transfer callback instead, with the pairing
+            // omitted as "linkage insufficient".
+            let consult_session_id = owner_session()?;
             // A Replaces of this session's own dialog is the plain takeover
             // shape, not an attended consult pairing.
             if consult_session_id == self.context.session_id.as_str() {

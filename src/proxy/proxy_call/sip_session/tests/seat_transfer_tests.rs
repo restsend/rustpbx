@@ -584,3 +584,85 @@ async fn unpairable_transfers_keep_the_plain_callback() {
         "an unresolvable pairing is never synthesized",
     );
 }
+
+/// Vendor review 2026-12-17 (P1): a main-side attended REFER whose Replaces
+/// names a dialog this node cannot resolve (a cross-node consult, or one
+/// already cleaned up) must NOT invent a consult session id — not from the
+/// Call-ID's shape, not a generated one. The confirmed success is still
+/// published as a plain `call_transferred` without `attended_transfer`.
+/// Parametrized over the acceptance matrix's Call-ID shapes: a hostname
+/// Call-ID (normalization fails → a generated id before the fix) and a hex
+/// Call-ID (normalizes → a format-derived id before the fix; with session-id
+/// inheritance disabled it is a generated id — same defect, same assertion).
+#[tokio::test]
+async fn review_unregistered_replaces_from_main_does_not_invent_a_consult_id() {
+    for replaces_call_id in [
+        "remote-consult@example.test",
+        "0aa11bb22cc33dd44ee55ff66778899",
+    ] {
+        let (server, mut session, _handle, mut tap) = attended_fixture().await;
+        assert!(
+            server
+                .active_call_registry
+                .get_handle_by_dialog(replaces_call_id)
+                .is_none(),
+            "the replaced dialog must not be resolvable on this node",
+        );
+        session
+            .pending_dynamic_dialogs
+            .insert(transferor_dialog(), LegId::from("callee"));
+        let replaces = format!(
+            "{};to-tag=ct;from-tag=cf",
+            replaces_call_id
+        );
+        let refer_to = format!(
+            "sip:1002@example.test?Replaces={}",
+            urlencoding::encode(&replaces)
+        );
+        session
+            .finish_attended_refer(&transferor_dialog(), &refer_to, 200)
+            .await;
+        let payload = transfers(drain(&mut tap))
+            .pop()
+            .expect("the confirmed transfer is still published");
+        assert!(
+            payload.get("attended_transfer").is_none(),
+            "no trusted mapping, but the callback advertised a consult session: {:?}",
+            payload["attended_transfer"]
+        );
+    }
+}
+
+/// Emission-path coverage for the marked-consult side: the replaced main
+/// dialog lives elsewhere (unresolvable) — the plain callback is kept and
+/// no pairing object is synthesized.
+#[tokio::test]
+async fn review_consult_side_unresolvable_main_keeps_plain_callback() {
+    let gateway = crate::rwi::gateway::RwiGateway::new();
+    let mut tap = gateway.subscribe_events();
+    let (server, _) = create_test_server_with_rwi_gateway(
+        Default::default(),
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let (mut consult, _handle, _) = session_on(server, "consult-session", true).await;
+    consult.meta.consult_parent_session_id = Some("main-call".into());
+    consult
+        .pending_dynamic_dialogs
+        .insert(transferor_dialog(), LegId::from("callee"));
+    consult
+        .finish_attended_refer(
+            &transferor_dialog(),
+            "sip:1002@example.test?Replaces=peer-main-dialog",
+            200,
+        )
+        .await;
+    let payload = transfers(drain(&mut tap))
+        .pop()
+        .expect("the transfer itself is still published");
+    assert!(
+        payload.get("attended_transfer").is_none(),
+        "an unresolvable main is never synthesized into the pairing: {:?}",
+        payload["attended_transfer"]
+    );
+}

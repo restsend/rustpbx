@@ -686,10 +686,11 @@ CC addon 的独立呼叫生命周期事件已移除。坐席归因改由核心�
 - 失败 / 取消不发布（测试 `attended_refer_failure_carries_no_pairing`）；
   无 Replaces 的普通盲转与无法解析的配对保持普通 `call_transferred`，
   不合成成功（测试 `unpairable_transfers_keep_the_plain_callback`）。
-- 跨节点说明：配对优先取本节点注册表中 Replaces 对话的归属会话 id；
-  对话归属在远端节点时退化为该对话 Call-ID 的会话派生值（与
-  `derive_from_call_id` 同源）。此时与咨询侧 released 事件的配对可能
-  失败——按原逻辑完成通话、保留原回调，不合成成功。
+- 无法确认配对时省略整个对象：被替换对话在本节点不可解析（跨节点咨询、
+  对话已清理）或 Replaces 指向自身对话时，按原逻辑发布普通
+  `call_transferred`（目标/来源字段保留）——**对象的存在即“已确认配对”，
+  缺对象仅表示关联信息不足，绝非转接失败**，且绝不以对话 Call-ID 的格式
+  派生或生成咨询会话 id。跨节点咨询的配对传递为后续项。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
