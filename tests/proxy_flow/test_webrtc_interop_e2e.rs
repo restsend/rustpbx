@@ -1284,6 +1284,230 @@ async fn test_webrtc_to_baresip_flow_ring_answer_sdp_change_dtmf_impl() -> Resul
     Ok(())
 }
 
+/// Regression: WebRTC caller -> RTP callee sends 183 early media on endpoint A,
+/// then sends a pre-answer SIP `UPDATE` switching media to endpoint B before
+/// answering `200 OK` (repeating stale SDP A). Verifies live bidirectional
+/// WebRTC DTLS-SRTP <-> RTP audio flows cleanly before and after `200 OK` on
+/// endpoint B (never reverting to stale endpoint A).
+#[test]
+fn test_webrtc_to_rtp_early_183_update_port_change_then_200ok_bidir_audio() {
+    run_with_big_stack(
+        test_webrtc_to_rtp_early_183_update_port_change_then_200ok_bidir_audio_impl(),
+    );
+}
+
+async fn test_webrtc_to_rtp_early_183_update_port_change_then_200ok_bidir_audio_impl() -> Result<()>
+{
+    let _ = tracing_subscriber::fmt().try_init();
+    let server = Arc::new(
+        crate::common::e2e_test_server::E2eTestServer::start_with_config(
+            rustpbx::config::ProxyConfig {
+                media_proxy: MediaProxyMode::All,
+                parallel_fork: false,
+                ..Default::default()
+            },
+        )
+        .await?,
+    );
+
+    let alice = create_webrtc_caller(
+        &server,
+        "alice",
+        "password123",
+        Some(vec![
+            rustrtc::config::AudioCapability::opus(),
+            rustrtc::config::AudioCapability::pcmu(),
+            rustrtc::config::AudioCapability::telephone_event(),
+        ]),
+    )
+    .await?;
+    let bob = server.create_ua("bob").await?;
+    sleep(Duration::from_millis(100)).await;
+
+    // Endpoint A = initial 183 SDP; Endpoint B = pre-answer UPDATE SDP.
+    let bob_media_a = RtpMediaEndpoint::bind().await?;
+    let bob_media_b = RtpMediaEndpoint::bind().await?;
+    bob_media_a.start_receiving();
+    bob_media_b.start_receiving();
+
+    let caller_handle = tokio::spawn({
+        let a = alice.clone();
+        async move { a.make_call("bob", None).await }
+    });
+
+    let mut bob_dialog_id = None;
+    let mut offer_to_bob = None;
+    for _ in 0..600 {
+        let events = bob.process_dialog_events().await?;
+        for event in events {
+            if let TestUaEvent::IncomingCall(id, sdp) = event {
+                bob_dialog_id = Some(id.clone());
+                offer_to_bob = sdp;
+                break;
+            }
+        }
+        if bob_dialog_id.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let bob_dialog_id = bob_dialog_id.ok_or_else(|| anyhow::anyhow!("bob never got the INVITE"))?;
+    let offer_to_bob = offer_to_bob.unwrap_or_default();
+    let proxy_media = crate::common::rtp_utils::extract_media_endpoint(&offer_to_bob)
+        .ok_or_else(|| anyhow::anyhow!("no media endpoint in forwarded offer"))?;
+
+    // ── 1. 183 Session Progress with early-media SDP on endpoint A ──
+    let sdp_183 = baresip_sdp(bob_media_a.port(), 2131463086, 111111, false);
+    bob.send_ringing(&bob_dialog_id, Some(sdp_183.clone()))
+        .await?;
+
+    for _ in 0..200 {
+        let events = alice.process_dialog_events().await?;
+        if events
+            .iter()
+            .any(|e| matches!(e, TestUaEvent::EarlyMedia(_)))
+        {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    alice.wait_webrtc_connected(Duration::from_secs(15)).await?;
+    alice.attach_webrtc_rx_tap().await?;
+    sleep(Duration::from_millis(300)).await;
+
+    // Early audio from endpoint A reaches WebRTC caller before UPDATE.
+    let early_a_payloads = patterned_pcmu_payloads(40, 0xC1);
+    let early_a_packets: Vec<RtpPacket> = early_a_payloads
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            RtpPacket::new(
+                0,
+                100u16.wrapping_add(i as u16),
+                1000u32 + (i as u32) * 160,
+                0x1A1A1A1A,
+                p.clone(),
+            )
+        })
+        .collect();
+    bob_media_a
+        .send_sequence(proxy_media, &early_a_packets, 20)
+        .await;
+    sleep(Duration::from_millis(500)).await;
+    let early_a_set: std::collections::HashSet<&Vec<u8>> = early_a_payloads.iter().collect();
+    let early_a_matched = alice
+        .webrtc_rx_packets()
+        .iter()
+        .filter(|p| p.payload_type == 0 && early_a_set.contains(&p.payload))
+        .count();
+    assert!(
+        early_a_matched >= 15,
+        "early media on endpoint A must reach WebRTC caller before UPDATE: {early_a_matched}"
+    );
+
+    // ── 2. Pre-answer SIP UPDATE switching callee media to endpoint B ──
+    let sdp_update = baresip_sdp(bob_media_b.port(), 2131463087, 222222, false);
+    assert_ne!(
+        sdp_183, sdp_update,
+        "early UPDATE SDP must differ from 183 SDP"
+    );
+    let update_answer = bob
+        .send_update(&bob_dialog_id, Some(sdp_update))
+        .await
+        .map_err(|e| anyhow::anyhow!("pre-answer UPDATE failed: {e}"))?;
+    assert!(
+        update_answer.is_some(),
+        "pre-answer UPDATE must return 200 OK with SDP answer"
+    );
+    sleep(Duration::from_millis(300)).await;
+
+    // ── 3. Final 200 OK repeating STALE 183 SDP A (must NOT revert port B) ──
+    bob.answer_call(&bob_dialog_id, Some(sdp_183)).await?;
+
+    let dialog_id = match tokio::time::timeout(Duration::from_secs(20), caller_handle).await {
+        Ok(Ok(Ok(id))) => id,
+        Ok(Ok(Err(e))) => return Err(anyhow::anyhow!("alice call failed: {e}")),
+        _ => return Err(anyhow::anyhow!("call setup timeout")),
+    };
+    alice.wait_webrtc_connected(Duration::from_secs(15)).await?;
+    sleep(Duration::from_millis(400)).await;
+
+    // ── 4. Post-answer bidirectional audio through UPDATE endpoint B ──
+    // Send WebRTC -> RTP FIRST (before endpoint B transmits) so symmetric-RTP
+    // latching cannot mask a stale port A bug.
+    let ssrc = alice.webrtc_sender_ssrc();
+    let alice_payloads = patterned_pcmu_payloads(120, 0x60);
+    for (i, payload) in alice_payloads.iter().enumerate() {
+        alice
+            .send_webrtc_rtp(
+                0,
+                3000u16.wrapping_add(i as u16),
+                50000u32 + (i as u32) * 160,
+                ssrc,
+                false,
+                payload.clone(),
+            )
+            .await?;
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(Duration::from_millis(400)).await;
+
+    let b_received = bob_media_b.received_packets();
+    let (b_matched, _) = count_payload_matches(&b_received, 0, &alice_payloads);
+    let a_received = bob_media_a.received_packets();
+    let (a_matched_stale, _) = count_payload_matches(&a_received, 0, &alice_payloads);
+    assert!(
+        b_matched >= 40,
+        "post-answer WebRTC->RTP audio must reach UPDATE endpoint B (port {}): \
+         matched {b_matched} of {} received (stale 183 endpoint A got {a_matched_stale})",
+        bob_media_b.port(),
+        b_received.len()
+    );
+    assert_eq!(
+        a_matched_stale, 0,
+        "post-answer audio must not revert to stale 183 endpoint A"
+    );
+
+    // Reverse direction: RTP endpoint B -> WebRTC caller over DTLS-SRTP.
+    let bob_payloads = patterned_pcmu_payloads(120, 0xB0);
+    let bob_packets: Vec<RtpPacket> = bob_payloads
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            RtpPacket::new(
+                0,
+                4000u16.wrapping_add(i as u16),
+                60000u32 + (i as u32) * 160,
+                0x2B2B2B2B,
+                p.clone(),
+            )
+        })
+        .collect();
+    bob_media_b
+        .send_sequence(proxy_media, &bob_packets, 20)
+        .await;
+    sleep(Duration::from_millis(800)).await;
+
+    let bob_set: std::collections::HashSet<&Vec<u8>> = bob_payloads.iter().collect();
+    let alice_matched = alice
+        .webrtc_rx_packets()
+        .iter()
+        .filter(|p| p.payload_type == 0 && bob_set.contains(&p.payload))
+        .count();
+    assert!(
+        alice_matched >= 40,
+        "post-answer RTP->WebRTC audio from UPDATE endpoint B must reach WebRTC caller: {alice_matched}"
+    );
+
+    alice.hangup(&dialog_id).await.ok();
+    bob_media_a.stop();
+    bob_media_b.stop();
+    alice.stop();
+    bob.stop();
+    server.stop();
+    Ok(())
+}
+
 #[test]
 fn test_webrtc_opus_to_rtp_pcmu_real_srtp_transcode_bidir_audio() {
     run_with_big_stack(test_webrtc_opus_to_rtp_pcmu_real_srtp_transcode_bidir_audio_impl());
