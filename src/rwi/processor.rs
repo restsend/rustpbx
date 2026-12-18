@@ -3098,7 +3098,6 @@ impl RwiCommandProcessor {
                 event: event.to_string(),
                 content_type: content_type.to_string(),
                 body: body.to_string(),
-                sub_state: None,
             })
             .map_err(|e| CommandError::CommandFailed(e.to_string()))?;
         let gw = self.gateway.read();

@@ -17123,10 +17123,7 @@ impl SipSession {
                 event,
                 content_type,
                 body,
-                sub_state,
-            } => Self::ok_or_failure(
-                self.handle_send_sip_notify(event, content_type, body, sub_state).await,
-            ),
+            } => Self::ok_or_failure(self.handle_send_sip_notify(event, content_type, body).await),
 
             CallCommand::SendSipOptionsPing => {
                 Self::ok_or_failure(self.handle_send_sip_options_ping().await)
@@ -17237,25 +17234,6 @@ impl SipSession {
                 }
                 // The successor is already answered. Failure retains this
                 // physical record, but must still release the replaced dialog.
-                // Close the transferor's REFER loop first: this takeover tears
-                // the consult session down outside any REFER-dialed leg, so
-                // nothing else sends the final sipfrag NOTIFY and the
-                // transferor's client falls to its 35s watchdog. This
-                // session's caller dialog is the transferor's.
-                let notified = match self.caller_dialog.as_ref() {
-                    Some(dialog) => Self::notify_refer_bounded(
-                        dialog,
-                        rsipstack::sip::StatusCode::OK,
-                        "terminated",
-                    )
-                    .await
-                    .is_ok(),
-                    None => false,
-                };
-                if !notified {
-                    warn!(session_id = %self.id,
-                        "Failed to send the takeover's final refer NOTIFY to the transferor");
-                }
                 self.handle_hangup(&HangupCommand::local(
                     "replaced_by_replaces", Some(CallRecordHangupReason::BySystem), Some(200),
                 )).await
@@ -21291,20 +21269,13 @@ impl SipSession {
         event: String,
         content_type: String,
         body: String,
-        sub_state: Option<String>,
     ) -> Result<()> {
         info!(session_id = %self.id, event = %event, content_type = %content_type, body_len = body.len(), "Sending SIP NOTIFY");
 
-        let mut headers = vec![
+        let headers = vec![
             rsipstack::sip::Header::Other("Event".into(), event),
             rsipstack::sip::Header::ContentType(content_type.into()),
         ];
-        if let Some(state) = sub_state.filter(|state| !state.is_empty()) {
-            headers.push(rsipstack::sip::Header::Other(
-                "Subscription-State".into(),
-                state,
-            ));
-        }
         let body_bytes = body.into_bytes();
 
         let Some(server_dialog) = self.caller_dialog.as_ref() else {
