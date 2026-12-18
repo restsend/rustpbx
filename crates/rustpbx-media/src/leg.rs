@@ -711,6 +711,11 @@ impl LegInner {
         &self.pc
     }
 
+    pub(crate) fn relay_ready_timeout(&self) -> Duration {
+        self.relay_ready_timeout
+            .unwrap_or(WEBRTC_RELAY_READY_TIMEOUT)
+    }
+
     pub fn ingress_tap(&self) -> &Arc<IngressTap> {
         &self.tap
     }
@@ -1342,8 +1347,10 @@ impl LegInner {
                 // DTLS. Waiting on it here synchronously deadlocks call setup
                 // (the 200 OK is sent only after this function returns), so
                 // defer the arming to a background task and return
-                // immediately. RTP-mode transports are created during SDP
-                // application and are ready synchronously.
+                // immediately. Direct RTP/SDES sockets are already bound after
+                // SDP application, so awaiting `wait_for_sender_transport`
+                // only yields until rustrtc's transport loop finishes attaching
+                // the keyed sender transport.
                 // Park and clear paced output before enabling the direct relay.
                 self.egress
                     .set_source(EgressSource::RewriteRelay {
@@ -1356,9 +1363,7 @@ impl LegInner {
                 let timelines = own_timelines(&self.pc);
                 let has_webrtc_peer = TransportMode::of(self.pc.config()) == TransportMode::WebRtc
                     || TransportMode::of(peer_pc.config()) == TransportMode::WebRtc;
-                let ready_timeout = self
-                    .relay_ready_timeout
-                    .unwrap_or(WEBRTC_RELAY_READY_TIMEOUT);
+                let ready_timeout = self.relay_ready_timeout();
                 if has_webrtc_peer {
                     let pc = self.pc.clone();
                     let leg_id = self.id.clone();
@@ -1387,7 +1392,7 @@ impl LegInner {
                 } else {
                     wait_and_arm_rewrite_relay(
                         &self.id,
-                        ready_timeout,
+                        ready_timeout.min(DIRECT_RELAY_READY_TIMEOUT),
                         &peer_pc,
                         &self.pc,
                         options,
@@ -1758,32 +1763,10 @@ fn own_timelines(pc: &PeerConnection) -> Vec<Arc<rustrtc::rtp_timeline::Outbound
 /// relay to transcoding. Overridable per-call via `[media]
 /// relay_ready_timeout_secs` (`RtpConfig::relay_ready_timeout_secs`).
 const WEBRTC_RELAY_READY_TIMEOUT: Duration = Duration::from_secs(5);
-/// Transports attach asynchronously relative to relay arming (a WebRTC
-/// destination's SRTP transport appears right after `wait_for_connected`);
-/// retry this long before degrading the relay to transcoding. Mirrors the
-/// RTCP forwarder's bounded wait.
-const RTP_TRANSPORT_READY_ATTEMPTS: usize = 50;
-const RTP_TRANSPORT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Resolve one leg transport, retrying while it is still being attached.
-async fn wait_rtp_transport(
-    pc: &PeerConnection,
-    kind: rustrtc::MediaKind,
-    role: &str,
-) -> Result<Arc<rustrtc::transports::rtp::RtpTransport>> {
-    for _ in 0..=RTP_TRANSPORT_READY_ATTEMPTS {
-        if let Some(transport) = rtp_transport_for_kind(pc, kind) {
-            return Ok(transport);
-        }
-        tokio::time::sleep(RTP_TRANSPORT_RETRY_INTERVAL).await;
-    }
-    Err(anyhow!(
-        "{} {:?} RTP transport missing after {}ms",
-        role,
-        kind,
-        (RTP_TRANSPORT_READY_ATTEMPTS as u64) * RTP_TRANSPORT_RETRY_INTERVAL.as_millis() as u64
-    ))
-}
+/// Upper bound for the synchronous direct-RTP/SDES transport wait so raising
+/// WebRTC's `relay_ready_timeout_secs` (e.g. 25s) never stalls a SIP session
+/// task on a broken non-WebRTC leg.
+const DIRECT_RELAY_READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn wait_and_arm_rewrite_relay(
     leg: &LegId,
@@ -1795,38 +1778,28 @@ async fn wait_and_arm_rewrite_relay(
     timelines: Vec<Arc<rustrtc::rtp_timeline::OutboundTimeline>>,
 ) -> Result<()> {
     let arm_started = std::time::Instant::now();
-    let webrtc_pc = if TransportMode::of(source_pc.config()) == TransportMode::WebRtc {
-        Some(source_pc)
-    } else if TransportMode::of(destination_pc.config()) == TransportMode::WebRtc {
-        Some(destination_pc)
-    } else {
-        None
-    };
+    let deadline = arm_started + ready_timeout;
 
-    if let Some(pc) = webrtc_pc {
-        let wait_started = std::time::Instant::now();
-        tokio::time::timeout(ready_timeout, pc.wait_for_connected())
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "timed out waiting for WebRTC DTLS/SRTP setup after {}s",
-                    ready_timeout.as_secs()
-                )
-            })??;
-        tracing::debug!(
-            session_id = %source_pc.config().label.as_deref().unwrap_or_default(),
-            leg = %leg,
-            wait_ms = wait_started.elapsed().as_millis() as u64,
-            "fast-path relay: WebRTC leg ready"
-        );
-    }
-
-    // Resolve every route's source/target transports before clearing the old
-    // bridges so a missing late WebRTC video transport never tears down audio.
+    // Resolve every route's source/target sender transports in parallel using
+    // rustrtc's event-driven notification (zero polling) before clearing the
+    // old bridges, so a missing late video transport never tears down audio.
     let mut resolved = Vec::with_capacity(routes.len());
     for (kind, rules) in routes {
-        let source = wait_rtp_transport(source_pc, *kind, "source").await?;
-        let target = wait_rtp_transport(destination_pc, *kind, "destination").await?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let (source, target) = tokio::try_join!(
+            async {
+                source_pc
+                    .wait_for_sender_transport(*kind, remaining)
+                    .await
+                    .map_err(|e| anyhow!("source {:?} RTP transport not ready: {e}", kind))
+            },
+            async {
+                destination_pc
+                    .wait_for_sender_transport(*kind, remaining)
+                    .await
+                    .map_err(|e| anyhow!("destination {:?} RTP transport not ready: {e}", kind))
+            },
+        )?;
         resolved.push((*kind, source, target, rules.clone()));
     }
 
@@ -2205,7 +2178,7 @@ mod tests {
         ];
         let missing_video = wait_and_arm_rewrite_relay(
             &LegId::from("test-leg"),
-            Duration::from_secs(5),
+            Duration::from_millis(50),
             source.pc(),
             target.pc(),
             Default::default(),
@@ -2220,7 +2193,7 @@ mod tests {
 
         let missing_target_video = wait_and_arm_rewrite_relay(
             &LegId::from("test-leg"),
-            Duration::from_secs(5),
+            Duration::from_millis(50),
             source.pc(),
             target.pc(),
             Default::default(),
@@ -2250,6 +2223,131 @@ mod tests {
 
         source.stop();
         target.stop();
+    }
+
+    #[tokio::test]
+    async fn relay_arming_wakes_on_sender_transport_and_fails_fast_on_close() {
+        let mut cfg = LegConfig::rtp_pcmu();
+        cfg.bind_ips = vec!["127.0.0.1".parse().unwrap()];
+        let source = LegInner::new("async-source", &cfg, None).expect("source leg");
+        let target = LegInner::new("async-target", &cfg, None).expect("target leg");
+        let peer_a = LegInner::new("peer-a", &cfg, None).expect("peer a");
+        let peer_b = LegInner::new("peer-b", &cfg, None).expect("peer b");
+
+        assert!(rtp_transport_for_kind(source.pc(), rustrtc::MediaKind::Audio).is_none());
+        assert!(rtp_transport_for_kind(target.pc(), rustrtc::MediaKind::Audio).is_none());
+
+        let offer_a = source.create_offer().await.expect("offer a");
+        let offer_b = target.create_offer().await.expect("offer b");
+        let answer_a = peer_a.answer(&offer_a).await.expect("answer a");
+        let answer_b = peer_b.answer(&offer_b).await.expect("answer b");
+
+        let source_for_negotiate = source.clone();
+        let target_for_negotiate = target.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            source_for_negotiate
+                .apply_remote_sdp(&answer_a, SdpType::Answer)
+                .await
+                .expect("apply answer a");
+            target_for_negotiate
+                .apply_remote_sdp(&answer_b, SdpType::Answer)
+                .await
+                .expect("apply answer b");
+        });
+
+        let started = std::time::Instant::now();
+        let audio_routes = [(rustrtc::MediaKind::Audio, Vec::new())];
+        wait_and_arm_rewrite_relay(
+            &LegId::from("async-leg"),
+            Duration::from_secs(5),
+            source.pc(),
+            target.pc(),
+            Default::default(),
+            &audio_routes,
+            Vec::new(),
+        )
+        .await
+        .expect("relay should arm as soon as both sender transports attach");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "event-driven wait_for_sender_transport should wake promptly: {:?}",
+            started.elapsed()
+        );
+
+        // Post-Connected late video attachment: both PCs are already Connected,
+        // yet a newly added video sender whose transport attaches asynchronously
+        // still wakes `wait_and_arm_rewrite_relay`.
+        let video_cap = rustrtc::config::VideoCapability::default();
+        ensure_video_sender_for_pc(source.pc(), &video_cap).expect("source video sender");
+        ensure_video_sender_for_pc(target.pc(), &video_cap).expect("target video sender");
+        assert!(rtp_transport_for_kind(source.pc(), rustrtc::MediaKind::Video).is_none());
+        assert!(rtp_transport_for_kind(target.pc(), rustrtc::MediaKind::Video).is_none());
+
+        let late_source_pc = source.pc().clone();
+        let late_target_pc = target.pc().clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let sv = test_rtp_transport().await;
+            let tv = test_rtp_transport().await;
+            set_test_sender_transport(&late_source_pc, rustrtc::MediaKind::Video, sv);
+            set_test_sender_transport(&late_target_pc, rustrtc::MediaKind::Video, tv);
+        });
+
+        let av_routes = [
+            (rustrtc::MediaKind::Audio, Vec::new()),
+            (rustrtc::MediaKind::Video, Vec::new()),
+        ];
+        let late_started = std::time::Instant::now();
+        wait_and_arm_rewrite_relay(
+            &LegId::from("late-video-leg"),
+            Duration::from_secs(5),
+            source.pc(),
+            target.pc(),
+            Default::default(),
+            &av_routes,
+            Vec::new(),
+        )
+        .await
+        .expect("late video sender transport should wake relay arming even after Connected");
+        assert!(
+            late_started.elapsed() < Duration::from_millis(200),
+            "late video wake should not burn timeout: {:?}",
+            late_started.elapsed()
+        );
+
+        source.stop();
+        target.stop();
+        peer_a.stop();
+        peer_b.stop();
+
+        // Fail-fast check: closing a still-connecting leg aborts immediately
+        // instead of burning the 5s ready_timeout.
+        let closed_source = LegInner::new("closed-source", &cfg, None).expect("closed source");
+        let unready_target = LegInner::new("unready-target", &cfg, None).expect("unready target");
+        let closed_for_stop = closed_source.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            closed_for_stop.stop();
+        });
+        let close_started = std::time::Instant::now();
+        let err = wait_and_arm_rewrite_relay(
+            &LegId::from("closed-leg"),
+            Duration::from_secs(5),
+            closed_source.pc(),
+            unready_target.pc(),
+            Default::default(),
+            &audio_routes,
+            Vec::new(),
+        )
+        .await;
+        assert!(err.is_err(), "closed PC must fail relay arming");
+        assert!(
+            close_started.elapsed() < Duration::from_millis(200),
+            "closed PC must fail fast instead of waiting 5s: {:?}",
+            close_started.elapsed()
+        );
+        unready_target.stop();
     }
 
     #[tokio::test]

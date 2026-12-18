@@ -815,23 +815,8 @@ impl MediaBridge {
         if let Some(leg) = self.leg(side) {
             leg.accept();
         }
-        // The RTP transports may not be ready yet at accept time — a WebRTC
-        // caller's DTLS/SRTP transport is only created after the 200 OK is
-        // sent. Retry the route activation briefly instead of leaving the
-        // relay un-armed (which would strand the call with no media until the
-        // RTP inactivity timeout fires).
-        const MAX_ACCEPT_RETRIES: usize = 5;
-        for attempt in 0..=MAX_ACCEPT_RETRIES {
-            match self.bridge().await {
-                Ok(()) => return,
-                Err(e) => {
-                    if attempt == MAX_ACCEPT_RETRIES {
-                        warn!(session = %self.session_id, error = %e, "route activation after accept failed");
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            }
+        if let Err(e) = self.bridge().await {
+            warn!(session = %self.session_id, error = %e, "route activation after accept failed");
         }
     }
 
@@ -2573,20 +2558,6 @@ fn video_relay_rules(
     (a_to_b, b_to_a)
 }
 
-/// The RTP transport used to send RTCP to a leg's remote peer (the PC's
-/// muxed media transport, from the video sender — all media shares it).
-fn leg_send_transport(
-    leg: &Leg,
-    kind: MediaKind,
-) -> Option<Arc<rustrtc::transports::rtp::RtpTransport>> {
-    leg.pc()
-        .get_transceivers()
-        .into_iter()
-        .find(|t| t.kind() == kind)
-        .and_then(|t| t.sender())
-        .and_then(|s| s.transport())
-}
-
 /// Wire RTCP feedback relay for the fast-path RTP relay.
 ///
 /// The RTP rewrite bridge forwards only RTP; each leg's RTCP (PLI/FIR/NACK) is
@@ -2688,23 +2659,40 @@ fn wire_rtcp_sender_forward(
             }
         }
         let _guard = Guard(forwarder_count);
-        // Wait for the destination leg's send transport (created on DTLS/SRTP
-        // setup after the remote answers) — a few seconds max. Abort early if
-        // the relay generation is cancelled (e.g. leg replaced / unbridge).
-        let mut dst_tx = None;
-        for _ in 0..50 {
-            dst_tx = leg_send_transport(&dst_leg, kind)
-                .or_else(|| leg_send_transport(&dst_leg, MediaKind::Audio));
-            if dst_tx.is_some() {
-                break;
+        // Wait for the destination leg's send transport using rustrtc's
+        // event-driven notification (zero polling), falling back to Audio when
+        // no dedicated transceiver exists for `kind`. Abort early if the relay
+        // generation is cancelled (e.g. leg replaced / unbridge).
+        let wait_timeout = dst_leg.relay_ready_timeout();
+        let deadline = std::time::Instant::now() + wait_timeout;
+        let wait_dst = async {
+            match dst_leg
+                .pc()
+                .wait_for_sender_transport(kind, wait_timeout)
+                .await
+            {
+                Ok(tx) => Some(tx),
+                Err(_) if kind != MediaKind::Audio => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    dst_leg
+                        .pc()
+                        .wait_for_sender_transport(MediaKind::Audio, remaining)
+                        .await
+                        .ok()
+                }
+                Err(_) => None,
             }
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        };
+        let dst_tx = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            tx = wait_dst => match tx {
+                Some(tx) => tx,
+                None => return,
             }
-        }
-        let Some(dst_tx) = dst_tx else {
-            return;
         };
 
         loop {
