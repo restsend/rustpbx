@@ -658,33 +658,78 @@ CC addon 的独立呼叫生命周期事件已移除。坐席归因改由核心�
 
 #### attended_transfer（`call_transferred` 上的可选对象，外呼咨询转外线）
 
+**签发前提**：配对的唯一依据是“被替换对话所属的咨询会话已记录本主通为其
+父会话”（`consult_parent_session_id`）。该记录由咨询 INVITE 建立会话时写入，
+条件是：INVITE 携带 `User-to-User: …;purpose=call-center;leg=consult`、来自
+已认证坐席、且该坐席在这通主通上处于 Busy；主通不在本节点时，共享会话
+注册表须仍列出该通话（测试
+`review_marked_consult_of_a_peer_homed_main_records_and_publishes_its_parent`、
+`review_marked_consult_without_a_local_main_stays_unmarked_on_a_single_node`）。
+不满足的终端（例如不带 `leg=consult` 的第三方话机）拿不到配对对象，转接本身
+不受影响。
+
+**确认时机**：REFER 受理时（被替换对话仍存活、归属可证）确认并冻结
+`(M, Q, A, 被替换对话)`；最终 NOTIFY 成功时发布。受理时对共享会话注册表至多
+做一次主键读（仅当被替换对话不在本节点），不调用其它节点。
+
 **承诺**（每条对应测试）：
 
-- 外呼咨询接通后 REFER(Replaces) 完成的确认成功（最终 NOTIFY 200）在
-  `call_transferred` 上携带 `attended_transfer`，指向主通 M、本轮实际
-  参与的咨询 Q 与坐席 A；与咨询侧 `call_consultation_origin`
-  （`consultation_stage=released`）的 `consult_parent_session_id=M`、
-  `consult_session_id=Q` 配对（测试
-  `attended_refer_success_pairs_main_with_the_replaced_consult`）。
-- 角色不随 REFER 发起侧互换：咨询侧发起时 main 仍是被替换对话的归属、
-  consult 仍是咨询会话（测试 `consult_side_refer_keeps_roles_stable`）。
-- 多轮咨询只关联 Replaces 实际指向的那一轮（测试
-  `attended_pairing_points_at_the_replaced_round_only`）。
-- 失败 / 取消不发布（测试 `attended_refer_failure_carries_no_pairing`）；
-  无 Replaces 的普通盲转与无法解析的配对保持普通 `call_transferred`，
-  不合成成功（测试 `unpairable_transfers_keep_the_plain_callback`）。
-- 无法确认配对时省略整个对象：被替换对话在本节点不可解析（跨节点咨询、
-  对话已清理）或 Replaces 指向自身对话时，按原逻辑发布普通
-  `call_transferred`（目标/来源字段保留）——**对象的存在即“已确认配对”，
-  缺对象仅表示关联信息不足，绝非转接失败**，且绝不以对话 Call-ID 的格式
-  派生或生成咨询会话 id。跨节点咨询的配对传递为后续项。
+- 确认成功（最终 NOTIFY 200）的 `call_transferred` 携带 `attended_transfer`，
+  指向主通 M、本轮实际参与的咨询 Q 与转出坐席 A，并与咨询侧
+  `call_consultation_origin`（`consultation_stage=released`）的
+  `consult_parent_session_id=M`、`consult_session_id=Q`、`agent_id=A` 一致
+  （测试 `attended_refer_success_pairs_main_with_the_replaced_consult`；真实
+  SIP 交叉核对 `test_attended_refer_publishes_the_mq_a_pairing`）。
+- 清理窗口：被替换对话在受理与最终 NOTIFY 之间被拆线并注销，配对不丢
+  （主通侧 `review_frozen_pairing_survives_replaced_dialog_teardown`、咨询侧
+  `review_consult_side_freeze_names_the_marked_parent_and_itself`；relayed 路径
+  `test_relayed_attended_refer_keeps_the_pairing_after_the_replaced_dialog_is_gone`）。
+- 配对由真实的受理入口入库（测试
+  `review_refer_acceptance_stores_the_pairing`）。
+- 角色不随 REFER 发起侧互换（测试 `consult_side_refer_keeps_roles_stable`；
+  真实 SIP `test_consult_side_attended_refer_publishes_the_same_pairing`）。
+- `main_session_id` 恒为主通的**逻辑根**，与咨询侧记录的父会话同一口径
+  （测试 `review_pairing_main_is_the_logical_root_on_both_sides`）。
+- 冻结值只属于一次 REFER：多轮咨询只关联 Replaces 实际指向的那一轮，上一轮
+  的值不会被后续 REFER 发布（测试
+  `attended_pairing_points_at_the_replaced_round_only`、
+  `review_stale_confirmation_from_an_earlier_refer_is_never_published`、
+  `review_completion_consumes_only_its_own_replaced_dialog`）。
+- 归属冲突省略对象：被替换对话的父会话指向另一主通，或咨询侧记录的父会话
+  与被替换主通不一致（测试
+  `review_main_side_conflicting_parent_freezes_nothing`、
+  `review_consult_side_conflicting_parent_keeps_the_plain_callback`）。
+- 无父子标记、角色不可证时省略对象，绝不发布互换的 M/Q（测试
+  `review_unmarked_consult_side_refer_publishes_no_pairing`、
+  `review_unmarked_replaced_dialog_publishes_no_pairing`）。
+- 失败 / 取消不发布（测试 `attended_refer_failure_carries_no_pairing`）。
+- 跨节点：被替换对话归属在其它节点时，经共享会话注册表的一次主键读确认
+  ——咨询会话发布的 dialog 别名行携带其父会话（内存与数据库后端
+  `review_cross_node_consult_alias_confirms_the_pairing`、
+  `review_cross_node_consult_alias_confirms_the_pairing_on_the_db_registry`、
+  `review_cross_node_main_alias_confirms_the_consult_side_pairing`；真实双节点
+  `test_cross_node_consult_publishes_its_parent_with_the_dialog_alias`）。
+- 省略对象的一切场合——被替换对话哪里都解析不到（含可规范化的 32 位十六进制
+  Call-ID，继承开关开/关两态）、共享注册表无行 / 无父会话 / 父会话不匹配 /
+  故障 / 超时——都只发普通 `call_transferred`（目标 / 类型 / 来源字段完整，
+  恰一次），绝不以对话 Call-ID 派生或生成咨询会话 id（测试
+  `review_unregistered_replaces_from_main_does_not_invent_a_consult_id`、
+  `review_consult_side_unresolvable_main_keeps_plain_callback`、
+  `review_cross_node_lookup_without_a_matching_parent_confirms_nothing`、
+  `review_stalled_shared_lookup_gives_up_at_the_budget`）。
+- 无 Replaces 的转接不携带对象（测试
+  `transfer_without_replaces_keeps_the_plain_callback`）。
+
+**对象的存在即“已确认配对”，缺对象仅表示关联信息不足，绝非转接失败。**
+已知限制：主通是未采纳根 id 的子会话且归属在其它节点时（仅出现在混跑旧版本
+的集群），咨询侧发起的跨节点配对省略对象。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `operation_id` | UUID | 本次确认成功的转接操作；重发与回放复用原值 |
-| `main_session_id` | String | 主通 M，与咨询侧 `consult_parent_session_id` 一致 |
+| `main_session_id` | String | 主通 M 的逻辑根，与咨询侧 `consult_parent_session_id` 一致 |
 | `consult_session_id` | String | 实际参与转接的咨询 Q，与咨询侧 `consult_session_id` 一致 |
-| `source_agent_id` | String | 两个会话的转出坐席 A（与咨询发起方一致） |
+| `source_agent_id` | String | REFER 受理时的转出坐席 A，与咨询侧 released 事件的 `agent_id` 一致 |
 | `committed_at` | String | PBX 确认最终成功的时间（RFC 3339 带时区）；重发不改写 |
 
 #### call_transfer_failed

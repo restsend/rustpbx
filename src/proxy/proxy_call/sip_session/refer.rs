@@ -9,6 +9,16 @@ use rsipstack::dialog::dialog_layer::DialogLayer;
 /// Matches the client-side REFER dial timeout family.
 pub(super) const RELAYED_REFER_TIMEOUT_SECS: u64 = 35;
 
+#[derive(Clone)]
+pub(super) struct FrozenAttendedPairing {
+    pub main_session_id: String,
+    pub consult_session_id: String,
+    pub source_agent_id: String,
+    /// Call-ID of the replaced dialog this pairing was confirmed for.
+    pub replaced_dialog: String,
+}
+
+
 impl SipSession {
     /// Resolve and execute the raw REFER delivered to this session.
     pub(super) async fn handle_received_refer(
@@ -462,7 +472,7 @@ impl SipSession {
 
     /// Resolve session ownership by bare Call-ID, then validate the SIP dialog
     /// with Replaces tags. The registry key convention is unchanged.
-    async fn handle_refer_replaces(
+    pub(super) async fn handle_refer_replaces(
         &mut self,
         source_dialog: &DialogId,
         replaces: &str,
@@ -486,6 +496,11 @@ impl SipSession {
             let (Some(local_tag), Some(remote_tag)) = (to_tag, from_tag) else {
                 return Err((400, "Replaces requires both dialog tags".into()));
             };
+            // Confirm the pairing while the replaced dialog is still alive
+            // on its home node. Nothing here decides the transfer: a miss,
+            // a timeout or an unprovable relationship only leaves the
+            // completion without its pairing object (fail-closed).
+            self.freeze_attended_pairing(source_dialog, call_id).await;
             // Cross-node: the consult dialog may be homed on a PEER node — the
             // consulting agent REGISTERs through its own node, so the dialog
             // lives there while this REFER arrives on the transferee's home
@@ -688,6 +703,111 @@ impl SipSession {
     /// the transfer source, mark the session transferred and publish
     /// `call_transferred`; the transferor's release reason follows the
     /// committed outcome.
+    pub(super) async fn freeze_attended_pairing(
+        &mut self,
+        source_dialog: &DialogId,
+        replaces_call_id: &str,
+    ) -> Option<FrozenAttendedPairing> {
+        self.extensions
+            .write()
+            .remove::<FrozenAttendedPairing>();
+        let transferor_leg = self.leg_id_for_dialog(&source_dialog.to_string())?;
+        let source = self.transfer_source_snapshot(&transferor_leg).await;
+        let agent_id = source
+            .as_ref()?
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?
+            .to_string();
+        let (main_session_id, consult_session_id) =
+            self.resolve_attended_roles(replaces_call_id).await?;
+        let frozen = FrozenAttendedPairing {
+            main_session_id,
+            consult_session_id,
+            source_agent_id: agent_id,
+            replaced_dialog: replaces_call_id.to_string(),
+        };
+        self.extensions.write().insert(frozen.clone());
+        Some(frozen)
+    }
+
+
+    async fn resolve_attended_roles(
+        &self,
+        replaces_call_id: &str,
+    ) -> Option<(String, String)> {
+        let self_logical = self.logical_root_of_session(&self.context.session_id);
+        let recorded_parent = self.meta.consult_parent_session_id.as_deref();
+        let consult_side = recorded_parent
+            .is_some_and(|parent| parent != self.context.session_id.as_str());
+        // The replaced dialog's session and the consult parent it recorded.
+        // A dialog not homed here is read from the shared registry — ONE
+        // bounded primary-key read, and never from another node. Which row
+        // answers depends on the side: the consult link the consult's node
+        // published for its caller dialog (main-side), or the main dialog's
+        // own row (consult-side — a main call publishes no link).
+        let lookup_key = if consult_side {
+            replaces_call_id.to_string()
+        } else {
+            crate::call::runtime::SessionInfo::consult_link_key(replaces_call_id)
+        };
+        let (replaced_session, replaced_parent) = match self
+            .server
+            .active_call_registry
+            .get_handle_by_dialog(replaces_call_id)
+            .map(|handle| handle.session_id().to_string())
+        {
+            Some(session_id) => {
+                let parent = self
+                    .server
+                    .rwi_gateway
+                    .as_ref()
+                    .and_then(|gateway| gateway.read().meta_store.get_sync(&session_id))
+                    .and_then(|meta| meta.consult_parent_session_id);
+                (session_id, parent)
+            }
+            None => {
+                let lookup = self.server.session_registry.lookup_checked(&lookup_key);
+                match tokio::time::timeout(Self::SHARED_REGISTRY_LOOKUP_BUDGET, lookup).await {
+                    Ok(Ok(Some(info))) => (
+                        info.canonical_session_id().to_string(),
+                        info.consult_parent().map(str::to_string),
+                    ),
+                    _ => return None,
+                }
+            }
+        };
+        if consult_side {
+            // The shared row names the main's session id — the value the
+            // consult side recorded whenever the main is a root or an
+            // adopted leg; anything else does not match and stays unpaired.
+            let main = self.logical_root_of_session(&replaced_session);
+            return (recorded_parent == Some(main.as_str()))
+                .then_some((main, self.context.session_id.clone()));
+        }
+        (replaced_parent.as_deref() == Some(self_logical.as_str()))
+            .then_some((self_logical, replaced_session))
+    }
+
+
+
+    fn take_frozen_pairing(&mut self, refer_to: &str) -> Option<FrozenAttendedPairing> {
+        let (_, replaces) = Self::parse_refer_to(refer_to);
+        let replaces_call_id = replaces?
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let frozen = self
+            .extensions
+            .write()
+            .remove::<FrozenAttendedPairing>()?;
+        (frozen.replaced_dialog == replaces_call_id).then_some(frozen)
+    }
+
+
     pub(super) async fn finish_attended_refer(
         &mut self,
         source_dialog: &DialogId,
@@ -711,12 +831,19 @@ impl SipSession {
             }
             self.stash_transfer_source(source.clone());
             self.mark_transferred_with(Some(serde_json::json!({"target": target_uri, "kind": "sip"})));
-            // Attended-transfer completion: pair this main-call transfer with
-            // the replaced consult dialog (M, Q, A). Facts already at hand —
-            // the REFER's Replaces names the consult dialog, the stashed
-            // source names the departing agent. No remote queries, no waits.
-            let attended_transfer =
-                self.build_attended_transfer(refer_to_raw, &source);
+            // Attended-transfer completion publishes the pairing confirmed at
+            // REFER acceptance (M, Q, A) — and only the one that belongs to
+            // THIS REFER: a value naming another replaced dialog is dropped.
+            // No pairing was confirmed → the plain callback, never a guess.
+            let attended_transfer = self.take_frozen_pairing(refer_to_raw).map(|frozen| {
+                crate::rwi::event::AttendedTransfer {
+                    operation_id: uuid::Uuid::new_v4(),
+                    main_session_id: frozen.main_session_id,
+                    consult_session_id: frozen.consult_session_id,
+                    source_agent_id: frozen.source_agent_id,
+                    committed_at: chrono::Utc::now(),
+                }
+            });
             let transfer = crate::rwi::CallTransferred {
                 call_id: self.context.session_id.clone(),
                 transfer_target: Some(target_uri),

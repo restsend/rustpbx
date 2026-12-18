@@ -674,6 +674,76 @@ mod tests {
     /// lives in its own 200-wide column and must round-trip — including at
     /// full column width (verbatim Call-IDs reach that size) — through
     /// register, lookup, the cluster resolver, and upsert.
+    /// The consult parent on an alias row round-trips through the database
+    /// (one read yields the dialog's session and the main it consults on),
+    /// and an alias carrying one still never replaces a canonical session
+    /// row that owns the same Call-ID: the session keeps its own `callee`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dialog_alias_persists_the_consult_parent_without_clobbering_sessions() {
+        let db = test_db().await;
+        let r = DbSessionRegistry::new(
+            db.clone(),
+            Duration::from_secs(3600),
+            Duration::from_secs(crate::call::runtime::DEFAULT_SESSION_MAX_AGE_SECS),
+        );
+        r.register(&SessionInfo {
+            call_id: "sess-main".into(),
+            node_id: "node-1".into(),
+            caller: "1001".into(),
+            callee: "1002".into(),
+            direction: "outbound".into(),
+            target_session_id: None,
+            started_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+        r.register(
+            &SessionInfo::dialog_alias(
+                SessionInfo::consult_link_key("dlg-consult"),
+                "remote-consult",
+                "node-2",
+            )
+            .with_consult_parent("sess-main"),
+        )
+        .await
+        .unwrap();
+
+        let alias = r
+            .lookup_checked(&SessionInfo::consult_link_key("dlg-consult"))
+            .await
+            .unwrap()
+            .expect("consult link row");
+        assert!(alias.is_alias());
+        assert_eq!(alias.node_id, "node-2");
+        assert_eq!(alias.canonical_session_id(), "remote-consult");
+        assert_eq!(alias.consult_parent(), Some("sess-main"));
+        // Raw column: the parent IS the stored callee; the direction stays
+        // the short enum marker.
+        let row = Entity::find_by_id(SessionInfo::consult_link_key("dlg-consult"))
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("alias row present");
+        assert_eq!(row.callee, "sess-main");
+        assert_eq!(row.direction, "alias");
+
+        // A dialog reusing the session's own Call-ID must not overwrite it.
+        r.register(
+            &SessionInfo::dialog_alias("sess-main", "other", "node-9").with_consult_parent("x"),
+        )
+        .await
+        .unwrap();
+        let kept = r
+            .lookup_checked("sess-main")
+            .await
+            .unwrap()
+            .expect("session row");
+        assert!(!kept.is_alias());
+        assert_eq!(kept.node_id, "node-1");
+        assert_eq!(kept.callee, "1002");
+        assert_eq!(kept.consult_parent(), None);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn dialog_alias_persists_target_session_id() {
         let db = test_db().await;

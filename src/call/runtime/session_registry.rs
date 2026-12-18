@@ -86,6 +86,9 @@ pub struct SessionInfo {
     /// Owning PBX node, e.g. `"10.0.0.2:5060"`.
     pub node_id: String,
     pub caller: String,
+    /// Regular rows: the dialed callee. Unused on alias rows except for the
+    /// consult parent a marked consult's consult link carries — see
+    /// [`Self::with_consult_parent`].
     pub callee: String,
     /// `"inbound"` | `"outbound"` | `"alias"` (dialog Call-ID alias row).
     pub direction: String,
@@ -136,6 +139,35 @@ impl SessionInfo {
             target_session_id: Some(session_id.into()),
             started_at: chrono::Utc::now(),
         }
+    }
+
+    /// Width of the registry's `call_id` column — the primary key.
+    pub const CALL_ID_MAX_LEN: usize = 200;
+
+    /// Key of the consult link a marked consult publishes for its caller
+    /// dialog: an alias-shaped row (same table, same columns) naming the
+    /// consult session and, as its consult parent, the main call. It is keyed
+    /// off the DIALOG, so the node accepting a REFER against that dialog
+    /// reads it directly with one primary-key lookup — whether or not the
+    /// dialog also has a plain alias (a dialog whose Call-ID the session
+    /// adopted as its own id has none).
+    pub fn consult_link_key(dialog_call_id: &str) -> String {
+        format!("consult:{dialog_call_id}")
+    }
+
+    /// Attach the consult parent to an alias row: for the consult link of a
+    /// marked consult, the logical root of the main call it consults on
+    /// (`callee` is otherwise unused on alias rows). Any node can then
+    /// confirm, from that one row, that the dialog is a consult of a given
+    /// main — never from the dialog's own shape.
+    pub fn with_consult_parent(mut self, parent: impl Into<String>) -> Self {
+        self.callee = parent.into();
+        self
+    }
+
+    /// The consult parent this alias row carries, if any.
+    pub fn consult_parent(&self) -> Option<&str> {
+        (self.is_alias() && !self.callee.is_empty()).then_some(self.callee.as_str())
     }
 
     /// Resolve the canonical proxy session id (unwrap alias rows).
@@ -582,6 +614,74 @@ mod tests {
         let plain = SessionInfo::new("sess", "node");
         assert!(!plain.is_alias());
         assert_eq!(plain.canonical_session_id(), "sess");
+    }
+
+    /// The consult parent rides an alias row's otherwise unused `callee`
+    /// column, so one read yields both the dialog's session and the main it
+    /// consults on. A plain alias — and any regular session row — carries
+    /// none, and the widest logical root a main can have fits the column
+    /// (2026-09-17: a value wider than its column took the alias row down).
+    #[test]
+    fn session_info_alias_carries_a_consult_parent_within_its_column() {
+        let alias =
+            SessionInfo::dialog_alias("dlg", "sess", "node").with_consult_parent("main-root");
+        assert_eq!(alias.consult_parent(), Some("main-root"));
+        assert_eq!(alias.canonical_session_id(), "sess");
+        assert_eq!(
+            SessionInfo::dialog_alias("dlg", "sess", "node").consult_parent(),
+            None
+        );
+        let mut regular = SessionInfo::new("sess", "node");
+        regular.callee = "1002".into();
+        assert_eq!(
+            regular.consult_parent(),
+            None,
+            "a session row's callee is a number, never a parent"
+        );
+        let widest = "a".repeat(crate::call::session_id::CUSTOM_ID_MAX);
+        let wide = SessionInfo::dialog_alias("dlg", "sess", "node").with_consult_parent(widest);
+        assert_eq!(wide.consult_parent().map(str::len), Some(120));
+        assert!(
+            wide.callee.len() <= 160,
+            "must fit the callee column (VARCHAR(160))"
+        );
+    }
+
+    /// The consult link is keyed off the dialog and resolves like any alias:
+    /// one read names the consult's session, its node, and the main.
+    #[tokio::test]
+    async fn consult_link_round_trips_the_consult_parent_in_memory() {
+        let r = super::super::memory_session_registry::MemorySessionRegistry::new(
+            "node-1",
+            Duration::from_secs(3600),
+            Duration::from_secs(7200),
+        );
+        // The plain alias of the same dialog stays what it always was.
+        r.register(&SessionInfo::dialog_alias("dlg", "remote-consult", "node-2"))
+            .await
+            .unwrap();
+        r.register(
+            &SessionInfo::dialog_alias(
+                SessionInfo::consult_link_key("dlg"),
+                "remote-consult",
+                "node-2",
+            )
+            .with_consult_parent("main-root"),
+        )
+        .await
+        .unwrap();
+        let plain = r.lookup_checked("dlg").await.unwrap().expect("plain alias");
+        assert_eq!(plain.consult_parent(), None, "the plain alias carries no parent");
+        let link = r
+            .lookup_checked(&SessionInfo::consult_link_key("dlg"))
+            .await
+            .unwrap()
+            .expect("consult link");
+        assert!(link.is_alias());
+        assert_eq!(link.node_id, "node-2");
+        assert_eq!(link.canonical_session_id(), "remote-consult");
+        assert_eq!(link.consult_parent(), Some("main-root"));
+        assert_eq!(SessionInfo::consult_link_key("dlg"), "consult:dlg");
     }
 
     #[test]

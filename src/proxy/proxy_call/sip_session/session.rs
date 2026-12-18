@@ -774,6 +774,19 @@ impl SipSession {
     const CALLER_REJECTION_ACK_TIMEOUT: Duration = Duration::from_secs(3);
     const MID_DIALOG_TIMEOUT: Duration = Duration::from_secs(30);
 
+    pub(super) const SHARED_REGISTRY_LOOKUP_BUDGET: Duration = Duration::from_millis(800);
+
+    /// Logical root of a session id: the RWI meta `session_id` (kept as the
+    /// logical root for child sessions), else the id itself. Local read only.
+    pub(crate) fn logical_root_of_session(&self, session_id: &str) -> String {
+        self.server
+            .rwi_gateway
+            .as_ref()
+            .and_then(|gateway| gateway.read().meta_store.get_sync(session_id))
+            .and_then(|meta| meta.session_id)
+            .unwrap_or_else(|| session_id.to_string())
+    }
+
     /// Whether this session had to adopt its logical root's session id as
     /// its OWN (the dispatching node did not split the dial): it shares the
     /// root's gateway keys with the root session on the root's home node, so
@@ -4873,12 +4886,29 @@ impl SipSession {
             return;
         }
         let calls = &self.server.active_call_registry;
-        let Some(owner) = calls
+        let owner = calls
             .get_handle(&parent)
-            .or_else(|| calls.get_handle_by_call_id(&parent))
-        else {
-            return;
-        };
+            .or_else(|| calls.get_handle_by_call_id(&parent));
+        if owner.is_none() {
+            // The main call may be homed on a peer node (the consult INVITE
+            // landed here). A MARKED consult then trusts the cluster-shared
+            // presence that names it, and only while the shared registry
+            // still lists that call as live: an unmarked dial, or a parent
+            // no node owns any more, keeps the standing rule — it is no
+            // consultation.
+            let live_elsewhere = marked_consult
+                && matches!(
+                    tokio::time::timeout(
+                        Self::SHARED_REGISTRY_LOOKUP_BUDGET,
+                        self.server.session_registry.lookup_checked(&parent),
+                    )
+                    .await,
+                    Ok(Ok(Some(_)))
+                );
+            if !live_elsewhere {
+                return;
+            }
+        }
         let callee_id = match self.context.original_callee.parse::<rsipstack::sip::Uri>() {
             Ok(uri) if self.server.is_same_realm(&uri.host().to_string()).await => {
                 match registry
@@ -4907,14 +4937,15 @@ impl SipSession {
         if let Some(callee_id) = callee_id {
             Self::set_pinned_agent_id(&self.extensions, &callee_id);
         }
-        let parent_meta = self
-            .server
-            .rwi_gateway
-            .as_ref()
-            .and_then(|gw| gw.read().meta_store.get_sync(owner.session_id()));
+        let parent_meta = owner.as_ref().map(|owner| {
+            self.server
+                .rwi_gateway
+                .as_ref()
+                .and_then(|gw| gw.read().meta_store.get_sync(owner.session_id()))
+        });
         let root = parent_meta
             .as_ref()
-            .and_then(|meta| meta.session_id.clone())
+            .and_then(|meta| meta.as_ref().and_then(|meta| meta.session_id.clone()))
             .unwrap_or_else(|| parent.clone());
 
         if registered_consult_target {
@@ -6131,7 +6162,7 @@ impl SipSession {
         if let Some(handle) = registry.get_handle(&self.context.session_id) {
             registry.register_call_id(callee_call_id.clone(), handle);
         }
-        self.register_dialog_owner(&callee_call_id).await;
+        self.register_dialog_owner(&callee_call_id, None).await;
 
         // Worker mode: the destination's connection may live in ANOTHER
         // generation (shared locator finds the registration; the delivery
@@ -13609,12 +13640,90 @@ if self.meta.transferred
 impl SipSession {
     async fn register_caller_dialog_owner(&mut self) {
         if let Some(dialog) = &self.caller_dialog {
-            self.register_dialog_owner(&dialog.id().call_id).await;
+            // A marked consult publishes its parent with the alias: the node
+            // accepting a REFER against this dialog confirms the
+            // relationship from the same registry row that resolves it.
+            let consult_parent = self.meta.consult_parent_session_id.clone();
+            self.register_dialog_owner(&dialog.id().call_id, consult_parent)
+                .await;
         }
     }
 
     /// Publish the same dialog identity used by local CTI lookup before sending INVITE.
-    async fn register_dialog_owner(&mut self, call_id: &str) {
+    async fn register_dialog_owner(
+        &mut self,
+        call_id: &str,
+        consult_parent: Option<String>,
+    ) {
+        let node_id = self
+            .server
+            .cluster_self_addr
+            .as_ref()
+            .map(|address| address.to_string())
+            .unwrap_or_else(|| "local".into());
+        if call_id != self.id.0.as_str()
+            && !self.dialog_registry_guards.contains_key(call_id)
+        {
+            let alias = crate::call::runtime::SessionInfo::dialog_alias(
+                call_id,
+                self.id.to_string(),
+                node_id.clone(),
+            );
+            self.register_dialog_alias(alias, "dialog_alias", call_id).await;
+        }
+        if let Some(parent) = consult_parent {
+            let key = crate::call::runtime::SessionInfo::consult_link_key(call_id);
+            // The key is the primary key: a dialog Call-ID too long for the
+            // column with the prefix publishes no link (the pairing then
+            // stays unconfirmed across nodes) rather than a failed write.
+            if key.len() <= crate::call::runtime::SessionInfo::CALL_ID_MAX_LEN
+                && !self.dialog_registry_guards.contains_key(&key)
+            {
+                let link = crate::call::runtime::SessionInfo::dialog_alias(
+                    key,
+                    self.id.to_string(),
+                    node_id,
+                )
+                .with_consult_parent(parent);
+                self.register_dialog_alias(link, "consult_link", call_id).await;
+            }
+        }
+    }
+
+    async fn register_dialog_alias(
+        &mut self,
+        row: crate::call::runtime::SessionInfo,
+        stage: &str,
+        dialog_call_id: &str,
+    ) {
+        let key = row.call_id.clone();
+        match crate::call::runtime::SessionGuard::register(
+            self.server.session_registry.clone(),
+            row,
+        )
+        .await
+        {
+            Ok(guard) => {
+                self.dialog_registry_guards.insert(key, guard);
+            }
+            Err(error) => {
+                crate::db_report::report_db_write_failure_with_detail(
+                    "cluster_sessions",
+                    "upsert",
+                    None,
+                    &error,
+                    Some(serde_json::json!({
+                        "stage": stage, "dialog_call_id": dialog_call_id,
+                        "target_session_id": self.id.to_string(),
+                    })),
+                    crate::db_report::THROTTLE_COOLDOWN,
+                );
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    async fn register_dialog_owner_legacy_unused(&mut self, call_id: &str) {
         if call_id == self.id.0.as_str() || self.dialog_registry_guards.contains_key(call_id) {
             return;
         }
@@ -15025,7 +15134,12 @@ impl SipSession {
                 event,
                 content_type,
                 body,
-            } => Self::ok_or_failure(self.handle_send_sip_notify(event, content_type, body).await),
+                sub_state,
+            } => {
+                Self::ok_or_failure(
+                    self.handle_send_sip_notify(event, content_type, body, sub_state).await,
+                )
+            }
 
             CallCommand::SendSipOptionsPing => {
                 Self::ok_or_failure(self.handle_send_sip_options_ping().await)
@@ -15600,7 +15714,7 @@ impl SipSession {
                 }
 
                 if let Some(call_id) = &dialog_id {
-                    self.register_dialog_owner(call_id).await;
+                    self.register_dialog_owner(call_id, None).await;
                 }
 
                 // In UAC mode, a leg added via `leg_add` with leg_id="callee"
@@ -16397,6 +16511,35 @@ impl SipSession {
         // is the only place an explicit command reason reaches the CDR.
         if cmd.reason.is_some() && self.meta.hangup_reason.is_none() {
             self.meta.hangup_reason = cmd.reason.clone();
+        }
+
+        // An external consultation ended by the Replaces takeover is released
+        // BY the transfer. Outside a transfer room nothing else reports it
+        // (the room reports its own when the transferor's leg detaches), so
+        // report it here — the command that ends the consultation is
+        // processed exactly once.
+        if matches!(
+            &cmd.initiator,
+            crate::call::domain::HangupInitiator::Local { source }
+                if source.as_str() == "replaced_by_replaces"
+        ) && self.conference.is_none()
+            && let Some(parent) = self
+                .extensions
+                .read()
+                .get::<crate::proxy::proxy_call::session_hooks::VerifiedConsultationParent>()
+                .map(|parent| parent.root_session_id.clone())
+            && let Some(agent) = self
+                .legs
+                .get(&LegId::from("caller"))
+                .and_then(|leg| leg.agent_id.clone())
+        {
+            self.emit_consultation_origin(
+                &agent,
+                &parent,
+                "released",
+                Some("refer"),
+                Some("transfer"),
+            );
         }
 
         // RTP-inactivity watchdog: surface exactly which side went silent in
@@ -18463,7 +18606,7 @@ impl SipSession {
                 .active_call_registry
                 .register_call_id(bleg_call_id.clone(), handle);
         }
-        self.register_dialog_owner(&bleg_call_id).await;
+        self.register_dialog_owner(&bleg_call_id, None).await;
 
         let dialog_layer = self.server.dialog_layer.clone();
         let active_call_registry = self.server.active_call_registry.clone();
@@ -19546,6 +19689,7 @@ impl SipSession {
         event: String,
         content_type: String,
         body: String,
+        sub_state: Option<String>,
     ) -> Result<()> {
         info!(session_id = %self.id, event = %event, content_type = %content_type, body_len = body.len(), "Sending SIP NOTIFY");
 
