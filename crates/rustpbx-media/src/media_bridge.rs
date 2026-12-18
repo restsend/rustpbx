@@ -815,23 +815,8 @@ impl MediaBridge {
         if let Some(leg) = self.leg(side) {
             leg.accept();
         }
-        // The RTP transports may not be ready yet at accept time — a WebRTC
-        // caller's DTLS/SRTP transport is only created after the 200 OK is
-        // sent. Retry the route activation briefly instead of leaving the
-        // relay un-armed (which would strand the call with no media until the
-        // RTP inactivity timeout fires).
-        const MAX_ACCEPT_RETRIES: usize = 5;
-        for attempt in 0..=MAX_ACCEPT_RETRIES {
-            match self.bridge().await {
-                Ok(()) => return,
-                Err(e) => {
-                    if attempt == MAX_ACCEPT_RETRIES {
-                        warn!(session = %self.session_id, error = %e, "route activation after accept failed");
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            }
+        if let Err(e) = self.bridge().await {
+            warn!(session = %self.session_id, error = %e, "route activation after accept failed");
         }
     }
 
@@ -2582,9 +2567,8 @@ fn leg_send_transport(
     leg.pc()
         .get_transceivers()
         .into_iter()
-        .find(|t| t.kind() == kind)
-        .and_then(|t| t.sender())
-        .and_then(|s| s.transport())
+        .filter(|t| t.kind() == kind)
+        .find_map(|t| t.sender().and_then(|s| s.transport()))
 }
 
 /// Wire RTCP feedback relay for the fast-path RTP relay.
@@ -2688,22 +2672,22 @@ fn wire_rtcp_sender_forward(
             }
         }
         let _guard = Guard(forwarder_count);
-        // Wait for the destination leg's send transport (created on DTLS/SRTP
-        // setup after the remote answers) — a few seconds max. Abort early if
-        // the relay generation is cancelled (e.g. leg replaced / unbridge).
-        let mut dst_tx = None;
-        for _ in 0..50 {
-            dst_tx = leg_send_transport(&dst_leg, kind)
-                .or_else(|| leg_send_transport(&dst_leg, MediaKind::Audio));
-            if dst_tx.is_some() {
-                break;
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-            }
+        // Wait for the destination leg to reach `PeerConnectionState::Connected`
+        // (returns immediately when already connected; keyed send transports
+        // attach before `Connected`), then resolve `kind`'s transport before
+        // falling back to Audio. Abort early on cancellation or peer failure.
+        let wait_timeout = dst_leg.relay_ready_timeout();
+        let connected = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            res = tokio::time::timeout(wait_timeout, dst_leg.pc().wait_for_connected()) => res,
+        };
+        if !matches!(connected, Ok(Ok(()))) {
+            return;
         }
-        let Some(dst_tx) = dst_tx else {
+        let Some(dst_tx) = leg_send_transport(&dst_leg, kind)
+            .or_else(|| leg_send_transport(&dst_leg, MediaKind::Audio))
+        else {
             return;
         };
 
