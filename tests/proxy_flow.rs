@@ -16,6 +16,9 @@ mod test_ringback_e2e;
 #[path = "proxy_flow/test_busy_wait_e2e.rs"]
 mod test_busy_wait_e2e;
 
+#[path = "proxy_flow/test_dnd_e2e.rs"]
+mod test_dnd_e2e;
+
 #[path = "proxy_flow/test_recording_e2e.rs"]
 mod test_recording_e2e;
 

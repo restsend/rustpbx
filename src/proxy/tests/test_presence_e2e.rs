@@ -157,6 +157,169 @@ async fn test_presence_e2e_busy() -> Result<()> {
     Ok(())
 }
 
+/// Desk phones announce DND in the PIDF note, mostly next to `<rpid:busy/>`.
+#[tokio::test]
+async fn test_presence_e2e_dnd_note() -> Result<()> {
+    let (server, module) = setup_presence_e2e().await?;
+
+    for (user, note) in [("bob", "Do Not Disturb"), ("carol", "DND")] {
+        let mut publish = create_test_request(
+            rsipstack::sip::Method::Publish,
+            user,
+            None,
+            "127.0.0.1",
+            None,
+        );
+        publish.body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><presence xmlns="urn:ietf:params:xml:ns:pidf" xmlns:rpid="urn:ietf:params:xml:ns:pidf:rpid"><tuple id="presence"><status><basic>open</basic></status><rpid:activities><rpid:busy/></rpid:activities><note>{note}</note></tuple></presence>"#
+        )
+        .into_bytes();
+        let (mut tx, _) = create_transaction(publish).await;
+        module
+            .on_transaction_begin(
+                CancellationToken::new(),
+                &mut tx,
+                TransactionCookie::default(),
+            )
+            .await?;
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            server.server_ref.presence_manager.get_state(user).status,
+            PresenceStatus::Dnd,
+            "note {note:?}"
+        );
+    }
+
+    // A word merely containing "dnd" is no DND announcement.
+    let mut publish = create_test_request(
+        rsipstack::sip::Method::Publish,
+        "dave",
+        None,
+        "127.0.0.1",
+        None,
+    );
+    publish.body = r#"<?xml version="1.0" encoding="UTF-8"?><presence xmlns="urn:ietf:params:xml:ns:pidf"><tuple id="presence"><status><basic>open</basic></status><note>odndx</note></tuple></presence>"#.as_bytes().to_vec();
+    let (mut tx, _) = create_transaction(publish).await;
+    module
+        .on_transaction_begin(
+            CancellationToken::new(),
+            &mut tx,
+            TransactionCookie::default(),
+        )
+        .await?;
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        server.server_ref.presence_manager.get_state("dave").status,
+        PresenceStatus::Idle
+    );
+
+    server.stop();
+    Ok(())
+}
+
+/// RFC 4479/4480 `<dm:person><rpid:activities><rpid:other>dnd</rpid:other>`
+/// (as sent by Linphone 6.x) sets DND, and RFC 3903 §4.1 `200 OK` carries
+/// `SIP-ETag` + `Expires` (echoing `SIP-If-Match` on modify).
+#[tokio::test]
+async fn test_presence_e2e_rpid_person_dnd_and_etag() -> Result<()> {
+    use rsipstack::sip::HeadersExt;
+    let (server, module) = setup_presence_e2e().await?;
+
+    let mut publish = create_test_request(
+        rsipstack::sip::Method::Publish,
+        "alice",
+        None,
+        "127.0.0.1",
+        None,
+    );
+    publish
+        .headers
+        .push(rsipstack::sip::Header::Expires(120.into()));
+    publish.body = r#"<?xml version="1.0" encoding="UTF-8"?><presence xmlns="urn:ietf:params:xml:ns:pidf" xmlns:dm="urn:ietf:params:xml:ns:pidf:data-model" xmlns:rpid="urn:ietf:params:xml:ns:pidf:rpid" entity="sip:alice@127.0.0.1"><tuple id="t1"><status><basic>open</basic></status></tuple><dm:person id="p1"><rpid:activities><rpid:other>dnd</rpid:other></rpid:activities></dm:person></presence>"#
+        .as_bytes()
+        .to_vec();
+    let (mut tx, _) = create_transaction(publish).await;
+    module
+        .on_transaction_begin(
+            CancellationToken::new(),
+            &mut tx,
+            TransactionCookie::default(),
+        )
+        .await?;
+    let resp = tx
+        .last_response
+        .as_ref()
+        .expect("200 OK response must be sent");
+    assert_eq!(resp.status_code, rsipstack::sip::StatusCode::OK);
+    let etag = resp
+        .headers
+        .iter()
+        .find_map(|h| match h {
+            rsipstack::sip::Header::Other(name, value)
+                if name.eq_ignore_ascii_case("SIP-ETag") =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+        .expect("200 OK to PUBLISH must include SIP-ETag");
+    assert!(!etag.is_empty());
+    assert_eq!(
+        resp.expires_header()
+            .and_then(|h| h.value().parse::<u32>().ok()),
+        Some(120)
+    );
+    assert_eq!(
+        server.server_ref.presence_manager.get_state("alice").status,
+        PresenceStatus::Dnd
+    );
+
+    // Follow-up PUBLISH with SIP-If-Match echoes the same SIP-ETag.
+    let mut refresh = create_test_request(
+        rsipstack::sip::Method::Publish,
+        "alice",
+        None,
+        "127.0.0.1",
+        None,
+    );
+    refresh
+        .headers
+        .push(rsipstack::sip::Header::Expires(120.into()));
+    refresh.headers.push(rsipstack::sip::Header::Other(
+        "SIP-If-Match".into(),
+        etag.clone(),
+    ));
+    refresh.body = r#"<?xml version="1.0" encoding="UTF-8"?><presence xmlns="urn:ietf:params:xml:ns:pidf"><tuple id="t1"><status><basic>open</basic></status></tuple></presence>"#
+        .as_bytes()
+        .to_vec();
+    let (mut tx2, _) = create_transaction(refresh).await;
+    module
+        .on_transaction_begin(
+            CancellationToken::new(),
+            &mut tx2,
+            TransactionCookie::default(),
+        )
+        .await?;
+    let resp2 = tx2
+        .last_response
+        .as_ref()
+        .expect("200 OK response must be sent");
+    let echoed = resp2.headers.iter().find_map(|h| match h {
+        rsipstack::sip::Header::Other(name, value) if name.eq_ignore_ascii_case("SIP-ETag") => {
+            Some(value.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(echoed.as_deref(), Some(etag.as_str()));
+    assert_eq!(
+        server.server_ref.presence_manager.get_state("alice").status,
+        PresenceStatus::Idle
+    );
+
+    server.stop();
+    Ok(())
+}
+
 // --- PUBLISH committed-result receipt (core protocol path) ---
 
 /// Records which hook method ran for each publication.

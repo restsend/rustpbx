@@ -32,8 +32,7 @@ impl SipSession {
             transaction.reply(StatusCode::BadRequest).await?;
             return Ok(());
         }
-        let refer_to = targets[0].trim().trim_start_matches('<').trim_end_matches('>').to_string();
-        let mut refer_to = refer_to;
+        let mut refer_to = Self::refer_to_uri(&targets[0]).to_string();
         if !dialog.state().is_confirmed() || self.leg_id_for_dialog(&dialog_id.to_string()).is_none() {
             transaction.reply(StatusCode::CallTransactionDoesNotExist).await?;
             return Ok(());
@@ -55,7 +54,35 @@ impl SipSession {
         transaction.reply(StatusCode::Accepted).await?;
         info!(session_id = %self.id, %dialog_id, %refer_to, "Inbound REFER received by session");
         let t_refer = std::time::Instant::now();
-        let (target_uri, replaces_header) = Self::parse_refer_to(&refer_to);
+        let (target_uri, mut replaces_header) = Self::parse_refer_to(&refer_to);
+        // Semi-attended transfer: the transferor completes the transfer while
+        // the consultation still rings. Replaces cannot take over a dialog
+        // that was never answered, so end the consultation and transfer the
+        // call blind to the same target.
+        if let Some(consult) = replaces_header
+            .as_deref()
+            .and_then(|replaces| self.ringing_consultation(replaces))
+        {
+            info!(
+                session_id = %self.id,
+                consult_session = %consult.session_id(),
+                target = %target_uri,
+                "Semi-attended transfer: consultation still ringing; cancelling it and transferring blind"
+            );
+            let hangup = crate::call::domain::HangupCommand::local(
+                "semi_attended_transfer",
+                Some(crate::callrecord::CallRecordHangupReason::BySystem),
+                Some(487),
+            );
+            if let Err(error) = consult
+                .send_command_async(crate::call::domain::CallCommand::Hangup(hangup))
+                .await
+            {
+                warn!(session_id = %self.id, %error, "Failed to cancel the ringing consultation");
+            }
+            refer_to = target_uri.clone();
+            replaces_header = None;
+        }
         let conference_target = self.server.conference_server.list_conferences_detail().await.into_iter()
             .any(|room| room.focus_uri.as_deref() == Some(target_uri.as_str()));
         if conference_target && replaces_header.is_some() {
@@ -409,7 +436,8 @@ impl SipSession {
         let response = match peer_dialog {
             Dialog::Invite(invite) => {
                 invite
-                    .refer(refer_to.clone(), Some(relay_headers), None)
+                    // The URI carries `?Replaces=`: RFC 8217 requires brackets.
+                    .refer(format!("<{refer_to}>"), Some(relay_headers), None)
                     .await
                     .map_err(|e| anyhow!("REFER relay failed: {e}"))?
             }
@@ -1118,27 +1146,88 @@ impl SipSession {
         (!base.is_empty()).then(|| base.to_string())
     }
 
-    /// Parse Refer-To URI, extracting the base target and optional Replaces header.
+    /// The session of a consultation that `replaces` names and that is still
+    /// ringing: a local dialog not yet answered, owned by another session.
+    fn ringing_consultation(&self, replaces: &str) -> Option<super::SipSessionHandle> {
+        let mut fields = replaces.split(';');
+        let call_id = fields.next()?.trim();
+        let (mut to_tag, mut from_tag) = (None, None);
+        for (name, value) in fields.filter_map(|field| field.trim().split_once('=')) {
+            if name.eq_ignore_ascii_case("to-tag") {
+                to_tag = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("from-tag") {
+                from_tag = Some(value.to_string());
+            }
+        }
+        let target = DialogId {
+            call_id: call_id.into(),
+            local_tag: to_tag?,
+            remote_tag: from_tag?,
+        };
+        let state = self.server.dialog_layer.get_dialog(&target)?.state();
+        if !matches!(
+            state,
+            DialogState::Calling(_) | DialogState::Trying(_) | DialogState::Early(..)
+        ) {
+            return None;
+        }
+        self.server
+            .active_call_registry
+            .get_handle_by_dialog(call_id)
+            .filter(|owner| owner.session_id() != self.context.session_id)
+    }
+
+    /// The URI of a Refer-To header value: `"Anna" <sip:110@pbx>;x=y` yields
+    /// `sip:110@pbx`. Display name and header parameters are not part of it.
+    ///
+    /// A value without brackets is returned as is. RFC 8217 forbids `?`, `;`
+    /// and `,` there, but peers send `sip:110@pbx?Replaces=...` regardless.
+    fn refer_to_uri(value: &str) -> &str {
+        let value = value.trim();
+        // A quoted display name may itself contain `<`.
+        let (mut quoted, mut escaped) = (false, false);
+        let start = value.find(|c: char| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match c {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '<' => return !quoted,
+                _ => {}
+            }
+            false
+        });
+        let Some(start) = start else {
+            return value;
+        };
+        let uri = &value[start + 1..];
+        uri.split_once('>').map_or(uri, |(uri, _)| uri).trim()
+    }
+
+    /// Split a Refer-To URI into the target and its decoded Replaces header.
+    /// Other embedded headers (`&Require=replaces`) belong to neither.
     fn parse_refer_to(refer_to: &str) -> (String, Option<String>) {
-        if let Some(pos) = refer_to.find("?Replaces=") {
-            let base = &refer_to[..pos];
-            let encoded = &refer_to[pos + 10..];
-            let decoded = urlencoding::decode(encoded).unwrap_or_else(|_| encoded.into());
-            (base.to_string(), Some(decoded.into_owned()))
-        } else if let Some(pos) = refer_to.find("&Replaces=") {
-            let base = &refer_to[..pos];
-            let encoded = &refer_to[pos + 10..];
-            let decoded = urlencoding::decode(encoded).unwrap_or_else(|_| encoded.into());
-            (base.to_string(), Some(decoded.into_owned()))
-        } else {
-            (refer_to.to_string(), None)
+        let replaces = refer_to.split_once('?').and_then(|(target, headers)| {
+            headers.split('&').find_map(|header| {
+                let (name, value) = header.split_once('=')?;
+                name.eq_ignore_ascii_case("Replaces").then_some((target, value))
+            })
+        });
+        match replaces {
+            Some((target, value)) => {
+                let decoded = urlencoding::decode(value).unwrap_or_else(|_| value.into());
+                (target.to_string(), Some(decoded.into_owned()))
+            }
+            None => (refer_to.to_string(), None),
         }
     }
 
     /// Rewrites the host[:port] of the Refer-To target URI to `host_port`,
     /// preserving the user part and every `?…` parameter (the Replaces
-    /// identity) verbatim. Angle brackets are not re-added: the relayed
-    /// header form matches the bare-URI shape the REFER carries here.
+    /// identity) verbatim. Returns the bare URI; the sender adds the angle
+    /// brackets.
     fn rewrite_refer_to_host(refer_to: &str, host_port: &str) -> String {
         let trimmed = refer_to.trim().trim_start_matches('<').trim_end_matches('>');
         let (target, params) = match trimmed.split_once('?') {
@@ -1585,6 +1674,47 @@ mod tests {
         let (base, replaces) = SipSession::parse_refer_to(refer_to);
         assert_eq!(base, "sip:charlie@example.com");
         assert_eq!(replaces, Some("call-id;to-tag=tt;from-tag=ft".to_string()));
+    }
+
+    #[test]
+    fn parse_refer_to_keeps_other_headers_out_of_replaces() {
+        for refer_to in [
+            "sip:charlie@example.com?Replaces=id%3Bto-tag%3Dtt%3Bfrom-tag%3Dft&Require=replaces",
+            "sip:charlie@example.com?Require=replaces&Replaces=id%3Bto-tag%3Dtt%3Bfrom-tag%3Dft",
+            "sip:charlie@example.com?replaces=id%3Bto-tag%3Dtt%3Bfrom-tag%3Dft",
+        ] {
+            let (base, replaces) = SipSession::parse_refer_to(refer_to);
+            assert_eq!(base, "sip:charlie@example.com", "{refer_to}");
+            assert_eq!(
+                replaces.as_deref(),
+                Some("id;to-tag=tt;from-tag=ft"),
+                "{refer_to}"
+            );
+        }
+    }
+
+    #[test]
+    fn refer_to_uri_drops_display_name_and_header_parameters() {
+        for (value, uri) in [
+            ("sip:110@pbx", "sip:110@pbx"),
+            ("<sip:110@pbx>", "sip:110@pbx"),
+            (" < sip:110@pbx > ", "sip:110@pbx"),
+            ("\"Anna\" <sip:110@pbx>", "sip:110@pbx"),
+            ("Anna <sip:110@pbx>;x=y", "sip:110@pbx"),
+            // URI parameters and embedded headers stay.
+            (
+                "<sip:110@pbx;transport=tcp?Replaces=a%3Bto-tag%3Db>;x=\"<y>\"",
+                "sip:110@pbx;transport=tcp?Replaces=a%3Bto-tag%3Db",
+            ),
+            // Brackets inside the quoted display name.
+            (r#""Anna <Lager>" <sip:110@pbx>"#, "sip:110@pbx"),
+            (r#""An\"na <x>" <sip:110@pbx>"#, "sip:110@pbx"),
+            // Not valid, accepted from peers that do it anyway.
+            ("sip:110@pbx?Replaces=a", "sip:110@pbx?Replaces=a"),
+            ("<sip:110@pbx", "sip:110@pbx"),
+        ] {
+            assert_eq!(SipSession::refer_to_uri(value), uri, "{value}");
+        }
     }
 
     #[test]
