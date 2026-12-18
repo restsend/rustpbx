@@ -4519,6 +4519,15 @@
                 this.newRoleName = '';
                 this.newRoleDesc = '';
             },
+            async parseRoleApiError(r, fallback) {
+                const text = await r.text();
+                try {
+                    const d = JSON.parse(text);
+                    return d.error || d.message || fallback;
+                } catch {
+                    return text || fallback;
+                }
+            },
             async saveRole() {
                 if (!this.newRoleName.trim()) return;
                 this.roleSaving = true;
@@ -4528,7 +4537,7 @@
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ name: this.newRoleName.trim(), description: this.newRoleDesc.trim() }),
                     });
-                    if (!r.ok) { const d = await r.json(); throw new Error(d.error || 'Failed to create role'); }
+                    if (!r.ok) { throw new Error(await this.parseRoleApiError(r, 'Failed to create role')); }
                     this.roleCreateOpen = false;
                     await this.fetchRoles();
                 } catch (e) {
@@ -4541,7 +4550,7 @@
                 if (!confirm('Delete this role?')) return;
                 try {
                     const r = await fetch(this.apiBase + '/settings/roles/' + id, { method: 'DELETE' });
-                    if (!r.ok) { const d = await r.json(); throw new Error(d.error || 'Failed'); }
+                    if (!r.ok) { throw new Error(await this.parseRoleApiError(r, 'Failed')); }
                     if (this.selectedRole && this.selectedRole.id === id) this.selectedRole = null;
                     await this.fetchRoles();
                 } catch (e) {
@@ -4551,7 +4560,11 @@
             async selectRole(id) {
                 try {
                     const r = await fetch(this.apiBase + '/settings/roles/' + id);
-                    this.selectedRole = await r.json();
+                    if (!r.ok) { throw new Error(await this.parseRoleApiError(r, 'Failed to load role')); }
+                    const d = await r.json();
+                    this.selectedRole = d && d.role
+                        ? { ...d.role, permissions: d.permissions || [] }
+                        : d;
                 } catch (e) {
                     this.$dispatch('toast', { title: 'Error', message: e.message });
                 }
@@ -4562,6 +4575,7 @@
             },
             async togglePermission(resource, action) {
                 if (!this.selectedRole) return;
+                const prevPermissions = [...(this.selectedRole.permissions || [])];
                 const hasIt = this.hasPermissionSelected(resource, action);
                 if (hasIt) {
                     this.selectedRole.permissions = this.selectedRole.permissions.filter(p => !(p.resource === resource && p.action === action));
@@ -4570,10 +4584,13 @@
                     this.selectedRole.permissions.push({ resource, action });
                 }
                 // Auto-save on toggle
-                await this.saveRolePermissions();
+                const ok = await this.saveRolePermissions();
+                if (!ok && this.selectedRole) {
+                    this.selectedRole.permissions = prevPermissions;
+                }
             },
             async saveRolePermissions() {
-                if (!this.selectedRole) return;
+                if (!this.selectedRole) return false;
                 this.roleSaving = true;
                 try {
                     const r = await fetch(this.apiBase + '/settings/roles/' + this.selectedRole.id, {
@@ -4585,10 +4602,12 @@
                             permissions: (this.selectedRole.permissions || []).map(p => ({ resource: p.resource, action: p.action })),
                         }),
                     });
-                    if (!r.ok) { const d = await r.json(); throw new Error(d.error || 'Failed to save permissions'); }
+                    if (!r.ok) { throw new Error(await this.parseRoleApiError(r, 'Failed to save permissions')); }
                     this.$dispatch('toast', { title: 'Success', message: 'Permissions saved' });
+                    return true;
                 } catch (e) {
                     this.$dispatch('toast', { title: 'Error', message: e.message });
+                    return false;
                 } finally {
                     this.roleSaving = false;
                 }
@@ -4650,7 +4669,8 @@
                     const resp = await fetch(this.apiBase + '/settings/users/' + id + '/roles');
                     if (resp.ok) {
                         const roleData = await resp.json();
-                        detail.role_ids = (roleData.roles || roleData || []).map(r => r.id);
+                        const items = roleData.roles || roleData.items || (Array.isArray(roleData) ? roleData : []);
+                        detail.role_ids = items.map(r => r.id);
                     }
                 } catch (e) {
                     console.error('Failed to load user roles:', e);
