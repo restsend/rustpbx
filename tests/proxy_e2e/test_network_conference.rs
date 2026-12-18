@@ -1374,6 +1374,13 @@ async fn test_attended_refer_publishes_the_mq_a_pairing() {
     assert_consult_side_agrees(&released[0], pairing);
 
     scene.charlie.hangup(&scene.dialogs[0].1).await.unwrap();
+    // Vendor review 2026-12-18 #1: the final NOTIFY reaches the REFER
+    // subscriber (alice, asserted above) only — neither the customer (U) nor
+    // the consult peer (B) holds a REFER subscription on any dialog here.
+    for (name, bystander) in [("charlie", &scene.charlie), ("bob", &scene.bob)] {
+        let strays = bystander.notifies_received().await;
+        assert!(strays.is_empty(), "{name} holds no REFER subscription, yet received {strays:?}");
+    }
     scene.server.stop();
 }
 
@@ -1435,6 +1442,13 @@ async fn test_consult_side_attended_refer_publishes_the_same_pairing() {
     assert_consult_side_agrees(&released[0], pairing);
 
     scene.bob.hangup(&scene.dialogs[1].1).await.unwrap();
+    // Vendor review 2026-12-18 #1: the final NOTIFY reaches the REFER
+    // subscriber (alice, asserted above) only — neither the customer (U) nor
+    // the consult peer (B) holds a REFER subscription on any dialog here.
+    for (name, bystander) in [("charlie", &scene.charlie), ("bob", &scene.bob)] {
+        let strays = bystander.notifies_received().await;
+        assert!(strays.is_empty(), "{name} holds no REFER subscription, yet received {strays:?}");
+    }
     scene.server.stop();
 }
 
@@ -1611,18 +1625,26 @@ async fn test_relayed_attended_refer_keeps_the_pairing_after_the_replaced_dialog
         "still exactly one release report"
     );
 
+    // Vendor review 2026-12-18 #1: the final NOTIFY reaches the REFER
+    // subscriber (alice, asserted above) only — neither the customer (U) nor
+    // the consult peer (B) holds a REFER subscription on any dialog here.
+    for (name, bystander) in [("charlie", &scene.charlie), ("bob", &scene.bob)] {
+        let strays = bystander.notifies_received().await;
+        assert!(strays.is_empty(), "{name} holds no REFER subscription, yet received {strays:?}");
+    }
     scene.server.stop();
 }
 
-/// A Replaces takeover INVITE that arrives from OUTSIDE a REFER-dialed leg —
-/// the relayed-transferee shape (the transferee's takeover INVITE lands on the
-/// CallModule with a Replaces header, no `pending_refer` armed on any session)
-/// — must still close the transferor's REFER loop: the replaced consult
-/// session's caller dialog IS the transferor, so the final sipfrag 200 NOTIFY
-/// goes to her and her client releases without its 35s watchdog. Red on a tree
-/// without the takeover-side notify: the NOTIFY never arrives.
+/// A Replaces takeover INVITE that arrives with NO REFER behind it — nobody
+/// holds a REFER subscription on any dialog — must complete the takeover and
+/// send no `Event: refer` NOTIFY to anybody (vendor review 2026-12-18 #1: a
+/// blind NOTIFY to a subscription-less customer/trunk-side dialog draws 481s
+/// from strict peers). The transferor's final NOTIFY is the REFER
+/// completion's job on the referrer's own dialog (`finish_attended_refer`,
+/// asserted by the pairing tests above). Red while the takeover teardown
+/// blind-notified the replaced session's caller dialog.
 #[tokio::test]
-async fn test_replaces_takeover_from_outside_notifies_the_transferor() {
+async fn test_replaces_takeover_without_a_refer_notifies_nobody() {
     let _ = tracing_subscriber::fmt::try_init();
     let port = portpicker::pick_unused_port().unwrap();
     let mut config = crate::common::test_helpers::test_proxy_config(port);
@@ -1637,7 +1659,7 @@ async fn test_replaces_takeover_from_outside_notifies_the_transferor() {
     let charlie = server.create_ua("charlie").await.unwrap();
     let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 23456 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();
     let mut original = Vec::new();
-    // call1: alice (transferor) -> charlie (customer); call2: alice -> bob (consult)
+    // call1: alice -> charlie (main); call2: alice -> bob (consult)
     for (caller, callee, name) in [(alice.clone(), charlie.clone(), "charlie"), (alice.clone(), bob.clone(), "bob")] {
         let dial = rustpbx::utils::spawn({ let caller = caller.clone(); let sdp = sdp.clone(); async move { caller.make_call(name, Some(sdp)).await.unwrap() } });
         let received = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1660,7 +1682,7 @@ async fn test_replaces_takeover_from_outside_notifies_the_transferor() {
     let consult = &original[1].0;
     let replaces = format!("{};to-tag={};from-tag={}", consult.call_id, consult.remote_tag, consult.local_tag);
     // The transferee (charlie) dials the consult target directly with the
-    // Replaces header — no REFER-dialed leg, no `pending_refer` anywhere.
+    // Replaces header — no REFER anywhere, no subscription on any dialog.
     let takeover = rustpbx::utils::spawn({
         let charlie = charlie.clone();
         let sdp = sdp.clone();
@@ -1687,30 +1709,9 @@ async fn test_replaces_takeover_from_outside_notifies_the_transferor() {
     charlie.set_answer_sdp(&takeover_sent, &sdp).await;
     bob.set_answer_sdp(&answered, &sdp).await;
 
-    // SENTINEL: the transferor (the replaced consult session's caller) receives
-    // the final refer NOTIFY — sipfrag 200, terminated — without her client
-    // falling to the 35s watchdog.
-    let notified = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            for event in alice.process_dialog_events().await.unwrap() {
-                if let TestUaEvent::ReferNotify(_, body, state) = event {
-                    if state.starts_with("terminated") {
-                        assert!(body.contains("SIP/2.0 200"), "the takeover succeeded so the final NOTIFY must be 200: {body}");
-                        return;
-                    }
-                }
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    }).await.is_ok();
-    let consult_alive = registry.get_handle_by_dialog(&original[1].0.call_id).is_some();
-    let rooms: Vec<usize> = server.server_ref.conference_server.list_conferences_detail().await
-        .into_iter().map(|room| room.participant_count()).collect();
-    println!("DIAG notified={notified} consult_alive={consult_alive} rooms={rooms:?} registry_count={}", registry.count());
-    assert!(notified, "the transferor must receive the takeover's final refer NOTIFY");
-
-    // The room bridges the surviving parties and the replaced consult session
-    // is gone.
+    // The takeover completes: the replaced consult session is released and
+    // the surviving parties are bridged in the replacement session —
+    // deliberately no transfer room.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if registry.count() == 2 { break; }
@@ -1720,11 +1721,17 @@ async fn test_replaces_takeover_from_outside_notifies_the_transferor() {
             sleep(Duration::from_millis(20)).await;
         }
     }).await.expect("the replaced consult session must be released after the takeover");
-    // The direct REFER-Replaces takeover bridges the surviving parties in the
-    // replacement session — deliberately NO transfer room (and the transferor
-    // already received her final NOTIFY above).
     let rooms: Vec<usize> = server.server_ref.conference_server.list_conferences_detail().await
         .into_iter().map(|room| room.participant_count()).collect();
     assert!(rooms.is_empty(), "the direct takeover must not build a transfer room: {rooms:?}");
+
+    // Quiet window after the takeover: no dialog here holds a REFER
+    // subscription, so no `Event: refer` NOTIFY may reach anyone — not the
+    // replaced session's caller (alice), not the takeover originator.
+    sleep(Duration::from_millis(1500)).await;
+    for (name, ua) in [("alice", &alice), ("charlie", &charlie), ("bob", &bob)] {
+        let strays = ua.notifies_received().await;
+        assert!(strays.is_empty(), "{name} holds no REFER subscription, yet received {strays:?}");
+    }
     server.stop();
 }

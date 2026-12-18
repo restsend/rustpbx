@@ -85,6 +85,11 @@ pub struct TestUa {
     state_sender: Option<DialogStateSender>,
     /// Events collected by the background dialog-state pump (see `start`).
     pending_events: Arc<tokio::sync::Mutex<Vec<TestUaEvent>>>,
+    /// Every in-dialog NOTIFY this UA ever received (dialog, sipfrag body,
+    /// Subscription-State) — recorded at arrival, independent of who drains
+    /// `pending_events`. The negative half of the REFER-notify contract: a
+    /// subscription-less dialog must never receive one.
+    notify_log: Arc<tokio::sync::Mutex<Vec<String>>>,
     contact_uri: Option<rsipstack::sip::Uri>,
     /// Store answer SDP per dialog for re-INVITE responses
     answer_sdps: Arc<Mutex<HashMap<DialogId, String>>>,
@@ -328,6 +333,7 @@ impl TestUa {
             dialog_layer: None,
             state_sender: None,
             pending_events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            notify_log: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             contact_uri: None,
             answer_sdps: Arc::new(Mutex::new(HashMap::new())),
             received_offer_sdps: Arc::new(Mutex::new(HashMap::new())),
@@ -1465,6 +1471,11 @@ impl TestUa {
     }
 
     /// Drain dialog events collected by the background pump (see `start`).
+    /// NOTIFYs received so far (see `notify_log`).
+    pub async fn notifies_received(&self) -> Vec<String> {
+        self.notify_log.lock().await.clone()
+    }
+
     pub async fn process_dialog_events(&self) -> Result<Vec<TestUaEvent>> {
         let events = std::mem::take(&mut *self.pending_events.lock().await);
         Ok(events)
@@ -1649,6 +1660,10 @@ impl TestUa {
                         let state = request.headers.iter()
                             .find(|h| h.name().eq_ignore_ascii_case("Subscription-State"))
                             .map(|h| h.value().to_string()).unwrap_or_default();
+                        let note = format!(
+                            "{:?}: {} / {}", id,
+                            String::from_utf8_lossy(request.body()), state);
+                        self.notify_log.lock().await.push(note);
                         events.push(TestUaEvent::ReferNotify(id.clone(),
                             String::from_utf8_lossy(request.body()).into_owned(), state));
                         debug!("TestUa: Received Notify state for {}", id);
