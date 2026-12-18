@@ -2456,6 +2456,13 @@ pub struct ProxyConfig {
     /// regardless.
     #[serde(default)]
     pub dnd_action: DndAction,
+    /// Directed call pickup feature code. When set (e.g. `"**"`), a call to
+    /// `<prefix><extension>` answers the call currently ringing at that
+    /// extension instead of routing normally. `None` (default) disables the
+    /// feature code; BLF pickup (`INVITE` with `Replaces` naming a ringing
+    /// dialog) works regardless.
+    #[serde(default)]
+    pub pickup_prefix: Option<String>,
     /// Execute inbound blind REFERs (no Replaces) inside the original session
     /// by swapping the B leg (`CallCommand::Transfer` → blind-transfer B2BUA)
     /// instead of originating a new session. One logical call therefore stays
@@ -3392,6 +3399,7 @@ impl Default for ProxyConfig {
             dialog_auth_cache: default_dialog_auth_cache(),
             blind_transfer_use_refer: false,
             dnd_action: DndAction::Ignore,
+            pickup_prefix: None,
             inbound_refer_in_session: true,
             diversion_headers: false,
             history_info: false,

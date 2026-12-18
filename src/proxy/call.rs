@@ -2367,6 +2367,7 @@ impl CallModule {
         tx.send_trying().await.ok();
 
         if self.handle_conference_invite(tx, cookie.clone()).await? { return Ok(()); }
+        if self.handle_pickup_invite(tx, cookie.clone()).await? { return Ok(()); }
 
         // Check for incoming INVITE with Replaces header (seat replacement scenario)
         if let Some((replaces_call_id, replaces_to_tag, replaces_from_tag)) =
@@ -3029,6 +3030,64 @@ impl CallModule {
         let result = self.build_and_serve_dialplan(tx, cookie, dialplan).await;
         if result.is_err() && is_factory { self.inner.server.conference_server.destroy_conference(&room.id).await.ok(); }
         result?;
+        Ok(true)
+    }
+
+    /// Call pickup (see [`crate::proxy::pickup`]): a directed pickup feature
+    /// code, or an `INVITE` whose `Replaces` names a dialog the PBX is still
+    /// ringing. Returns `false` when the INVITE is not a pickup request.
+    async fn handle_pickup_invite(&self, tx: &mut Transaction, cookie: TransactionCookie) -> Result<bool> {
+        use crate::proxy::pickup::{self, PickupTarget};
+        let target = match Self::parse_replaces_header(&tx.original) {
+            Some((call_id, to_tag, from_tag)) => {
+                if !pickup::is_ringing_outgoing_dialog(&self.inner.dialog_layer, &call_id, &to_tag, &from_tag) {
+                    return Ok(false);
+                }
+                PickupTarget::Dialog { call_id }
+            }
+            None => {
+                let prefix = self.inner.server.proxy_config.load().pickup_prefix.clone();
+                let Some(extension) = tx.original.uri.user()
+                    .and_then(|user| pickup::directed_extension(prefix.as_deref(), user))
+                else {
+                    return Ok(false);
+                };
+                PickupTarget::Extension(extension)
+            }
+        };
+        // Only local phones pick up calls; a trunk caller is routed as usual.
+        if cookie.get_extension::<TrunkContext>().is_some() {
+            return Ok(false);
+        }
+        let session_id = tx.original.call_id_header()?.value().to_string();
+        let room = crate::call::runtime::ConferenceId::from(format!("pickup-{session_id}"));
+        let conferences = self.inner.server.conference_server.clone();
+        conferences.create_conference(room.clone(), Some(2)).await?;
+        let ringing = match pickup::claim(&self.inner.server.active_call_registry, &target, &room.0).await {
+            Ok(handle) => handle,
+            Err(reason) => {
+                info!(?target, %reason, "Call pickup: nothing to pick up");
+                conferences.destroy_conference(&room).await.ok();
+                tx.reply(rsipstack::sip::StatusCode::NotFound).await.ok();
+                return Ok(true);
+            }
+        };
+        info!(?target, picked = %ringing.session_id(), picker = %session_id, "Picking up call");
+        pickup::couple(
+            self.inner.server.active_call_registry.clone(),
+            conferences,
+            ringing,
+            session_id.clone(),
+            room.0.clone(),
+        );
+        let mut dialplan = Dialplan::new(session_id, tx.original.clone(), DialDirection::Inbound);
+        dialplan.media.proxy_mode = crate::config::MediaProxyMode::All;
+        dialplan.flow = DialplanFlow::Application {
+            app_name: "conference".into(),
+            app_params: Some(serde_json::json!({"id": room.0})),
+            auto_answer: true,
+        };
+        self.build_and_serve_dialplan(tx, cookie, dialplan).await?;
         Ok(true)
     }
 
