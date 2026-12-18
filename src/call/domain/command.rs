@@ -651,6 +651,11 @@ pub enum CallCommand {
         content_type: String,
         /// Notify body
         body: String,
+        /// RFC 3515/6665 `Subscription-State` value. A REFER NOTIFY (the
+        /// transferor's implicit subscription) MUST carry it — without it the
+        /// transferor's client never sees the transfer as final. `None` only
+        /// for notifies that are not part of a REFER subscription.
+        sub_state: Option<String>,
     },
 
     /// Join a conference mixer (for attended-transfer or 3-way calling)

@@ -70,6 +70,9 @@ pub struct TestUa {
     /// Inbound RTP collector (plaintext, post-SRTP-unprotect) for the
     /// PeerConnection. Attached via [`TestUa::attach_webrtc_rx_tap`].
     webrtc_rx: Option<Arc<WebRtcRxTap>>,
+    /// Endpoint `User-Agent` override, applied before [`TestUa::start`] —
+    /// e.g. a value the PBX's REFER-relay capability probe keys on.
+    user_agent: Option<String>,
 }
 
 /// Media transport mode for a [`TestUa`] with a real rustrtc PeerConnection.
@@ -256,6 +259,7 @@ impl TestUa {
             incoming_from_users: Arc::new(Mutex::new(HashMap::new())),
             incoming_invite_headers: Arc::new(Mutex::new(HashMap::new())),
             negotiated_answer_sdps: Arc::new(Mutex::new(HashMap::new())),
+            user_agent: None,
             webrtc_pc,
             media_mode,
             webrtc_rx,
@@ -279,10 +283,14 @@ impl TestUa {
                 .map_err(|e| e.into_anyhow())?;
         transport_layer.add_transport(connection.into());
 
-        let endpoint = EndpointBuilder::new()
+        let mut endpoint_builder = EndpointBuilder::new();
+        endpoint_builder
             .with_cancel_token(self.cancel_token.clone())
-            .with_transport_layer(transport_layer)
-            .build();
+            .with_transport_layer(transport_layer);
+        if let Some(user_agent) = &self.user_agent {
+            endpoint_builder.with_user_agent(user_agent);
+        }
+        let endpoint = endpoint_builder.build();
 
         let incoming = endpoint.incoming_transactions()?;
         let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
@@ -1015,6 +1023,35 @@ impl TestUa {
 
     /// Send SIP REFER request on an established dialog.
     /// Returns the status code of the REFER response (typically 202 Accepted).
+    /// Override the endpoint `User-Agent` (call before [`TestUa::start`]).
+    pub fn set_user_agent(&mut self, user_agent: impl Into<String>) {
+        self.user_agent = Some(user_agent.into());
+    }
+
+    /// Send the final NOTIFY of a REFER this UA accepted — the transferee's
+    /// report on a relayed attended transfer. `sub_state` e.g.
+    /// `"terminated;reason=noresource"`.
+    pub async fn send_refer_notify(
+        &self,
+        dialog_id: &DialogId,
+        status: u16,
+        sub_state: &str,
+    ) -> Result<()> {
+        let dialog_layer = self
+            .dialog_layer
+            .as_ref()
+            .ok_or_else(|| anyhow!("TestUa not started"))?;
+
+        let Some(Dialog::Invite(invite)) = dialog_layer.get_dialog(dialog_id) else {
+            return Err(anyhow!("Dialog not found or not an INVITE dialog: {}", dialog_id));
+        };
+        invite
+            .notify_refer(rsipstack::sip::StatusCode::from(status), sub_state)
+            .await
+            .map_err(|e| e.into_anyhow())?;
+        Ok(())
+    }
+
     pub async fn send_refer(&self, dialog_id: &DialogId, refer_to: &str) -> Result<u16> {
         let dialog_layer = self
             .dialog_layer

@@ -2701,6 +2701,21 @@ impl CallModule {
                                 // participant id uses the new session id; the
                                 // REFER-Replaces chain does not touch the
                                 // conference.)
+                                // Close the transferor's REFER loop here too:
+                                // the REFER-Replaces takeover tears the consult
+                                // session down outside any REFER-dialed leg, so
+                                // nothing sends the final sipfrag NOTIFY and
+                                // the transferor's client falls to its 35s
+                                // watchdog. The replaced session's caller
+                                // dialog is the transferor's.
+                                let _ = old_handle_clone
+                                    .send_command_async(crate::call::domain::CallCommand::SendSipNotify {
+                                        event: "refer".into(),
+                                        content_type: "message/sipfrag".into(),
+                                        body: "SIP/2.0 200 OK".to_string(),
+                                        sub_state: Some("terminated".to_string()),
+                                    })
+                                    .await;
                                 let _ = old_handle_clone
                                     .send_command_async(crate::call::domain::CallCommand::Hangup(
                                         crate::call::domain::HangupCommand::local(
@@ -2786,6 +2801,24 @@ impl CallModule {
                                     .await;
 
                                 info!(%old_session_id, %merge_sid, "Conference created for attended transfer");
+                                // RC-2: Notify the REFER subscriber (transferor A) that
+                                // the attended transfer completed — without this the
+                                // transferor's client hangs for 35s waiting for a
+                                // final NOTIFY that never arrives (the 2026-11-20
+                                // prd-cc smoke_p1_prdcc gap).
+                                if let Some(notify_cmd) = (|| {
+                                    let body = "SIP/2.0 200 OK".to_string();
+                                    Some(crate::call::domain::CallCommand::SendSipNotify {
+                                        event: "refer".into(),
+                                        content_type: "message/sipfrag".into(),
+                                        body,
+                                        sub_state: Some("terminated".to_string()),
+                                    })
+                                })() {
+                                    let _ = old_handle_clone
+                                        .send_command_async(notify_cmd)
+                                        .await;
+                                }
 
                                 let _ = old_handle_clone
                                     .send_command_async(crate::call::domain::CallCommand::Hangup(
