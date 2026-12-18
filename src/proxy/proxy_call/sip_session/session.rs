@@ -102,6 +102,9 @@ struct PendingRefer {
     transferor: LegId,
     target: String,
     source: Option<crate::rwi::TransferSource>,
+    /// The CC agent the SIP target dials, when it is a registered agent —
+    /// the REFER-dialed target leg carries no agent stamp of its own.
+    target_agent: Option<String>,
 }
 
 /// In-flight customer-anchored handoff awaiting the target dial outcome.
@@ -9132,6 +9135,7 @@ impl SipSession {
                 let source = self.transfer_source_snapshot(leg_id).await;
                 self.stash_transfer_source(source.clone());
                 // Resolve the registered target in add_leg_body after routing.
+                let target_agent = self.refer_target_agent(&uri).await;
                 self.pending_refers.insert(
                     target_leg.clone(),
                     PendingRefer {
@@ -9139,6 +9143,7 @@ impl SipSession {
                         transferor: leg_id.clone(),
                         target: target.clone(),
                         source,
+                        target_agent,
                     },
                 );
                 info!(session_id = %self.id, %target, %target_leg,
@@ -9450,12 +9455,27 @@ impl SipSession {
             .is_some_and(|id| id == *leg_id)
     }
 
+    /// The CC agent a REFER's SIP target dials, when that target is a
+    /// registered agent (the REFER-dialed leg itself carries no agent stamp).
+    async fn refer_target_agent(&self, target_uri: &str) -> Option<String> {
+        let user = Self::uri_user_part(target_uri)?;
+        let registry = self.server.agent_registry.as_ref()?;
+        registry.get_agent(&user).await.is_some().then_some(user)
+    }
+
     async fn finish_pending_refer(&mut self, target_leg: &LegId, status: u16) {
         let Some(pending) = self.pending_refers.remove(target_leg) else {
             return;
         };
         self.meta.transfer_in_progress = false;
         if status == 200 {
+            // The REFER-dialed target answered in-session while the session
+            // row stays the transferor's: stamp the receiving agent's record
+            // so the end-of-call write produces her own statistics row
+            // (vendor review 2026-12-18 #2).
+            if let Some(agent) = pending.target_agent.clone() {
+                self.stamp_transfer_target_answered(target_leg, agent);
+            }
             if !self.server.session_hooks.is_empty() {
                 let ctx = self.session_hook_ctx();
                 for hook in self.server.session_hooks.iter() {

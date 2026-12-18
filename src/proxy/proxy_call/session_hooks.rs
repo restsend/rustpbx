@@ -266,6 +266,24 @@ pub struct IvrExecCompletion {
     pub result_info: Option<SendInfoSpec>,
 }
 
+/// The blind-transfer commit stamped the IN-SESSION target leg's record
+/// (the callee slot was reused — no successor session exists). Consumed at
+/// end-of-call to write the receiving agent's own statistics row
+/// (cc_calls + CDR), which would otherwise stay at zero: the single session
+/// row is attributed to the transferor via served-agent semantics
+/// (vendor review 2026-12-18 #2).
+#[derive(Debug, Clone)]
+pub struct TransferTargetAnswered {
+    /// The target leg dialog's Call-ID — the receiving agent's row key.
+    pub call_id: String,
+    /// The receiving agent id.
+    pub agent_id: String,
+    /// Monotonic answer origin — her talk time is measured from here.
+    pub answered_instant: std::time::Instant,
+    /// Wall-clock answer time — the started_at of her CDR row.
+    pub answered_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Describes a SIP INFO request to be sent to a specific dialog.
 pub struct SendInfoSpec {
     pub leg_id: LegId,

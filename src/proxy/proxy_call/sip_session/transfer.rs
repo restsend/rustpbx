@@ -2115,6 +2115,39 @@ impl SipSession {
     /// queue or application (IVR, ...) starts that flow in-session instead of
     /// dialing the number. Disabled for `AwaitResult` dispositions, which
     /// require SIP dial semantics for their outcome reporting.
+    /// Stamp the in-session transfer target's record: the receiving agent
+    /// answered inside THIS session (the callee slot was reused / the target
+    /// leg is anchored on the customer — no successor session), so her own
+    /// statistics row is written at end-of-call from this stamp. The single
+    /// session row stays the transferor's (served-agent semantics); without
+    /// the stamp the receiving agent's desk counters stay at zero (vendor
+    /// review 2026-12-18 #2). No-op for an empty agent id (non-agent
+    /// targets write no statistics row).
+    pub(super) fn stamp_transfer_target_answered(&mut self, target_leg: &LegId, agent_id: String) {
+        if agent_id.is_empty() {
+            return;
+        }
+        let Some(dialog) = self.legs.get_dialog(target_leg) else {
+            return;
+        };
+        // Never key the row by the leg dialog's Call-ID alone: on a cluster
+        // hop the dialed leg's Call-ID can BE the session id, and the upsert
+        // would overwrite the transferor's own row (observed cross-node).
+        let call_id = format!(
+            "{}-{}",
+            self.context.session_id,
+            dialog.id().local_tag
+        );
+        self.extensions.write().insert(
+            crate::proxy::proxy_call::session_hooks::TransferTargetAnswered {
+                call_id,
+                agent_id,
+                answered_instant: std::time::Instant::now(),
+                answered_at: chrono::Utc::now(),
+            },
+        );
+    }
+
     async fn dial_blind_transfer_b2bua(
         &mut self,
         leg_id: LegId,
@@ -2304,6 +2337,10 @@ impl SipSession {
             // re-resolve the NEW target — a registered agent target keeps
             // `leg_role: "agent"`, an IVR / extension carries none.
             self.reset_callee_slot_identity(&location.aor).await;
+            let callee = LegId::from("callee");
+            if let Some(agent) = self.legs.get(&callee).and_then(|leg| leg.agent_id.clone()) {
+                self.stamp_transfer_target_answered(&callee, agent);
+            }
             // The departing agent's identity lives on in the stashed
             // `transfer_source`; the live attribution surface must stop
             // riding this call's next-stage events.
@@ -2500,6 +2537,15 @@ impl SipSession {
         }
         let source = self.transfer_source_snapshot(agent_leg).await;
         self.stash_transfer_source(source.clone());
+        // The transferor leaves at DIAL time (below), long before the target
+        // answers — freeze the served agent while her leg still names her.
+        // Otherwise the session row lands on the receiver when the target's
+        // attribution takes over, and the transferor's desk stays at zero
+        // (vendor review 2026-12-18 #2). First writer wins for chained
+        // transfers.
+        if let Some(served) = source.as_ref().and_then(|source| source.agent_id.clone()) {
+            self.extensions.set_served_agent_attribution(&served);
+        }
         let sip_headers: Vec<rsipstack::sip::Header> = headers
             .iter()
             .map(|(name, value)| rsipstack::sip::headers::make_header(name.as_str(), value.clone()))
@@ -2795,6 +2841,9 @@ impl SipSession {
             .legs
             .get(&pending.target_leg)
             .and_then(|leg| leg.agent_id.clone());
+        if let Some(agent) = target_agent.clone() {
+            self.stamp_transfer_target_answered(&pending.target_leg, agent);
+        }
         self.clear_agent_attribution();
         if let Some(agent) = target_agent {
             // Publish on BOTH attribution surfaces (pin + the ext keys the
