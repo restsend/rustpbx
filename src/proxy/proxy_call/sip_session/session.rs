@@ -19693,10 +19693,19 @@ impl SipSession {
     ) -> Result<()> {
         info!(session_id = %self.id, event = %event, content_type = %content_type, body_len = body.len(), "Sending SIP NOTIFY");
 
-        let headers = vec![
+        let mut headers = vec![
             rsipstack::sip::Header::Other("Event".into(), event),
             rsipstack::sip::Header::ContentType(content_type.into()),
         ];
+        // A REFER NOTIFY (the transferor's implicit subscription) MUST carry
+        // Subscription-State — without it the transferor's client never sees
+        // the transfer as final (RFC 6665).
+        if let Some(state) = sub_state.filter(|state| !state.is_empty()) {
+            headers.push(rsipstack::sip::Header::Other(
+                "Subscription-State".into(),
+                state,
+            ));
+        }
         let body_bytes = body.into_bytes();
 
         let Some(server_dialog) = self.caller_dialog.as_ref() else {

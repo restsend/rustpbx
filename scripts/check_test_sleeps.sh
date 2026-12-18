@@ -128,6 +128,9 @@ TEST_SLEEP_BASELINE=(
   # cluster replication settle pacing in a real two-node flow. Convert to
   # wait_until when that harness grows event hooks.
   "tests/proxy_e2e/test_cluster_routing_user_data_e2e.rs"
+  # Absorbed from 0.5.1 (attended pairing confirmed at REFER acceptance):
+  # shared-registry settle pacing in a real two-node flow.
+  "tests/proxy_e2e/test_cluster_attended_pairing_e2e.rs"
 )
 
 violations=0
