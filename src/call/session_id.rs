@@ -472,9 +472,19 @@ pub(crate) fn owner_records_the_call(request: &Request) -> bool {
 /// settings hold this lock for the whole test — sibling swaps (negative
 /// assertions in particular) must not interleave.
 #[cfg(test)]
+static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 pub(crate) fn settings_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    SETTINGS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the settings serial lock is currently held by some thread.
+/// Test-world probe: a parallel test-server build must not re-seed the
+/// process-global settings while a settings-dependent test owns them.
+#[cfg(test)]
+pub(crate) fn settings_test_lock_held() -> bool {
+    SETTINGS_TEST_LOCK.try_lock().is_err()
 }
 
 static SETTINGS: RwLock<SessionIdSettings> = RwLock::new(SessionIdSettings {

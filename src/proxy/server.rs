@@ -1095,25 +1095,38 @@ impl SipServerBuilder {
         // Seed the global session-id generator from config. Invalid lengths
         // are clamped into the legal band (defaults keep the legacy 32-hex
         // behaviour when the keys are absent).
-        let session_id_length = crate::call::session_id::init_settings(
-            config.session_id_length,
-            config.session_id_header_mode,
-            config.session_id_inherit_callid,
-            config.session_id_default_header.clone(),
-        );
-        if session_id_length != config.session_id_length {
-            warn!(
-                configured = config.session_id_length,
-                effective = session_id_length,
-                "proxy.session_id_length out of range, clamped"
+        //
+        // Test-world guard: every test-server build runs this seed, and the
+        // config default is `Native` mode — so a parallel server build would
+        // re-seed the process-global mid-test and flip the wire-format
+        // expectations of a settings-dependent test that holds the serial
+        // lock (`session_id::settings_test_lock`). Skip the seed while the
+        // lock is held; production boot is single-shot and unaffected.
+        #[cfg(test)]
+        let seed_allowed = !crate::call::session_id::settings_test_lock_held();
+        #[cfg(not(test))]
+        let seed_allowed = true;
+        if seed_allowed {
+            let session_id_length = crate::call::session_id::init_settings(
+                config.session_id_length,
+                config.session_id_header_mode,
+                config.session_id_inherit_callid,
+                config.session_id_default_header.clone(),
             );
-        } else if session_id_length != crate::call::session_id::LENGTH_MAX {
-            info!(
-                length = session_id_length,
-                mode = ?config.session_id_header_mode,
-                inherit_callid = config.session_id_inherit_callid,
-                "session id generator configured"
-            );
+            if session_id_length != config.session_id_length {
+                warn!(
+                    configured = config.session_id_length,
+                    effective = session_id_length,
+                    "proxy.session_id_length out of range, clamped"
+                );
+            } else if session_id_length != crate::call::session_id::LENGTH_MAX {
+                info!(
+                    length = session_id_length,
+                    mode = ?config.session_id_header_mode,
+                    inherit_callid = config.session_id_inherit_callid,
+                    "session id generator configured"
+                );
+            }
         }
 
         if let Some(t1_timer) = config.t1_timer {
