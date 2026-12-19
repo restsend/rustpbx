@@ -839,7 +839,50 @@ impl CallModule {
 
         let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
 
-        let direction = if caller_is_same_realm && callee_is_same_realm && !is_from_trunk {
+        // 注册身份优先 (prd-cc 2026-12-20): the DIRECTION is judged from the
+        // caller's identity, not the From host — a registered local user
+        // dialling out counts as Outbound whatever host their client put in
+        // the From (NAT / VM slirp / remote agent), and whatever realm the
+        // callee URI carries. NB: VM/remote clients arrive via the local
+        // ws-lb relay, so their requests DO carry TrunkContext (source
+        // 127.0.0.1 matches the siprouted trunk) — the defined-local-user
+        // check below is what separates our own users from external trunk
+        // callers (module 1012 / mobile numbers stay Inbound).
+        // caller_is_same_realm is left untouched — it feeds routing
+        // decisions beyond the direction label.
+        let caller_is_local_user = !caller_is_same_realm
+            && self
+                .inner
+                .server
+                .user_backend
+                .get_user(
+                    caller.username.as_str(),
+                    None,
+                    Some(original),
+                )
+                .await
+                .map(|user| user.is_some())
+                .unwrap_or(false);
+        let callee_is_local_user = if caller_is_local_user {
+            self.inner
+                .server
+                .user_backend
+                .get_user(
+                    callee_uri.user().unwrap_or_default(),
+                    None,
+                    Some(original),
+                )
+                .await
+                .map(|user| user.is_some())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let direction = if caller_is_local_user && callee_is_local_user {
+            DialDirection::Internal
+        } else if caller_is_local_user {
+            DialDirection::Outbound
+        } else if caller_is_same_realm && callee_is_same_realm && !is_from_trunk {
             match self
                 .inner
                 .server

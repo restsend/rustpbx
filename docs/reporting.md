@@ -159,3 +159,48 @@ gzip 压缩的日志纯文本。
 - UI：版本管理页（`/console/releases`）"客户端上报" tab。
 - 集群口径：事实行按需 COUNT；`instance_id` 语义此处为"客户端版本"（与 locator/
   system_capacity 的"节点 id"语义隔离，互不干扰——它们的看板按 kind 精确过滤）。
+
+## 坐席今日小结：呼入/呼出计数规则（2026-12-20 定版）
+
+> 本节是坐席桌面「今日小结」呼入/呼出计数的**唯一口径定义**。实现分三层，
+> 每条规则标注其断言测试；改动任一层必须同步本表并补断言。
+
+### 计数规则（按场景 × 归因）
+
+| # | 场景 | 发起坐席呼入 | 发起坐席呼出 | 接听/接收坐席呼入 | 断言（单元层） |
+|---|---|---|---|---|---|
+| R1 | 外线（trunk/模组/EP）→ 队列或 `*81<技能组>` 派发 → 坐席 X 接听 | — | — | **X +1** | `dispatched_call_answered_counts_inbound_for_the_answerer` |
+| R2 | 顺序派发：候选 A 先响铃未接 → 坐席 B 接听 | — | A 0 | **B +1** | `dispatched_call_answered_counts_inbound_for_the_answerer`（served 冻结 A + B 接听 → 行归 B/inbound；变异 M2：去掉接听者优先 → 红） |
+| R3 | 坐席 X 接听后单步转出给 Y（Y 接听） | X 保持原呼入 +1 | X 0 | **Y +1** | `on_call_ended_attributes_the_row_to_the_served_agent_after_transfer`（C2）+ e2e s41 四格 |
+| R4 | 坐席 X 取号外拨 / 直接外拨外部号码 | — | **X +1** | — | cc 层=R5 控制组断言（agent-dial 保持归因）+ metrics 分桶（`today_call_metrics_excludes_refer_child_legs_and_splits_directions`）；方向分类（注册本地用户→Outbound）生产已实证（prd 2026-12-20 VM 直拨 +1210，call `66394897…`：CDR outbound + agent_id=1002 + 呼出+1），lib 断言待补（call.rs 方向分支需 server 上下文，倾向抽可测函数或 e2e） |
+| R5 | 坐席 X 拨 `*81<技能组>` 派发 → Y 接听 | — | **X +1** | **Y +1** | `caller_side_rows_of_external_dispatch_stay_unattributed`（控制组：caller=坐席保持归因）+ R1 |
+| R6 | 坐席 X 直拨同事 Y（内线互拨） | 0 | 0 | 0 | `today_call_metrics_direction_matrix_for_derived_legs`（internal → 呼入/呼出 0，仅 total）+ `today_call_metrics_excludes_refer_child_legs_and_splits_directions` 的 internal 行 |
+| R7 | 外线直拨坐席分机（P2P，无队列） | — | — | 接听坐席 +1 | `external_p2p_call_to_an_agent_extension_counts_inbound_for_her`（无 pin/无 served，callee 侧 `confirm_agent` 解析归因；变异 M1 拆解析→红、M3 W5 失去方向门→红且 W5 哨兵保持绿） |
+| R8 | 模组外拨式呼叫（1012 → 分机/功能码） | — | — | 接听坐席 +1 | 同 R1（模组入口形态） |
+| R9 | 接听后转回队列重入（SBC 回流 / REFER 转队列） | 转出方保持；重入接听再 +1 | 0 | — | e2e s37 / s40 / s42 |
+| R10 | 放弃 / 响铃未接 | 0 | 0 | 0 | `on_call_ended_agent_ringing_hangup_is_abandoned_without_talk_time` + `today_call_metrics_excludes_abandoned_row_with_talk_time` |
+| R11 | 设备自拨腿（consult/transfer 标记） | — | — | — | `persist_call_record_stamps_device_dial_leg_role` + `today_call_metrics_excludes_device_dial_legs_from_today_metrics` |
+
+### 实现分层与守则
+
+1. **行写入层**（`cc_call_session_hook::persist_call_record` / `persist_transfer_target_record`）：
+   - 呼叫方侧行（外部主叫：trunk/模组）**不得归因坐席**——ring-time pin 泄漏的
+     坐席身份只会把从未外拨的呼叫写进接听/候选坐席的呼出（2026-12-19 实测：
+     agent 1001 四条幻影呼出）。
+   - 派发/转接的**接收方行** direction 恒为 `inbound`（接收方视角）。
+   - 断言：`caller_side_rows_of_external_dispatch_stay_unattributed`。
+2. **公式层**（`stats_writer::today_call_metrics`）：每逻辑呼叫每坐席**恰一次**；
+   方向按行自身 direction 分列；闸门（served/talk>0/设备腿排除）。
+   断言：`today_call_metrics_*` 家族（120 测试，见 stats_writer_tests.rs）。
+3. **e2e 层**：s41 四格矩阵 / s37 / s40 / s42（rustpbx-e2e 仓）。
+
+### 已知残留（未实现规则）
+
+- ~~R2 顺序派发漏计 / R7 外线直拨分机不归因~~（2026-12-20 晚复核修正）：
+  两项此前标注基于推测，实证后**机制均已存在且正确**——R2 队列形态由
+  `dispatched_call_answered_counts_inbound_for_the_answerer` 钉住（接听者优先
+  于 ring-time 冻结的 served），R7 由 callee 侧 `confirm_agent` 解析归因
+  （`external_p2p_call_to_an_agent_extension_counts_inbound_for_her` 首跑即绿，
+  无需任何生产代码改动）。两条测试加变异检查（M1/M2/M3）钉住。当日产线无
+  R7 实呼样本（外线全走 `*81support`），R7 的集群级实呼验证留待用户下次
+  手工拨测（外线直拨任一分机后看接听坐席呼入 +1）。
