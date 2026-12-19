@@ -844,7 +844,7 @@ pub(crate) async fn persist_call_records_waiting(
         .await
 }
 
-pub(crate) async fn persist_call_records_waiting_with_cipher(
+pub async fn persist_call_records_waiting_with_cipher(
     db: &DatabaseConnection,
     records: &[CallRecord],
     owner_wait: Duration,
