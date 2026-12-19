@@ -17,6 +17,11 @@ use tracing::info;
 /// Suitable for single-node deployments and testing.
 pub struct MemoryRegistry {
     agents: DashMap<String, AgentRecord>,
+    /// Records get_agent probes (test-only observability for the
+    /// outbound-attribution skip; production builds carry no recording —
+    /// an unbounded Vec on the single-node registry would leak).
+    #[cfg(test)]
+    pub(crate) lookups: std::sync::Mutex<Vec<String>>,
     /// Round-robin counter
     rr_counter: RwLock<u64>,
 }
@@ -25,6 +30,8 @@ impl MemoryRegistry {
     pub fn new() -> Self {
         Self {
             agents: DashMap::new(),
+            #[cfg(test)]
+            lookups: Default::default(),
             rr_counter: RwLock::new(0),
         }
     }
@@ -80,6 +87,8 @@ impl AgentRegistry for MemoryRegistry {
     }
 
     async fn get_agent(&self, agent_id: &str) -> Option<AgentRecord> {
+        #[cfg(test)]
+        self.lookups.lock().unwrap().push(agent_id.to_owned());
         self.agents.get(agent_id).map(|v| v.clone())
     }
 
