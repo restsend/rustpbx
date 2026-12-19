@@ -118,7 +118,9 @@ pub(crate) struct PendingRefer {
     pub(crate) transferor: Option<LegId>,
     pub(crate) target: String,
     pub(crate) source: Option<crate::rwi::TransferSource>,
-}
+    /// The CC agent the SIP target dials, when it is a registered agent —
+    /// the REFER-dialed target leg carries no agent stamp of its own.
+    pub(crate) target_agent: Option<String>,}
 
 /// In-flight customer-anchored blind transfer awaiting the target leg's
 /// outcome. The transferring agent leg is NOT released at dial time: an
@@ -8629,11 +8631,13 @@ if self.meta.transferred
                 // correlation and its home node treats the dialog as a
                 // child leg of this logical call. A plain extension /
                 // trunk target keeps no marker (CTI parity — the agent-leg
-                // scheme must not leak onto it). The agent identity is
-                // resolved from the ROUTED location in add_leg_body: a
-                // pre-routing lookup on the Refer-To user part would let an
-                // arbitrary Contact user claim an unrelated agent's id.
-                let _ = &uri;
+                // scheme must not leak onto it). The AGENT IDENTITY for
+                // attribution is resolved from the ROUTED location in
+                // add_leg_body (a pre-routing lookup on the Refer-To user
+                // part would let an arbitrary Contact user claim an
+                // unrelated agent's id); the pending's target agent recorded
+                // here feeds the same-session statistics stamp only.
+                let target_agent = self.refer_target_agent(&uri).await;
                 self.pending_refers.insert(
                     target_leg.clone(),
                     PendingRefer {
@@ -8641,6 +8645,7 @@ if self.meta.transferred
                         transferor: Some(leg_id.clone()),
                         target: target.clone(),
                         source,
+                        target_agent,
                     },
                 );
                 info!(session_id = %self.id, %target, %target_leg,
@@ -8984,6 +8989,9 @@ if self.meta.transferred
                 transferor: None,
                 target: target.to_string(),
                 source,
+                // The app hand-off has no SIP target to resolve; the receiving
+                // agent stamps herself through the routed add_leg_body path.
+                target_agent: None,
             },
         );
         info!(session_id = %self.id, %target, %target_leg, "Caller hand-off: target leg dialing");
@@ -9015,12 +9023,27 @@ if self.meta.transferred
     /// target; a failure removes the leg, NOTIFYs a REFER's transferor, and —
     /// when no transferor is left to take the caller back (departed, or an app
     /// hand-off) — runs the post-disconnect handler (return app, else hangup).
+
+    /// The CC agent a REFER's SIP target dials, when that target is a
+    /// registered agent (the REFER-dialed leg itself carries no agent stamp).
+    async fn refer_target_agent(&self, target_uri: &str) -> Option<String> {
+        let user = Self::uri_user_part(target_uri)?;
+        let registry = self.server.agent_registry.as_ref()?;
+        registry.get_agent(&user).await.is_some().then_some(user)
+    }
     async fn finish_pending_refer(&mut self, target_leg: &LegId, status: u16) {
         let Some(pending) = self.pending_refers.remove(target_leg) else {
             return;
         };
         self.meta.transfer_in_progress = false;
         if status == 200 {
+            // The REFER-dialed target answered in-session while the session
+            // row stays the transferor's: stamp the receiving agent's record
+            // so the end-of-call write produces her own statistics row
+            // (vendor review 2026-12-18 #2).
+            if let Some(agent) = pending.target_agent.clone() {
+                self.stamp_transfer_target_answered(target_leg, agent);
+            }
             if !self.server.session_hooks.is_empty() {
                 let ctx = self.session_hook_ctx();
                 for hook in self.server.session_hooks.iter() {
