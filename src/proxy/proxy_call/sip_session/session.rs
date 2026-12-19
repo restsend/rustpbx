@@ -11987,14 +11987,20 @@ if self.meta.transferred
         self.meta.connected_callee = callee.clone();
         // Outbound sessions may pin the originating agent. That pin belongs
         // to the caller leg and cannot stand in for the destination identity.
-        let pinned_callee = self.pinned_agent_id().filter(|pinned| {
-            self.legs
-                .get(&LegId::from("caller"))
-                .and_then(|leg| leg.agent_id.as_ref())
-                != Some(pinned)
-        });
+        let outbound = self.context.dialplan.direction == crate::call::DialDirection::Outbound;
+        let pinned = self.pinned_agent_id();
         let callee_agent_id = match callee.as_deref() {
-            Some(uri) => self.resolve_leg_agent_id(Some(uri), pinned_callee).await,
+            // Neither leg attribution nor the session pin needs a customer lookup.
+            Some(_) if outbound && pinned.is_some() => None,
+            Some(uri) => {
+                let pinned_callee = pinned.filter(|pinned| {
+                    self.legs
+                        .get(&LegId::from("caller"))
+                        .and_then(|leg| leg.agent_id.as_ref())
+                        != Some(pinned)
+                });
+                self.resolve_leg_agent_id(Some(uri), pinned_callee).await
+            }
             None => None,
         };
         // PRD s25 S5（C2）：入呼应答腿盖章服务坐席身份 —— 直拨入呼不经
@@ -12008,7 +12014,7 @@ if self.meta.transferred
         // BYE look like an agent hangup (`hangup_by=agent`) and emitting a
         // bogus `leg_role:"agent"` teardown for it. Only inbound/A2A shapes
         // have the served agent on the callee leg.
-        if self.context.dialplan.direction != DialDirection::Outbound
+        if !outbound
             && let Some(agent) = callee_agent_id.as_ref()
             && let Some(dialog_id) = self.meta.connected_callee_dialog_id.as_ref()
             && let Some(leg_id) = self.leg_id_for_dialog(&dialog_id.to_string())

@@ -14859,6 +14859,15 @@ async fn caller_leg_not_agent_for_non_agent_extension() {
 
 #[tokio::test]
 async fn answered_agent_outbound_attributes_only_the_agent_leg() {
+    check_outbound_answer_attribution(true).await;
+}
+
+#[tokio::test]
+async fn unpinned_outbound_answer_resolves_registered_destination() {
+    check_outbound_answer_attribution(false).await;
+}
+
+async fn check_outbound_answer_attribution(pinned: bool) {
     use crate::call::app::agent_registry::{AgentRegistry, MemoryRegistry};
     use crate::call::{DialDirection, Dialplan, TransactionCookie};
     use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
@@ -14881,15 +14890,19 @@ async fn answered_agent_outbound_attributes_only_the_agent_leg() {
         )
         .await
         .unwrap();
-    Arc::get_mut(&mut server).unwrap().agent_registry = Some(registry);
+    Arc::get_mut(&mut server).unwrap().agent_registry = Some(registry.clone());
+    let (caller, target) = if pinned {
+        ("agent-1", "sip:external@trunk.example")
+    } else {
+        ("external", "sip:agent-1@rustpbx.com")
+    };
     let request = create_test_request(
         rsipstack::sip::Method::Invite,
-        "agent-1",
+        caller,
         None,
         "rustpbx.com",
         None,
     );
-    let target = "sip:external@trunk.example";
     let context = CallContext {
         session_id: "answered-agent-outbound".into(),
         dialplan: Arc::new(Dialplan::new(
@@ -14899,7 +14912,7 @@ async fn answered_agent_outbound_attributes_only_the_agent_leg() {
         )),
         cookie: TransactionCookie::default(),
         start_time: Instant::now(),
-        original_caller: "sip:agent-1@rustpbx.com".into(),
+        original_caller: format!("sip:{caller}@rustpbx.com"),
         original_callee: target.into(),
         max_forwards: 70,
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -14907,7 +14920,11 @@ async fn answered_agent_outbound_attributes_only_the_agent_leg() {
     };
     let (mut session, _handle, _commands) =
         SipSession::new_uac(server, CancellationToken::new(), None, context, false);
-    SipSession::set_pinned_agent_id(&session.extensions, "agent-1");
+    if pinned {
+        SipSession::set_pinned_agent_id(&session.extensions, "agent-1");
+    } else {
+        assert!(session.pinned_agent_id().is_none());
+    }
     let callee = LegId::from("callee");
     session.legs.insert(callee.clone(), Leg::new(callee.clone()));
     let dialog = DialogId {
@@ -14919,6 +14936,20 @@ async fn answered_agent_outbound_attributes_only_the_agent_leg() {
     session.meta.connected_callee_dialog_id = Some(dialog);
 
     session.accept_call(Some(target.into()), None).await.unwrap();
+    if !pinned {
+        assert_eq!(session.pinned_agent_id().as_deref(), Some("agent-1"));
+        session.cleanup().await;
+        return;
+    }
+    assert!(
+        !registry
+            .lookups
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "external"),
+        "an attributed outbound answer must not wait for a customer registry lookup"
+    );
     session.update_leg_state(&callee, LegState::Connected);
     session.update_leg_state(&LegId::from("caller"), LegState::Connected);
     let mut agent_answers = Vec::new();
