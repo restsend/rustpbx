@@ -343,6 +343,8 @@ pub struct SipSession {
     /// (for example RWI originate) prepares and sends its first INVITE, then
     /// populated when that answered dialog is attached.
     pub caller_dialog: Option<InviteDialog>,
+    /// Last caller-requested target, before any route rewrite.
+    reinvite_target_user: Option<(DialogId, String)>,
     pub callee_dialogs: Arc<DashMap<DialogId, ()>>,
 
     pub context: CallContext,
@@ -2019,6 +2021,7 @@ impl SipSession {
             call_record_sender,
             cancel_token,
             meta,
+            reinvite_target_user: None,
             call_span: tracing::Span::current(),
             media: crate::proxy::proxy_call::media_state::MediaState::new(caller_offer),
             response_header_passthrough: None,
@@ -2973,7 +2976,7 @@ impl SipSession {
                                 DialogState::Refer(id, request, transaction) => {
                                     self.handle_received_refer(id, request, transaction, inbox.callee_rx()).await
                                 }
-                                state => self.handle_dialog_state(state).await,
+                                state => self.handle_dialog_state(state, inbox.callee_rx()).await,
                             };
                             if let Err(e) = result {
                                 warn!(session_id = %self.id, error = %e, "Error handling dialog state");
@@ -6606,12 +6609,173 @@ impl SipSession {
         updated
     }
 
+    /// A caller-side target refresh can move an established B2BUA call to a
+    /// route-selected focus while keeping the original caller dialog.
+    async fn try_retarget_reinvite(
+        &mut self,
+        dialog_id: &DialogId,
+        leg_id: &LegId,
+        request: &rsipstack::sip::Request,
+        callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+    ) -> Option<(StatusCode, Option<String>)> {
+        use crate::call::RouteInvite;
+        use crate::config::RouteResult;
+
+        if !self.server.proxy_config.load().retarget_in_dialog_invite
+            || request.method != rsipstack::sip::Method::Invite
+            || leg_id.as_str() != "caller"
+            || self.meta.transfer_in_progress
+            || self.conference.is_some()
+            || !self.pending_refers.is_empty()
+        {
+            return None;
+        }
+        let caller_dialog = self.caller_dialog.as_ref()?;
+        if &caller_dialog.id() != dialog_id || !caller_dialog.state().is_confirmed() {
+            return None;
+        }
+        let callee_dialog_id = self.meta.connected_callee_dialog_id.clone()?;
+        let current_callee = self.meta.connected_callee.as_deref()?.parse::<rsipstack::sip::Uri>().ok()?;
+        let target_user = request.uri.user().filter(|user| !user.is_empty())?;
+        let initial_request = caller_dialog.initial_request();
+        let last_requested_user = match self.reinvite_target_user.as_ref() {
+            Some((id, user)) if id == &callee_dialog_id => Some(user.as_str()),
+            _ => initial_request.uri.user(),
+        };
+        if Some(target_user) == current_callee.user() || Some(target_user) == last_requested_user {
+            return None;
+        }
+
+        let mut origin = request.clone();
+        let mut to = request.to_header().ok()?.typed().ok()?;
+        if !to.params.iter().any(|param| matches!(param, rsipstack::sip::Param::Tag(_))) {
+            return None;
+        }
+        // Keep the dialog's actual To header on the wire. For routing, the
+        // new Request-URI must be visible to both to.* and request.* rules.
+        to.uri = request.uri.clone();
+        origin.headers.retain(|header| !matches!(header, rsipstack::sip::Header::To(_)));
+        origin.headers.push(to.into());
+
+        let caller = self.context.dialplan.caller.clone()?;
+        let location = crate::call::Location { aor: request.uri.clone(), ..Default::default() };
+        let contact = self
+            .server
+            .contact_uri_for_location_with_network(
+                &location,
+                self.context.dialplan.media.sip_contact.as_ref(),
+                self.context.dialplan.media.external_ip.as_deref(),
+            )
+            .unwrap_or_else(|| caller.clone());
+        let router = crate::proxy::call::DefaultRouteInvite {
+            routing_state: self.server.routing_state.read().clone(),
+            data_context: self.server.data_context.clone(),
+        };
+        let option = rsipstack::dialog::invitation::InviteOption {
+            caller,
+            callee: request.uri.clone(),
+            contact,
+            ..Default::default()
+        };
+        let outcome = match router
+            .route_invite(option, &origin, &self.context.dialplan.direction, &self.context.cookie)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(session_id = %self.id, %error, "Failed to route re-INVITE target");
+                return None;
+            }
+        };
+        let mut targets = match outcome {
+            RouteResult::Forward(targets) => targets.into_iter(),
+            RouteResult::NotHandled(_, hints)
+            | RouteResult::Queue { hints, .. }
+            | RouteResult::Application { hints, .. } => {
+                Self::release_reinvite_route_hints(&router.routing_state, hints).await;
+                return None;
+            }
+            RouteResult::Abort(..) => return None,
+        };
+        let target = targets.next()?;
+        for unused in targets {
+            Self::release_reinvite_route_hints(&router.routing_state, unused.hints).await;
+        }
+        let caller = Some(target.option.caller.clone());
+        let location = Self::forward_transfer_location(&location, target.option, target.hints.as_ref());
+        let hints = target.hints;
+
+        let offer = std::str::from_utf8(&request.body).unwrap_or_default();
+        let Ok(parsed_offer) = Self::parse_sdp(rustrtc::SdpType::Offer, offer, "retarget re-INVITE")
+        else {
+            Self::release_reinvite_route_hints(&router.routing_state, hints).await;
+            return Some((StatusCode::NotAcceptableHere, None));
+        };
+        let replaced_leg = self.resolve_transfer_leg();
+        let routed_caller = self.meta.routed_caller.clone();
+        let routed_callee = self.meta.routed_callee.clone();
+        let old_answer = self.media.answer.clone();
+        let old_callee_answer = self.media.callee_answer_sdp.clone();
+
+        info!(session_id = %self.id, target = %request.uri, destination = %location.aor,
+            "Retargeting callee for in-dialog INVITE");
+        self.meta.transfer_in_progress = true;
+        let result = self
+            .dial_replacement_callee(&location, callee_state_rx, caller, None, Some(offer))
+            .await;
+        self.meta.transfer_in_progress = false;
+        self.sync_rtp_timeout_pause();
+        if let Err((code, text, reason)) = result {
+            self.meta.routed_caller = routed_caller;
+            self.meta.routed_callee = routed_callee;
+            self.media.answer = old_answer;
+            self.media.callee_answer_sdp = old_callee_answer;
+            Self::release_reinvite_route_hints(&router.routing_state, hints).await;
+            warn!(session_id = %self.id, %code, %text, ?reason, "Callee retarget failed");
+            let status = if code >= 400 {
+                StatusCode::from(code)
+            } else {
+                StatusCode::TemporarilyUnavailable
+            };
+            return Some((status, None));
+        }
+
+        self.track_routed_leg_hints(hints);
+        self.retire_replaced_blind_transfer_leg(replaced_leg, Some(callee_dialog_id));
+        self.reset_callee_slot_identity(&location.aor).await;
+        self.update_leg_state(&LegId::from("callee"), LegState::Connected);
+        self.reinvite_target_user = self
+            .meta
+            .connected_callee_dialog_id
+            .clone()
+            .map(|id| (id, target_user.to_owned()));
+        self.apply_reinvite_hold_transition(DialogSide::Caller, leg_id, &parsed_offer, &request.headers.0)
+            .await;
+        Some((StatusCode::OK, self.media.answer.clone()))
+    }
+
+    async fn release_reinvite_route_hints(
+        routing_state: &crate::call::RoutingState,
+        hints: Option<crate::config::DialplanHints>,
+    ) {
+        if let Some(hints) = hints {
+            if let Some(guard) = routing_state.policy_guard.as_ref() {
+                crate::call::policy::PolicyGuard::release_concurrency_holds(
+                    &hints.concurrency_holds,
+                    guard.limiter().as_ref(),
+                ).await;
+            }
+            hints.concurrent_call_lease.release_all();
+        }
+    }
+
     async fn handle_updated_dialog(
         &mut self,
         side: DialogSide,
         dialog_id: DialogId,
         request: rsipstack::sip::Request,
         tx_handle: TransactionHandle,
+        callee_state_rx: Option<&mut mpsc::UnboundedReceiver<DialogState>>,
     ) -> Result<()> {
         debug!(session_id = %self.id,
             %dialog_id,
@@ -6841,6 +7005,23 @@ impl SipSession {
             }
         }
 
+        if update_result.is_ok()
+            && let Some(callee_state_rx) = callee_state_rx
+            && let Some((status, answer)) = self
+                .try_retarget_reinvite(&dialog_id, &leg_id, &request, callee_state_rx)
+                .await
+        {
+            if answer.is_some() {
+                headers.extend(Self::sdp_headers());
+            } else {
+                headers.clear();
+            }
+            tx_handle
+                .respond(status, Some(headers), answer.map(String::into_bytes))
+                .await?;
+            return Ok(());
+        }
+
         let body = if update_result.is_ok() && !request.body.is_empty() {
             let offer_sdp = String::from_utf8_lossy(&request.body).to_string();
             let parsed_offer =
@@ -7060,7 +7241,11 @@ impl SipSession {
         Ok(())
     }
 
-    async fn handle_dialog_state(&mut self, state: DialogState) -> Result<()> {
+    async fn handle_dialog_state(
+        &mut self,
+        state: DialogState,
+        callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+    ) -> Result<()> {
         match state {
             DialogState::Confirmed(_, _) => {
                 // rsipstack re-emits Confirmed per in-dialog transaction;
@@ -7071,8 +7256,10 @@ impl SipSession {
                 }
             }
             DialogState::Updated(dialog_id, request, tx_handle) => {
-                self.handle_updated_dialog(DialogSide::Caller, dialog_id, request, tx_handle)
-                    .await?;
+                self.handle_updated_dialog(
+                    DialogSide::Caller, dialog_id, request, tx_handle, Some(callee_state_rx),
+                )
+                .await?;
             }
             DialogState::Options(_, _, tx_handle) => {
                 // During drain every OPTIONS reports 500 to signal the
@@ -8786,7 +8973,7 @@ if self.meta.transferred
                 );
             }
             DialogState::Updated(dialog_id, request, tx_handle) => {
-                self.handle_updated_dialog(DialogSide::Callee, dialog_id, request, tx_handle)
+                self.handle_updated_dialog(DialogSide::Callee, dialog_id, request, tx_handle, None)
                     .await?;
             }
             DialogState::Terminated(terminated_dialog_id, reason) => {
@@ -9716,6 +9903,7 @@ if self.meta.transferred
                     attempt_timeout,
                     None,
                     None,
+                    None,
                 )
                 .await
             {
@@ -10075,6 +10263,7 @@ if self.meta.transferred
                                     callee_uri,
                                     &InviteOption::default(),
                                     default_expires,
+                                    None,
                                 )
                                 .await;
                         }
@@ -10400,6 +10589,7 @@ if self.meta.transferred
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await
                 {
@@ -10712,12 +10902,13 @@ if self.meta.transferred
             attempt_timeout,
             caller,
             transfer_headers,
+            None,
         ))
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn try_single_target_with_cmd(
+    pub(super) async fn try_single_target_with_cmd(
         &mut self,
         target: &crate::call::Location,
         callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
@@ -10726,6 +10917,7 @@ if self.meta.transferred
         attempt_timeout: Option<std::time::Duration>,
         caller: Option<rsipstack::sip::Uri>,
         transfer_headers: Option<&HashMap<String, String>>,
+        replacement_offer: Option<&str>,
     ) -> Result<(), CalleeError> {
         use rsipstack::dialog::dialog::DialogState;
 
@@ -11141,6 +11333,7 @@ if self.meta.transferred
             callee_uri,
             &invite_option,
             default_expires,
+            replacement_offer,
         )
         .await
     }
@@ -11156,11 +11349,10 @@ if self.meta.transferred
         callee_uri: rsipstack::sip::Uri,
         invite_option: &rsipstack::dialog::invitation::InviteOption,
         default_expires: u64,
+        replacement_offer: Option<&str>,
     ) -> Result<(), CalleeError> {
-        if let Some(handle) = self
-            .server
-            .active_call_registry
-            .get_handle(&self.id.to_string())
+        if replacement_offer.is_none()
+            && let Some(handle) = self.server.active_call_registry.get_handle(&self.id.to_string())
         {
             self.server
                 .active_call_registry
@@ -11170,6 +11362,12 @@ if self.meta.transferred
             let body = r.body();
             Self::extract_sdp(body)
         });
+        if replacement_offer.is_some() && callee_sdp.is_none() {
+            return Err(into_callee_err(
+                &StatusCode::NotAcceptableHere,
+                Some("Replacement callee did not send an SDP answer".to_string()),
+            ));
+        }
         // Connecting the media peers replaces early-media playback directly;
         // do not switch the caller to silence before selecting the new source.
 
@@ -11257,7 +11455,11 @@ if self.meta.transferred
         }
 
         let caller_answer = self
-            .prepare_caller_answer_from_callee_sdp(callee_sdp, false, rustrtc::SdpType::Answer)
+            .prepare_caller_answer_from_callee_sdp(
+                callee_sdp,
+                replacement_offer.is_some(),
+                rustrtc::SdpType::Answer,
+            )
             .await
             .map_err(|e| {
                 warn!(session_id = %self.id,
@@ -11268,6 +11470,15 @@ if self.meta.transferred
                 super::session_media::classify_media_setup_error(&e)
             })?;
 
+        if let Some(offer) = replacement_offer {
+            let answer = self
+                .prepare_retarget_answer(offer, caller_answer.as_deref())
+                .await
+                .map_err(|error| super::session_media::classify_media_setup_error(&error))?;
+            self.media.answer = Some(answer);
+            self.meta.connected_callee = Some(callee_uri.to_string());
+        }
+
         self.meta.connected_callee_dialog_id = Some(dialog_id.clone());
         self.callee_dialogs.insert(dialog_id.clone(), ());
         let registry = &self.server.active_call_registry;
@@ -11275,20 +11486,22 @@ if self.meta.transferred
             registry.register_dialog_identity(&dialog_id, handle);
         }
 
-        let relayed_headers = response
-            .as_ref()
-            .map(|response| self.relayed_response_headers(response, &[]))
-            .unwrap_or_default();
-        self.accept_call_with_headers(Some(callee_uri.to_string()), caller_answer, relayed_headers)
-            .await
-            .map_err(|e| {
-                warn!(session_id = %self.id,
-                    session_id = %self.context.session_id,
-                    error = %e,
-                    "Failed to accept caller dialog"
-                );
-                super::session_media::classify_media_setup_error(&e)
-            })?;
+        if replacement_offer.is_none() {
+            let relayed_headers = response
+                .as_ref()
+                .map(|response| self.relayed_response_headers(response, &[]))
+                .unwrap_or_default();
+            self.accept_call_with_headers(Some(callee_uri.to_string()), caller_answer, relayed_headers)
+                .await
+                .map_err(|e| {
+                    warn!(session_id = %self.id,
+                        session_id = %self.context.session_id,
+                        error = %e,
+                        "Failed to accept caller dialog"
+                    );
+                    super::session_media::classify_media_setup_error(&e)
+                })?;
+        }
 
         self.callee_guards.push(callee_guard);
 
@@ -11330,6 +11543,41 @@ if self.meta.transferred
 
 
 
+
+    async fn prepare_retarget_answer(
+        &mut self,
+        offer: &str,
+        downstream_answer: Option<&str>,
+    ) -> Result<String> {
+        let caller = LegId::from("caller");
+        let Some(peer) = self.media_leg(&caller) else {
+            return downstream_answer
+                .map(|answer| MediaNegotiator::align_answer_direction_with_offer(offer, answer))
+                .ok_or_else(|| anyhow!("Replacement callee did not send an SDP answer"));
+        };
+        let callee = self.media_leg(&LegId::from("callee"))
+            .ok_or_else(|| anyhow!("Missing replacement callee media"))?;
+        let callee_sdp = self.media.callee_answer_sdp.as_deref()
+            .ok_or_else(|| anyhow!("Replacement callee did not send an SDP answer"))?;
+        let video_caps = MediaNegotiator::accepted_video_capabilities(
+            &self.video_caps_from_sdp(offer),
+            callee_sdp,
+            callee.pc().local_description().as_ref(),
+        );
+        let draft = Self::prepare_local_answer(peer.pc(), offer, Some(&video_caps)).await?;
+        let answer = self.rewrite_answer_to_selected_audio_codecs(
+            &draft,
+            offer,
+            Some(callee_sdp),
+            peer.negotiated().and_then(|profile| profile.audio).map(|audio| audio.codec),
+            "caller retarget answer",
+        );
+        let answer = MediaNegotiator::align_answer_direction_with_offer(offer, &answer);
+        let answer = peer.commit_local_answer(&answer, rustrtc::SdpType::Answer).await?;
+        self.activate_callee_media(false).await?;
+        self.legs.set_answer(caller, answer.clone());
+        Ok(answer)
+    }
 
     pub(crate) fn is_caller_webrtc(&self) -> bool {
         // Sniff the caller's SDP offer for WebRTC indicators (ICE + DTLS).

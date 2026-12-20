@@ -2575,7 +2575,9 @@ impl SipServerInner {
         if format!("{:?}", old.emergency) != format!("{:?}", new_proxy.emergency) {
             parts.push("emergency".to_string());
         }
-        if old.blind_transfer_use_refer != new_proxy.blind_transfer_use_refer {
+        if old.blind_transfer_use_refer != new_proxy.blind_transfer_use_refer
+            || old.retarget_in_dialog_invite != new_proxy.retarget_in_dialog_invite
+        {
             parts.push("transfer".to_string());
         }
         if old.session_cmd_channel_capacity != new_proxy.session_cmd_channel_capacity

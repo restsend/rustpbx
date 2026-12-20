@@ -201,6 +201,9 @@ drain_timeout_secs = 300
 [proxy]
 # Optional network conference service (use your PBX address).
 # conference_factory_uri = "sip:conference@pbx.example.com:5060"
+# Let a caller re-INVITE with a changed Request-URI user replace the B leg
+# when a forward route matches (for example, a SIP conference focus).
+# retarget_in_dialog_invite = false
 modules = ["acl", "auth", "presence", "registrar", "call"]
 addr = "0.0.0.0"
 udp_port = 15060

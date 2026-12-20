@@ -2651,11 +2651,63 @@ impl SipSession {
                 }
             }
         }
+        let result = self
+            .dial_replacement_callee(&location, callee_state_rx, caller, Some(headers), None)
+            .await;
+        if result.is_ok() {
+            if disposition != TransferDisposition::Refer {
+                self.retire_replaced_blind_transfer_leg(replaced_leg, replaced_dialog_id);
+            }
+            // The replacement attached into the reusable `callee` slot:
+            // re-resolve the NEW target — a registered agent target keeps
+            // `leg_role: "agent"`, an IVR / extension carries none.
+            self.reset_callee_slot_identity(&location.aor).await;
+            // The departing agent's identity lives on in the stashed
+            // `transfer_source`; the live attribution surface must stop
+            // riding this call's next-stage events.
+            self.clear_agent_attribution();
+            // The B2BUA blind-transfer path swaps the B leg
+            // in-session (no REFER), so the REFER-based emitters
+            // never fire. Emit the transfer notification here,
+            // aligned with the inbound-REFER path's payload.
+            self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
+                call_id: self.context.session_id.to_string(),
+                transfer_target: Some(uri.to_string()),
+                transfer_target_type: Some("sip".to_string()),
+                transfer_source: self.stashed_transfer_source(),
+                direction: self.transfer_event_direction(),
+            });
+            return Ok(());
+        }
+        result.map_err(|(code, text, reason)| {
+            if self.meta.pending_transfer_outcome.is_some() {
+                self.meta.pending_transfer_outcome =
+                    Some(crate::call::domain::TransferOutcome::from_sip_status(code));
+            }
+            BlindTransferDialError {
+                code,
+                message: format!("{} - {}", text, reason.unwrap_or_default()),
+            }.into()
+        })
+    }
+
+    /// Dial into the reusable callee slot while retaining the old media peer
+    /// until the replacement has negotiated and connected.
+    pub(super) async fn dial_replacement_callee(
+        &mut self,
+        location: &crate::call::Location,
+        callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
+        caller: Option<rsipstack::sip::Uri>,
+        headers: Option<&HashMap<String, String>>,
+        replacement_offer: Option<&str>,
+    ) -> Result<(), super::util::CalleeError> {
         // Park the current B-leg's dialplan, cached offer, media peer, and
         // transport before dialing the replacement target so a rejected
         // transfer (e.g. 486 Busy Here) restores the original B-leg intact
         // instead of stopping its RTP socket or leaving failed network config.
         let parked_dialplan = self.context.dialplan.clone();
+        let parked_caller_offer = replacement_offer
+            .map(|offer| self.media.caller_offer.replace(offer.to_owned()));
         let parked_callee_offer = self.media.callee_offer.take();
         let parked_callee_offer_webrtc = self.media.callee_offer_cached_webrtc.take();
         let parked_callee_media = self.legs.take_media_leg(&LegId::from("callee"));
@@ -2670,6 +2722,9 @@ impl SipSession {
             .map(|ctx| self.server.network_profile_for_trunk(&ctx.name))
             .unwrap_or_else(|| self.server.default_network_profile());
         let mut updated_plan = self.context.dialplan.fork_for_target();
+        if replacement_offer.is_some() {
+            updated_plan.call_id = None;
+        }
         self.server
             .apply_network_profile_to_media(&profile, &mut updated_plan.media);
         self.context.dialplan = std::sync::Arc::new(updated_plan);
@@ -2714,48 +2769,35 @@ impl SipSession {
             leg.agent_id = Some(user);
             leg.purpose = Some(crate::call::domain::LegPurpose::Agent);
         }
-        let result = self
-            .try_single_target(
-                &location,
+        let result = if replacement_offer.is_some() {
+            Box::pin(self.try_single_target_with_cmd(
+                location,
                 callee_state_rx,
                 None,
                 None,
+                None,
                 caller,
-                Some(headers),
-            )
-            .await;
+                headers,
+                replacement_offer,
+            ))
+            .await
+        } else {
+            self.try_single_target(location, callee_state_rx, None, None, caller, headers)
+                .await
+        };
         if result.is_ok() {
             if let Some(old_peer) = parked_callee_media {
                 old_peer.stop();
             }
-            if disposition != TransferDisposition::Refer {
-                self.retire_replaced_blind_transfer_leg(replaced_leg, replaced_dialog_id);
-            }
-            // The replacement attached into the reusable `callee` slot:
-            // re-resolve the NEW target — a registered agent target keeps
-            // `leg_role: "agent"`, an IVR / extension carries none.
-            self.reset_callee_slot_identity(&location.aor).await;
-            // The departing agent's identity lives on in the stashed
-            // `transfer_source`; the live attribution surface must stop
-            // riding this call's next-stage events.
-            self.clear_agent_attribution();
-            // The B2BUA blind-transfer path swaps the B leg
-            // in-session (no REFER), so the REFER-based emitters
-            // never fire. Emit the transfer notification here,
-            // aligned with the inbound-REFER path's payload.
-            self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
-                call_id: self.context.session_id.to_string(),
-                transfer_target: Some(uri.to_string()),
-                transfer_target_type: Some("sip".to_string()),
-                transfer_source: self.stashed_transfer_source(),
-                direction: self.transfer_event_direction(),
-            });
             return Ok(());
         }
         // Transfer failed (e.g. 486 Busy Here): roll back the dialplan, cached
         // offer, media peer (stopping only the failed temporary peer), and
         // transport so the original B-leg continues undisturbed.
         self.context.dialplan = parked_dialplan;
+        if let Some(offer) = parked_caller_offer {
+            self.media.caller_offer = offer;
+        }
         self.media.callee_offer = parked_callee_offer;
         self.media.callee_offer_cached_webrtc = parked_callee_offer_webrtc;
         if let Some(old_peer) = parked_callee_media {
@@ -2773,17 +2815,9 @@ impl SipSession {
                 leg.remote_registered = remote_registered;
             }
         }
-        result.map_err(|(code, text, reason)| {
-            if self.meta.pending_transfer_outcome.is_some() {
-                self.meta.pending_transfer_outcome =
-                    Some(crate::call::domain::TransferOutcome::from_sip_status(code));
-            }
-            BlindTransferDialError {
-                code,
-                message: format!("{} - {}", text, reason.unwrap_or_default()),
-            }.into()
-        })
+        result
     }
+
 
     /// Customer-anchored blind transfer to a plain SIP target (the CC API
     /// `POST /cc/calls/{id}/transfer` after quick-route / app-target
@@ -3398,7 +3432,7 @@ impl SipSession {
     /// Re-aim a pre-resolved location at the routed target: the jump INVITE
     /// must present the route table's destination/credentials/headers (and
     /// outbound trunk), not the bare route-point AOR.
-    fn forward_transfer_location(
+    pub(super) fn forward_transfer_location(
         location: &crate::call::Location,
         option: rsipstack::dialog::invitation::InviteOption,
         hints: Option<&crate::config::DialplanHints>,
@@ -3526,22 +3560,10 @@ impl SipSession {
         match routed_target {
             Some(crate::config::RouteResult::Forward(targets)) => {
                 // Single-leg APIs use the first routed target.
-                let crate::config::RouteTarget { option, hints, .. } = targets.into_iter().next()
+                let target = targets.into_iter().next()
                     .ok_or_else(|| anyhow!("routing returned no destinations"))?;
-                let mut routed = location.clone();
-                routed.aor = option.callee.clone();
-                routed.destination = option.destination.clone();
-                routed.credential = option.credential.clone();
-                routed.headers = option.headers.clone();
-                routed.contact_raw = Some(option.callee.to_string());
-                routed.outbound_trunk = hints
-                    .as_ref()
-                    .and_then(|hints| {
-                        hints
-                            .extensions
-                            .get::<crate::call::OutboundTrunkContext>()
-                    })
-                    .cloned();
+                let routed = Self::forward_transfer_location(location, target.option, target.hints.as_ref());
+                let hints = target.hints;
                 Ok(BlindTransferRoute::Dial(routed, hints))
             }
             Some(crate::config::RouteResult::NotHandled(_, hints)) => {
@@ -3584,7 +3606,7 @@ impl SipSession {
     /// Hang up the B leg replaced by a blind transfer (the party the caller
     /// was talking to before the hand-off). Shared by the SIP-dial and
     /// routed-application paths.
-    fn retire_replaced_blind_transfer_leg(
+    pub(super) fn retire_replaced_blind_transfer_leg(
         &mut self,
         replaced_leg: LegId,
         replaced_dialog_id: Option<rsipstack::dialog::DialogId>,

@@ -2240,6 +2240,9 @@ pub struct ProxyConfig {
     /// disables the watchdog. Default: 60.
     #[serde(default = "default_conference_empty_timeout_secs")]
     pub conference_empty_timeout_secs: u64,
+    /// Allow a confirmed caller's re-INVITE to replace its callee via a forward route.
+    #[serde(default)]
+    pub retarget_in_dialog_invite: bool,
     /// When enabled, app/transfer/RWI-originated calls whose target is not a
     /// registered internal contact are routed through the route table
     /// (match/rewrite/trunk selection) just like inbound calls. Default off —
@@ -3136,6 +3139,7 @@ impl Default for ProxyConfig {
             refer_replaces_relay: true,
             conference_factory_uri: None,
             conference_empty_timeout_secs: default_conference_empty_timeout_secs(),
+            retarget_in_dialog_invite: false,
             route_originated_calls: false,
             parallel_fork: default_parallel_fork(),
             max_ring_time: None,
