@@ -2564,7 +2564,13 @@ impl SipSession {
             self.context.session_id,
             dialog.id().local_tag
         );
-        self.extensions.write().insert(
+        // Accumulate: each chained same-session transfer stamps its target.
+        let mut answers = self
+            .extensions
+            .write()
+            .remove::<crate::proxy::proxy_call::session_hooks::TransferTargetAnswers>()
+            .unwrap_or_default();
+        answers.0.push(
             crate::proxy::proxy_call::session_hooks::TransferTargetAnswered {
                 call_id,
                 agent_id,
@@ -2572,6 +2578,7 @@ impl SipSession {
                 answered_at: chrono::Utc::now(),
             },
         );
+        self.extensions.write().insert(answers);
     }
 
     pub(super) async fn dial_blind_transfer_b2bua(

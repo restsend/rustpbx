@@ -1631,6 +1631,8 @@ async fn recognized_trunk_resolves_inbound_regardless_of_uri_realms() {
         replace_to_header(&mut request, "sip:callee@other.example.com".parse().unwrap());
         let (mut tx, _endpoint) = crate::proxy::tests::common::create_transaction(request).await;
         let caller = SipUser::try_from(&tx).unwrap();
+        // The dial-direction table (a107d57f, reconciled) puts recognized
+        // trunk ingress BEFORE the realm arms: Inbound regardless of realms.
         let plan = module.build_dialplan(&mut tx, cookie.clone(), &caller).await
             .expect("recognized trunk must retain its source-scoped route");
 

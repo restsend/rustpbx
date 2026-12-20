@@ -405,6 +405,11 @@ pub struct TransferTargetAnswered {
     pub answered_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Accumulator for same-session transfer-target stamps — one statistics
+/// row per stamped target (chained transfers no longer overwrite).
+#[derive(Debug, Clone, Default)]
+pub struct TransferTargetAnswers(pub Vec<TransferTargetAnswered>);
+
 /// Describes a SIP INFO request to be sent to a specific dialog.
 pub struct SendInfoSpec {
     pub leg_id: LegId,
