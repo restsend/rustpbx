@@ -171,27 +171,71 @@ gzip 压缩的日志纯文本。
 |---|---|---|---|---|---|
 | R1 | 外线（trunk/模组/EP）→ 队列或 `*81<技能组>` 派发 → 坐席 X 接听 | — | — | **X +1** | `dispatched_call_answered_counts_inbound_for_the_answerer` |
 | R2 | 顺序派发：候选 A 先响铃未接 → 坐席 B 接听 | — | A 0 | **B +1** | `dispatched_call_answered_counts_inbound_for_the_answerer`（served 冻结 A + B 接听 → 行归 B/inbound；变异 M2：去掉接听者优先 → 红） |
-| R3 | 坐席 X 接听后单步转出给 Y（Y 接听） | X 保持原呼入 +1 | X 0 | **Y +1** | `on_call_ended_attributes_the_row_to_the_served_agent_after_transfer`（C2）+ e2e s41 四格 |
-| R4 | 坐席 X 取号外拨 / 直接外拨外部号码 | — | **X +1** | — | cc 层=R5 控制组断言（agent-dial 保持归因）+ metrics 分桶（`today_call_metrics_excludes_refer_child_legs_and_splits_directions`）；方向分类（注册本地用户→Outbound）生产已实证（prd 2026-12-20 VM 直拨 +1210，call `66394897…`：CDR outbound + agent_id=1002 + 呼出+1），lib 断言待补（call.rs 方向分支需 server 上下文，倾向抽可测函数或 e2e） |
-| R5 | 坐席 X 拨 `*81<技能组>` 派发 → Y 接听 | — | **X +1** | **Y +1** | `caller_side_rows_of_external_dispatch_stay_unattributed`（控制组：caller=坐席保持归因）+ R1 |
+| R3 | 坐席 X 接听后单步转出给 Y（Y 接听） | X 保持原呼入 +1 | X 0 | **Y +1** | `on_call_ended_attributes_the_row_to_the_served_agent_after_transfer`（C2）+ `agent_dialled_outbound_then_transfer_target_counts_inbound`（外拨后转出：发起方 outbound / 接收方 inbound）+ `transferred_target_leg_row_counts_inbound_for_the_receiver`（独立目标腿恒 inbound，W5 不得清行）+ `same_node_blind_transfer_writes_the_receiving_agents_statistics_row`（同会话：`TransferTargetAnswers` stamp 在场 → 主行保持 served，R2 不越位）+ `first_connect_x_then_target_y_keeps_x_and_pays_y`（先接 X 再接 Y：首连者保行、第二连不夺）+ `stamped_queue_dispatch_row_stays_inbound_for_the_served_agent`（outbound 分类的队列派发：served 行恒 inbound） |
+| R3a | IVR 入口 → 坐席 X 接听 → 单步转出第三方 SBC（非坐席目标） | X 呼入 +1（保持） | X 0 | —（外部目标无行）；SBC 回流再接按 R9 再 +1 | `ivr_agent_transfer_to_external_sbc_keeps_transferor_inbound`（转出者保持 +1、无目标行）+ `transferred_out_session_with_no_live_agent_still_writes_the_served_row`（转出后活链全空仍落 served 行：inbound、含模组外拨形态 R8；红先实证早退门曾丢根行）+ `agentless_session_without_served_stamp_writes_no_row`（无 served 章不伪造行）+ `app_routed_ivr_leg_answered_by_callee_agent_counts_inbound`（IVR 派发腿被分类 outbound 时接听者照常入格、caller-恰是坐席对照不归因）+ e2e s40/s42 |
+| R4 | 坐席 X 取号外拨 / 直接外拨外部号码 | — | **X +1** | — | cc 层=R5 控制组断言（agent-dial 保持归因）+ metrics 分桶（`today_call_metrics_excludes_refer_child_legs_and_splits_directions`）；方向分类决策表 `dial_direction_table_covers_every_shape`（proxy/call.rs：注册本地用户→Outbound、模组/trunk 入口→Inbound、双外域拒绝等 12 形态全表），生产实证（prd 2026-12-20 VM 直拨 +1210，call `66394897…`：CDR outbound + agent_id=1002 + 呼出+1） |
+| R5 | 坐席 X 拨 `*81<技能组>` 派发 → Y 接听 | — | **X +1** | **Y +1** | `caller_side_rows_of_external_dispatch_stay_unattributed`（控制组：caller=坐席保持归因）+ `alias_extension_outbound_keeps_the_agents_attribution`（分机别名 2001→1001：W5 主叫侧判定走 `confirm_agent` 规范链，不得清已确认归属）+ R1 |
 | R6 | 坐席 X 直拨同事 Y（内线互拨） | 0 | 0 | 0 | `today_call_metrics_direction_matrix_for_derived_legs`（internal → 呼入/呼出 0，仅 total）+ `today_call_metrics_excludes_refer_child_legs_and_splits_directions` 的 internal 行 |
 | R7 | 外线直拨坐席分机（P2P，无队列） | — | — | 接听坐席 +1 | `external_p2p_call_to_an_agent_extension_counts_inbound_for_her`（无 pin/无 served，callee 侧 `confirm_agent` 解析归因；变异 M1 拆解析→红、M3 W5 失去方向门→红且 W5 哨兵保持绿） |
-| R8 | 模组外拨式呼叫（1012 → 分机/功能码） | — | — | 接听坐席 +1 | 同 R1（模组入口形态） |
-| R9 | 接听后转回队列重入（SBC 回流 / REFER 转队列） | 转出方保持；重入接听再 +1 | 0 | — | e2e s37 / s40 / s42 |
+| R8 | 模组外拨式呼叫（1012 → 分机/功能码） | — | — | 接听坐席 +1 | 同 R1（模组入口形态）+ `external_outbound_dispatch_answered_here_counts_inbound_for_the_answerer`（无队列单行形态：本会话接通即归接听者/inbound；放弃对照保持无归属）；被分类为 outbound 的中继直拨形态同样成立（见守则 1-2） |
+| R9 | 接听后转回队列重入（SBC 回流 / REFER 转队列；CTI 通道目标经 SBC 回流时同样产生**新会话 id**，与 REFER 同形） | **转出方保持 + 重入再接再 +1：同人回流一轮 = 转出者 +2（两次接听各计一次）** | 0 | 回流由他人接：接听者 +1、转出方保持 | 公式层 `answer_session_merge_counts_each_answer_exactly_once`（同人回流 +2、异人回流各自 +1、重叠去重、话时取最长行）+ `reentry_variants_count_exactly_once_per_answer`（换 id / 同 id / 异人三形态）+ e2e s40（两通道每轮 +2、列表=头部一致）/ s37 / s42 |
 | R10 | 放弃 / 响铃未接 | 0 | 0 | 0 | `on_call_ended_agent_ringing_hangup_is_abandoned_without_talk_time` + `today_call_metrics_excludes_abandoned_row_with_talk_time` |
 | R11 | 设备自拨腿（consult/transfer 标记） | — | — | — | `persist_call_record_stamps_device_dial_leg_role` + `today_call_metrics_excludes_device_dial_legs_from_today_metrics` |
+
+本表由 `src/addons/cc/tests/reporting_contract_tests.rs` **三重钉住**（文档↔代码
+一致性合同）：① 每行规则一组 `reporting_r*` 严格数值用例，走生产读路径
+（`read_agent_today_call_metrics`），改公式先红对应规则的用例；② 文档规则 id
+集合与用例矩阵恒等（`reporting_doc_table_matches_the_rule_matrix`）——表中
+增删行而不落用例即红；③ 锚点列每个反引号测试名必须存在于 `src/` 源码
+（`reporting_doc_anchors_exist_in_source`）——改名/删除被引测试而不过文档即红。
 
 ### 实现分层与守则
 
 1. **行写入层**（`cc_call_session_hook::persist_call_record` / `persist_transfer_target_record`）：
-   - 呼叫方侧行（外部主叫：trunk/模组）**不得归因坐席**——ring-time pin 泄漏的
-     坐席身份只会把从未外拨的呼叫写进接听/候选坐席的呼出（2026-12-19 实测：
-     agent 1001 四条幻影呼出）。
+   - 外部主叫的 outbound 行，**本会话无坐席接通**（放弃/仅响铃，或接通发生在
+     另一条腿会话的呼叫方侧）→ 不归因坐席——ring-time pin 泄漏的坐席身份只会
+     把从未外拨的呼叫写进接听/候选坐席的呼出（2026-12-19 实测：agent 1001
+     四条幻影呼出）。
+     断言：`caller_side_rows_of_external_dispatch_stay_unattributed` +
+     `external_outbound_dispatch_answered_here_counts_inbound_for_the_answerer`
+     的放弃对照。
+   - 外部主叫的 outbound 行，**坐席在本会话接通**（中继/模组直拨分机被分类为
+     outbound 的单腿形态）→ 行归接听者、direction=`inbound`（R8 在该形态的
+     落地；呼出计数不受影响）。断言：
+     `external_outbound_dispatch_answered_here_counts_inbound_for_the_answerer`。
    - 派发/转接的**接收方行** direction 恒为 `inbound`（接收方视角）。
-   - 断言：`caller_side_rows_of_external_dispatch_stay_unattributed`。
-2. **公式层**（`stats_writer::today_call_metrics`）：每逻辑呼叫每坐席**恰一次**；
-   方向按行自身 direction 分列；闸门（served/talk>0/设备腿排除）。
-   断言：`today_call_metrics_*` 家族（120 测试，见 stats_writer_tests.rs）。
+     断言：`transferred_target_leg_row_counts_inbound_for_the_receiver`。
+   - 回流重入行**天然落在自己的会话 id 下**（SBC 回流 / REFER 均为新入呼
+     会话，CTI 通道目标经 SBC 回流同形）——无需任何特殊写入机制；曾评估的
+     「场次边界章 + 按边界拆行」方案在集群上不成立（边界无法跨实例/跨节点
+     传播），已否决删除（2026-12-20）。
+   - **转出到非坐席目标（路由点/IVR/SBC）后，根行的 served 门**：
+     `clear_agent_attribution` 清活链、队列应用退出清 queue_name、callee 槽
+     换成路由点腿 → `on_call_ended` 的无坐席早退曾**早于行计算**触发，
+     served 章已冻结却无人读 → 根行丢失（2026-12-20 实测：CTI 回流每轮只剩
+     回流腿一行 = +1；REFER 因其转接不改写根实例而不受影响）。修复 =
+     无坐席门解析链补 served 回退 + 行规则 served 臂（转出根、无
+     in-session stamp → served 行、inbound——R1/R3a/R8 口径）。served 不
+     回灌状态机活链（wrapup 有 call-id 守卫，不双触发）。
+     断言：`transferred_out_session_with_no_live_agent_still_writes_the_served_row`
+     （含模组外拨形态 R8 格）+ `agentless_session_without_served_stamp_writes_no_row`。
+2. **公式层**（`stats_writer::today_call_metrics`）：**每接听场次每坐席恰一次**——
+   计数单位是「接听场次」：同一坐席对同一逻辑呼叫、时间上不重叠的一次接听。
+   同一场接听产生的多行（根行+子腿、接管/并发重复腿）按 answered_at 时序归并
+   只计一次；转出后回流再接（无论同一人还是别人）是**新场次，再计一次**
+   （R9）。放弃/未接的根行不是场次，不再遮挡可计兄弟行（3.6.2 消解）。
+   锚点语义（真实行形状实测，prd 2026-12-20）：`answered_at` 只在通话结束时
+   坐席仍绑定该会话的行上存在（= created_at + wait_secs）；**回流入对至多一行
+   有锚**（结束时坐席只绑其中一个会话）——无锚行排序在前、只开场/并入第一
+   场，有锚行的时间必然 ≥ i64::MIN 因而永远并不进无锚场次，回流对因此恰好
+   两场；同答重复行两行都有锚且窗口重叠 → 归并一场。每场话时取**场内最长
+   行**（`talk_time_secs` 是整段会话时长含等待，窗口并集会多计：两条相隔 2s
+   的 4s 重复行并集 6s，实答 4s）。
+   断言：`answer_session_merge_counts_each_answer_exactly_once`（回流 +2 /
+   重叠去重 / 废弃根不遮挡 / 无锚+有锚两种排序 / 话时最长行）+
+   `today_call_metrics_*` 家族。
+   方向/挂机归因按场次开场行；并列时根行先开场、再按 call_id 破同分
+   （`today_call_metrics_direction_matrix_for_derived_legs` 保持绿）。
 3. **e2e 层**：s41 四格矩阵 / s37 / s40 / s42（rustpbx-e2e 仓）。
 
 ### 已知残留（未实现规则）
