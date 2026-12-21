@@ -372,6 +372,11 @@ pub(super) fn requires_authentication(request: &rsipstack::sip::Request) -> bool
     })
 }
 
+pub(super) fn is_room_refer(request: &rsipstack::sip::Request) -> bool {
+    request.method == Method::Refer
+        && FACTORY.as_ref().is_some_and(|factory| room_key(&request.uri, factory).is_some())
+}
+
 fn caller(cookie: &TransactionCookie) -> Option<String> {
     if cookie.get_extension::<AuthenticatedSipUser>().is_none() {
         return None;

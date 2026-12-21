@@ -1913,6 +1913,7 @@ impl SipServer {
             } else { false };
             // Spam protection for out-of-dialog requests
             if self.inner.ignore_out_of_dialog_request && !conference_options
+                && !super::text_rooms::is_room_refer(&tx.original)
                 && matches!(
                     tx.original.method,
                     rsipstack::sip::Method::Options
