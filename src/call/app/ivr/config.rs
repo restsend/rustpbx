@@ -259,6 +259,73 @@ pub struct MenuEntry {
     pub action: EntryAction,
 }
 
+/// Effective digit-length policy for `collect_extension` actions.
+///
+/// Derived from the optional `min_digits`/`max_digits` fields:
+/// - both set and equal (`Min(N) && Max(N)`) → exact `N` digits;
+/// - both set, `min < max` (`Min(a) && Max(N)`) → accept `a..=N` digits
+///   (terminator / inter-digit timeout commits once `>= a` digits arrived);
+/// - only `max_digits` (`Max(N)`) → accept `1..=N` digits;
+/// - only `min_digits` (`Min(N)`) → exact `N` digits;
+/// - neither set → legacy default `3..=4`.
+///
+/// Termination is uniform: reaching `max` ends collection immediately,
+/// `end_key` or inter-digit timeout ends it too, and the collected digits are
+/// accepted iff `min <= len <= max` (invalid otherwise). When `min == max`
+/// this naturally requires the full length because collection ends on reaching
+/// `max` and a shorter result falls below `min`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DigitCountPolicy {
+    pub min: usize,
+    pub max: usize,
+}
+
+/// Upper bound for `collect_extension` digit counts.
+pub const MAX_EXTENSION_DIGITS: usize = 16;
+
+impl DigitCountPolicy {
+    /// Derive the effective policy from the optional config fields.
+    pub fn from_fields(
+        min_digits: Option<usize>,
+        max_digits: Option<usize>,
+    ) -> Result<Self, String> {
+        let (min, max) = match (min_digits, max_digits) {
+            (None, None) => (default_min_digits(), default_max_digits()),
+            (Some(min), None) => (min, min),
+            (None, Some(max)) => (1, max),
+            (Some(min), Some(max)) => (min, max),
+        };
+        Self::new(min, max)
+    }
+
+    /// Validate explicit bounds (`min >= 1`, `min <= max <= 16`).
+    pub fn new(min: usize, max: usize) -> Result<Self, String> {
+        if min == 0 {
+            return Err("collect_extension min_digits must be >= 1".to_string());
+        }
+        if max < min {
+            return Err(format!(
+                "collect_extension max_digits ({max}) must be >= min_digits ({min})"
+            ));
+        }
+        if max > MAX_EXTENSION_DIGITS {
+            return Err(format!(
+                "collect_extension max_digits ({max}) must be <= {MAX_EXTENSION_DIGITS}"
+            ));
+        }
+        Ok(Self { min, max })
+    }
+
+    pub fn is_exact(&self) -> bool {
+        self.min == self.max
+    }
+
+    /// Whether `len` collected digits are an acceptable extension.
+    pub fn accepts(&self, len: usize) -> bool {
+        len >= self.min && len <= self.max
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EntryAction {
@@ -329,10 +396,32 @@ pub enum EntryAction {
         prompt_text: Option<String>,
         #[serde(default)]
         prompt_voice: Option<String>,
-        #[serde(default = "default_min_digits")]
-        min_digits: usize,
-        #[serde(default = "default_max_digits")]
-        max_digits: usize,
+        /// Minimum digits to accept. See [`DigitCountPolicy`] for how
+        /// `min_digits`/`max_digits` combine into a length policy:
+        /// `min == max` means an exact length, `min < max` means a range
+        /// (`min..=max`, so an inter-digit timeout / terminator commits once
+        /// at least `min` digits arrived), only `max_digits` means `1..=max`,
+        /// and neither falls back to the legacy `3..=4` default.
+        #[serde(default)]
+        min_digits: Option<usize>,
+        #[serde(default)]
+        max_digits: Option<usize>,
+        /// Digit that ends collection immediately and submits the digits
+        /// collected so far. Omitted = `#`; empty string disables it.
+        #[serde(default)]
+        end_key: Option<String>,
+        /// Prompt played after an incomplete digit collection before a retry
+        /// (only used when `max_attempts > 1`).
+        #[serde(default)]
+        invalid_prompt: Option<String>,
+        #[serde(default)]
+        invalid_text: Option<String>,
+        #[serde(default)]
+        invalid_voice: Option<String>,
+        /// Total collection attempts including the first one (default 1:
+        /// incomplete input returns to the current menu).
+        #[serde(default)]
+        max_attempts: Option<u32>,
         #[serde(default = "default_inter_digit_timeout_ms")]
         inter_digit_timeout_ms: u64,
     },
@@ -773,8 +862,15 @@ impl WebhookResponse {
                 prompt,
                 prompt_text: None,
                 prompt_voice: None,
-                min_digits: min_digits.unwrap_or_else(default_min_digits),
-                max_digits: max_digits.unwrap_or_else(default_max_digits),
+                // Preserve the pre-existing webhook contract: missing
+                // min/max fall back to the legacy 3/4 defaults individually.
+                min_digits: Some(min_digits.unwrap_or_else(default_min_digits)),
+                max_digits: Some(max_digits.unwrap_or_else(default_max_digits)),
+                end_key: None,
+                invalid_prompt: None,
+                invalid_text: None,
+                invalid_voice: None,
+                max_attempts: None,
                 inter_digit_timeout_ms: inter_digit_timeout_ms
                     .unwrap_or_else(default_inter_digit_timeout_ms),
             },
@@ -862,6 +958,10 @@ impl IvrDefinition {
             ));
         }
         for entry in &menu.entries {
+            Self::validate_action(
+                &entry.action,
+                &format!("menu '{}' entry key '{}'", menu_key, entry.key),
+            )?;
             if let EntryAction::Menu { menu: ref target } = entry.action
                 && target != "root"
                 && !menus.contains_key(target)
@@ -871,6 +971,15 @@ impl IvrDefinition {
                     menu_key, entry.key, target
                 ));
             }
+        }
+        if let Some(action) = &menu.timeout_action {
+            Self::validate_action(action, &format!("menu '{}' timeout_action", menu_key))?;
+        }
+        if let Some(action) = &menu.max_retries_action {
+            Self::validate_action(action, &format!("menu '{}' max_retries_action", menu_key))?;
+        }
+        if let Some(action) = &menu.unknown_key_action {
+            Self::validate_action(action, &format!("menu '{}' unknown_key_action", menu_key))?;
         }
         if let Some(EntryAction::Menu { menu: ref target }) = menu.timeout_action
             && target != "root"
@@ -886,6 +995,29 @@ impl IvrDefinition {
                 return Err(format!(
                     "menu '{}' max_retries_action references unknown menu '{}'",
                     menu_key, target
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate action-level configuration (currently `collect_extension`
+    /// digit-count policy and retry bounds).
+    fn validate_action(action: &EntryAction, location: &str) -> Result<(), String> {
+        if let EntryAction::CollectExtension {
+            min_digits,
+            max_digits,
+            max_attempts,
+            ..
+        } = action
+        {
+            DigitCountPolicy::from_fields(*min_digits, *max_digits)
+                .map_err(|err| format!("{location}: {err}"))?;
+            if let Some(attempts) = max_attempts
+                && *attempts == 0
+            {
+                return Err(format!(
+                    "{location}: collect_extension max_attempts must be >= 1"
                 ));
             }
         }
@@ -1818,5 +1950,141 @@ mod business_hours_tests {
         assert!(bh.is_open_at(utc(2030, 6, 23, 12, 0, 0), "ivr-test"), "Sunday");
         assert!(!bh.is_open_at(utc(2030, 6, 18, 12, 0, 0), "ivr-test"), "Tuesday");
         assert_eq!(utc(2030, 6, 17, 0, 0, 0).weekday(), chrono::Weekday::Mon);
+    }
+}
+
+#[cfg(test)]
+mod collect_extension_config_tests {
+    use super::{
+        DigitCountPolicy, EntryAction, IvrFileConfig, MAX_EXTENSION_DIGITS, WebhookResponse,
+    };
+
+    #[test]
+    fn collect_extension_digit_policy_combinations() {
+        // Neither set: legacy 3..=4 default.
+        assert_eq!(
+            DigitCountPolicy::from_fields(None, None).unwrap(),
+            DigitCountPolicy { min: 3, max: 4 }
+        );
+        // Min(4) alone → exact 4.
+        assert_eq!(
+            DigitCountPolicy::from_fields(Some(4), None).unwrap(),
+            DigitCountPolicy { min: 4, max: 4 }
+        );
+        // Max(4) alone → 1..=4.
+        assert_eq!(
+            DigitCountPolicy::from_fields(None, Some(4)).unwrap(),
+            DigitCountPolicy { min: 1, max: 4 }
+        );
+        // Min(2) && Max(4) → range.
+        let range = DigitCountPolicy::from_fields(Some(2), Some(4)).unwrap();
+        assert_eq!(range, DigitCountPolicy { min: 2, max: 4 });
+        assert!(!range.is_exact());
+        assert!(!range.accepts(1));
+        assert!(range.accepts(2));
+        assert!(range.accepts(4));
+        assert!(!range.accepts(5));
+        // Min(4) && Max(4) → exact.
+        let exact = DigitCountPolicy::from_fields(Some(4), Some(4)).unwrap();
+        assert!(exact.is_exact());
+        assert!(!exact.accepts(3));
+        assert!(exact.accepts(4));
+        // Invalid bounds.
+        assert!(DigitCountPolicy::from_fields(Some(0), Some(4)).is_err());
+        assert!(DigitCountPolicy::from_fields(Some(5), Some(4)).is_err());
+        assert!(
+            DigitCountPolicy::from_fields(None, Some(MAX_EXTENSION_DIGITS + 1)).is_err()
+        );
+    }
+
+    #[test]
+    fn collect_extension_config_parses_and_validates() {
+        let toml_str = r#"
+[ivr]
+name = "direct-dial-test"
+
+[ivr.root]
+greeting = "sounds/welcome.wav"
+timeout_ms = 5000
+
+[ivr.root.unknown_key_action]
+type = "collect_extension"
+prompt = "sounds/enter-extension.wav"
+min_digits = 2
+max_digits = 4
+end_key = "*"
+invalid_prompt = "sounds/invalid-extension.wav"
+max_attempts = 3
+inter_digit_timeout_ms = 2500
+"#;
+        let config: IvrFileConfig = toml::from_str(toml_str).unwrap();
+        assert!(config.ivr.validate().is_ok());
+        let root = config.ivr.root.as_ref().unwrap();
+        match root.unknown_key_action.as_ref().unwrap() {
+            EntryAction::CollectExtension {
+                min_digits,
+                max_digits,
+                end_key,
+                invalid_prompt,
+                max_attempts,
+                inter_digit_timeout_ms,
+                ..
+            } => {
+                assert_eq!(*min_digits, Some(2));
+                assert_eq!(*max_digits, Some(4));
+                assert_eq!(end_key.as_deref(), Some("*"));
+                assert_eq!(
+                    invalid_prompt.as_deref(),
+                    Some("sounds/invalid-extension.wav")
+                );
+                assert_eq!(*max_attempts, Some(3));
+                assert_eq!(*inter_digit_timeout_ms, 2500);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_extension_invalid_policy_is_rejected_by_validate() {
+        let toml_str = r#"
+[ivr]
+name = "bad-policy"
+
+[ivr.root]
+greeting = "sounds/welcome.wav"
+timeout_ms = 5000
+
+[ivr.root.unknown_key_action]
+type = "collect_extension"
+prompt = "sounds/enter-extension.wav"
+min_digits = 5
+max_digits = 2
+"#;
+        let config: IvrFileConfig = toml::from_str(toml_str).unwrap();
+        let err = config.ivr.validate().unwrap_err();
+        assert!(err.contains("min_digits"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn webhook_collect_extension_keeps_legacy_defaults_for_missing_fields() {
+        let response = WebhookResponse::CollectExtension {
+            prompt: "sounds/enter-extension.wav".to_string(),
+            min_digits: None,
+            max_digits: None,
+            inter_digit_timeout_ms: None,
+        };
+        match response.into_entry_action() {
+            EntryAction::CollectExtension {
+                min_digits,
+                max_digits,
+                inter_digit_timeout_ms,
+                ..
+            } => {
+                assert_eq!(min_digits, Some(3));
+                assert_eq!(max_digits, Some(4));
+                assert_eq!(inter_digit_timeout_ms, 3000);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }
