@@ -14,9 +14,11 @@ authenticated sender identity and serves a conference-info snapshot. If the
 configured reply-webhook extension belongs to the room, an @Laura mention
 invokes the same webhook and distributes its response.
 
-This implementation is experimental. Rooms are held in memory with fixed
-membership and bounded counts. Encrypted messaging, durable/offline delivery,
-GRUU/device capability negotiation,
-membership changes and interoperability with the Linphone group UI still need
-validation and implementation. Keep the factory disabled on a production
-deployment until those client flows are tested.
+Set `RUSTPBX_TEXT_ROOMS_FILE=/app/data/text-rooms.json` to retain room
+addresses, subjects, and membership across restarts. The parent directory must
+exist and be writable. In Docker, put the file on a persistent mount. Use one
+RustPBX process per file. Leave the variable unset for in-memory rooms.
+
+This implementation has fixed membership and bounded room counts. Persistent
+rooms store metadata. Offline message delivery, participant changes, and
+GRUU-based device synchronization remain separate features.

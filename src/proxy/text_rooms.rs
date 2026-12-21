@@ -6,10 +6,13 @@ use rsipstack::sip::{Header, Method, StatusCode, Uri};
 use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::dialog::invitation::InviteOption;
 use rsipstack::transaction::transaction::Transaction;
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap},
+    fs::File,
     io::Read,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
@@ -18,9 +21,10 @@ const MAX_MEMBERS: usize = 16;
 const MAX_ROOMS: usize = 128;
 const MAX_TEXT: usize = 4096;
 const MAX_INVITE_BODY: usize = 32768;
+const MAX_STORE_BYTES: u64 = 512 * 1024;
 const RESOURCE_LIST: &str = "application/resource-lists+xml";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Room {
     uri: String,
     members: BTreeSet<String>,
@@ -30,7 +34,63 @@ struct Room {
 static FACTORY: LazyLock<Option<Uri>> = LazyLock::new(|| {
     std::env::var("RUSTPBX_TEXT_CONFERENCE_FACTORY").ok()?.parse().ok()
 });
-static ROOMS: LazyLock<Mutex<HashMap<String, Room>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static STORE_PATH: LazyLock<Option<PathBuf>> =
+    LazyLock::new(|| std::env::var_os("RUSTPBX_TEXT_ROOMS_FILE").map(PathBuf::from));
+static ROOMS: LazyLock<Result<Mutex<HashMap<String, Room>>>> = LazyLock::new(|| {
+    let loaded = match STORE_PATH.as_deref() {
+        Some(path) => load_rooms(path),
+        None => Ok(HashMap::new()),
+    };
+    if let Err(error) = &loaded {
+        tracing::error!(%error, "Could not load text conference rooms");
+    }
+    loaded.map(Mutex::new)
+});
+
+fn load_rooms(path: &Path) -> Result<HashMap<String, Room>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_STORE_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_STORE_BYTES, "room store exceeds size limit");
+    let rooms: HashMap<String, Room> = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(rooms.len() <= MAX_ROOMS, "room store exceeds room limit");
+    Ok(rooms)
+}
+
+fn save_rooms(path: &Path, rooms: &HashMap<String, Room>) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(file.as_file_mut(), rooms)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    #[cfg(unix)]
+    if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+        tracing::warn!(%error, "Could not sync text conference store directory");
+    }
+    Ok(())
+}
+
+fn get_room(key: &str) -> Option<Room> {
+    ROOMS.as_ref().ok()?.lock().unwrap().get(key).cloned()
+}
+
+fn insert_room(key: String, room: Room) -> Result<()> {
+    let mut rooms = ROOMS.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?.lock().unwrap();
+    anyhow::ensure!(rooms.len() < MAX_ROOMS, "text conference room limit reached");
+    anyhow::ensure!(!rooms.contains_key(&key), "text conference address already allocated");
+    rooms.insert(key.clone(), room);
+    if let Some(path) = STORE_PATH.as_deref() {
+        if let Err(error) = save_rooms(path, &rooms) {
+            rooms.remove(&key);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
 
 fn header(request: &rsipstack::sip::Request, name: &str) -> Option<String> {
     request.headers.iter().find(|h| h.name().to_string().eq_ignore_ascii_case(name))
@@ -195,7 +255,7 @@ pub(super) async fn handle_options(tx: &mut Transaction) -> Result<bool> {
     let uri = if factory_match(&tx.original.uri, factory) {
         factory.to_string()
     } else if let Some(key) = room_key(&tx.original.uri, factory) {
-        let room = { ROOMS.lock().unwrap().get(&key).cloned() };
+        let room = get_room(&key);
         let Some(room) = room else {
             tx.reply(StatusCode::NotFound).await?;
             return Ok(true);
@@ -217,7 +277,7 @@ pub(super) async fn handle_invite(
 ) -> Result<bool> {
     let Some(factory) = FACTORY.as_ref() else { return Ok(false) };
     if let Some(key) = room_key(&tx.original.uri, factory) {
-        let room = { ROOMS.lock().unwrap().get(&key).cloned() };
+        let room = get_room(&key);
         let Some(room) = room else {
             tx.reply(StatusCode::NotFound).await?;
             return Ok(true);
@@ -259,11 +319,9 @@ pub(super) async fn handle_invite(
         members,
         subject: header(&tx.original, "Subject").unwrap_or_else(|| "Group chat".into()).chars().take(128).collect(),
     };
-    let inserted = {
-        let mut rooms = ROOMS.lock().unwrap();
-        if rooms.len() >= MAX_ROOMS { false } else { rooms.insert(key, room.clone()); true }
-    };
-    if !inserted {
+    let stored_room = room.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || insert_room(key, stored_room)).await? {
+        tracing::warn!(%error, "Could not allocate text conference room");
         tx.reply(StatusCode::ServiceUnavailable).await?;
         return Ok(true)
     }
@@ -313,7 +371,7 @@ pub(super) async fn handle_subscribe(
     if header(&tx.original, "Event").is_none_or(|event| !event.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("conference")) {
         return Ok(false);
     }
-    let room = { ROOMS.lock().unwrap().get(&key).cloned() };
+    let room = get_room(&key);
     let Some(room) = room else {
         tx.reply(StatusCode::NotFound).await?;
         return Ok(true);
@@ -359,7 +417,7 @@ pub(super) async fn handle_message(
 ) -> Result<bool> {
     let Some(factory) = FACTORY.as_ref() else { return Ok(false) };
     let Some(key) = room_key(&tx.original.uri, factory) else { return Ok(false) };
-    let room = { ROOMS.lock().unwrap().get(&key).cloned() };
+    let room = get_room(&key);
     let Some(room) = room else {
         tx.reply(StatusCode::NotFound).await?;
         return Ok(true)
@@ -404,6 +462,22 @@ pub(super) async fn handle_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_store_round_trip_preserves_members_and_subject() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rooms.json");
+        assert!(load_rooms(&path).unwrap().is_empty());
+        let rooms = HashMap::from([("chat-test".into(), Room {
+            uri: "sip:chat-test@example.test".into(),
+            subject: "Test room".into(),
+            members: BTreeSet::from(["1002".into(), "1003".into()]),
+        })]);
+        save_rooms(&path, &rooms).unwrap();
+        assert_eq!(load_rooms(&path).unwrap(), rooms);
+        save_rooms(&path, &HashMap::new()).unwrap();
+        assert!(load_rooms(&path).unwrap().is_empty());
+    }
 
     #[test]
     fn bounded_multipart_and_deflate_invite() {
