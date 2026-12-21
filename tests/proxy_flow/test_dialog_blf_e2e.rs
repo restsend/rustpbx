@@ -319,3 +319,119 @@ async fn cancelled_call_does_not_keep_the_callee_ringing() -> Result<()> {
     server.stop();
     Ok(())
 }
+
+/// A SUBSCRIBE inside a dialog: `To` carries the tag the server answered
+/// with (or one it never handed out). No `Accept`: the package default.
+fn refresh_request(
+    watcher: std::net::SocketAddr,
+    realm: &str,
+    target: &str,
+    event: &str,
+    branch: &str,
+    to_tag: &str,
+    cseq: u32,
+) -> String {
+    format!(
+        "SUBSCRIBE sip:{target}@{realm} SIP/2.0\r\n\
+         Via: SIP/2.0/UDP {watcher};branch=z9hG4bK-{branch}-{cseq};rport\r\n\
+         Max-Forwards: 70\r\n\
+         From: <sip:watcher@{realm}>;tag=blf-{branch}\r\n\
+         To: <sip:{target}@{realm}>;tag={to_tag}\r\n\
+         Call-ID: blf-{branch}@{watcher}\r\n\
+         CSeq: {cseq} SUBSCRIBE\r\n\
+         Contact: <sip:watcher@{watcher}>\r\n\
+         Expires: 600\r\n\
+         Event: {event}\r\n\
+         Content-Length: 0\r\n\r\n"
+    )
+}
+
+/// A refresh for a subscription the server does not know (it restarted
+/// since) is answered `481`, so the phone subscribes anew at once
+/// (RFC 6665 §4.1.2.2); a `500` would leave its lamps dark until expiry.
+#[tokio::test]
+async fn refresh_of_an_unknown_subscription_is_answered_481() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+    let server = blf_server().await?;
+    let realm = server.proxy_addr.ip().to_string();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let watcher = socket.local_addr()?;
+    socket.connect(server.proxy_addr).await?;
+
+    for (event, branch) in [
+        ("dialog", "gone-dlg"),
+        ("presence", "gone-pres"),
+        ("message-summary", "gone-mwi"),
+    ] {
+        socket
+            .send(
+                refresh_request(watcher, &realm, "1001", event, branch, "never-issued", 2)
+                    .as_bytes(),
+            )
+            .await?;
+        let response = read_response(&socket).await?;
+        assert!(
+            response.starts_with("SIP/2.0 481"),
+            "{event}: an unknown subscription must be answered 481, got: {response}"
+        );
+        assert_eq!(header(&response, "CSeq"), Some("2 SUBSCRIBE"));
+    }
+
+    server.stop();
+    Ok(())
+}
+
+/// The refresh of a known subscription is still accepted in its dialog.
+#[tokio::test]
+async fn refresh_of_a_known_subscription_is_accepted() -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
+    let server = blf_server().await?;
+    let realm = server.proxy_addr.ip().to_string();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let watcher = socket.local_addr()?;
+    socket.connect(server.proxy_addr).await?;
+
+    socket
+        .send(
+            subscribe_request(watcher, &realm, "1001", 3600, "dialog", "known1", 1).as_bytes(),
+        )
+        .await?;
+    let response = read_response(&socket).await?;
+    assert!(response.starts_with("SIP/2.0 200"), "{response}");
+    let to_tag = header(&response, "To")
+        .and_then(|to| to.split(";tag=").nth(1))
+        .map(|tag| tag.split(';').next().unwrap_or(tag).to_string())
+        .expect("the 200 OK carries the dialog's To tag");
+    read_notify_until(&socket, |_| true).await?;
+
+    socket
+        .send(refresh_request(watcher, &realm, "1001", "dialog", "known1", &to_tag, 2).as_bytes())
+        .await?;
+    let refresh = loop {
+        let message = read_response_or_notify(&socket).await?;
+        if message.starts_with("SIP/2.0 ") {
+            break message;
+        }
+    };
+    assert!(
+        refresh.starts_with("SIP/2.0 200"),
+        "a known subscription's refresh must be accepted, got: {refresh}"
+    );
+    assert_eq!(header(&refresh, "Expires"), Some("600"));
+
+    server.stop();
+    Ok(())
+}
+
+/// The next SIP message, acknowledging a NOTIFY on the way.
+async fn read_response_or_notify(socket: &UdpSocket) -> Result<String> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let size = tokio::time::timeout(TIMEOUT, socket.recv(&mut buf)).await??;
+    let text = String::from_utf8_lossy(&buf[..size]).to_string();
+    if text.starts_with("NOTIFY ") {
+        socket.send(ok_for(&text).as_bytes()).await?;
+    }
+    Ok(text)
+}

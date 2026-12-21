@@ -1317,9 +1317,19 @@ impl MediaNegotiator {
     }
 
     /// Select the final audio codec list for an SDP answer: a strict subset of
-    /// the offer, keeping the caller-offered payload types. Preference order:
-    /// a previously negotiated codec (if still offered) wins, else the peer
-    /// answer's order (when available), else the configured allow-list.
+    /// the offer, keeping the caller-offered payload types.
+    ///
+    /// On a re-INVITE (`previous_negotiated_codec.is_some()`):
+    /// - If the paired peer's primary codec is present in the offer, intersect
+    ///   with the peer's audio codecs and place the peer's primary codec first
+    ///   so the bridge uses zero-copy `RewriteRelay` (upgrading a previously
+    ///   transcoded leg to relay when the offer adds the peer's codec).
+    /// - Otherwise (transcoding is unavoidable or the leg is unpaired), keep
+    ///   the strict single-codec pin on `previous_negotiated_codec` if still
+    ///   offered.
+    ///
+    /// Without a previous codec (initial answer), filter by the peer's audio
+    /// codecs or `allow_codecs` and preserve the offer's order.
     /// Returns `None` when no compatible audio codec exists.
     pub fn select_answer_codecs(
         offer_sdp: &str,
@@ -1327,44 +1337,64 @@ impl MediaNegotiator {
         previous_negotiated_codec: Option<CodecType>,
         allow_codecs: &[CodecType],
     ) -> Option<Vec<CodecInfo>> {
-        let preferred_peer = preferred_peer_sdp.map(Self::extract_codec_params);
-        let preferred_audio_codecs: Vec<CodecType> = preferred_peer
-            .as_ref()
-            .map(|extracted| extracted.audio.iter().map(|codec| codec.codec).collect())
-            .filter(|codecs: &Vec<CodecType>| !codecs.is_empty())
-            .unwrap_or_else(|| allow_codecs.to_vec());
-        let peer_disables_g729_annexb = preferred_peer.as_ref().is_some_and(|peer| {
-            peer.audio.iter().any(|codec| {
-                codec.codec == CodecType::G729 && !g729_annexb_enabled(codec.fmtp.as_deref())
-            })
-        });
-        let offered_audio_codecs = Self::extract_codec_params(offer_sdp);
-        let previous_offered = previous_negotiated_codec.filter(|previous_codec| {
-            offered_audio_codecs
-                .audio
+        let peer_params = preferred_peer_sdp.map(Self::extract_codec_params);
+        let peer_codecs: Vec<_> = peer_params
+            .iter()
+            .flat_map(|peer| peer.audio.iter().map(|c| c.codec))
+            .collect();
+        let peer_disables_g729_annexb = peer_params.as_ref().is_some_and(|peer| {
+            peer.audio
                 .iter()
-                .any(|codec| codec.codec == *previous_codec)
+                .any(|c| c.codec == CodecType::G729 && !g729_annexb_enabled(c.fmtp.as_deref()))
         });
-        let mut selected_audio_codecs = if let Some(previous_codec) = previous_offered {
-            Self::build_codec_list_from_offer(offer_sdp, &[previous_codec])
+        let offer_params = Self::extract_codec_params(offer_sdp);
+        let offer_has = |target: CodecType| offer_params.audio.iter().any(|c| c.codec == target);
+
+        let peer_primary_in_offer = peer_codecs.first().copied().filter(|&c| offer_has(c));
+        let prev_codec_in_offer = previous_negotiated_codec.filter(|&c| offer_has(c));
+        let has_peer_intersection = peer_codecs.iter().any(|&c| offer_has(c));
+        let is_reinvite = previous_negotiated_codec.is_some();
+
+        let mut answer_codecs = if is_reinvite && let Some(relay_primary) = peer_primary_in_offer {
+            // Fast path (RewriteRelay): keep all common peer codecs, with the
+            // peer's primary codec at index 0.
+            let mut list = Self::build_codec_list_from_offer(offer_sdp, &peer_codecs);
+            if let Some(pos) = list.iter().position(|c| c.codec == relay_primary) {
+                list[..=pos].rotate_right(1);
+            }
+            list
+        } else if let Some(pinned) = prev_codec_in_offer {
+            // Slow path (TranscodePeer) or unpaired leg: keep only the active
+            // single codec so the local encoder/decoder cannot diverge.
+            Self::build_codec_list_from_offer(offer_sdp, &[pinned])
+        } else if peer_codecs.is_empty() {
+            Self::build_codec_list_from_offer(offer_sdp, allow_codecs)
+        } else if has_peer_intersection {
+            Self::build_codec_list_from_offer(offer_sdp, &peer_codecs)
         } else {
-            Self::build_codec_list_from_offer(offer_sdp, &preferred_audio_codecs)
+            // No common codec with peer (guaranteed TranscodePeer): filter by
+            // `allow_codecs` and pin to the first audio codec (+ matching DTMF).
+            let allowed = Self::build_codec_list_from_offer(offer_sdp, allow_codecs);
+            match allowed.iter().find(|c| !c.is_dtmf()) {
+                Some(first) => Self::build_codec_list_from_offer(offer_sdp, &[first.codec]),
+                None => allowed,
+            }
         };
         // Propagate G.729 `annexb=no` from the peer answer (RFC 3551 §4.5.6):
         // if the callee disabled Annex B, the answer to the caller must also
         // advertise `annexb=no` so the caller does not emit 2-byte SID frames
         // toward a G.729A-only callee (and both legs stay eligible for pure relay).
         if peer_disables_g729_annexb {
-            for codec in &mut selected_audio_codecs {
+            for codec in &mut answer_codecs {
                 if codec.codec == CodecType::G729 {
                     codec.fmtp = Some(disable_g729_annexb(codec.fmtp.as_deref()));
                 }
             }
         }
-        if selected_audio_codecs.is_empty() {
+        if answer_codecs.is_empty() {
             None
         } else {
-            Some(selected_audio_codecs)
+            Some(answer_codecs)
         }
     }
 
@@ -4061,6 +4091,187 @@ a=rtpmap:0 PCMU/8000\r\n";
         assert_eq!(dtmf.fmtp.as_deref(), Some("0-15"));
         assert_eq!(audio.to_codec_info().fmtp.as_deref(), Some("annexb=no"));
         assert_eq!(dtmf.to_codec_info().fmtp.as_deref(), Some("0-15"));
+    }
+
+    const REINVITE_CODEC_OFFER: &str = "v=0\r\n\
+        o=- 1 2 IN IP4 192.0.2.10\r\n\
+        s=-\r\n\
+        c=IN IP4 192.0.2.10\r\n\
+        t=0 0\r\n\
+        m=audio 33684 RTP/AVP 96 97 98 0 8 18 101 99 100\r\n\
+        a=rtpmap:96 opus/48000/2\r\n\
+        a=rtpmap:97 speex/16000\r\n\
+        a=rtpmap:98 speex/8000\r\n\
+        a=rtpmap:101 telephone-event/48000\r\n\
+        a=rtpmap:99 telephone-event/16000\r\n\
+        a=rtpmap:100 telephone-event/8000\r\n";
+
+    const REINVITE_PEER_ANSWER: &str = "v=0\r\n\
+        o=- 2 1 IN IP4 192.0.2.20\r\n\
+        s=-\r\n\
+        c=IN IP4 192.0.2.20\r\n\
+        t=0 0\r\n\
+        m=audio 37690 RTP/AVP 96 0 8 18 9 101 100\r\n\
+        a=rtpmap:96 opus/48000/2\r\n\
+        a=rtpmap:101 telephone-event/48000\r\n\
+        a=rtpmap:100 telephone-event/8000\r\n";
+
+    #[test]
+    fn test_reinvite_answer_keeps_relayed_peer_codecs() {
+        let selected = MediaNegotiator::select_answer_codecs(
+            REINVITE_CODEC_OFFER,
+            Some(REINVITE_PEER_ANSWER),
+            Some(CodecType::Opus),
+            &[CodecType::Opus],
+        )
+        .expect("compatible audio codecs");
+        let payload_types: Vec<_> = selected.iter().map(|codec| codec.payload_type).collect();
+        assert_eq!(payload_types, [96, 0, 8, 18, 101, 100]);
+        assert_eq!(selected[0].codec, CodecType::Opus);
+        assert_eq!(selected[1].codec, CodecType::PCMU);
+        assert!(selected[4].is_dtmf());
+    }
+
+    #[test]
+    fn test_reinvite_answer_keeps_pinned_codec_first_when_offer_reorders() {
+        let offer = REINVITE_CODEC_OFFER.replace("96 97 98 0", "0 96 97 98");
+        let selected = MediaNegotiator::select_answer_codecs(
+            &offer,
+            Some(REINVITE_PEER_ANSWER),
+            Some(CodecType::Opus),
+            &[],
+        )
+        .expect("compatible audio codecs");
+        let audio_pts: Vec<_> = selected
+            .iter()
+            .filter(|codec| !codec.is_dtmf())
+            .map(|codec| codec.payload_type)
+            .collect();
+        assert_eq!(audio_pts, [96, 0, 8, 18]);
+    }
+
+    #[test]
+    fn test_reinvite_answer_upgrades_transcoded_leg_to_peer_primary_relay() {
+        let pcmu_only_peer = "v=0\r\n\
+            o=- 2 1 IN IP4 192.0.2.20\r\n\
+            s=-\r\n\
+            c=IN IP4 192.0.2.20\r\n\
+            t=0 0\r\n\
+            m=audio 37690 RTP/AVP 0 100\r\n\
+            a=rtpmap:0 PCMU/8000\r\n\
+            a=rtpmap:100 telephone-event/8000\r\n";
+        let selected = MediaNegotiator::select_answer_codecs(
+            REINVITE_CODEC_OFFER,
+            Some(pcmu_only_peer),
+            Some(CodecType::Opus),
+            &[CodecType::Opus, CodecType::PCMU],
+        )
+        .expect("peer primary PCMU in offer upgrades to relay");
+        let payload_types: Vec<_> = selected.iter().map(|codec| codec.payload_type).collect();
+        assert_eq!(payload_types, [0, 100]);
+    }
+
+    #[test]
+    fn test_reinvite_answer_strictly_pins_transcoded_leg_when_peer_primary_absent() {
+        let pcmu_only_peer = "v=0\r\n\
+            o=- 2 1 IN IP4 192.0.2.20\r\n\
+            s=-\r\n\
+            c=IN IP4 192.0.2.20\r\n\
+            t=0 0\r\n\
+            m=audio 37690 RTP/AVP 0 100\r\n\
+            a=rtpmap:0 PCMU/8000\r\n\
+            a=rtpmap:100 telephone-event/8000\r\n";
+        let opus_pcma_offer = "v=0\r\n\
+            o=- 1 2 IN IP4 192.0.2.10\r\n\
+            s=-\r\n\
+            c=IN IP4 192.0.2.10\r\n\
+            t=0 0\r\n\
+            m=audio 33684 RTP/AVP 96 8 101 100\r\n\
+            a=rtpmap:96 opus/48000/2\r\n\
+            a=rtpmap:8 PCMA/8000\r\n\
+            a=rtpmap:101 telephone-event/48000\r\n\
+            a=rtpmap:100 telephone-event/8000\r\n";
+        let selected = MediaNegotiator::select_answer_codecs(
+            opus_pcma_offer,
+            Some(pcmu_only_peer),
+            Some(CodecType::Opus),
+            &[CodecType::Opus, CodecType::PCMA],
+        )
+        .expect("previously negotiated Opus");
+        let payload_types: Vec<_> = selected.iter().map(|codec| codec.payload_type).collect();
+        assert_eq!(payload_types, [96, 101]);
+    }
+
+    #[test]
+    fn test_reinvite_answer_strictly_pins_unpaired_anchored_leg() {
+        let selected = MediaNegotiator::select_answer_codecs(
+            REINVITE_CODEC_OFFER,
+            None,
+            Some(CodecType::Opus),
+            &[CodecType::Opus, CodecType::PCMU],
+        )
+        .expect("previously negotiated Opus");
+        let payload_types: Vec<_> = selected.iter().map(|codec| codec.payload_type).collect();
+        assert_eq!(payload_types, [96, 101]);
+    }
+
+    #[test]
+    fn test_answer_without_previous_codec_keeps_common_codecs_in_offer_order() {
+        let offer = REINVITE_CODEC_OFFER.replace("96 97 98 0", "0 96 97 98");
+        let selected = MediaNegotiator::select_answer_codecs(
+            &offer,
+            Some(REINVITE_PEER_ANSWER),
+            None,
+            &[CodecType::Opus],
+        )
+        .expect("compatible audio codecs");
+        let payload_types: Vec<_> = selected.iter().map(|codec| codec.payload_type).collect();
+        assert_eq!(payload_types, [0, 96, 8, 18, 100, 101]);
+    }
+
+    #[test]
+    fn test_answer_without_peer_intersection_filters_allow_and_pins_first_codec() {
+        let offer = "v=0\r\n\
+            o=- 1 1 IN IP4 192.0.2.10\r\n\
+            s=-\r\n\
+            c=IN IP4 192.0.2.10\r\n\
+            t=0 0\r\n\
+            m=audio 33684 RTP/AVP 96 8 18 101 100\r\n\
+            a=rtpmap:96 opus/48000/2\r\n\
+            a=rtpmap:8 PCMA/8000\r\n\
+            a=rtpmap:18 G729/8000\r\n\
+            a=rtpmap:101 telephone-event/48000\r\n\
+            a=rtpmap:100 telephone-event/8000\r\n";
+        let pcmu_only_peer = "v=0\r\n\
+            o=- 2 1 IN IP4 192.0.2.20\r\n\
+            s=-\r\n\
+            c=IN IP4 192.0.2.20\r\n\
+            t=0 0\r\n\
+            m=audio 37690 RTP/AVP 0 100\r\n\
+            a=rtpmap:0 PCMU/8000\r\n\
+            a=rtpmap:100 telephone-event/8000\r\n";
+
+        // With allow_codecs = [PCMA, PCMU]: picks PCMA (8) + 8 kHz DTMF (100), single audio codec.
+        let selected_allowed = MediaNegotiator::select_answer_codecs(
+            offer,
+            Some(pcmu_only_peer),
+            None,
+            &[CodecType::PCMA, CodecType::PCMU],
+        )
+        .expect("allowed codec for transcode");
+        let pts_allowed: Vec<_> = selected_allowed.iter().map(|c| c.payload_type).collect();
+        assert_eq!(pts_allowed, [8, 100]);
+
+        // With empty allow_codecs: pins to caller's first codec Opus (96) + 48 kHz DTMF (101).
+        let selected_first = MediaNegotiator::select_answer_codecs(
+            offer,
+            Some(pcmu_only_peer),
+            None,
+            &[],
+        )
+        .expect("caller first codec for transcode");
+        let pts_first: Vec<_> = selected_first.iter().map(|c| c.payload_type).collect();
+        assert_eq!(pts_first, [96, 101]);
     }
 
     #[test]
