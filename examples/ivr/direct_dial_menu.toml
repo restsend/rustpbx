@@ -1,0 +1,66 @@
+# Tree-mode IVR example: greeting-time parallel direct dial
+# with Min/Max digit-length policy.
+#
+# Callers may either press a mapped menu key (2 → queue, 0 → voicemail) or
+# start typing an extension while the greeting is still playing. The first
+# unmapped digit interrupts the greeting and starts `unknown_key_action`
+# collection; the remaining digits stream in and the call transfers once the
+# length policy is satisfied.
+#
+# Length policy (min_digits / max_digits):
+#   min = max = N       → exact N digits; incomplete input is invalid
+#   min = a, max = N    → accept a..=N digits; timeout/terminator commits once
+#                         at least a digits were collected ("timeout counts")
+#   only max = N        → accept 1..=N digits
+#   only min = N        → exact N digits
+#   neither             → legacy default 3..=4
+#
+# Invalid input (fewer than min digits) replays the greeting unless
+# `invalid_prompt` + `max_attempts > 1` configure a retry loop.
+
+[ivr]
+name = "direct-dial-example"
+description = "Greeting-time parallel direct dial with exact 4-digit extensions"
+
+[ivr.root]
+greeting = "config/prompts/direct_dial_greeting.wav"
+timeout_ms = 6000
+max_retries = 2
+timeout_action = { type = "repeat" }
+max_retries_action = { type = "hangup" }
+
+# Exact 4-digit extensions (e.g. 1001/1002). A '#' before the 4th digit or an
+# inter-digit timeout is rejected and the greeting replays unless a retry
+# prompt is configured below.
+[ivr.root.unknown_key_action]
+type = "collect_extension"
+prompt = "config/prompts/enter_extension.wav"
+min_digits = 4
+max_digits = 4
+# end_key defaults to "#"; set "*" to change it, "" to disable it.
+# end_key = "#"
+inter_digit_timeout_ms = 5000
+invalid_prompt = "config/prompts/invalid_extension.wav"
+max_attempts = 2
+
+[[ivr.root.entries]]
+key = "2"
+label = "Support"
+action = { type = "queue", target = "support" }
+
+[[ivr.root.entries]]
+key = "0"
+label = "Voicemail"
+action = { type = "voicemail", target = "1003" }
+
+# Range alternative: replace the `unknown_key_action` above with this block to
+# accept 2..=4 digit extensions. Reaching 4 digits transfers immediately;
+# pausing (inter-digit timeout) or pressing the terminator after 2 or 3 digits
+# also commits; fewer than 2 digits returns to the menu.
+#
+# [ivr.root.unknown_key_action]
+# type = "collect_extension"
+# prompt = "config/prompts/enter_extension.wav"
+# min_digits = 2
+# max_digits = 4
+# inter_digit_timeout_ms = 3000

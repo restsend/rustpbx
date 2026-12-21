@@ -281,6 +281,8 @@ RustPBX 会过滤 IVR **未等待用户输入**时到达的 DTMF，防止音频�
 | 正在执行任意终结动作 | **忽略** |
 
 > **注意：** 如果 Provider 希望不受状态限制地接收所有 DTMF 数字，请确保前一个动作是 `dtmf_menu` 或 `collect_dtmf`，而不是普通 `prompt`。推荐使用 `next` 将 `prompt` 与 `collect_dtmf` 串联：先由 `prompt` 播放提示音，音频完成后才由 `collect_dtmf` 开始接收数字。
+>
+> **Tree 模式对照：** Tree 模式菜单的 `unknown_key_action`（如 `collect_extension`）现在也会在欢迎语播放期间被未映射数字触发（并行直拨，打断欢迎语并开始收号），无需等欢迎语结束。Step 模式没有该状态机逻辑，仍按上表由 Provider 处理；详见 `docs/ivr_tree_direct_dial.md`。
 
 ---
 

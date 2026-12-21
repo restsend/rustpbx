@@ -772,8 +772,13 @@ action = { type = "transfer", target = "100" }
                             prompt: "sounds/enter_extension.wav".to_string(),
                             prompt_text: None,
                             prompt_voice: None,
-                            min_digits: 2,
-                            max_digits: 4,
+                            min_digits: Some(2),
+                            max_digits: Some(4),
+                            end_key: None,
+                            invalid_prompt: None,
+                            invalid_text: None,
+                            invalid_voice: None,
+                            max_attempts: None,
                             inter_digit_timeout_ms: 60,
                         },
                     },
@@ -3337,5 +3342,503 @@ action = { type = "transfer", target = "100" }
             elapsed < Duration::from_secs(3),
             "hangup must not be delayed excessively, took {elapsed:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod direct_dial_tests {
+    use crate::call::app::ivr::IvrApp;
+    use crate::call::app::ivr_config::{EntryAction, IvrDefinition, MenuEntry, MenuNode};
+    use crate::call::app::testing::MockCallStack;
+    use crate::call::domain::CallCommand;
+    use crate::call::domain::MediaSource;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    fn collect_action(
+        min_digits: Option<usize>,
+        max_digits: Option<usize>,
+        inter_digit_timeout_ms: u64,
+    ) -> EntryAction {
+        EntryAction::CollectExtension {
+            prompt: "sounds/enter_extension.wav".to_string(),
+            prompt_text: None,
+            prompt_voice: None,
+            min_digits,
+            max_digits,
+            end_key: None,
+            invalid_prompt: None,
+            invalid_text: None,
+            invalid_voice: None,
+            max_attempts: None,
+            inter_digit_timeout_ms,
+        }
+    }
+
+    fn direct_dial_ivr(action: Option<EntryAction>) -> IvrDefinition {
+        IvrDefinition {
+            name: "test-direct-dial".to_string(),
+            description: None,
+            lang: None,
+            default_voice: None,
+            dynamic_build: false,
+            ivr_mode: None,
+            provider: None,
+            business_hours: None,
+            tts: None,
+            root: Some(MenuNode {
+                greeting: "sounds/welcome.wav".to_string(),
+                greeting_text: None,
+                greeting_voice: None,
+                timeout_ms: Some(5000),
+                max_retries: 1,
+                invalid_prompt: None,
+                invalid_text: None,
+                invalid_voice: None,
+                timeout_action: Some(EntryAction::Repeat),
+                max_retries_action: Some(EntryAction::Repeat),
+                unknown_key_action: action,
+                entries: vec![MenuEntry {
+                    key: "2".to_string(),
+                    label: None,
+                    action: EntryAction::Voicemail {
+                        target: "1003".to_string(),
+                    },
+                }],
+            }),
+            menus: HashMap::new(),
+            ivr_fallback: None,
+        }
+    }
+
+    async fn start_to_greeting(ivr: IvrDefinition) -> MockCallStack {
+        let mut stack = MockCallStack::run(Box::new(IvrApp::new(ivr)), "caller", "1000");
+        stack
+            .assert_cmd(2000, "AcceptCall", |c| matches!(c, CallCommand::Answer { .. }))
+            .await;
+        stack
+            .assert_cmd(2000, "PlayGreeting", |c| {
+                matches!(c, CallCommand::Play { source: MediaSource::File { path }, .. } if path.contains("welcome.wav"))
+            })
+            .await;
+        stack
+    }
+
+    async fn expect_greeting_replay(stack: &mut MockCallStack) {
+        stack
+            .assert_cmd(1500, "ReplayGreeting", |c| {
+                matches!(c, CallCommand::Play { source: MediaSource::File { path }, .. } if path.contains("welcome.wav"))
+            })
+            .await;
+    }
+
+    fn assert_no_transfer(stack: &mut MockCallStack) {
+        let cmds = stack.drain_cmds();
+        assert!(
+            cmds.iter().all(|c| !matches!(c, CallCommand::Transfer { .. })),
+            "incomplete/ignored input must not transfer: {cmds:?}"
+        );
+    }
+
+    /// Greeting-time unmapped digit starts direct dial and reaching the exact
+    /// length transfers immediately (no terminator needed).
+    #[tokio::test]
+    async fn test_greeting_parallel_direct_dial_exact_length() {
+        let ivr = direct_dial_ivr(Some(collect_action(Some(4), Some(4), 60)));
+        let mut stack = start_to_greeting(ivr).await;
+
+        // No audio_complete: press while the greeting is still playing.
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        for digit in ["0", "0", "2"] {
+            stack.dtmf(digit);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        stack
+            .assert_cmd(600, "Transfer1002", |c| {
+                matches!(c, CallCommand::Transfer { target, .. } if target == "1002")
+            })
+            .await;
+        stack.join().await.expect("should exit after transfer");
+    }
+
+    /// A mapped menu key still wins during greeting and cuts the greeting.
+    #[tokio::test]
+    async fn test_greeting_menu_key_barge_in_still_wins() {
+        let ivr = direct_dial_ivr(Some(collect_action(Some(4), Some(4), 60)));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("2");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "TransferVoicemail", |c| {
+                matches!(c, CallCommand::Transfer { target, .. } if target == "voicemail:1003")
+            })
+            .await;
+        stack.join().await.expect("should exit after voicemail transfer");
+    }
+
+    /// Without `unknown_key_action`, unmapped digits during greeting are still
+    /// ignored (legacy behaviour).
+    #[tokio::test]
+    async fn test_greeting_unmapped_digit_ignored_without_unknown_key_action() {
+        let ivr = direct_dial_ivr(None);
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("9");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_no_transfer(&mut stack);
+        let cmds = stack.drain_cmds();
+        assert!(
+            cmds.is_empty(),
+            "ignored greeting digit must not emit commands: {cmds:?}"
+        );
+        stack.cancel();
+        let _ = stack.join().await;
+    }
+
+    /// `Min(4) && Max(4)` (exact) rejects incomplete input on inter-digit
+    /// timeout and returns to the menu instead of transferring "100".
+    #[tokio::test]
+    async fn test_collect_exact_rejects_incomplete_and_returns_to_menu() {
+        let ivr = direct_dial_ivr(Some(collect_action(Some(4), Some(4), 40)));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        stack.dtmf("0");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stack.dtmf("0");
+
+        // Inter-digit timeout (40 ms) ends collection with only "100" (3/4).
+        expect_greeting_replay(&mut stack).await;
+        assert_no_transfer(&mut stack);
+        stack.cancel();
+        let _ = stack.join().await;
+    }
+
+    /// Terminator (`#` by default) before `min` is also rejected for exact
+    /// length policies.
+    #[tokio::test]
+    async fn test_collect_exact_rejects_terminator_before_full_length() {
+        let ivr = direct_dial_ivr(Some(collect_action(Some(4), Some(4), 500)));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        stack.dtmf("0");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stack.dtmf("#");
+
+        expect_greeting_replay(&mut stack).await;
+        assert_no_transfer(&mut stack);
+        stack.cancel();
+        let _ = stack.join().await;
+    }
+
+    /// `Min(2) && Max(4)`: two digits followed by timeout commit and transfer.
+    #[tokio::test]
+    async fn test_collect_range_commits_on_timeout_when_min_reached() {
+        let ivr = direct_dial_ivr(Some(collect_action(Some(2), Some(4), 40)));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        stack.dtmf("2");
+        stack
+            .assert_cmd(1000, "Transfer12", |c| {
+                matches!(c, CallCommand::Transfer { target, .. } if target == "12")
+            })
+            .await;
+        stack.join().await.expect("should exit after range transfer");
+    }
+
+    /// `Min(2) && Max(4)`: one digit followed by timeout is below `min`, so it
+    /// returns to the menu without transferring.
+    #[tokio::test]
+    async fn test_collect_range_below_min_returns_to_menu() {
+        let ivr = direct_dial_ivr(Some(collect_action(Some(2), Some(4), 40)));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        expect_greeting_replay(&mut stack).await;
+        assert_no_transfer(&mut stack);
+        stack.cancel();
+        let _ = stack.join().await;
+    }
+
+    /// `Max(4)` alone accepts 1..=4 digits; a single digit commits on timeout.
+    #[tokio::test]
+    async fn test_collect_max_only_accepts_short_extension() {
+        let ivr = direct_dial_ivr(Some(collect_action(None, Some(4), 40)));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        stack
+            .assert_cmd(1000, "Transfer1", |c| {
+                matches!(c, CallCommand::Transfer { target, .. } if target == "1")
+            })
+            .await;
+        stack.join().await.expect("should exit after max-only transfer");
+    }
+
+    /// `Min(4)` alone behaves as exact 4.
+    #[tokio::test]
+    async fn test_collect_min_only_is_exact() {
+        let ivr = direct_dial_ivr(Some(collect_action(Some(4), None, 40)));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        stack.dtmf("0");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stack.dtmf("0");
+
+        expect_greeting_replay(&mut stack).await;
+        assert_no_transfer(&mut stack);
+        stack.cancel();
+        let _ = stack.join().await;
+    }
+
+    /// Custom `end_key` terminates collection early and commits a valid length.
+    #[tokio::test]
+    async fn test_collect_custom_end_key() {
+        let mut action = collect_action(Some(2), Some(4), 5000);
+        if let EntryAction::CollectExtension { end_key, .. } = &mut action {
+            *end_key = Some("*".to_string());
+        }
+        let ivr = direct_dial_ivr(Some(action));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        stack.dtmf("2");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stack.dtmf("*");
+        stack
+            .assert_cmd(600, "Transfer12ByCustomEndKey", |c| {
+                matches!(c, CallCommand::Transfer { target, .. } if target == "12")
+            })
+            .await;
+        stack.join().await.expect("should exit after custom end_key");
+    }
+
+    /// `invalid_prompt` + `max_attempts > 1`: first attempt is incomplete,
+    /// replay the invalid prompt, then the second attempt succeeds.
+    #[tokio::test]
+    async fn test_collect_invalid_prompt_retry_then_success() {
+        let mut action = collect_action(Some(4), Some(4), 40);
+        if let EntryAction::CollectExtension {
+            invalid_prompt,
+            max_attempts,
+            ..
+        } = &mut action
+        {
+            *invalid_prompt = Some("sounds/invalid_extension.wav".to_string());
+            *max_attempts = Some(2);
+        }
+        let ivr = direct_dial_ivr(Some(action));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        // Attempt 1: only "10" (2/4) → incomplete.
+        stack.dtmf("0");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let cmd = stack
+            .next_cmd(1500)
+            .await
+            .expect("invalid prompt Play command");
+        let track_id = match &cmd {
+            CallCommand::Play {
+                source: MediaSource::File { path },
+                options,
+                ..
+            } => {
+                assert!(
+                    path.contains("invalid_extension.wav"),
+                    "expected invalid prompt, got {path}"
+                );
+                options
+                    .as_ref()
+                    .and_then(|opts| opts.track_id.clone())
+                    .expect("invalid prompt play must carry a track id")
+            }
+            other => panic!("expected invalid prompt Play, got {other:?}"),
+        };
+
+        // Finish the invalid prompt; then attempt 2 collects a fresh extension.
+        stack.audio_complete(track_id);
+        stack
+            .assert_cmd(2000, "PlayCollectPromptAgain", |c| {
+                matches!(c, CallCommand::Play { source: MediaSource::File { path }, .. } if path.contains("enter_extension.wav"))
+            })
+            .await;
+
+        for digit in ["1", "0", "0", "2"] {
+            stack.dtmf(digit);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stack
+            .assert_cmd(600, "Transfer1002AfterRetry", |c| {
+                matches!(c, CallCommand::Transfer { target, .. } if target == "1002")
+            })
+            .await;
+        stack.join().await.expect("should exit after retry transfer");
+    }
+
+    /// `invalid_prompt` retries exhausted → back to menu.
+    #[tokio::test]
+    async fn test_collect_retry_exhausted_returns_to_menu() {
+        let mut action = collect_action(Some(4), Some(4), 30);
+        if let EntryAction::CollectExtension {
+            invalid_prompt,
+            max_attempts,
+            ..
+        } = &mut action
+        {
+            *invalid_prompt = Some("sounds/invalid_extension.wav".to_string());
+            *max_attempts = Some(2);
+        }
+        let ivr = direct_dial_ivr(Some(action));
+        let mut stack = start_to_greeting(ivr).await;
+
+        stack.dtmf("1");
+        stack
+            .assert_cmd(2000, "StopGreeting", |c| {
+                matches!(c, CallCommand::StopPlayback { .. })
+            })
+            .await;
+        stack
+            .assert_cmd(2000, "PlayCollectPrompt", |c| {
+                matches!(c, CallCommand::Play { .. })
+            })
+            .await;
+
+        stack.dtmf("0");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Attempt 1 invalid prompt.
+        let cmd = stack.next_cmd(1500).await.expect("invalid prompt 1");
+        let track_id = match &cmd {
+            CallCommand::Play { options, .. } => options
+                .as_ref()
+                .and_then(|o| o.track_id.clone())
+                .expect("track id"),
+            other => panic!("expected invalid prompt Play, got {other:?}"),
+        };
+        stack.audio_complete(track_id);
+
+        // Attempt 2 collects prompt → one digit then timeout → still
+        // incomplete, retries exhausted → back to the menu greeting.
+        stack
+            .assert_cmd(2000, "PlayCollectPromptAttempt2", |c| {
+                matches!(c, CallCommand::Play { source: MediaSource::File { path }, .. } if path.contains("enter_extension.wav"))
+            })
+            .await;
+        stack.dtmf("1");
+
+        expect_greeting_replay(&mut stack).await;
+        assert_no_transfer(&mut stack);
+        stack.cancel();
+        let _ = stack.join().await;
     }
 }

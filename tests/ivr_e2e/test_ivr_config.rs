@@ -89,3 +89,30 @@ name = "empty-ivr"
     assert!(config.ivr.root.is_none(), "root should be None when absent");
     Ok(())
 }
+
+#[test]
+fn test_direct_dial_example_parses_and_validates() -> Result<()> {
+    let raw = include_str!("../../examples/ivr/direct_dial_menu.toml");
+    let config: IvrFileConfig = toml::from_str(raw)?;
+    config
+        .ivr
+        .validate()
+        .map_err(|e| anyhow::anyhow!("example failed validate(): {e}"))?;
+    let root = config.ivr.root.expect("root menu");
+    match root.unknown_key_action {
+        Some(rustpbx::call::app::ivr::config::EntryAction::CollectExtension {
+            min_digits,
+            max_digits,
+            max_attempts,
+            invalid_prompt,
+            ..
+        }) => {
+            assert_eq!(min_digits, Some(4));
+            assert_eq!(max_digits, Some(4));
+            assert_eq!(max_attempts, Some(2));
+            assert!(invalid_prompt.is_some());
+        }
+        other => panic!("expected collect_extension unknown_key_action, got {other:?}"),
+    }
+    Ok(())
+}

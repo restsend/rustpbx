@@ -296,6 +296,8 @@ RustPBX filters out DTMF events that arrive when the IVR is **not expecting user
 | Any terminal action executing | **Ignored** |
 
 > **Note:** If your provider expects to receive every DTMF digit regardless of state, make sure the preceding action is `dtmf_menu` or `collect_dtmf`, not a plain `prompt`. A `prompt` followed by `collect_dtmf` via `next` chaining is the recommended pattern — the `prompt` plays first, and only after audio completes does the `collect_dtmf` step begin accepting digits.
+>
+> **Tree-mode counterpart:** A tree-mode menu's `unknown_key_action` (e.g. `collect_extension`) is now also triggered by unmapped digits while the greeting is playing — it interrupts the greeting and starts collection immediately (parallel direct dial). Step mode has no such state machine; providers remain in control per the table above. See `docs/ivr_tree_direct_dial.md`.
 
 ---
 

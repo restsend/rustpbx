@@ -17,9 +17,10 @@
 //!       Webhook → (response determines next action)
 //! ```
 
-use super::config::{EntryAction, IvrDefinition, WebhookResponse};
+use super::config::{DigitCountPolicy, EntryAction, IvrDefinition, WebhookResponse};
 use crate::call::app::{
-    AppAction, ApplicationContext, CallApp, CallAppType, CallController, DtmfCollectConfig,
+    AppAction, ApplicationContext, CallApp, CallAppType, CallController, ControllerEvent,
+    DtmfCollectConfig,
 };
 use crate::callrecord::CallRecordHangupReason;
 use crate::models::call_record::extract_sip_username;
@@ -299,6 +300,36 @@ impl IvrApp {
             self.tts_service.as_ref(),
         )
         .await
+    }
+
+    /// Play a prompt and wait for its completion (`AudioComplete` matching the
+    /// play's track id), buffering any DTMF digits pressed while it plays.
+    /// Used for the optional retry prompt of `collect_extension`.
+    async fn play_prompt_and_wait_dtmf(
+        ctrl: &mut CallController,
+        path: &str,
+    ) -> anyhow::Result<String> {
+        let token = ctrl.play_audio(path, false).await?;
+        let mut digits = String::new();
+        loop {
+            match ctrl.wait_event().await {
+                Some(ControllerEvent::AudioComplete { track_id, .. })
+                    if track_id == token.track_id() =>
+                {
+                    break;
+                }
+                Some(ControllerEvent::DtmfReceived(digit)) => digits.push_str(&digit),
+                Some(ControllerEvent::Hangup(reason)) => {
+                    return Err(anyhow::anyhow!(
+                        "Call hung up while playing prompt: {:?}",
+                        reason
+                    ));
+                }
+                Some(_) => {}
+                None => return Err(anyhow::anyhow!("Event channel closed")),
+            }
+        }
+        Ok(digits)
     }
 
     /// Start playing the greeting for the specified menu.
@@ -764,11 +795,38 @@ impl IvrApp {
                 prompt_voice,
                 min_digits,
                 max_digits,
+                end_key,
+                invalid_prompt,
+                invalid_text,
+                invalid_voice,
+                max_attempts,
                 inter_digit_timeout_ms,
             } => {
                 self.state = IvrState::CollectingExtension;
+                let policy = match DigitCountPolicy::from_fields(*min_digits, *max_digits) {
+                    Ok(policy) => policy,
+                    Err(err) => {
+                        // validate() rejects invalid policies at load time;
+                        // fall back to the legacy default for programmatic
+                        // definitions that never went through validate().
+                        warn!(
+                            ivr = %self.definition.name,
+                            error = %err,
+                            "Invalid collect_extension digit policy; using default 3..=4"
+                        );
+                        DigitCountPolicy::from_fields(None, None)
+                            .expect("default digit policy is valid")
+                    }
+                };
+                let terminator = match end_key.as_deref() {
+                    None => Some('#'),
+                    Some("") => None,
+                    Some(raw) => raw.chars().next(),
+                };
+                let attempts = max_attempts.unwrap_or(1).max(1);
                 let resolved_prompt = self
-                    .resolve_audio(ctrl, 
+                    .resolve_audio(
+                        ctrl,
                         Some(prompt),
                         prompt_text.as_deref(),
                         prompt_voice.as_deref(),
@@ -776,59 +834,118 @@ impl IvrApp {
                     .await;
                 debug!(
                     ivr = %self.definition.name,
-                    prompt = ?resolved_prompt, min_digits, max_digits, inter_digit_timeout_ms,
+                    prompt = ?resolved_prompt,
+                    min_digits = policy.min,
+                    max_digits = policy.max,
+                    terminator = ?terminator,
+                    max_attempts = attempts,
+                    inter_digit_timeout_ms,
                     "Collecting extension digits"
                 );
 
-                // Check if we have a pending digit from unknown_key_action
-                let initial_digit = self.pending_unknown_digit.take();
-                let digits = if let Some(first) = initial_digit {
-                    // Already have first digit, collect more if needed
-                    if first.len() >= *min_digits {
-                        first.clone()
+                // The first digit may have arrived through unknown_key_action
+                // (including during the greeting — parallel direct dial).
+                let mut pending_first = self.pending_unknown_digit.take();
+                let mut collected_extension: Option<String> = None;
+                for attempt in 1..=attempts {
+                    let collected = if let Some(first) = pending_first.take() {
+                        if first.len() >= policy.max {
+                            first.chars().take(policy.max).collect()
+                        } else {
+                            let mut combined = first;
+                            let more = ctrl
+                                .collect_dtmf(DtmfCollectConfig {
+                                    min_digits: 1,
+                                    max_digits: policy.max.saturating_sub(combined.len()),
+                                    timeout: Duration::from_millis(
+                                        *inter_digit_timeout_ms * (policy.max as u64 + 1),
+                                    ),
+                                    terminator,
+                                    play_prompt: resolved_prompt.clone(),
+                                    inter_digit_timeout: Some(Duration::from_millis(
+                                        *inter_digit_timeout_ms,
+                                    )),
+                                    initial_digits: String::new(),
+                                })
+                                .await?;
+                            combined.push_str(&more);
+                            combined
+                        }
                     } else {
-                        let mut combined = first;
-                        let more = ctrl
-                            .collect_dtmf(DtmfCollectConfig {
-                                min_digits: 1,
-                                max_digits: max_digits.saturating_sub(combined.len()),
-                                timeout: Duration::from_millis(
-                                    *inter_digit_timeout_ms * (*max_digits as u64 + 1),
-                                ),
-                                terminator: Some('#'),
-                                play_prompt: resolved_prompt.clone(),
-                                inter_digit_timeout: Some(Duration::from_millis(
-                                    *inter_digit_timeout_ms,
-                                )),
-                                initial_digits: String::new(),
-                            })
-                            .await?;
-                        combined.push_str(&more);
-                        combined
-                    }
-                } else {
-                    ctrl.collect_dtmf(DtmfCollectConfig {
-                        min_digits: *min_digits,
-                        max_digits: *max_digits,
-                        timeout: Duration::from_millis(
-                            *inter_digit_timeout_ms * (*max_digits as u64 + 1),
-                        ),
-                        terminator: Some('#'),
-                        play_prompt: resolved_prompt.clone(),
-                        inter_digit_timeout: Some(Duration::from_millis(*inter_digit_timeout_ms)),
-                        initial_digits: String::new(),
-                    })
-                    .await?
-                };
+                        ctrl.collect_dtmf(DtmfCollectConfig {
+                            min_digits: policy.min,
+                            max_digits: policy.max,
+                            timeout: Duration::from_millis(
+                                *inter_digit_timeout_ms * (policy.max as u64 + 1),
+                            ),
+                            terminator,
+                            play_prompt: resolved_prompt.clone(),
+                            inter_digit_timeout: Some(Duration::from_millis(
+                                *inter_digit_timeout_ms,
+                            )),
+                            initial_digits: String::new(),
+                        })
+                        .await?
+                    };
 
-                if digits.is_empty() {
-                    // No digits collected, go back to current menu
-                    let current = self.current_menu_key().to_string();
-                    self.enter_menu(&current, ctrl, ctx).await
-                } else {
-                    info!(ivr = %self.definition.name, extension = %digits, "Transferring to collected extension");
-                    self.state = IvrState::Done;
-                    Ok(AppAction::Transfer(digits))
+                    if policy.accepts(collected.len()) {
+                        collected_extension = Some(collected);
+                        break;
+                    }
+
+                    if collected.is_empty() {
+                        info!(
+                            ivr = %self.definition.name,
+                            attempt,
+                            attempts,
+                            min = policy.min,
+                            max = policy.max,
+                            "IVR collect_extension no digits collected; returning to menu"
+                        );
+                        break;
+                    }
+
+                    info!(
+                        ivr = %self.definition.name,
+                        digits = %collected,
+                        got = collected.len(),
+                        min = policy.min,
+                        max = policy.max,
+                        attempt,
+                        attempts,
+                        "IVR collect_extension incomplete digits"
+                    );
+
+                    if attempt >= attempts {
+                        break;
+                    }
+
+                    // Play the optional "invalid extension" prompt and retry.
+                    // Digits pressed while it plays seed the next attempt.
+                    if let Some(path) = self
+                        .resolve_audio(
+                            ctrl,
+                            invalid_prompt.as_deref(),
+                            invalid_text.as_deref(),
+                            invalid_voice.as_deref(),
+                        )
+                        .await
+                    {
+                        let early = Self::play_prompt_and_wait_dtmf(ctrl, &path).await?;
+                        pending_first = (!early.is_empty()).then_some(early);
+                    }
+                }
+
+                match collected_extension {
+                    Some(digits) => {
+                        info!(ivr = %self.definition.name, extension = %digits, "Transferring to collected extension");
+                        self.state = IvrState::Done;
+                        Ok(AppAction::Transfer(digits))
+                    }
+                    None => {
+                        let current = self.current_menu_key().to_string();
+                        self.enter_menu(&current, ctrl, ctx).await
+                    }
                 }
             }
             EntryAction::Collect {
@@ -1360,11 +1477,14 @@ impl CallApp for IvrApp {
 
         if is_greeting {
             // DTMF during greeting — barge-in if key is mapped
-            let action = self
-                .definition
-                .get_menu(&menu_key)
-                .and_then(|m| m.entries.iter().find(|e| e.key == digit))
-                .map(|e| e.action.clone());
+            let (action, unknown_action) = {
+                let menu = self.definition.get_menu(&menu_key);
+                (
+                    menu.and_then(|m| m.entries.iter().find(|e| e.key == digit))
+                        .map(|e| e.action.clone()),
+                    menu.and_then(|m| m.unknown_key_action.clone()),
+                )
+            };
 
             if let Some(action) = action {
                 info!(
@@ -1377,6 +1497,23 @@ impl CallApp for IvrApp {
                 let _ = ctrl.stop_audio().await;
                 self.last_dtmf_digit = Some(digit.clone());
                 self.execute_action(&action, ctrl, ctx, Some(&digit)).await
+            } else if let Some(unknown_action) = unknown_action {
+                // Parallel direct dial: an unmapped digit during the greeting
+                // starts `unknown_key_action` (e.g. collect_extension)
+                // immediately, cutting the greeting short. The digit is kept
+                // as the first digit of the collection.
+                info!(
+                    ivr = %self.definition.name,
+                    menu = %menu_key,
+                    digit = %digit,
+                    "IVR DTMF during greeting → unknown_key_action"
+                );
+                ctrl.cancel_timeout("ivr_dtmf_timeout");
+                let _ = ctrl.stop_audio().await;
+                self.pending_unknown_digit = Some(digit.clone());
+                self.last_dtmf_digit = Some(digit.clone());
+                self.execute_action(&unknown_action, ctrl, ctx, Some(&digit))
+                    .await
             } else {
                 info!(
                     ivr = %self.definition.name,
