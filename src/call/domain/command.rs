@@ -769,11 +769,12 @@ pub enum CallCommand {
     },
 
     /// Ask the owning session to attach the peer of an established SIP dialog.
+    /// Replies with the joined leg ID and (when available) its INVITE dialog ID.
     #[serde(skip)]
     JoinConferencePeer {
         conference_id: String,
         dialog_id: rsipstack::dialog::DialogId,
-        reply: oneshot::Sender<Result<LegId, String>>,
+        reply: oneshot::Sender<Result<(LegId, Option<rsipstack::dialog::DialogId>), String>>,
     },
 
     /// Bind the attended-transfer partner session: after the transferor
@@ -947,6 +948,19 @@ pub enum CallCommand {
         content_type: String,
         /// Body bytes.
         body: Vec<u8>,
+    },
+
+    /// Send an in-dialog SIP UPDATE request to the dialog identified by
+    /// `leg_id` with custom headers and an optional body (for example,
+    /// RFC 4916 connected-line `P-Asserted-Identity` updates).
+    #[serde(skip)]
+    SendUpdate {
+        /// Dialog leg ID to send to (e.g. "caller", "callee", or a named leg).
+        leg_id: LegId,
+        /// Additional SIP headers as `(name, value)` pairs.
+        headers: Vec<(String, String)>,
+        /// Optional request body bytes.
+        body: Option<Vec<u8>>,
     },
 }
 

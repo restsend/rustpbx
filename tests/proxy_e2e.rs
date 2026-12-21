@@ -85,6 +85,9 @@ mod test_conference_recording_scope_e2e;
 #[path = "proxy_e2e/test_semi_attended_transfer_e2e.rs"]
 mod test_semi_attended_transfer_e2e;
 
+#[path = "proxy_e2e/test_transfer_connected_line_e2e.rs"]
+mod test_transfer_connected_line_e2e;
+
 #[path = "proxy_e2e/test_security_bans_e2e.rs"]
 mod test_security_bans_e2e;
 
