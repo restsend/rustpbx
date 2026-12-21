@@ -3807,6 +3807,10 @@ impl ProxyModule for CallModule {
             && super::text_rooms::handle_invite(&self.inner.server, tx, &cookie).await? {
             return Ok(ProxyAction::Abort);
         }
+        if tx.original.method == rsipstack::sip::Method::Refer
+            && super::text_rooms::handle_refer(&self.inner.server, tx, &cookie).await? {
+            return Ok(ProxyAction::Abort);
+        }
         let dialog_id =
             DialogId::try_from((&tx.original, TransactionRole::Server)).map_err(|e| anyhow!(e))?;
         info!(

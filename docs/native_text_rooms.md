@@ -19,6 +19,12 @@ addresses, subjects, and membership across restarts. The parent directory must
 exist and be writable. In Docker, put the file on a persistent mount. Use one
 RustPBX process per file. Leave the variable unset for in-memory rooms.
 
-This implementation has fixed membership and bounded room counts. Persistent
-rooms store metadata. Offline message delivery, participant changes, and
-GRUU-based device synchronization remain separate features.
+The authenticated creator is the room admin. The admin can add or remove local
+SIP members using REFER. Conference subscriptions receive updated member lists.
+Older snapshots without a recorded creator keep their members and have no admin.
+
+Rooms keep the last 32 accepted group messages for replay when a member
+subscribes again. RustPBX tracks acknowledgments per receiving device using
+its registered SIP instance ID when present, with the contact URI as a fallback.
+Configure the room file to retain pending messages across server restarts.
+Devices must know the room address to subscribe and request replay.

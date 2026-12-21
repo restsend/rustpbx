@@ -1,5 +1,5 @@
 use super::server::SipServerInner;
-use crate::call::{TransactionCookie, cookie::AuthenticatedSipUser, sip::send_pager_message_to_aor};
+use crate::call::{TransactionCookie, cookie::AuthenticatedSipUser, sip::send_pager_to_location};
 use anyhow::Result;
 use quick_xml::{Reader, events::Event};
 use rsipstack::sip::{Header, Method, StatusCode, Uri};
@@ -21,7 +21,9 @@ const MAX_MEMBERS: usize = 16;
 const MAX_ROOMS: usize = 128;
 const MAX_TEXT: usize = 4096;
 const MAX_INVITE_BODY: usize = 32768;
-const MAX_STORE_BYTES: u64 = 512 * 1024;
+const MAX_STORE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ROOM_MESSAGES: usize = 32;
+const MAX_DEVICE_RECEIPTS: usize = 64;
 const RESOURCE_LIST: &str = "application/resource-lists+xml";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -29,7 +31,28 @@ struct Room {
     uri: String,
     members: BTreeSet<String>,
     subject: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default = "initial_version")]
+    version: u64,
+    #[serde(default)]
+    messages: Vec<RoomMessage>,
 }
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct RoomMessage {
+    id: String,
+    body: String,
+    recipients: BTreeSet<String>,
+    delivered: BTreeSet<String>,
+}
+
+fn initial_version() -> u64 { 1 }
+
+static ROOM_UPDATES: LazyLock<tokio::sync::broadcast::Sender<String>> =
+    LazyLock::new(|| tokio::sync::broadcast::channel(64).0);
+static DELIVERY_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static FACTORY: LazyLock<Option<Uri>> = LazyLock::new(|| {
     std::env::var("RUSTPBX_TEXT_CONFERENCE_FACTORY").ok()?.parse().ok()
@@ -64,7 +87,9 @@ fn load_rooms(path: &Path) -> Result<HashMap<String, Room>> {
 fn save_rooms(path: &Path, rooms: &HashMap<String, Room>) -> Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(file.as_file_mut(), rooms)?;
+    let encoded = serde_json::to_vec(rooms)?;
+    anyhow::ensure!(encoded.len() as u64 <= MAX_STORE_BYTES, "room store exceeds size limit");
+    std::io::Write::write_all(file.as_file_mut(), &encoded)?;
     file.as_file().sync_all()?;
     file.persist(path)?;
     #[cfg(unix)]
@@ -90,6 +115,123 @@ fn insert_room(key: String, room: Room) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn change_member(key: &str, actor: &str, member: &str, remove: bool) -> Result<(StatusCode, Option<Room>)> {
+    let mut rooms = ROOMS.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?.lock().unwrap();
+    let Some(current) = rooms.get(key) else {
+        return Ok((StatusCode::NotFound, None));
+    };
+    if current.owner.as_deref() != Some(actor) || (remove && member == actor) {
+        return Ok((StatusCode::Forbidden, None));
+    }
+    let mut next = current.clone();
+    let changed = if remove {
+        next.members.remove(member)
+    } else {
+        next.members.insert(member.to_owned())
+    };
+    if !changed {
+        return Ok((StatusCode::OK, None));
+    }
+    if next.members.len() > MAX_MEMBERS {
+        return Ok((StatusCode::BadRequest, None));
+    }
+    if remove {
+        for message in &mut next.messages {
+            message.recipients.remove(member);
+        }
+    }
+    next.version += 1;
+    let previous = rooms.insert(key.to_owned(), next.clone()).unwrap();
+    if let Some(path) = STORE_PATH.as_deref() {
+        if let Err(error) = save_rooms(path, &rooms) {
+            rooms.insert(key.to_owned(), previous);
+            return Err(error);
+        }
+    }
+    let _ = ROOM_UPDATES.send(key.to_owned());
+    Ok((StatusCode::OK, Some(next)))
+}
+
+fn update_messages(key: &str, update: impl FnOnce(&mut Room)) -> Result<()> {
+    let mut rooms = ROOMS.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?.lock().unwrap();
+    let room = rooms.get_mut(key).ok_or_else(|| anyhow::anyhow!("room no longer exists"))?;
+    let previous = room.messages.clone();
+    update(room);
+    if let Some(path) = STORE_PATH.as_deref() {
+        if let Err(error) = save_rooms(path, &rooms) {
+            rooms.get_mut(key).unwrap().messages = previous;
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+async fn queue_message(key: String, sender: String, body: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        update_messages(&key, |room| {
+            let recipients = room.members.iter()
+                .filter(|member| **member != sender && !super::message_webhook::is_bot_extension(member))
+                .cloned().collect::<BTreeSet<_>>();
+            if recipients.is_empty() { return; }
+            if room.messages.len() >= MAX_ROOM_MESSAGES {
+                room.messages.remove(0);
+            }
+            room.messages.push(RoomMessage {
+                id: uuid::Uuid::new_v4().simple().to_string(), body, recipients, delivered: BTreeSet::new(),
+            });
+        })
+    }).await?
+}
+
+fn deliver_pending(server: Arc<SipServerInner>, key: String, factory: &'static Uri) {
+    let lock = DELIVERY_LOCKS.lock().unwrap().entry(key.clone()).or_default().clone();
+    tokio::spawn(async move {
+        let _guard = lock.lock().await;
+        let Some(room) = get_room(&key) else { return };
+        let Ok(focus) = room.uri.parse::<Uri>() else { return };
+        for member in &room.members {
+            let Ok(target) = user_uri(member, factory).parse::<Uri>() else { continue };
+            let Ok(locations) = server.locator.lookup(&target).await else { continue };
+            for location in locations {
+                let device = match location.instance_id.as_deref() {
+                    Some(instance) => format!("{member}|{instance}"),
+                    None => format!("{member}|{}", location.aor),
+                };
+                let Some(current) = get_room(&key) else { return };
+                let mut delivered = BTreeSet::new();
+                for message in current.messages.iter().filter(|message| {
+                    message.recipients.contains(member) && !message.delivered.contains(&device)
+                        && message.delivered.len() < MAX_DEVICE_RECEIPTS
+                }) {
+                    let response = send_pager_to_location(
+                        &server, &location, focus.clone(), Some(target.clone()), "message/cpim",
+                        message.body.as_bytes().to_vec(), Duration::from_secs(5),
+                    ).await;
+                    match response {
+                        Ok(Some(response)) if (200..300).contains(&response.status_code.code()) => {
+                            delivered.insert(message.id.clone());
+                        }
+                        _ => break,
+                    }
+                }
+                if delivered.is_empty() { continue; }
+                let key = key.clone();
+                let member = member.clone();
+                let saved = tokio::task::spawn_blocking(move || update_messages(&key, |room| {
+                    for message in &mut room.messages {
+                        if delivered.contains(&message.id) && message.recipients.contains(&member) {
+                            message.delivered.insert(device.clone());
+                        }
+                    }
+                })).await;
+                if !matches!(saved, Ok(Ok(()))) {
+                    tracing::warn!("Could not save text conference delivery receipts");
+                }
+            }
+        }
+    });
 }
 
 fn header(request: &rsipstack::sip::Request, name: &str) -> Option<String> {
@@ -225,7 +367,7 @@ pub(super) fn is_discovery(request: &rsipstack::sip::Request) -> bool {
 
 pub(super) fn requires_authentication(request: &rsipstack::sip::Request) -> bool {
     FACTORY.as_ref().is_some_and(|factory| {
-        matches!(request.method, Method::Invite | Method::Message | Method::Subscribe)
+        matches!(request.method, Method::Invite | Method::Message | Method::Subscribe | Method::Refer)
             && (factory_match(&request.uri, factory) || room_key(&request.uri, factory).is_some())
     })
 }
@@ -244,10 +386,11 @@ fn xml(value: &str) -> String {
 fn conference_info(room: &Room, factory: &Uri) -> String {
     let users = room.members.iter().map(|member| {
         let uri = xml(&user_uri(member, factory));
-        format!("<user entity=\"{uri}\" state=\"full\"><roles><entry>participant</entry></roles><endpoint entity=\"{uri}\" state=\"full\"><status>connected</status></endpoint></user>")
+        let role = if room.owner.as_ref() == Some(member) { "admin" } else { "participant" };
+        format!("<user entity=\"{uri}\" state=\"full\"><roles><entry>{role}</entry></roles><endpoint entity=\"{uri}\" state=\"full\"><status>connected</status></endpoint></user>")
     }).collect::<String>();
-    format!("<?xml version=\"1.0\"?><conference-info xmlns=\"urn:ietf:params:xml:ns:conference-info\" entity=\"{}\" state=\"full\" version=\"1\"><conference-description><subject>{}</subject></conference-description><conference-state><user-count>{}</user-count><active>true</active></conference-state><users>{}</users></conference-info>",
-        xml(&room.uri), xml(&room.subject), room.members.len(), users)
+    format!("<?xml version=\"1.0\"?><conference-info xmlns=\"urn:ietf:params:xml:ns:conference-info\" entity=\"{}\" state=\"full\" version=\"{}\"><conference-description><subject>{}</subject></conference-description><conference-state><user-count>{}</user-count><active>true</active></conference-state><users>{}</users></conference-info>",
+        xml(&room.uri), room.version, xml(&room.subject), room.members.len(), users)
 }
 
 pub(super) async fn handle_options(tx: &mut Transaction) -> Result<bool> {
@@ -318,6 +461,9 @@ pub(super) async fn handle_invite(
         uri: user_uri(&key, factory),
         members,
         subject: header(&tx.original, "Subject").unwrap_or_else(|| "Group chat".into()).chars().take(128).collect(),
+        owner: Some(owner.clone()),
+        version: initial_version(),
+        messages: Vec::new(),
     };
     let stored_room = room.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || insert_room(key, stored_room)).await? {
@@ -328,13 +474,17 @@ pub(super) async fn handle_invite(
     // The factory allocates the address. The next INVITE joins the focus at
     // that address, as in Linphone's conference factory flow.
     tx.reply_with(StatusCode::from(302_u16), vec![focus_contact(&room.uri)], None).await?;
-    let server = server.clone();
+    for member in room.members.iter().filter(|member| **member != owner) {
+        invite_member(server.clone(), room.clone(), member.clone(), factory);
+    }
+    Ok(true)
+}
+
+fn invite_member(server: Arc<SipServerInner>, room: Room, member: String, factory: &'static Uri) {
+    if super::message_webhook::is_bot_extension(&member) { return; }
     tokio::spawn(async move {
-        for member in room.members.iter().filter(|member| **member != owner && !super::message_webhook::is_bot_extension(member)) {
-            let target: Uri = match user_uri(member, factory).parse() {
-                Ok(uri) => uri, Err(_) => continue,
-            };
-            let Ok(locations) = server.locator.lookup(&target).await else { continue };
+            let Ok(target) = user_uri(&member, factory).parse::<Uri>() else { return };
+            let Ok(locations) = server.locator.lookup(&target).await else { return };
             for location in locations {
                 let Ok(focus) = room.uri.parse::<Uri>() else { continue };
                 let Ok(contact) = format!("{};isfocus;text", room.uri).parse::<Uri>() else { continue };
@@ -358,8 +508,60 @@ pub(super) async fn handle_invite(
                     server.dialog_layer.remove_dialog(&dialog.id());
                 }
             }
-        }
     });
+}
+
+pub(super) async fn handle_refer(
+    server: &Arc<SipServerInner>, tx: &mut Transaction, cookie: &TransactionCookie,
+) -> Result<bool> {
+    let Some(factory) = FACTORY.as_ref() else { return Ok(false) };
+    let Some(key) = room_key(&tx.original.uri, factory) else { return Ok(false) };
+    let Some(actor) = caller(cookie) else {
+        tx.reply(StatusCode::Forbidden).await?;
+        return Ok(true);
+    };
+    let refer = header(&tx.original, "Refer-To").or_else(|| header(&tx.original, "r"));
+    let target = refer.as_deref().and_then(|value| {
+        let uri = value.split_once('<').and_then(|(_, tail)| tail.split_once('>'))
+            .map_or(value, |(uri, _)| uri);
+        uri.trim().parse::<Uri>().ok()
+    });
+    let Some(target) = target.filter(|uri| uri.host() == factory.host()) else {
+        tx.reply(StatusCode::BadRequest).await?;
+        return Ok(true);
+    };
+    let Some(member) = target.user().filter(|user| numeric(user)).map(str::to_owned) else {
+        tx.reply(StatusCode::BadRequest).await?;
+        return Ok(true);
+    };
+    let method = target.params.iter().filter_map(|param| {
+        let encoded = param.to_string();
+        let (name, value) = encoded.trim_start_matches(';').split_once('=')?;
+        name.eq_ignore_ascii_case("method").then(|| value.to_owned())
+    }).next();
+    let remove = method.as_deref().is_some_and(|method| method.eq_ignore_ascii_case("BYE"));
+    if !remove && method.as_deref().is_some_and(|method| !method.eq_ignore_ascii_case("INVITE")) {
+        tx.reply(StatusCode::BadRequest).await?;
+        return Ok(true);
+    }
+    if !remove && !matches!(server.user_backend.get_user(&member, Some(&factory.host().to_string()), Some(&tx.original)).await, Ok(Some(u)) if u.enabled) {
+        tx.reply(StatusCode::Forbidden).await?;
+        return Ok(true);
+    }
+    let edited_member = member.clone();
+    let result = tokio::task::spawn_blocking(move || change_member(&key, &actor, &edited_member, remove)).await?;
+    match result {
+        Ok((status, updated)) => {
+            tx.reply(status).await?;
+            if let Some(room) = updated.filter(|_| !remove) {
+                invite_member(server.clone(), room, member, factory);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Could not update text conference membership");
+            tx.reply(StatusCode::ServiceUnavailable).await?;
+        }
+    }
     Ok(true)
 }
 
@@ -371,15 +573,16 @@ pub(super) async fn handle_subscribe(
     if header(&tx.original, "Event").is_none_or(|event| !event.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("conference")) {
         return Ok(false);
     }
+    let mut updates = ROOM_UPDATES.subscribe();
     let room = get_room(&key);
     let Some(room) = room else {
         tx.reply(StatusCode::NotFound).await?;
         return Ok(true);
     };
-    if caller(cookie).is_none_or(|sender| !room.members.contains(&sender)) {
+    let Some(subscriber) = caller(cookie).filter(|sender| room.members.contains(sender)) else {
         tx.reply(StatusCode::Forbidden).await?;
         return Ok(true);
-    }
+    };
     let expires = tx.original.expires_header().and_then(|h| h.value().parse::<u32>().ok()).unwrap_or(3600).min(3600);
     let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel();
     let dialog = server.dialog_layer.get_or_create_server_subscription(tx, state_tx, None, None)
@@ -393,19 +596,37 @@ pub(super) async fn handle_subscribe(
     }
     let server = server.clone();
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(10), dialog.request(
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(expires.into());
+        let mut room = room;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs();
+            let terminated = remaining == 0 || !room.members.contains(&subscriber);
+            let notified = tokio::time::timeout(Duration::from_secs(10), dialog.request(
             Method::Notify,
             Some(vec![
                 Header::Event("conference".into()),
-                Header::SubscriptionState(if expires == 0 { "terminated;reason=deactivated".to_owned() } else { format!("active;expires={expires}") }.into()),
+                Header::SubscriptionState(if terminated { "terminated;reason=deactivated".to_owned() } else { format!("active;expires={remaining}") }.into()),
                 Header::ContentType("application/conference-info+xml".into()),
             ]),
             Some(conference_info(&room, factory).into_bytes()),
-        )).await;
-        if expires != 0 {
-            let _ = tokio::time::timeout(Duration::from_secs(expires.into()), async {
-                while state_rx.recv().await.is_some() {}
-            }).await;
+            )).await;
+            if terminated { break; }
+            if matches!(notified, Ok(Ok(_))) {
+                deliver_pending(server.clone(), key.clone(), factory);
+            }
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    event = state_rx.recv(), if !state_rx.is_closed() => { let _ = event; },
+                    update = updates.recv() => {
+                        if matches!(update, Ok(ref updated) if updated != &key) { continue; }
+                        if let Some(updated) = get_room(&key).filter(|updated| updated.version > room.version) {
+                            room = updated;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         server.dialog_layer.remove_dialog(&id);
     });
@@ -436,21 +657,21 @@ pub(super) async fn handle_message(
     let ask_bot = text.to_lowercase().contains("@laura") && room.members.iter().any(|member| super::message_webhook::is_bot_extension(member));
     let prompt = text.to_owned();
     let body = format!("From: <{}>\r\nTo: <{}>\r\n\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}", user_uri(&sender, factory), room.uri, text);
+    if let Err(error) = queue_message(key.clone(), sender, body).await {
+        tracing::warn!(%error, "Could not store text conference message");
+        tx.reply(StatusCode::ServiceUnavailable).await?;
+        return Ok(true);
+    }
     let server = server.clone();
     tx.reply(StatusCode::OK).await?;
+    deliver_pending(server.clone(), key.clone(), factory);
     tokio::spawn(async move {
-        for member in room.members.iter().filter(|member| **member != sender && !super::message_webhook::is_bot_extension(member)) {
-            let target = user_uri(member, factory);
-            if send_pager_message_to_aor(&server, &target, Some(&room.uri), None, "message/cpim", body.as_bytes(), Duration::from_secs(5)).await.is_err() {
-                tracing::warn!("Text conference message delivery failed");
-            }
-        }
         if ask_bot {
             if let Ok(reply) = super::message_webhook::group_reply(&prompt).await {
                 if let Some(bot) = room.members.iter().find(|member| super::message_webhook::is_bot_extension(member)) {
                     let body = format!("From: <{}>\r\nTo: <{}>\r\n\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}", user_uri(bot, factory), room.uri, reply);
-                    for member in room.members.iter().filter(|member| !super::message_webhook::is_bot_extension(member)) {
-                        let _ = send_pager_message_to_aor(&server, &user_uri(member, factory), Some(&room.uri), None, "message/cpim", body.as_bytes(), Duration::from_secs(5)).await;
+                    if queue_message(key.clone(), bot.clone(), body).await.is_ok() {
+                        deliver_pending(server, key, factory);
                     }
                 }
             }
@@ -472,6 +693,9 @@ mod tests {
             uri: "sip:chat-test@example.test".into(),
             subject: "Test room".into(),
             members: BTreeSet::from(["1002".into(), "1003".into()]),
+            owner: Some("1003".into()),
+            version: initial_version(),
+            messages: Vec::new(),
         })]);
         save_rooms(&path, &rooms).unwrap();
         assert_eq!(load_rooms(&path).unwrap(), rooms);
