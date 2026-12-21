@@ -2559,6 +2559,7 @@ impl SipSession {
             .get_user()
             .map(|u| u.username)
             .filter(|s| !s.trim().is_empty());
+
         let max_ring_time = Self::effective_ring_timeout(&context.dialplan, &server);
 
         let local_contact = context
@@ -2700,6 +2701,23 @@ impl SipSession {
             // Preserve the caller's raw original offer for hold/unhold
             // re-INVITE SDP (Chrome rejects PBX-rewritten re-offers).
             session.media.raw_caller_offer = Some(offer_sdp);
+        }
+
+        // Preserve the authenticated dialer identity for the CC attribution
+        // hooks: present ONLY on INVITEs whose cookie user was set by proxy
+        // auth — challenged JWT/digest dials AND trunk-trusted dials (auth.rs
+        // stuffs the From user for trusted sources; in the prd topology the
+        // cluster's own UA traffic rides that same trust, so a TrunkContext
+        // exclusion cannot separate "the endpoint's own dial" from a PBX
+        // routed jump — the s37 A1 continuation double-count is handled as a
+        // documented known edge, see the R5 batch notes 2026-12-21).
+        if let Some(user) = auth_user.clone() {
+            session
+                .extensions
+                .write()
+                .insert(crate::proxy::proxy_call::session_hooks::AuthenticatedCaller(
+                    user,
+                ));
         }
 
         let (callee_state_tx, callee_state_rx) = mpsc::unbounded_channel();
@@ -4459,6 +4477,10 @@ impl SipSession {
             direction: self.context.dialplan.direction.to_string(),
             started_at: Some(self.context.created_at.clone()),
             leg_agent_id: None,
+            callee_local_tag: self
+                .legs
+                .get_dialog(&LegId::from("callee"))
+                .map(|dialog| dialog.id().local_tag.clone()),
             extensions: self.extensions.clone(),
         }
     }
