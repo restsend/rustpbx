@@ -7,7 +7,9 @@ use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::dialog::invitation::InviteOption;
 use rsipstack::transaction::transaction::Transaction;
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
+    io::Read,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
@@ -15,6 +17,7 @@ use std::{
 const MAX_MEMBERS: usize = 16;
 const MAX_ROOMS: usize = 128;
 const MAX_TEXT: usize = 4096;
+const MAX_INVITE_BODY: usize = 32768;
 const RESOURCE_LIST: &str = "application/resource-lists+xml";
 
 #[derive(Clone, Debug)]
@@ -40,6 +43,72 @@ fn user_uri(user: &str, factory: &Uri) -> String {
 
 fn numeric(value: &str) -> bool {
     !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn decode_invite<'a>(body: &'a [u8], encoding: &str) -> Result<Cow<'a, [u8]>> {
+    anyhow::ensure!(body.len() <= MAX_INVITE_BODY, "invitation is too large");
+    match encoding.trim().to_ascii_lowercase().as_str() {
+        "" | "identity" => Ok(Cow::Borrowed(body)),
+        "deflate" => {
+            let mut decoded = Vec::new();
+            flate2::read::ZlibDecoder::new(body)
+                .take((MAX_INVITE_BODY + 1) as u64)
+                .read_to_end(&mut decoded)?;
+            anyhow::ensure!(decoded.len() <= MAX_INVITE_BODY, "invitation is too large");
+            Ok(Cow::Owned(decoded))
+        }
+        _ => anyhow::bail!("unsupported invitation encoding"),
+    }
+}
+
+fn resource_list<'a>(body: &'a [u8], content_type: &str) -> Result<&'a [u8]> {
+    let mut fields = content_type.split(';');
+    let media = fields.next().unwrap_or_default().trim();
+    if media.eq_ignore_ascii_case(RESOURCE_LIST) {
+        return Ok(body);
+    }
+    anyhow::ensure!(
+        media.eq_ignore_ascii_case("multipart/mixed") ||
+            media.eq_ignore_ascii_case("multipart/related"),
+        "unsupported invitation media type"
+    );
+    let boundary = fields.filter_map(|field| field.split_once('='))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("boundary"))
+        .map(|(_, value)| value.trim().trim_matches('"'))
+        .filter(|value| !value.is_empty() && value.len() <= 70 && !value.contains(['\r', '\n']))
+        .ok_or_else(|| anyhow::anyhow!("missing multipart boundary"))?;
+    let delimiter = format!("--{boundary}");
+    let closing = format!("--{boundary}--");
+    let data = std::str::from_utf8(body)?;
+    let mut start = None;
+    let mut list = None;
+    let mut offset = 0;
+    for line in data.split_inclusive('\n') {
+        let marker = line.trim_end_matches(['\r', '\n', ' ', '\t']);
+        if marker == delimiter || marker == closing {
+            if let Some(start) = start {
+                let part: &str = &data[start..offset];
+                if let Some((headers, content)) = part.split_once("\r\n\r\n")
+                    .or_else(|| part.split_once("\n\n"))
+                {
+                    let is_list = headers.lines().filter_map(|line| line.split_once(':'))
+                        .any(|(name, value)| name.eq_ignore_ascii_case("Content-Type")
+                            && value.split(';').next().unwrap_or_default().trim()
+                                .eq_ignore_ascii_case(RESOURCE_LIST));
+                    if is_list {
+                        anyhow::ensure!(list.is_none(), "multiple resource lists");
+                        list = Some(content.as_bytes());
+                    }
+                }
+            }
+            if marker == closing {
+                return list.ok_or_else(|| anyhow::anyhow!("missing resource list"));
+            }
+            start = Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    anyhow::bail!("unterminated multipart invitation")
 }
 
 fn parse_members(body: &[u8], factory: &Uri) -> Result<BTreeSet<String>> {
@@ -161,11 +230,10 @@ pub(super) async fn handle_invite(
         return Ok(true)
     };
     let ct = header(&tx.original, "Content-Type").unwrap_or_default();
-    if !ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(RESOURCE_LIST) {
-        tx.reply(StatusCode::UnsupportedMediaType).await?;
-        return Ok(true)
-    }
-    let Ok(mut members) = parse_members(tx.original.body(), factory) else {
+    let encoding = header(&tx.original, "Content-Encoding").unwrap_or_default();
+    let members = decode_invite(tx.original.body(), &encoding)
+        .and_then(|body| parse_members(resource_list(&body, &ct)?, factory));
+    let Ok(mut members) = members else {
         tx.reply(StatusCode::BadRequest).await?;
         return Ok(true)
     };
@@ -332,6 +400,23 @@ pub(super) async fn handle_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_multipart_and_deflate_invite() {
+        use std::io::Write;
+        let body = b"--test\r\nContent-Type: application/sdp\r\n\r\nv=0\r\n--test\r\nContent-Type: application/resource-lists+xml\r\n\r\n<list/>\r\n--test--\r\n";
+        let content_type = "multipart/mixed; boundary=\"test\"";
+        let compress = |body: &[u8]| {
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(body).unwrap();
+            encoder.finish().unwrap()
+        };
+        let packed = compress(body);
+        let decoded = decode_invite(&packed, "deflate").unwrap();
+        assert_eq!(resource_list(&decoded, content_type).unwrap(), b"<list/>\r\n");
+        assert!(resource_list(&body[..body.len() - 8], content_type).is_err());
+        assert!(decode_invite(&compress(&vec![0; MAX_INVITE_BODY + 1]), "deflate").is_err());
+    }
 
     #[test]
     fn local_members_only() {
