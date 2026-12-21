@@ -218,10 +218,10 @@ async fn attended_transfer_tells_both_parties_who_they_talk_to() {
     server.stop();
 }
 
-/// When `[proxy] send_display_update = false`, no connected-party UPDATE is
-/// sent to either remaining party after a transfer.
+/// By default (`[proxy] send_display_update = false`), no connected-party
+/// UPDATE is sent to either remaining party after a transfer.
 #[tokio::test]
-async fn send_display_update_false_disables_transfer_updates() {
+async fn send_display_update_defaults_off_and_skips_transfer_updates() {
     let _ = tracing_subscriber::fmt::try_init();
     let server = start_server_with_display_update(false).await;
     let alice = server.create_ua("alice").await.unwrap();

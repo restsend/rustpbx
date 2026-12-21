@@ -2377,9 +2377,9 @@ pub struct ProxyConfig {
     pub support_prack: bool,
     /// Send RFC 4916 connected-line `UPDATE` requests with `P-Asserted-Identity`
     /// to the remaining parties when a transfer completes, so phones update
-    /// their display from the transferor to the new remote party. Enabled by
-    /// default; set to `false` to disable.
-    #[serde(default = "default_true")]
+    /// their display from the transferor to the new remote party. Disabled by
+    /// default; set to `true` to enable.
+    #[serde(default)]
     pub send_display_update: bool,
     #[serde(default = "default_rtp_timeout")]
     pub rtp_timeout: Option<u64>,
@@ -3374,7 +3374,7 @@ impl Default for ProxyConfig {
             session_timer_always: false,
             session_expires: Some(600),
             support_prack: false,
-            send_display_update: true,
+            send_display_update: false,
             rtp_timeout: default_rtp_timeout(),
             session_cmd_channel_capacity: default_session_cmd_channel_capacity(),
             session_state_channel_capacity: default_session_state_channel_capacity(),
@@ -4716,15 +4716,15 @@ bucket = "default-recordings"
     }
 
     #[test]
-    fn test_send_display_update_defaults_on_and_can_be_disabled() {
-        assert!(ProxyConfig::default().send_display_update);
+    fn test_send_display_update_defaults_off_and_deserializes() {
+        assert!(!ProxyConfig::default().send_display_update);
 
         let omitted: ProxyConfig = toml::from_str("addr = \"127.0.0.1\"").unwrap();
-        assert!(omitted.send_display_update);
+        assert!(!omitted.send_display_update);
 
-        let disabled: ProxyConfig =
-            toml::from_str("addr = \"127.0.0.1\"\nsend_display_update = false").unwrap();
-        assert!(!disabled.send_display_update);
+        let enabled: ProxyConfig =
+            toml::from_str("addr = \"127.0.0.1\"\nsend_display_update = true").unwrap();
+        assert!(enabled.send_display_update);
     }
 
     #[test]
