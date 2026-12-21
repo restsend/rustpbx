@@ -42,8 +42,8 @@ fn user_uri(user: &str, factory: &Uri) -> String {
 }
 
 fn focus_contact(uri: &str) -> Header {
-    // Linphone checks URI parameters before subscribing to conference state.
-    Header::Contact(format!("<{uri};isfocus;text>").into())
+    // Linphone reads these flags from the Contact header's address parameters.
+    Header::Contact(format!("<{uri}>;isfocus;text").into())
 }
 
 fn numeric(value: &str) -> bool {
@@ -267,10 +267,9 @@ pub(super) async fn handle_invite(
         tx.reply(StatusCode::ServiceUnavailable).await?;
         return Ok(true)
     }
-    tx.reply_with(StatusCode::OK, vec![
-        focus_contact(&room.uri),
-        Header::Other("Require".into(), "recipient-list-invite".into()),
-    ], None).await?;
+    // The factory allocates the address. The next INVITE joins the focus at
+    // that address, as in Linphone's conference factory flow.
+    tx.reply_with(StatusCode::from(302_u16), vec![focus_contact(&room.uri)], None).await?;
     let server = server.clone();
     tokio::spawn(async move {
         for member in room.members.iter().filter(|member| **member != owner && !super::message_webhook::is_bot_extension(member)) {
