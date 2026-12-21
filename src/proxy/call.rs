@@ -3626,9 +3626,8 @@ impl CallModule {
     pub(crate) async fn handle_message(
         &self,
         tx: &mut Transaction,
-        _cookie: &TransactionCookie,
+        cookie: &TransactionCookie,
     ) -> Result<()> {
-        let body = String::from_utf8_lossy(tx.original.body());
         let content_type = tx.original.headers.iter().find_map(|h| match h {
             rsipstack::sip::Header::ContentType(ct) => Some(ct.value().to_string()),
             rsipstack::sip::Header::Other(name, value)
@@ -3639,6 +3638,11 @@ impl CallModule {
             _ => None,
         });
 
+        if super::message_webhook::handle(&self.inner.server, tx, cookie, content_type.as_deref()).await? {
+            return Ok(());
+        }
+
+        let body = String::from_utf8_lossy(tx.original.body());
         // Admin relays carry client credentials; never include their envelope in logs.
         let logged_body = if content_type.as_deref() == Some(crate::call::sip::ADMIN_CMD_RELAY_CT) {
             "[redacted admin command]"
