@@ -3638,6 +3638,9 @@ impl CallModule {
             _ => None,
         });
 
+        if super::text_rooms::handle_message(&self.inner.server, tx, cookie).await? {
+            return Ok(());
+        }
         if super::message_webhook::handle(&self.inner.server, tx, cookie, content_type.as_deref()).await? {
             return Ok(());
         }
@@ -3795,6 +3798,10 @@ impl ProxyModule for CallModule {
     ) -> Result<ProxyAction> {
         if cookie.get_user().is_none() {
             cookie.set_user(SipUser::try_from(&*tx)?);
+        }
+        if tx.original.method == rsipstack::sip::Method::Invite
+            && super::text_rooms::handle_invite(&self.inner.server, tx, &cookie).await? {
+            return Ok(ProxyAction::Abort);
         }
         let dialog_id =
             DialogId::try_from((&tx.original, TransactionRole::Server)).map_err(|e| anyhow!(e))?;

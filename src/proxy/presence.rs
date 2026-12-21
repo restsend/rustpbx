@@ -1494,6 +1494,9 @@ impl ProxyModule for PresenceModule {
                     .unwrap_or_default();
 
                 let package = event_val.split(';').next().unwrap_or_default().trim();
+                if package == "conference" && super::text_rooms::handle_subscribe(&self.server, tx, &cookie).await? {
+                    return Ok(ProxyAction::Abort);
+                }
                 if event_val.starts_with("message-summary") {
                     self.handle_mwi_subscribe(tx, &cookie).await?;
                 } else if package == DIALOG_EVENT_PACKAGE {

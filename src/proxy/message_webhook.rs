@@ -31,6 +31,23 @@ static HTTP: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|
         .build()
 });
 
+pub(super) fn is_bot_extension(user: &str) -> bool {
+    ROUTE.as_ref().is_some_and(|(extension, _)| extension == user)
+}
+
+pub(super) async fn group_reply(text: &str) -> Result<String> {
+    let (_, endpoint) = ROUTE.as_ref().ok_or_else(|| anyhow::anyhow!("Webhook disabled"))?;
+    let http = HTTP.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+    let _permit = AVAILABLE.try_acquire()?;
+    let mut response = http.post(endpoint.clone()).json(&serde_json::json!({"text": text})).send().await?.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(chunk.len() <= MAX_REPLY_BYTES - bytes.len(), "Chat reply too large");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
 pub(super) async fn requires_authentication(
     server: &SipServerInner,
     request: &rsipstack::sip::Request,
@@ -47,7 +64,7 @@ fn content_is(value: &str, mime: &str) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(mime))
 }
 
-fn message_text<'a>(content_type: &str, data: &'a str) -> Option<&'a str> {
+pub(super) fn message_text<'a>(content_type: &str, data: &'a str) -> Option<&'a str> {
     let text = if content_is(content_type, "text/plain") {
         data
     } else if content_is(content_type, "message/cpim") {
