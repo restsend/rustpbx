@@ -31,6 +31,15 @@ static HTTP: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|
         .build()
 });
 
+pub(super) async fn requires_authentication(
+    server: &SipServerInner,
+    request: &rsipstack::sip::Request,
+) -> bool {
+    ROUTE.as_ref().is_some_and(|(extension, _)| request.uri.user() == Some(extension.as_str()))
+        && request.method == rsipstack::sip::Method::Message
+        && server.is_same_realm(&request.uri.host().to_string()).await
+}
+
 fn content_is(value: &str, mime: &str) -> bool {
     value
         .split(';')
@@ -69,10 +78,8 @@ pub(super) async fn handle(
     content_type: Option<&str>,
 ) -> Result<bool> {
     let content_type = content_type.unwrap_or_default();
-    if !*ENABLED
-        || !(content_is(content_type, "text/plain") || content_is(content_type, "message/cpim"))
-        || tx.original.uri.user() != Some("1002")
-        || !server.is_same_realm(&tx.original.uri.host().to_string()).await
+    if !(content_is(content_type, "text/plain") || content_is(content_type, "message/cpim"))
+        || !requires_authentication(server, &tx.original).await
     {
         return Ok(false);
     }
