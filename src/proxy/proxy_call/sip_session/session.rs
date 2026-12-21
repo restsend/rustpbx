@@ -9072,6 +9072,12 @@ if self.meta.transferred
             if let Some(agent) = pending.target_agent.clone() {
                 self.stamp_transfer_target_answered(target_leg, agent);
             }
+            // #340: tell the remaining parties who they talk to after the
+            // transfer (in-dialog UPDATE party announcements).
+            if let Some(dialog) = &pending.dialog {
+                self.announce_transfer_parties(&dialog.id(), target_leg)
+                    .await;
+            }
             if !self.server.session_hooks.is_empty() {
                 let ctx = self.session_hook_ctx();
                 for hook in self.server.session_hooks.iter() {
@@ -15224,6 +15230,10 @@ impl SipSession {
                 let result = self
                     .handle_join_conference_peer(conference_id, dialog_id)
                     .await
+                    .map(|leg_id| {
+                        let dialog_id = self.leg_invite_dialog(&leg_id).map(|d| d.id());
+                        (leg_id, dialog_id)
+                    })
                     .map_err(|error| error.to_string());
                 let _ = reply.send(result);
                 CommandResult::success()
@@ -16436,6 +16446,15 @@ impl SipSession {
                 content_type,
                 body,
             } => Self::ok_or_failure(self.handle_send_info(leg_id, content_type, body).await),
+
+            CallCommand::SendUpdate {
+                leg_id,
+                headers,
+                body,
+            } => {
+                self.handle_send_update(leg_id, headers, body);
+                CommandResult::success()
+            }
 
             _ => CommandResult::failure("Command not yet implemented".to_string()),
         }

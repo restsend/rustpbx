@@ -998,7 +998,7 @@ async fn attended_room_with_delayed_partner_binding(peer_leaves: bool) -> Result
         let conference_id = crate::call::runtime::ConferenceId::from(conference_id);
         manager.add_participant(&conference_id, participant.clone()).await.unwrap();
         manager.bind_participant_session(&conference_id, &participant, agent_handle.command_sender()).unwrap();
-        reply.send(Ok(retained)).unwrap();
+        reply.send(Ok((retained, None))).unwrap();
         let binding = commands.recv().await.expect("the committed room must send a binding");
         assert!(matches!(binding, CallCommand::BindTransferPartner { .. }));
         let room = manager.get_conference(&conference_id).await.unwrap();
