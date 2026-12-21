@@ -157,6 +157,17 @@ async fn create_test_server_with_dependencies(
             crate::call::RoutingState::new(),
         ))),
         database: None,
+        message_store: if config.message_store.as_ref().is_some_and(|store| store.enabled) {
+            use sea_orm_migration::{MigrationTrait, SchemaManager};
+            let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+            crate::models::stored_message::Migration
+                .up(&SchemaManager::new(&db))
+                .await
+                .unwrap();
+            Some(crate::proxy::message_store::MessageStore::new(db))
+        } else {
+            None
+        },
         user_backend,
         auth_backend: Vec::new(),
         registration_response_hook: None,

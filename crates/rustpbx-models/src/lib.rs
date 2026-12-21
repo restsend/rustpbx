@@ -45,6 +45,7 @@ pub mod presence;
 pub mod rbac;
 pub mod routing;
 pub mod sip_trunk;
+pub mod stored_message;
 pub mod system_notification;
 pub mod user;
 

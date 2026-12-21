@@ -83,6 +83,7 @@ pub struct SipServerInner {
     /// value with the one it constructs (which carries the policy guard).
     pub routing_state: Arc<parking_lot::RwLock<Arc<crate::call::RoutingState>>>,
     pub database: Option<DatabaseConnection>,
+    pub(crate) message_store: Option<super::message_store::MessageStore>,
     pub user_backend: Box<dyn UserBackend>,
     pub auth_backend: Vec<Box<dyn AuthBackend>>,
     pub registration_response_hook: Option<Arc<dyn super::registrar::RegistrationResponseHook>>,
@@ -1495,6 +1496,7 @@ impl SipServerBuilder {
                 crate::call::RoutingState::new(),
             ))),
             database: database.clone(),
+            message_store: database.clone().map(super::message_store::MessageStore::new),
             user_backend,
             auth_backend,
             registration_response_hook: self.registration_response_hook,

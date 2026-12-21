@@ -110,16 +110,10 @@ pub(crate) async fn send_pager_message_awaiting_response_with_to(
     body: Vec<u8>,
     content_type: &str,
 ) -> anyhow::Result<Option<rsipstack::sip::Response>> {
-    use rsipstack::sip::{HeadersExt, ToTypedHeader};
-    use rsipstack::transaction::{
-        key::{TransactionKey, TransactionRole},
-        transaction::Transaction,
-    };
     offer.call_id = Some(uuid::Uuid::new_v4().to_string());
     offer.content_type = Some(content_type.into());
     let mut request = dialog_layer.make_invite_request(&offer)?;
     request.body = body;
-    request.method = rsipstack::sip::Method::Message;
     if let Some(to_uri) = to_uri {
         let to = rsipstack::sip::typed::To {
             display_name: None,
@@ -130,12 +124,26 @@ pub(crate) async fn send_pager_message_awaiting_response_with_to(
             .headers
             .unique_push(rsipstack::sip::Header::To(to.into()));
     }
+    send_pager_request(endpoint, request, offer.destination).await
+}
+
+async fn send_pager_request(
+    endpoint: Arc<rsipstack::transaction::endpoint::EndpointInner>,
+    mut request: rsipstack::sip::Request,
+    destination: Option<rsipstack::transport::SipAddr>,
+) -> anyhow::Result<Option<rsipstack::sip::Response>> {
+    use rsipstack::sip::{HeadersExt, ToTypedHeader};
+    use rsipstack::transaction::{
+        key::{TransactionKey, TransactionRole},
+        transaction::Transaction,
+    };
+    request.method = rsipstack::sip::Method::Message;
     let mut cseq = request.cseq_header()?.typed()?;
     cseq.method = rsipstack::sip::Method::Message;
     request.headers.unique_push(cseq.into());
     let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
     let mut tx = Transaction::new_client(key, request, endpoint, None);
-    tx.destination = offer.destination;
+    tx.destination = destination;
     tx.send().await?;
     while let Some(message) = tx.receive().await {
         if let rsipstack::sip::SipMessage::Response(response) = message
@@ -274,6 +282,30 @@ async fn send_pager_to_location(
     body: Vec<u8>,
     wait: std::time::Duration,
 ) -> anyhow::Result<Option<rsipstack::sip::Response>> {
+    let offer = pager_offer(server, location, from)?;
+    match tokio::time::timeout(
+        wait,
+        send_pager_message_awaiting_response_with_to(
+            &server.dialog_layer,
+            server.endpoint.inner.clone(),
+            Box::new(offer),
+            to,
+            body,
+            content_type,
+        ),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Ok(None),
+    }
+}
+
+fn pager_offer(
+    server: &crate::proxy::server::SipServerInner,
+    location: &crate::call::Location,
+    from: rsipstack::sip::Uri,
+) -> anyhow::Result<rsipstack::dialog::invitation::InviteOption> {
     let contact = server
         .contact_uri_for_location(location)
         .or_else(|| server.default_contact_uri())
@@ -289,29 +321,71 @@ async fn send_pager_to_location(
             params: vec![],
         })
         .collect();
-    let offer = Box::new(rsipstack::dialog::invitation::InviteOption {
+    Ok(rsipstack::dialog::invitation::InviteOption {
         callee: location.aor.clone(),
         caller: from,
         contact,
         destination: location.destination.clone(),
         route_set,
         ..Default::default()
-    });
-    match tokio::time::timeout(
-        wait,
-        send_pager_message_awaiting_response_with_to(
-            &server.dialog_layer,
-            server.endpoint.inner.clone(),
-            offer,
-            to,
-            body,
-            content_type,
-        ),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(_) => Ok(None),
+    })
+}
+
+pub(crate) struct UserMessage<'a> {
+    pub from: rsipstack::sip::headers::From,
+    pub to: rsipstack::sip::Uri,
+    pub content_type: Option<&'a str>,
+    pub body: &'a [u8],
+    pub max_forwards: Option<u32>,
+}
+
+impl UserMessage<'_> {
+    pub(crate) async fn send_to(
+        &self,
+        server: &crate::proxy::server::SipServerInner,
+        location: &crate::call::Location,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Option<rsipstack::sip::Response>> {
+        use rsipstack::sip::{Header, HeadersExt, StatusCode, ToTypedHeader};
+
+        let mut offer = pager_offer(server, location, self.from.typed()?.uri)?;
+        offer.call_id = Some(uuid::Uuid::new_v4().to_string());
+        offer.content_type = self.content_type.map(str::to_owned);
+        let mut request = server.dialog_layer.make_invite_request(&offer)?;
+        request.headers.unique_push(Header::From(self.from.clone()));
+        request.headers.unique_push(Header::To(
+            rsipstack::sip::typed::To {
+                display_name: None,
+                uri: self.to.clone(),
+                params: vec![],
+            }
+            .into(),
+        ));
+        // RFC 3428 MESSAGE does not establish a dialog. The INVITE builder
+        // inserts a Contact and an SDP content type by default.
+        request.headers.retain(|h| match h {
+            Header::Contact(_) => false,
+            Header::ContentType(_) => self.content_type.is_some(),
+            _ => true,
+        });
+        if let Some(max_forwards) = self.max_forwards {
+            request.headers.unique_push(Header::MaxForwards(max_forwards.into()));
+        }
+        request.body = self.body.to_vec();
+
+        let Ok(result) = tokio::time::timeout(
+            wait,
+            send_pager_request(server.endpoint.inner.clone(), request, offer.destination),
+        )
+        .await else {
+            return Ok(None);
+        };
+        // rsipstack synthesizes a local 408 or 503 using the untagged request To.
+        // A conforming peer's final response carries its own tag.
+        Ok(result?.filter(|response| {
+            !matches!(response.status_code, StatusCode::RequestTimeout | StatusCode::ServiceUnavailable)
+                || response.to_header().ok().and_then(|to| to.tag().ok().flatten()).is_some()
+        }))
     }
 }
 

@@ -1394,6 +1394,7 @@ impl ProxyModule for PresenceModule {
         // Spawn listener for locator events
         let manager = self.manager.clone();
         let dialog_layer = self.server.dialog_layer.clone();
+        let locator_server = Arc::downgrade(&self.server);
         let cancel_locator = cancel.clone();
         if let Some(mut rx) = self.server.locator_events.as_ref().map(|tx| tx.subscribe()) {
             crate::utils::spawn(async move {
@@ -1403,6 +1404,12 @@ impl ProxyModule for PresenceModule {
                         _ = cancel_locator.cancelled() => break,
                         res = rx.recv() => {
                             if let Ok(event) = res {
+                                if let (LocatorEvent::Registered(location)
+                                    | LocatorEvent::Refreshed(location)) = &event
+                                    && let Some(server) = locator_server.upgrade()
+                                {
+                                    super::message_store::on_registration(&server, location);
+                                }
                                 let pruned = manager.handle_locator_event(event, &source).await;
                                 for id in pruned {
                                     dialog_layer.remove_dialog(&id);
