@@ -41,6 +41,11 @@ fn user_uri(user: &str, factory: &Uri) -> String {
     format!("sip:{}@{}", user, factory.host_with_port)
 }
 
+fn focus_contact(uri: &str) -> Header {
+    // Linphone checks URI parameters before subscribing to conference state.
+    Header::Contact(format!("<{uri};isfocus;text>").into())
+}
+
 fn numeric(value: &str) -> bool {
     !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_digit())
 }
@@ -200,7 +205,7 @@ pub(super) async fn handle_options(tx: &mut Transaction) -> Result<bool> {
         return Ok(false);
     };
     tx.reply_with(StatusCode::OK, vec![
-        Header::Contact(format!("<{uri}>;isfocus;text").into()),
+        focus_contact(&uri),
         Header::Allow("INVITE, ACK, BYE, OPTIONS, SUBSCRIBE, NOTIFY, MESSAGE".into()),
         Header::Other("Allow-Events".into(), "conference".into()),
     ], None).await?;
@@ -221,7 +226,7 @@ pub(super) async fn handle_invite(
             tx.reply(StatusCode::Forbidden).await?;
             return Ok(true);
         }
-        tx.reply_with(StatusCode::OK, vec![Header::Contact(format!("<{}>;isfocus;text", room.uri).into())], None).await?;
+        tx.reply_with(StatusCode::OK, vec![focus_contact(&room.uri)], None).await?;
         return Ok(true);
     }
     if !factory_match(&tx.original.uri, factory) { return Ok(false) }
@@ -263,7 +268,7 @@ pub(super) async fn handle_invite(
         return Ok(true)
     }
     tx.reply_with(StatusCode::OK, vec![
-        Header::Contact(format!("<{}>;isfocus;text", room.uri).into()),
+        focus_contact(&room.uri),
         Header::Other("Require".into(), "recipient-list-invite".into()),
     ], None).await?;
     let server = server.clone();
@@ -275,13 +280,13 @@ pub(super) async fn handle_invite(
             let Ok(locations) = server.locator.lookup(&target).await else { continue };
             for location in locations {
                 let Ok(focus) = room.uri.parse::<Uri>() else { continue };
+                let Ok(contact) = format!("{};isfocus;text", room.uri).parse::<Uri>() else { continue };
                 let option = InviteOption {
                     caller: focus.clone(),
                     callee: location.aor.clone(),
-                    contact: focus,
+                    contact,
                     destination: location.destination.clone(),
                     headers: Some(vec![
-                        Header::Contact(format!("<{}>;isfocus;text", room.uri).into()),
                         Header::Other("Subject".into(), room.subject.clone().into()),
                         Header::Other("One-To-One-Chat-Room".into(), "false".into()),
                     ]),
