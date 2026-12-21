@@ -536,6 +536,11 @@ pub struct SipSession {
     /// — teardown must only remove the entry it owns.
     pub(crate) registry_instance: uuid::Uuid,
 
+    /// Set once teardown reported this session's dialogs as terminated
+    /// (RFC 4235). Leg changes after that point must not report them again:
+    /// nothing would end that report, and BLF keys would stay lit.
+    pub(crate) dialog_events_ended: bool,
+
     /// Sender used to forward DTMF digits (as JSON text frames) to the
     /// active bridge WebSocket. Set by `connect_bridge()`, cleared when the
     /// bridge ends. SIP INFO DTMF is also forwarded through this channel.
@@ -2122,6 +2127,7 @@ impl SipSession {
             consultation_peer_dialog_id,
             pending_relayed_refer: None,
             registry_instance: sip_handle.instance_token(),
+            dialog_events_ended: false,
             bridge_dtmf_tx: Arc::new(parking_lot::RwLock::new(None)),
             bridge_trace_context: Arc::new(parking_lot::Mutex::new(None)),
             resumed_bridge_ctx: Arc::new(parking_lot::Mutex::new(None)),
@@ -16874,7 +16880,7 @@ impl SipSession {
     /// default) this is one atomic load: nothing is allocated, no lock.
     pub(super) fn publish_dialog_events(&self) {
         let events = self.server.presence_manager.dialog_events();
-        if !events.is_enabled() {
+        if self.dialog_events_ended || !events.is_enabled() {
             return;
         }
         let dialogs = self
@@ -16892,8 +16898,10 @@ impl SipSession {
         format!("{}#{}", self.context.session_id, self.registry_instance)
     }
 
-    /// Report every dialog of this session as terminated (call over).
-    pub(super) fn end_dialog_events(&self) {
+    /// Report every dialog of this session as terminated (call over). Final:
+    /// later leg changes of the torn-down session are no longer reported.
+    pub(super) fn end_dialog_events(&mut self) {
+        self.dialog_events_ended = true;
         let events = self.server.presence_manager.dialog_events();
         if !events.is_enabled() {
             return;
