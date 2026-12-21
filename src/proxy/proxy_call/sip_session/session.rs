@@ -4248,6 +4248,7 @@ impl SipSession {
                 .legs
                 .get_dialog(&LegId::from("callee"))
                 .map(|dialog| dialog.id().local_tag.clone()),
+            connect_leg_tag: None,
             extensions: self.extensions.clone(),
         }
     }
@@ -4259,6 +4260,10 @@ impl SipSession {
         let mut ctx = self.session_hook_ctx();
         if let Some(leg) = self.legs.get(leg_id) {
             ctx = ctx.with_leg(leg);
+            ctx.connect_leg_tag = self
+                .legs
+                .get_dialog(leg_id)
+                .map(|dialog| dialog.id().local_tag.clone());
             // The leg's own agent outranks the session attribution for this
             // callback: a queue-dispatched leg stamps it at dial, a
             // transfer-target leg keeps it while the SESSION attribution
@@ -4752,7 +4757,11 @@ impl SipSession {
         let Some(leg) = self.legs.get(leg_id) else {
             return;
         };
-        let ctx = self.session_hook_ctx().with_leg(leg);
+        let mut ctx = self.session_hook_ctx().with_leg(leg);
+        ctx.connect_leg_tag = self
+            .legs
+            .get_dialog(leg_id)
+            .map(|dialog| dialog.id().local_tag.clone());
         for hook in self.server.session_hooks.iter() {
             hook.on_call_connected(&ctx).await;
         }
@@ -9079,7 +9088,11 @@ if self.meta.transferred
                     .await;
             }
             if !self.server.session_hooks.is_empty() {
-                let ctx = self.session_hook_ctx();
+                let mut ctx = self.session_hook_ctx();
+                ctx.connect_leg_tag = self
+                    .legs
+                    .get_dialog(&target_leg)
+                    .map(|dialog| dialog.id().local_tag.clone());
                 for hook in self.server.session_hooks.iter() {
                     hook.on_call_connected(&ctx).await;
                 }

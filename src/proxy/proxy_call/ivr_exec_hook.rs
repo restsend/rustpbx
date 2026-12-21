@@ -460,6 +460,7 @@ mod tests {
             started_at: None,
             leg_agent_id: None,
             callee_local_tag: None,
+            connect_leg_tag: None,
             extensions: ext.clone(),
         };
         (ctx, ext)
@@ -486,6 +487,7 @@ mod tests {
             started_at: None,
             leg_agent_id: None,
             callee_local_tag: None,
+            connect_leg_tag: None,
             extensions: ext,
         };
         let result = hook.on_app_exited(&ctx, None).await;

@@ -318,6 +318,15 @@ pub struct CallSessionContext {
     /// keyed rows must never ride the bare session id or the upsert would
     /// overwrite the root row.
     pub callee_local_tag: Option<String>,
+    /// Local tag of the CONNECTING leg's dialog — plumbed by every
+    /// `on_call_connected` call site so both invocation contexts of one
+    /// connect (child-session + root-session) carry the SAME stable value.
+    /// The R5/R9c receiver-row keys use this pair to distinguish "the same
+    /// answer restamped" (same key — collapse) from "a genuine re-answer by
+    /// a new dispatched leg" (new dialog tag — a new answer-session row;
+    /// the transfer-in path re-dispatches to previous answerers by design,
+    /// production 2026-11-26).
+    pub connect_leg_tag: Option<String>,
 }
 
 impl CallSessionContext {
@@ -355,6 +364,7 @@ impl Clone for CallSessionContext {
             started_at: self.started_at.clone(),
             leg_agent_id: self.leg_agent_id.clone(),
             callee_local_tag: self.callee_local_tag.clone(),
+            connect_leg_tag: self.connect_leg_tag.clone(),
             extensions: self.extensions.clone(),
         }
     }
