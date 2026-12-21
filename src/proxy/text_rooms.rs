@@ -109,6 +109,28 @@ fn conference_info(room: &Room, factory: &Uri) -> String {
         xml(&room.uri), xml(&room.subject), room.members.len(), users)
 }
 
+pub(super) async fn handle_options(tx: &mut Transaction) -> Result<bool> {
+    let Some(factory) = FACTORY.as_ref() else { return Ok(false) };
+    let uri = if factory_match(&tx.original.uri, factory) {
+        factory.to_string()
+    } else if let Some(key) = room_key(&tx.original.uri, factory) {
+        let room = { ROOMS.lock().unwrap().get(&key).cloned() };
+        let Some(room) = room else {
+            tx.reply(StatusCode::NotFound).await?;
+            return Ok(true);
+        };
+        room.uri
+    } else {
+        return Ok(false);
+    };
+    tx.reply_with(StatusCode::OK, vec![
+        Header::Contact(format!("<{uri}>;isfocus;text").into()),
+        Header::Allow("INVITE, ACK, BYE, OPTIONS, SUBSCRIBE, NOTIFY, MESSAGE".into()),
+        Header::Other("Allow-Events".into(), "conference".into()),
+    ], None).await?;
+    Ok(true)
+}
+
 pub(super) async fn handle_invite(
     server: &Arc<SipServerInner>, tx: &mut Transaction, cookie: &TransactionCookie
 ) -> Result<bool> {
@@ -209,7 +231,7 @@ pub(super) async fn handle_subscribe(
 ) -> Result<bool> {
     let Some(factory) = FACTORY.as_ref() else { return Ok(false) };
     let Some(key) = room_key(&tx.original.uri, factory) else { return Ok(false) };
-    if header(&tx.original, "Event").is_none_or(|event| !event.eq_ignore_ascii_case("conference")) {
+    if header(&tx.original, "Event").is_none_or(|event| !event.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("conference")) {
         return Ok(false);
     }
     let room = { ROOMS.lock().unwrap().get(&key).cloned() };

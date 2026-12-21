@@ -3799,6 +3799,10 @@ impl ProxyModule for CallModule {
         if cookie.get_user().is_none() {
             cookie.set_user(SipUser::try_from(&*tx)?);
         }
+        if tx.original.method == rsipstack::sip::Method::Options
+            && super::text_rooms::handle_options(tx).await? {
+            return Ok(ProxyAction::Abort);
+        }
         if tx.original.method == rsipstack::sip::Method::Invite
             && super::text_rooms::handle_invite(&self.inner.server, tx, &cookie).await? {
             return Ok(ProxyAction::Abort);
