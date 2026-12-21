@@ -229,6 +229,11 @@ impl EntityState {
 /// `reason` of the final NOTIFY sent when the package is switched off.
 const DISABLED_REASON: &str = "rejected";
 
+/// Session id under which the synthetic DND dialog of a user is reported.
+const DND_SESSION_PREFIX: &str = "dnd:";
+/// `id` of the synthetic DND dialog.
+const DND_DIALOG_ID: &str = "dnd";
+
 /// State store of the dialog event package.
 ///
 /// The package is off unless `[proxy] dialog_events = true` and the presence
@@ -242,6 +247,9 @@ pub struct DialogEventManager {
     module_active: AtomicBool,
     /// `configured && module_active`; read on every call leg transition.
     enabled: AtomicBool,
+    /// `[proxy] dnd_action = "busy"`: a user in DND is shown with a
+    /// confirmed dialog, so BLF keys light up busy.
+    dnd_busy: AtomicBool,
     /// Serializes switching the package on and off.
     toggle: parking_lot::Mutex<()>,
     /// Which dialogs each call session reported last, as `(entity, id)`.
@@ -275,6 +283,54 @@ impl DialogEventManager {
     pub fn set_module_active(&self, on: bool) {
         self.module_active.store(on, Ordering::SeqCst);
         self.apply();
+    }
+
+    /// Apply `[proxy] dnd_action`: with `busy`, users in DND are reported
+    /// with a confirmed dialog (see [`Self::report_dnd`]). Switching it off
+    /// ends the DND dialogs reported so far.
+    pub fn set_dnd_busy(&self, on: bool) {
+        if self.dnd_busy.swap(on, Ordering::SeqCst) && !on {
+            let sessions: Vec<String> = self
+                .sessions
+                .iter()
+                .filter(|entry| entry.key().starts_with(DND_SESSION_PREFIX))
+                .map(|entry| entry.key().clone())
+                .collect();
+            for session in sessions {
+                self.end_session(&session);
+            }
+        }
+    }
+
+    /// Report whether `user` is in Do-Not-Disturb. While DND is on and
+    /// `dnd_action = "busy"`, the user carries a confirmed dialog without
+    /// a peer, which BLF keys show like a call in progress: the caller
+    /// would get busy, so the key says busy. Without `busy` the phone rings
+    /// as usual, and nothing is reported.
+    pub fn report_dnd(&self, user: &str, on: bool) {
+        let Some(entity) = normalize_entity(user) else {
+            return;
+        };
+        let session = format!("{DND_SESSION_PREFIX}{entity}");
+        if on && self.dnd_busy.load(Ordering::SeqCst) {
+            self.update_session(
+                &session,
+                vec![LegDialog {
+                    id: DND_DIALOG_ID.to_string(),
+                    entity,
+                    direction: DialogDirection::Recipient,
+                    state: DialogInfoState::Confirmed,
+                    call_id: None,
+                    local_tag: None,
+                    remote_tag: None,
+                    local_uri: None,
+                    remote_uri: None,
+                    held: false,
+                }],
+            );
+        } else {
+            self.end_session(&session);
+        }
     }
 
     fn apply(&self) {
@@ -777,6 +833,54 @@ mod tests {
             .iter()
             .map(|e| (e.dialog.id.as_str(), e.dialog.state))
             .collect()
+    }
+
+    #[test]
+    fn dnd_shows_busy_only_with_dnd_action_busy() {
+        let manager = enabled_manager();
+        let (sub, mut rx) = subscriber("1001", "w1");
+        manager.add_subscriber("1002", sub);
+        assert!(rx.try_recv().unwrap().dialogs.is_empty());
+
+        // dnd_action = "ignore": the phone rings, so nothing is reported.
+        manager.report_dnd("1002", true);
+        assert!(rx.try_recv().is_err());
+        assert!(manager.dialogs_of("1002").is_empty());
+
+        manager.set_dnd_busy(true);
+        manager.report_dnd("sip:1002@pbx.test", true);
+        let notify = rx.try_recv().unwrap();
+        assert_eq!(states(&notify), vec![("dnd", DialogInfoState::Confirmed)]);
+        let body = build_dialog_info_body("sip:1002@pbx.test", 1, &notify.dialogs);
+        assert!(body.contains("<state>confirmed</state>"));
+        assert!(!body.contains("call-id="));
+
+        manager.report_dnd("1002", false);
+        let notify = rx.try_recv().unwrap();
+        assert_eq!(states(&notify), vec![("dnd", DialogInfoState::Terminated)]);
+        assert!(manager.dialogs_of("1002").is_empty());
+    }
+
+    #[test]
+    fn dnd_dialog_sits_next_to_real_calls_and_ends_with_the_setting() {
+        let manager = enabled_manager();
+        manager.set_dnd_busy(true);
+        manager.report_dnd("1002", true);
+        manager.update_session("s1", vec![leg("d1", "1002", DialogInfoState::Confirmed)]);
+        let ids: Vec<String> = manager
+            .dialogs_of("1002")
+            .into_iter()
+            .map(|e| e.dialog.id)
+            .collect();
+        assert_eq!(ids, vec!["d1".to_string(), "dnd".to_string()]);
+
+        manager.set_dnd_busy(false);
+        let ids: Vec<String> = manager
+            .dialogs_of("1002")
+            .into_iter()
+            .map(|e| e.dialog.id)
+            .collect();
+        assert_eq!(ids, vec!["d1".to_string()]);
     }
 
     #[test]
