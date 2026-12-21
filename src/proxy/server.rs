@@ -1906,7 +1906,8 @@ impl SipServer {
             // unsolicited out-of-dialog probe. It still passes through modules.
             let conference_options = if tx.original.method == rsipstack::sip::Method::Options {
                 let uri = tx.original.uri.to_string();
-                self.inner.proxy_config.load().conference_factory_uri.as_deref() == Some(uri.as_str())
+                super::text_rooms::is_discovery(&tx.original)
+                    || self.inner.proxy_config.load().conference_factory_uri.as_deref() == Some(uri.as_str())
                     || self.inner.conference_server.list_conferences_detail().await.iter()
                         .any(|room| room.focus_uri.as_deref() == Some(uri.as_str()))
             } else { false };

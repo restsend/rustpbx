@@ -82,6 +82,13 @@ fn room_key(uri: &Uri, factory: &Uri) -> Option<String> {
         .then(|| user.to_owned())
 }
 
+pub(super) fn is_discovery(request: &rsipstack::sip::Request) -> bool {
+    request.method == Method::Options
+        && FACTORY.as_ref().is_some_and(|factory| {
+            factory_match(&request.uri, factory) || room_key(&request.uri, factory).is_some()
+        })
+}
+
 pub(super) fn requires_authentication(request: &rsipstack::sip::Request) -> bool {
     FACTORY.as_ref().is_some_and(|factory| {
         matches!(request.method, Method::Invite | Method::Message | Method::Subscribe)
