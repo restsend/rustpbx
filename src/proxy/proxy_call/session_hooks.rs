@@ -313,6 +313,11 @@ pub struct CallSessionContext {
     /// Terminal transfer-room callbacks carry the agent on the retained leg.
     /// `None` leaves identity resolution to the session attribution.
     pub leg_agent_id: Option<String>,
+    /// Local tag of the session's connected callee dialog, when known —
+    /// disambiguates receiver-row keys on in-session dispatches (`R5`):
+    /// keyed rows must never ride the bare session id or the upsert would
+    /// overwrite the root row.
+    pub callee_local_tag: Option<String>,
 }
 
 impl CallSessionContext {
@@ -349,6 +354,7 @@ impl Clone for CallSessionContext {
             direction: self.direction.clone(),
             started_at: self.started_at.clone(),
             leg_agent_id: self.leg_agent_id.clone(),
+            callee_local_tag: self.callee_local_tag.clone(),
             extensions: self.extensions.clone(),
         }
     }
@@ -409,6 +415,49 @@ pub struct TransferTargetAnswered {
 /// row per stamped target (chained transfers no longer overwrite).
 #[derive(Debug, Clone, Default)]
 pub struct TransferTargetAnswers(pub Vec<TransferTargetAnswered>);
+
+/// R9c (docs/reporting.md counting rules): a mid-call transfer to a queue
+/// route (*81 feature code / routing point) re-dispatches IN-SESSION — the
+/// receiving agent connects on the SAME session as a later leg (callee slot
+/// swap), so her answer has no separate session to carry a row. The
+/// connect-time stamp lands here (kept apart from
+/// [`TransferTargetAnswers`]: that carrier flips the root-row arm to the
+/// frozen served agent — the R3 keep-served contract — while the re-entry
+/// session's root row must stay on the R2 answerer-priority arm; merging
+/// the carriers would flip the first answerer's row on sequential-dispatch
+/// rounds — mutation-verified 2026-12-21).
+///
+/// Key contract: the stamp key is the STABLE pair
+/// `{logical_session_id}-{receiving_agent}`. The connect reaches the hook
+/// once per context and the dispatched leg bridges into the adopted-root
+/// session, so both invocations carry the same session id while the callee
+/// dialog tag is transient (present while the leg is attached, gone on the
+/// late invocation — live 2026-12-21: tag-shaped vs fallback keys produced
+/// `…-UWNesTqF` and `…-reentry` duplicates). The gate replaces by key
+/// under the extensions write lock, so dual invocations collapse to one
+/// row; `persist_transfer_target_record` additionally dedups by call_id.
+#[derive(Debug, Clone, Default)]
+pub struct ReentryAnswerSessions(pub Vec<TransferTargetAnswered>);
+
+/// The DIGEST-AUTHENTICATED identity of the endpoint that originated the
+/// session's INVITE (proxy auth challenged and validated it). Present only
+/// when the INVITE was actually challenged and authenticated — a PBX-
+/// originated relay (dispatch leg / IVR hand-off) carries none, which is
+/// exactly the distinguisher between the agent's own route-dialled outbound
+/// (attribute the dialer) and a relayed leg whose From happens to name an
+/// agent (do not) — vendor review R4, 2026-12-20.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedCaller(pub String);
+
+/// R5 (vendor counting table): a direct queue dial placed by an
+/// authenticated registered agent (`*81` feature-code dispatch) whose
+/// queue answered IN-SESSION. Carries the DIALER's agent id — the root
+/// statistics row stays hers (outbound); the answering agent's row is
+/// written from the connect-time [`TransferTargetAnswers`] stamp. Absent
+/// on trunk-entry sessions (no authenticated identity) and transfer-in
+/// entries (`transferred`) — those keep the R2 answerer-priority root row.
+#[derive(Clone)]
+pub struct QueueDispatchByAgentCaller(pub String);
 
 /// Describes a SIP INFO request to be sent to a specific dialog.
 pub struct SendInfoSpec {
