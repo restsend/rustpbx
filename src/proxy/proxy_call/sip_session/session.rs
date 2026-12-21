@@ -14750,6 +14750,10 @@ impl SipSession {
                 let result = self
                     .handle_join_conference_peer(conference_id, dialog_id)
                     .await
+                    .map(|leg_id| {
+                        let dialog_id = self.leg_invite_dialog(&leg_id).map(|d| d.id());
+                        (leg_id, dialog_id)
+                    })
                     .map_err(|error| error.to_string());
                 let _ = reply.send(result);
                 CommandResult::success()
@@ -14847,23 +14851,6 @@ impl SipSession {
                         "Replaced call record transferred to its successor"
                     );
                 }
-                CommandResult::success()
-            }
-
-            CallCommand::AnnounceConnectedParty {
-                leg_id,
-                identity,
-                reply,
-            } => {
-                let dialog = self.leg_invite_dialog(&leg_id);
-                let own_identity = match &dialog {
-                    Some(dialog) => self.party_identity(dialog).await,
-                    None => None,
-                };
-                if let (Some(dialog), Some(identity)) = (dialog, identity) {
-                    self.announce_connected_party(dialog, identity);
-                }
-                let _ = reply.send(own_identity);
                 CommandResult::success()
             }
 
@@ -15979,6 +15966,15 @@ impl SipSession {
                 content_type,
                 body,
             } => Self::ok_or_failure(self.handle_send_info(leg_id, content_type, body).await),
+
+            CallCommand::SendUpdate {
+                leg_id,
+                headers,
+                body,
+            } => {
+                self.handle_send_update(leg_id, headers, body);
+                CommandResult::success()
+            }
 
             _ => CommandResult::failure("Command not yet implemented".to_string()),
         }

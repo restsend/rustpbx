@@ -13,9 +13,14 @@ use tokio::time::sleep;
 const SDP: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 23456 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n";
 
 async fn start_server() -> Arc<E2eTestServer> {
+    start_server_with_display_update(true).await
+}
+
+async fn start_server_with_display_update(send_display_update: bool) -> Arc<E2eTestServer> {
     let port = portpicker::pick_unused_port().unwrap();
     let mut config = crate::common::test_helpers::test_proxy_config(port);
     config.media_proxy = MediaProxyMode::All;
+    config.send_display_update = send_display_update;
     let mut users = crate::common::test_helpers::standard_test_users();
     for user in &mut users {
         user.is_support_webrtc = false;
@@ -210,5 +215,66 @@ async fn attended_transfer_tells_both_parties_who_they_talk_to() {
         format!("\"Alice Example\" <sip:alice@{}>", server.proxy_addr),
         "charlie must see alice"
     );
+    server.stop();
+}
+
+/// When `[proxy] send_display_update = false`, no connected-party UPDATE is
+/// sent to either remaining party after a transfer.
+#[tokio::test]
+async fn send_display_update_false_disables_transfer_updates() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let server = start_server_with_display_update(false).await;
+    let alice = server.create_ua("alice").await.unwrap();
+    let bob = server.create_ua("bob").await.unwrap();
+    let charlie = server.create_ua("charlie").await.unwrap();
+    let (_alice_dialog, bob_dialog) = connect(&alice, &bob, "bob").await;
+    server
+        .wait_for_active_call(Duration::from_secs(3))
+        .await
+        .expect("call must be active");
+
+    let charlie_answer = rustpbx::utils::spawn({
+        let charlie = charlie.clone();
+        async move {
+            loop {
+                for event in charlie.process_dialog_events().await.unwrap() {
+                    if let TestUaEvent::IncomingCall(id, _) = event {
+                        charlie
+                            .answer_call(&id, Some(SDP.to_string()))
+                            .await
+                            .unwrap();
+                        charlie.set_answer_sdp(&id, SDP).await;
+                        return id;
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+    });
+    let charlie_uri = format!("sip:charlie@127.0.0.1:{}", charlie.local_port());
+    assert_eq!(
+        bob.send_refer(&bob_dialog, &charlie_uri).await.unwrap(),
+        202
+    );
+    let _charlie_dialog = tokio::time::timeout(Duration::from_secs(5), charlie_answer)
+        .await
+        .expect("charlie must receive the transferred call")
+        .unwrap();
+
+    // Poll briefly to confirm neither party receives a connected-party UPDATE.
+    let _ = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            for (name, ua) in [("alice", &alice), ("charlie", &charlie)] {
+                for event in ua.process_dialog_events().await.unwrap() {
+                    assert!(
+                        !matches!(event, TestUaEvent::ConnectedParty(..)),
+                        "{name} must not receive a connected-party UPDATE when send_display_update = false"
+                    );
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     server.stop();
 }

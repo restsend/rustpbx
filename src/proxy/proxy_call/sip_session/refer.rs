@@ -810,7 +810,7 @@ impl SipSession {
             owner.send_command(crate::call::domain::CallCommand::JoinConferencePeer {
                 conference_id: room.0.clone(), dialog_id: target_dialog, reply,
             })?;
-            let remote_leg = tokio::time::timeout(std::time::Duration::from_secs(10), completed)
+            let (remote_leg, remote_dialog_id) = tokio::time::timeout(std::time::Duration::from_secs(10), completed)
                 .await.map_err(|_| anyhow!("Consultation session did not complete the attachment"))??
                 .map_err(|error| anyhow!(error))?;
             if self.caller_dialog.as_ref().is_none_or(|dialog| dialog.state().is_terminated()) {
@@ -917,7 +917,8 @@ impl SipSession {
             }
             info!(session_id = %self.id, peer_session = %owner.session_id(), %local_leg, %remote_leg,
                 room = %room.0, "Attended REFER connected existing participants across sessions");
-            self.announce_room_parties(&owner, &local_leg, &remote_leg).await;
+            self.announce_room_parties(&owner, &local_leg, &remote_leg, remote_dialog_id)
+                .await;
             Ok(())
         }.await;
         self.meta.transfer_in_progress = false;
@@ -1637,12 +1638,33 @@ impl SipSession {
         ))
     }
 
+    /// Send an in-dialog SIP UPDATE request to the dialog identified by
+    /// `leg_id` in the background. A party that does not accept the UPDATE
+    /// keeps its call unaffected.
+    pub(super) fn handle_send_update(
+        &self,
+        leg_id: LegId,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) {
+        let Some(dialog) = self.leg_invite_dialog(&leg_id) else {
+            debug!(session_id = %self.id, leg_id = %leg_id.0, "SendUpdate: no INVITE dialog found for leg");
+            return;
+        };
+        crate::utils::spawn(send_dialog_update(self.id.to_string(), dialog, headers, body));
+    }
+
     /// Tell the party on `dialog` who it now talks to: an in-dialog UPDATE
     /// with `P-Asserted-Identity`, which phones use for the remote party on
     /// their display (Yealink by default). Runs in the background; a party
     /// that does not take the UPDATE keeps its display and its call.
     pub(super) fn announce_connected_party(&self, dialog: InviteDialog, identity: String) {
-        crate::utils::spawn(send_connected_party(self.id.to_string(), dialog, identity));
+        crate::utils::spawn(send_dialog_update(
+            self.id.to_string(),
+            dialog,
+            vec![("P-Asserted-Identity".into(), identity)],
+            None,
+        ));
     }
 
     /// After a transfer inside this session: tell the transferee who it now
@@ -1653,6 +1675,9 @@ impl SipSession {
         transferor: &DialogId,
         target_leg: &LegId,
     ) {
+        if !self.server.proxy_config.load().send_display_update {
+            return;
+        }
         let Some(target) = self.leg_invite_dialog(target_leg) else {
             return;
         };
@@ -1689,59 +1714,73 @@ impl SipSession {
 
     /// After an attended transfer joined our `local_leg` with `remote_leg` of
     /// the `owner` session: each session tells its own party who is on the
-    /// other side.
+    /// other side via `SendUpdate`.
     async fn announce_room_parties(
         &self,
         owner: &super::SipSessionHandle,
         local_leg: &LegId,
         remote_leg: &LegId,
+        remote_dialog_id: Option<DialogId>,
     ) {
+        if !self.server.proxy_config.load().send_display_update {
+            return;
+        }
         let local_dialog = self.leg_invite_dialog(local_leg);
-        let identity = match &local_dialog {
+        if let Some(local_identity) = match &local_dialog {
             Some(dialog) => self.party_identity(dialog).await,
             None => None,
-        };
-        let (reply, remote_identity) = oneshot::channel();
-        if let Err(error) = owner.send_command(CallCommand::AnnounceConnectedParty {
-            leg_id: remote_leg.clone(),
-            identity,
-            reply,
-        }) {
-            warn!(session_id = %self.id, %error, "Cannot ask the transfer partner for its party");
-            return;
+        } {
+            if let Err(error) = owner.send_command(CallCommand::SendUpdate {
+                leg_id: remote_leg.clone(),
+                headers: vec![("P-Asserted-Identity".into(), local_identity)],
+                body: None,
+            }) {
+                warn!(
+                    session_id = %self.id,
+                    %error,
+                    "Cannot send connected-party UPDATE to transfer partner"
+                );
+            }
         }
         let Some(local_dialog) = local_dialog else {
             return;
         };
-        let session_id = self.id.to_string();
-        crate::utils::spawn(async move {
-            match tokio::time::timeout(Duration::from_secs(5), remote_identity).await {
-                Ok(Ok(Some(identity))) => {
-                    send_connected_party(session_id, local_dialog, identity).await
-                }
-                _ => debug!(%session_id, "Transfer partner named no party to announce"),
+        let remote_dialog = remote_dialog_id.and_then(|id| {
+            match self.server.dialog_layer.get_dialog(&id) {
+                Some(Dialog::Invite(dialog)) => Some(dialog),
+                _ => None,
             }
         });
+        if let Some(remote_dialog) = remote_dialog {
+            if let Some(remote_identity) = self.party_identity(&remote_dialog).await {
+                self.announce_connected_party(local_dialog, remote_identity);
+            }
+        }
     }
 }
 
-async fn send_connected_party(session_id: String, dialog: InviteDialog, identity: String) {
-    let headers = vec![rsipstack::sip::Header::Other(
-        "P-Asserted-Identity".into(),
-        identity.clone(),
-    )];
-    match dialog.update(Some(headers), None).await {
+async fn send_dialog_update(
+    session_id: String,
+    dialog: InviteDialog,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+) {
+    let sip_headers = headers
+        .into_iter()
+        .map(|(name, value)| rsipstack::sip::Header::Other(name, value))
+        .collect();
+    match dialog.update(Some(sip_headers), body).await {
         Ok(Some(response)) => {
-            info!(%session_id, dialog = %dialog.id(), %identity,
-                status = %response.status_code, "Sent connected party after transfer");
+            info!(%session_id, dialog = %dialog.id(),
+                status = %response.status_code, "Sent in-dialog UPDATE");
         }
         Ok(None) => {
             debug!(%session_id, dialog = %dialog.id(),
-                "Connected party not sent: dialog not established");
+                "In-dialog UPDATE not sent: dialog not established");
         }
         Err(error) => {
             warn!(%session_id, dialog = %dialog.id(), %error,
-                "Failed to send connected party after transfer");
+                "Failed to send in-dialog UPDATE");
         }
     }
 }
