@@ -13,6 +13,45 @@ All call control is externalized via HTTP/WebSocket/Webhook — routing, media c
 
 ---
 
+## Native group chat for Linphone
+
+The `native-text-rooms` branch lets RustPBX host SIP group chats without a
+separate Flexisip service. The text conference factory shares the SIP listener
+with calls and direct messages. Enable it with its own SIP URI.
+
+| Feature | How it works |
+|---|---|
+| Group creation | The text factory allocates a room and redirects Linphone to its SIP address. |
+| Membership | The room creator can add and remove local extensions. Connected devices receive a refreshed member list. |
+| Offline replay | RustPBX keeps the last 32 accepted group messages and replays eligible messages when the device subscribes again. |
+| Multiple receiving devices | Each registered device receives its own delivery. RustPBX tracks acknowledgments using the SIP instance ID when available. |
+| Persistence | A file on persistent storage keeps room addresses, subjects, members, recent messages, and delivery acknowledgments across restarts. |
+| Laura on `1002` | If the reply webhook is configured for `1002`, add the extension to a room and send `@Laura say hello`. |
+
+### Enable the text conference factory
+
+Build or deploy this branch, then set these environment variables on the
+RustPBX process. Replace the example host and port with the SIP address used
+by your Linphone accounts.
+
+```dotenv
+RUSTPBX_TEXT_CONFERENCE_FACTORY=sip:text-factory@pbx.example.net:5060
+RUSTPBX_TEXT_ROOMS_FILE=/app/data/text-rooms.json
+```
+
+Mount `/app/data` on persistent storage, ensure it is writable, and use one
+RustPBX process per room file. Set the **text conference factory** on the
+Linphone SIP account to the same factory URI, then create a group with local
+extensions. Groups created by an older in-memory build must be recreated
+after upgrading.
+
+The isolated NUC test verified room creation, owner-only membership changes,
+membership updates on two contacts, replay to two devices after an offline
+period, and room reload after restart. Offline replay requires the device to
+know and subscribe to the room. Sender-side history sync and mobile push are
+outside this branch's current support. See the
+[native text room guide](docs/native_text_rooms.md) for details.
+
 ## Quick Start
 
 ### Option 1: Docker (recommended)
