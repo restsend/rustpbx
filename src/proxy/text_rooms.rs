@@ -78,7 +78,7 @@ fn factory_match(uri: &Uri, factory: &Uri) -> bool {
 
 fn room_key(uri: &Uri, factory: &Uri) -> Option<String> {
     let user = uri.user()?;
-    (uri.host_with_port == factory.host_with_port && user.starts_with("chat-"))
+    (uri.host_with_port == factory.host_with_port && user.starts_with("chat-") && !factory_match(uri, factory))
         .then(|| user.to_owned())
 }
 
