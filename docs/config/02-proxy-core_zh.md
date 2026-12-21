@@ -468,8 +468,14 @@ uri_reject_malformed = false
 [proxy.emergency]
 enabled = true
 numbers = ["110", "119", "120", "122", "911", "999"]
-emergency_trunk = "pstn-trunk"
+emergency_trunk = "sip:emergency@sbc.example.com"
 ```
+
+- 只有完整的被叫号码在 `numbers` 中才匹配。`0112` 或分机 `6120` 之类的号码不匹配。
+- `numbers` 优先于分机：号码在列表中的分机无法再被拨打。
+- 只检查来自分机的呼叫。来自中继、拨打这些号码的呼叫按正常路由处理，不会被送回中继。
+- `emergency_trunk` 是 SIP URI，不是中继名称。所有匹配的呼叫都会送往该 URI，不会附加所拨号码。
+- 如果拨外线需要前缀，请同时列出带前缀的号码，例如 `"0110"`。如需保留所拨号码或去掉前缀，请改用[路由](04-routing_zh.md)。
 
 ## 身份与隐私
 

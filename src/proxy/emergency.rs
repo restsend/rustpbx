@@ -1,4 +1,4 @@
-use crate::call::{DialStrategy, Dialplan, DialplanFlow, Location};
+use crate::call::{DialDirection, DialStrategy, Dialplan, DialplanFlow, Location};
 use crate::config::EmergencyConfig;
 use crate::proxy::call::{DialplanInspector, DialplanVerdict};
 use arc_swap::ArcSwap;
@@ -48,6 +48,12 @@ impl DialplanInspector for EmergencyInspector {
             return DialplanVerdict::Continue(dialplan);
         }
 
+        // Only calls from extensions are emergency calls. A call from a trunk
+        // to an emergency number must not be sent back out.
+        if matches!(dialplan.direction, DialDirection::Inbound) {
+            return DialplanVerdict::Continue(dialplan);
+        }
+
         let callee = match original.to_header() {
             Ok(to) => match to.uri() {
                 Ok(uri) => uri.user().unwrap_or_default().to_string(),
@@ -56,7 +62,9 @@ impl DialplanInspector for EmergencyInspector {
             Err(_) => return DialplanVerdict::Continue(dialplan),
         };
 
-        if cfg.numbers.iter().any(|n| callee.contains(n.as_str())) {
+        // Whole number only: "030 23125112" or extension 6120 merely contain an
+        // emergency number and must keep their normal route.
+        if cfg.numbers.contains(&callee) {
             info!(
                 "Emergency call detected: callee={}, routing to trunk {}",
                 callee, cfg.emergency_trunk
@@ -180,7 +188,7 @@ mod tests {
     async fn test_emergency_matches_911() {
         let inspector = EmergencyInspector::new(make_cfg(true, &["911", "999"], "sip:emg@pbx.com"));
         let req = emg_request("911");
-        let dp = Dialplan::new("s".into(), req.clone(), crate::call::DialDirection::Inbound);
+        let dp = Dialplan::new("s".into(), req.clone(), DialDirection::Outbound);
         let r = inspector
             .inspect_dialplan(dp, &Default::default(), &req)
             .await;
@@ -202,7 +210,7 @@ mod tests {
     async fn test_emergency_no_match() {
         let inspector = EmergencyInspector::new(make_cfg(true, &["911"], "sip:emg@pbx.com"));
         let req = emg_request("14085551234");
-        let dp = Dialplan::new("s".into(), req.clone(), crate::call::DialDirection::Inbound);
+        let dp = Dialplan::new("s".into(), req.clone(), DialDirection::Outbound);
         let r = inspector
             .inspect_dialplan(dp, &Default::default(), &req)
             .await;
@@ -210,11 +218,103 @@ mod tests {
         assert!(empty_targets(&r.flow));
     }
 
+    /// Trunk the inspector redirected a call to `callee` to, if it did.
+    async fn redirected_to(cfg: Option<EmergencyConfig>, callee: &str) -> Option<String> {
+        let inspector = EmergencyInspector::new(cfg);
+        let req = emg_request(callee);
+        let dp = Dialplan::new(
+            "s".into(),
+            req.clone(),
+            crate::call::DialDirection::Outbound,
+        );
+        let verdict = inspector
+            .inspect_dialplan(dp, &Default::default(), &req)
+            .await;
+        match extract_dp(verdict).flow {
+            DialplanFlow::Targets(DialStrategy::Sequential(targets)) => {
+                targets.first().map(|t| t.location.aor.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// The config an operator gets who leaves `numbers` out.
+    fn default_cfg() -> Option<EmergencyConfig> {
+        let cfg = toml::from_str("enabled = true\nemergency_trunk = \"sip:emg@pbx.com\"")
+            .expect("numbers are optional");
+        Some(cfg)
+    }
+
+    #[tokio::test]
+    async fn default_numbers_match_exactly() {
+        let numbers = default_cfg().unwrap().numbers;
+        assert_eq!(numbers, ["110", "119", "120", "122", "911", "999"]);
+
+        for number in &numbers {
+            assert_eq!(
+                redirected_to(default_cfg(), number).await.as_deref(),
+                Some("sip:emg@pbx.com"),
+                "{number} is an emergency number"
+            );
+            for longer in [
+                format!("0{number}"),
+                format!("6{number}"),
+                format!("{number}0"),
+                format!("00{number}"),
+                format!("03023125{number}"),
+                format!("+493023125{number}"),
+            ] {
+                assert_eq!(
+                    redirected_to(default_cfg(), &longer).await,
+                    None,
+                    "{longer} only contains {number}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_from_a_trunk_are_never_redirected() {
+        let inspector = EmergencyInspector::new(default_cfg());
+        for (direction, expected) in [
+            (DialDirection::Inbound, None),
+            (DialDirection::Outbound, Some("sip:emg@pbx.com")),
+            (DialDirection::Internal, Some("sip:emg@pbx.com")),
+        ] {
+            let req = emg_request("110");
+            let dp = Dialplan::new("s".into(), req.clone(), direction);
+            let verdict = inspector
+                .inspect_dialplan(dp, &Default::default(), &req)
+                .await;
+            let target = match extract_dp(verdict).flow {
+                DialplanFlow::Targets(DialStrategy::Sequential(targets)) => {
+                    targets.first().map(|t| t.location.aor.to_string())
+                }
+                _ => None,
+            };
+            assert_eq!(target.as_deref(), expected, "{direction}");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_and_empty_numbers_do_not_match() {
+        for callee in ["", "1", "11", "12"] {
+            assert_eq!(
+                redirected_to(default_cfg(), callee).await,
+                None,
+                "{callee:?}"
+            );
+        }
+        // A stray empty entry used to match every call.
+        let cfg = make_cfg(true, &[""], "sip:emg@pbx.com");
+        assert_eq!(redirected_to(cfg, "1001").await, None);
+    }
+
     #[tokio::test]
     async fn test_emergency_disabled() {
         let inspector = EmergencyInspector::new(make_cfg(false, &["911"], "sip:t@c.com"));
         let req = emg_request("911");
-        let dp = Dialplan::new("s".into(), req.clone(), crate::call::DialDirection::Inbound);
+        let dp = Dialplan::new("s".into(), req.clone(), DialDirection::Outbound);
         let r = inspector
             .inspect_dialplan(dp, &Default::default(), &req)
             .await;
@@ -226,7 +326,7 @@ mod tests {
     async fn test_emergency_no_config() {
         let inspector = EmergencyInspector::new(None);
         let req = emg_request("911");
-        let dp = Dialplan::new("s".into(), req.clone(), crate::call::DialDirection::Inbound);
+        let dp = Dialplan::new("s".into(), req.clone(), DialDirection::Outbound);
         let r = inspector
             .inspect_dialplan(dp, &Default::default(), &req)
             .await;
@@ -239,7 +339,7 @@ mod tests {
         let inspector = EmergencyInspector::new(make_cfg(true, &["911"], "sip:t@c.com"));
         let mut req = emg_request("911");
         req.method = rsipstack::sip::Method::Register;
-        let dp = Dialplan::new("s".into(), req.clone(), crate::call::DialDirection::Inbound);
+        let dp = Dialplan::new("s".into(), req.clone(), DialDirection::Outbound);
         let r = inspector
             .inspect_dialplan(dp, &Default::default(), &req)
             .await;
