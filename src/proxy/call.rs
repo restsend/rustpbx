@@ -4596,4 +4596,199 @@ mod tests {
         assert_eq!(d(false, false, false, true, false), Some(DialDirection::Inbound));
         assert_eq!(d(false, false, false, false, false), None);
     }
+
+    /// Regression matrix for the 2026-12-22 pre-prod incident (external trunk
+    /// caller ID colliding with a local extension in `ExtensionUserBackend`).
+    #[tokio::test]
+    async fn extension_backend_trunk_inbound_not_hijacked_by_same_number_extension() {
+        use crate::models::{department, extension, extension_department};
+        use crate::proxy::routing::{DestConfig, RouteAction, RouteRule, TrunkConfig};
+        use crate::proxy::server::SipServerBuilder;
+        use crate::proxy::user_extension::ExtensionUserBackend;
+        use sea_orm::{ActiveModelTrait, Database, Set};
+        use sea_orm_migration::{MigrationTrait, SchemaManager};
+
+        // Real SQLite ExtensionUserBackend (matches production shared-DB setup).
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let manager = SchemaManager::new(&db);
+        department::Migration.up(&manager).await.unwrap();
+        extension::Migration.up(&manager).await.unwrap();
+        extension_department::Migration.up(&manager).await.unwrap();
+
+        // Pre-existing local agent extension 1002.
+        extension::ActiveModel {
+            extension: Set("1002".to_string()),
+            sip_password: Set(Some("secret".to_string())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let mut proxy_config = ProxyConfig::default();
+        proxy_config.addr = "127.0.0.1".to_string();
+        proxy_config.udp_port = Some(portpicker::pick_unused_port().unwrap_or(0));
+        proxy_config.realms = Some(vec!["pbx.example.test".to_string()]);
+        proxy_config.trunks.insert(
+            "trunk-38".to_string(),
+            TrunkConfig {
+                dest: "sip:1.2.3.4:5060".to_string(),
+                ..Default::default()
+            },
+        );
+        proxy_config.trunks.insert(
+            "outbound-trunk".to_string(),
+            TrunkConfig {
+                dest: "sip:5.6.7.8:5060".to_string(),
+                ..Default::default()
+            },
+        );
+        proxy_config.routes = Some(vec![
+            RouteRule {
+                name: "inbound-ivr-route".to_string(),
+                source_trunks: vec!["trunk-38".to_string()],
+                action: RouteAction {
+                    dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            RouteRule {
+                name: "outbound-default".to_string(),
+                action: RouteAction {
+                    dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        let config = Arc::new(proxy_config);
+        let server = SipServerBuilder::new(config.clone())
+            // ttl = 0 so newly inserted extensions are visible immediately.
+            .with_user_backend(Box::new(ExtensionUserBackend::new(db.clone(), 0, None)))
+            .build()
+            .await
+            .unwrap();
+        let server_ref = server.inner.clone();
+        // Register local extension 1002 so direct calls to 1002 succeed.
+        server_ref
+            .locator
+            .register("1002", Some("pbx.example.test"), Location {
+                aor: "sip:1002@phone.invalid".parse().unwrap(),
+                expires: 3600,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let module = CallModule::new(config, server_ref.clone());
+
+        let make_invite = |from_user: &str, from_host: &str, to_uri: &str| {
+            let mut req = crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                from_user,
+                None,
+                from_host,
+                None,
+            );
+            let uri: rsipstack::sip::Uri = to_uri.parse().unwrap();
+            req.uri = uri.clone();
+            replace_to_header(&mut req, uri);
+            req
+        };
+
+        let trunk_cookie = || {
+            let cookie = TransactionCookie::default();
+            cookie.insert_extension(TrunkContext {
+                id: Some(38),
+                name: "trunk-38".to_string(),
+                did_numbers: vec![],
+            });
+            cookie
+        };
+
+        // Step 1: External trunk inbound, NO extension 900001 -> Inbound.
+        {
+            let req = make_invite("900001", "external.example.test", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 2: Create extension 900001 (unregistered), same external trunk inbound -> Inbound.
+        extension::ActiveModel {
+            extension: Set("900001".to_string()),
+            sip_password: Set(Some("secret".to_string())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        {
+            let req = make_invite("900001", "external.example.test", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 3: Register extension 900001 on another terminal, still external trunk inbound -> Inbound.
+        server_ref
+            .locator
+            .register("900001", Some("pbx.example.test"), Location {
+                aor: "sip:900001@other-phone.invalid".parse().unwrap(),
+                expires: 3600,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let req = make_invite("900001", "external.example.test", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 4: External trunk inbound with same-number caller dialing local extension 1002 -> Inbound (not Internal).
+        {
+            let req = make_invite("900001", "external.example.test", "sip:1002@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 5: Authenticated agent 900001 dialing external number (arbitrary From host, even with shared trunk) -> Outbound.
+        {
+            let cookie = trunk_cookie();
+            cookie.insert_extension(crate::call::cookie::AuthenticatedSipUser);
+            let req = make_invite("900001", "phone.lan", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Outbound);
+        }
+
+        // Step 6: Authenticated agent 900001 dialing local extension 1002 -> Internal.
+        {
+            let cookie = TransactionCookie::default();
+            cookie.insert_extension(crate::call::cookie::AuthenticatedSipUser);
+            let req = make_invite("900001", "phone.lan", "sip:1002@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Internal);
+        }
+
+        // Step 7: Unauthenticated external-to-external INVITE spoofing 900001 -> 403 Forbidden.
+        {
+            let cookie = TransactionCookie::default();
+            let req = make_invite("900001", "attacker.example.test", "sip:700001@other.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let err = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap_err();
+            assert_eq!(err.status, Some(rsipstack::sip::StatusCode::Forbidden));
+        }
+    }
 }
