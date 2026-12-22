@@ -830,6 +830,26 @@ impl CallModule {
                 .with_volume_stats(rtp.volume_stats.clone())
         };
 
+        // Direction classification — 3 clean layers:
+        // 1. Authenticated local user -> Internal (callee local/cluster) or Outbound.
+        // 2. Recognized trunk         -> Inbound.
+        // 3. Unauthenticated fallback -> From/To realms (cluster peers, guests, 403 open-relay).
+        let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
+        let auth_realm = cookie
+            .get_user()
+            .and_then(|u| u.realm)
+            .or_else(|| caller.realm.clone());
+        let caller_is_authenticated_user = cookie
+            .get_extension::<crate::call::cookie::AuthenticatedSipUser>()
+            .is_some()
+            && self
+                .inner
+                .server
+                .user_backend
+                .get_user(caller.username.as_str(), auth_realm.as_deref(), Some(original))
+                .await
+                .map(|user| user.is_some_and(|u| u.enabled))
+                .unwrap_or(false);
         let caller_is_same_realm = self
             .inner
             .server
@@ -837,45 +857,8 @@ impl CallModule {
             .await;
         let callee_is_same_realm = self.inner.server.is_same_realm(&callee_realm).await;
 
-        let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
-
-        // Registration-identity first (prd-cc 2026-12-20): the direction is
-        // judged from the caller's identity, not the From host.
-        // caller_is_same_realm is left untouched — it feeds routing decisions
-        // beyond the direction label.
-        let caller_is_local_user = !caller_is_same_realm
-            && self
-                .inner
-                .server
-                .user_backend
-                .get_user(
-                    caller.username.as_str(),
-                    None,
-                    Some(original),
-                )
-                .await
-                .map(|user| user.is_some())
-                .unwrap_or(false);
-        let callee_is_local_user = if caller_is_local_user {
-            self.inner
-                .server
-                .user_backend
-                .get_user(
-                    callee_uri.user().unwrap_or_default(),
-                    None,
-                    Some(original),
-                )
-                .await
-                .map(|user| user.is_some())
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        // The callee lookups stay lazy — only this branch needs them.
-        let untrusted_resolution = if !caller_is_local_user
-            && caller_is_same_realm
-            && callee_is_same_realm
-            && !is_from_trunk
+        let (callee_is_local_user, callee_display) = if caller_is_authenticated_user
+            || (!is_from_trunk && caller_is_same_realm && callee_is_same_realm)
         {
             match self
                 .inner
@@ -888,32 +871,25 @@ impl CallModule {
                 )
                 .await
             {
+                Ok(Some(user)) => (true, user.display_name),
                 Ok(None) => {
-                    // User not found locally — check if the callee is
-                    // registered on a cluster peer.
                     let in_cluster = matches!(
                         self.inner.server.locator.lookup(&callee_uri).await,
                         Ok(locs) if !locs.is_empty()
                     );
-                    Some(UntrustedCalleeResolution::ResolvedOutsideLocal(in_cluster))
+                    (in_cluster, None)
                 }
-                Ok(Some(user)) => Some(UntrustedCalleeResolution::LocalUser(user.display_name)),
-                Err(_) => Some(UntrustedCalleeResolution::LookupFailed),
+                Err(_) => (true, None),
             }
         } else {
-            None
-        };
-        let callee_display = match &untrusted_resolution {
-            Some(UntrustedCalleeResolution::LocalUser(Some(display))) => Some(display.clone()),
-            _ => None,
+            (false, None)
         };
         let direction = dial_direction_from(
-            caller_is_local_user,
+            caller_is_authenticated_user,
             callee_is_local_user,
             caller_is_same_realm,
             callee_is_same_realm,
             is_from_trunk,
-            untrusted_resolution,
         );
         let Some(direction) = direction else {
             warn!(dialog_id, caller_realm = ?caller.realm, callee_realm, "Both caller and callee are external realm, reject");
@@ -3763,58 +3739,31 @@ impl ProxyModule for CallModule {
     }
 }
 
-/// Resolution of the same-realm untrusted callee lookup (the only branch
-/// that needs extra lookups — they stay lazy at the call site).
-enum UntrustedCalleeResolution {
-    /// Found in the local user backend; carries the display name for the
-    /// CalleeDisplayName extension.
-    LocalUser(Option<String>),
-    /// Not in the local backend; the bool is "found on a cluster peer".
-    ResolvedOutsideLocal(bool),
-    /// The user-backend lookup errored — treated as found-locally (the
-    /// historical arm shape: `res => Internal`).
-    LookupFailed,
-}
-
-/// Pure dial-direction decision table (R4 anchor); None = reject.
+/// Pure dial-direction decision table (R4 anchor); None = reject (403).
 fn dial_direction_from(
-    caller_local_user: bool,
+    caller_authenticated_user: bool,
     callee_local_user: bool,
     caller_same_realm: bool,
     callee_same_realm: bool,
     is_from_trunk: bool,
-    untrusted_resolution: Option<UntrustedCalleeResolution>,
 ) -> Option<DialDirection> {
-    use UntrustedCalleeResolution::*;
-    if caller_local_user && callee_local_user {
-        Some(DialDirection::Internal)
-    } else if caller_local_user {
-        Some(DialDirection::Outbound)
-    } else if caller_same_realm && callee_same_realm && !is_from_trunk {
-        debug_assert!(
-            untrusted_resolution.is_some(),
-            "the lazy lookup must be computed for this branch"
-        );
-        match untrusted_resolution {
-            Some(LocalUser(_)) | Some(LookupFailed) => Some(DialDirection::Internal),
-            Some(ResolvedOutsideLocal(in_cluster)) => {
-                if in_cluster {
-                    Some(DialDirection::Internal)
-                } else {
-                    Some(DialDirection::Outbound)
-                }
-            }
-            None => Some(DialDirection::Outbound),
-        }
-    } else if caller_same_realm && callee_same_realm {
-        Some(DialDirection::Outbound)
-    } else if caller_same_realm && !callee_same_realm {
-        Some(DialDirection::Outbound)
-    } else if !caller_same_realm && callee_same_realm {
-        Some(DialDirection::Inbound)
+    if caller_authenticated_user {
+        Some(if callee_local_user {
+            DialDirection::Internal
+        } else {
+            DialDirection::Outbound
+        })
     } else if is_from_trunk {
-        // A call from a trusted trunk may reach an internal destination even
-        // when the caller realm does not match (no external-to-external).
+        Some(DialDirection::Inbound)
+    } else if caller_same_realm && callee_same_realm {
+        Some(if callee_local_user {
+            DialDirection::Internal
+        } else {
+            DialDirection::Outbound
+        })
+    } else if caller_same_realm {
+        Some(DialDirection::Outbound)
+    } else if callee_same_realm {
         Some(DialDirection::Inbound)
     } else {
         None
@@ -6803,50 +6752,215 @@ mod tests {
     /// reachability shape, docs/reporting.md "registration identity first").
     #[test]
     fn dial_direction_table_covers_every_shape() {
-        use UntrustedCalleeResolution::*;
-        let d = |caller_local: bool,
-                 callee_local: bool,
-                 caller_same: bool,
-                 callee_same: bool,
-                 trunk: bool,
-                 res: Option<UntrustedCalleeResolution>| {
-            dial_direction_from(caller_local, callee_local, caller_same, callee_same, trunk, res)
+        let d = dial_direction_from;
+        // 1. Authenticated local user -> Internal if callee local, else Outbound.
+        assert_eq!(d(true, true, false, false, false), Some(DialDirection::Internal));
+        assert_eq!(d(true, false, false, true, false), Some(DialDirection::Outbound));
+        assert_eq!(d(true, false, true, true, true), Some(DialDirection::Outbound));
+        // 2. Recognized trunk -> Inbound regardless of URI realms.
+        assert_eq!(d(false, false, true, true, true), Some(DialDirection::Inbound));
+        assert_eq!(d(false, false, false, true, true), Some(DialDirection::Inbound));
+        assert_eq!(d(false, false, false, false, true), Some(DialDirection::Inbound));
+        // 3. Unauthenticated fallback -> From/To realms.
+        assert_eq!(d(false, true, true, true, false), Some(DialDirection::Internal));
+        assert_eq!(d(false, false, true, true, false), Some(DialDirection::Outbound));
+        assert_eq!(d(false, false, true, false, false), Some(DialDirection::Outbound));
+        assert_eq!(d(false, false, false, true, false), Some(DialDirection::Inbound));
+        assert_eq!(d(false, false, false, false, false), None);
+    }
+
+    /// Regression matrix for the 2026-12-22 pre-prod incident (external trunk
+    /// caller ID colliding with a local extension in `ExtensionUserBackend`).
+    #[tokio::test]
+    async fn extension_backend_trunk_inbound_not_hijacked_by_same_number_extension() {
+        use crate::models::{department, extension, extension_department};
+        use crate::proxy::routing::{DestConfig, RouteAction, RouteRule, TrunkConfig};
+        use crate::proxy::server::SipServerBuilder;
+        use crate::proxy::user_extension::ExtensionUserBackend;
+        use sea_orm::{ActiveModelTrait, Database, Set};
+        use sea_orm_migration::{MigrationTrait, SchemaManager};
+
+        // Real SQLite ExtensionUserBackend (matches production shared-DB setup).
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let manager = SchemaManager::new(&db);
+        department::Migration.up(&manager).await.unwrap();
+        extension::Migration.up(&manager).await.unwrap();
+        extension_department::Migration.up(&manager).await.unwrap();
+
+        // Pre-existing local agent extension 1002.
+        extension::ActiveModel {
+            extension: Set("1002".to_string()),
+            sip_password: Set(Some("secret".to_string())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let mut proxy_config = ProxyConfig::default();
+        proxy_config.addr = "127.0.0.1".to_string();
+        proxy_config.udp_port = Some(portpicker::pick_unused_port().unwrap_or(0));
+        proxy_config.realms = Some(vec!["pbx.example.test".to_string()]);
+        proxy_config.trunks.insert(
+            "trunk-38".to_string(),
+            TrunkConfig {
+                dest: "sip:1.2.3.4:5060".to_string(),
+                ..Default::default()
+            },
+        );
+        proxy_config.trunks.insert(
+            "outbound-trunk".to_string(),
+            TrunkConfig {
+                dest: "sip:5.6.7.8:5060".to_string(),
+                ..Default::default()
+            },
+        );
+        proxy_config.routes = Some(vec![
+            RouteRule {
+                name: "inbound-ivr-route".to_string(),
+                source_trunks: vec!["trunk-38".to_string()],
+                action: RouteAction {
+                    dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            RouteRule {
+                name: "outbound-default".to_string(),
+                action: RouteAction {
+                    dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        let config = Arc::new(proxy_config);
+        let server = SipServerBuilder::new(config.clone())
+            // ttl = 0 so newly inserted extensions are visible immediately.
+            .with_user_backend(Box::new(ExtensionUserBackend::new(db.clone(), 0, None)))
+            .build()
+            .await
+            .unwrap();
+        let server_ref = server.inner.clone();
+        // Register local extension 1002 so direct calls to 1002 succeed.
+        server_ref
+            .locator
+            .register("1002", Some("pbx.example.test"), Location {
+                aor: "sip:1002@phone.invalid".parse().unwrap(),
+                expires: 3600,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let module = CallModule::new(config, server_ref.clone());
+
+        let make_invite = |from_user: &str, from_host: &str, to_uri: &str| {
+            let mut req = crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                from_user,
+                None,
+                from_host,
+                None,
+            );
+            let uri: rsipstack::sip::Uri = to_uri.parse().unwrap();
+            req.uri = uri.clone();
+            replace_to_header(&mut req, uri);
+            req
         };
-        // Registered local user → registered local user: internal.
-        assert_eq!(d(true, true, false, false, false, None), Some(DialDirection::Internal));
-        // Registered local user dialling out (From host arbitrary): outbound.
-        assert_eq!(d(true, false, false, true, false, None), Some(DialDirection::Outbound));
-        assert_eq!(d(true, false, true, true, true, None), Some(DialDirection::Outbound));
-        // Same-realm pair (no trunk): a local user → internal; not local but
-        // in the cluster → internal; neither → outbound; lookup failure →
-        // internal (the historical arm's shape).
-        assert_eq!(
-            d(false, false, true, true, false, Some(LocalUser(None))),
-            Some(DialDirection::Internal)
-        );
-        assert_eq!(
-            d(false, false, true, true, false, Some(ResolvedOutsideLocal(true))),
-            Some(DialDirection::Internal)
-        );
-        assert_eq!(
-            d(false, false, true, true, false, Some(ResolvedOutsideLocal(false))),
-            Some(DialDirection::Outbound)
-        );
-        assert_eq!(
-            d(false, false, true, true, false, Some(LookupFailed)),
-            Some(DialDirection::Internal)
-        );
-        // Same-realm pair but arriving via trunk: outbound.
-        assert_eq!(d(false, false, true, true, true, None), Some(DialDirection::Outbound));
-        // Same-realm caller → other-realm callee: outbound.
-        assert_eq!(d(false, false, true, false, false, None), Some(DialDirection::Outbound));
-        // External caller → same-realm callee: inbound (the module/trunk
-        // entry shape, R7/R8).
-        assert_eq!(d(false, false, false, true, false, None), Some(DialDirection::Inbound));
-        assert_eq!(d(false, false, false, true, true, None), Some(DialDirection::Inbound));
-        // Both external: trunk admits inbound, otherwise refused
-        // (None = Forbidden).
-        assert_eq!(d(false, false, false, false, true, None), Some(DialDirection::Inbound));
-        assert_eq!(d(false, false, false, false, false, None), None);
+
+        let trunk_cookie = || {
+            let cookie = TransactionCookie::default();
+            cookie.insert_extension(TrunkContext {
+                id: Some(38),
+                name: "trunk-38".to_string(),
+                did_numbers: vec![],
+            });
+            cookie
+        };
+
+        // Step 1: External trunk inbound, NO extension 900001 -> Inbound.
+        {
+            let req = make_invite("900001", "external.example.test", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 2: Create extension 900001 (unregistered), same external trunk inbound -> Inbound.
+        extension::ActiveModel {
+            extension: Set("900001".to_string()),
+            sip_password: Set(Some("secret".to_string())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        {
+            let req = make_invite("900001", "external.example.test", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 3: Register extension 900001 on another terminal, still external trunk inbound -> Inbound.
+        server_ref
+            .locator
+            .register("900001", Some("pbx.example.test"), Location {
+                aor: "sip:900001@other-phone.invalid".parse().unwrap(),
+                expires: 3600,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let req = make_invite("900001", "external.example.test", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 4: External trunk inbound with same-number caller dialing local extension 1002 -> Inbound (not Internal).
+        {
+            let req = make_invite("900001", "external.example.test", "sip:1002@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 5: Authenticated agent 900001 dialing external number (arbitrary From host, even with shared trunk) -> Outbound.
+        {
+            let cookie = trunk_cookie();
+            cookie.insert_extension(crate::call::cookie::AuthenticatedSipUser);
+            let req = make_invite("900001", "phone.lan", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Outbound);
+        }
+
+        // Step 6: Authenticated agent 900001 dialing local extension 1002 -> Internal.
+        {
+            let cookie = TransactionCookie::default();
+            cookie.insert_extension(crate::call::cookie::AuthenticatedSipUser);
+            let req = make_invite("900001", "phone.lan", "sip:1002@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Internal);
+        }
+
+        // Step 7: Unauthenticated external-to-external INVITE spoofing 900001 -> 403 Forbidden.
+        {
+            let cookie = TransactionCookie::default();
+            let req = make_invite("900001", "attacker.example.test", "sip:700001@other.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let err = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap_err();
+            assert_eq!(err.status, Some(rsipstack::sip::StatusCode::Forbidden));
+        }
     }
 }
