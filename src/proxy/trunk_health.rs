@@ -435,6 +435,7 @@ pub async fn snapshot(states: &HealthStateMap) -> Vec<TrunkHealthState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dashmap::DashMap;
     use portpicker::pick_unused_port;
     use rsipstack::{
         EndpointBuilder,
@@ -554,9 +555,20 @@ mod tests {
         }
     }
 
-    /// Shared mutable trunks for test: use std::sync::Mutex (not tokio)
-    /// because `spawn_health_loop` calls the closure from within tokio context.
-    type TestTrunks = std::sync::Mutex<HashMap<String, TrunkConfig>>;
+    /// Shared mutable trunks for test (DashMap: sync access from the health
+    /// loop closure running inside the tokio context).
+    type TestTrunks = DashMap<String, TrunkConfig>;
+
+    fn new_test_trunks(map: HashMap<String, TrunkConfig>) -> Arc<TestTrunks> {
+        Arc::new(map.into_iter().collect())
+    }
+
+    fn snapshot_trunks(trunks: &Arc<TestTrunks>) -> HashMap<String, TrunkConfig> {
+        trunks
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect()
+    }
 
     // ── dest_name tests ─────────────────────────────────────────────────────
 
@@ -704,10 +716,10 @@ mod tests {
         let trunk = make_trunk(&responder.addr(), false, 1, 3);
         let cancel = CancellationToken::new();
 
-        let trunks = Arc::new(TestTrunks::new(HashMap::from([("test".into(), trunk)])));
+        let trunks = new_test_trunks(HashMap::from([("test".into(), trunk)]));
         let trunks_fn = {
             let t = trunks.clone();
-            move || t.lock().unwrap().clone()
+            move || snapshot_trunks(&t)
         };
 
         spawn_health_loop(
@@ -740,10 +752,10 @@ mod tests {
         let trunk = make_trunk(&dest, false, 1, 2);
         let cancel = CancellationToken::new();
 
-        let trunks = Arc::new(TestTrunks::new(HashMap::from([("test".into(), trunk)])));
+        let trunks = new_test_trunks(HashMap::from([("test".into(), trunk)]));
         let trunks_fn = {
             let t = trunks.clone();
-            move || t.lock().unwrap().clone()
+            move || snapshot_trunks(&t)
         };
 
         spawn_health_loop_with_timeout(
@@ -782,10 +794,10 @@ mod tests {
         let trunk = make_trunk(&format!("127.0.0.1:{port}"), false, 1, 2);
         let cancel = CancellationToken::new();
 
-        let trunks = Arc::new(TestTrunks::new(HashMap::from([("test".into(), trunk)])));
+        let trunks = new_test_trunks(HashMap::from([("test".into(), trunk)]));
         let trunks_fn = {
             let t = trunks.clone();
-            move || t.lock().unwrap().clone()
+            move || snapshot_trunks(&t)
         };
 
         spawn_health_loop_with_timeout(
@@ -826,10 +838,10 @@ mod tests {
         let trunk = make_trunk(&dest, false, 1, 5);
         let cancel = CancellationToken::new();
 
-        let trunks = Arc::new(TestTrunks::new(HashMap::from([("test".into(), trunk)])));
+        let trunks = new_test_trunks(HashMap::from([("test".into(), trunk)]));
         let trunks_fn = {
             let t = trunks.clone();
-            move || t.lock().unwrap().clone()
+            move || snapshot_trunks(&t)
         };
 
         spawn_health_loop(
@@ -868,13 +880,13 @@ mod tests {
         trunk.inbound_hosts = vec![format!("127.0.0.1:{p2}")];
         let cancel = CancellationToken::new();
 
-        let trunks = Arc::new(TestTrunks::new(HashMap::from([(
+        let trunks = new_test_trunks(HashMap::from([(
             "test_per_ip".into(),
             trunk,
-        )])));
+        )]));
         let trunks_fn = {
             let t = trunks.clone();
-            move || t.lock().unwrap().clone()
+            move || snapshot_trunks(&t)
         };
 
         spawn_health_loop(
@@ -908,10 +920,10 @@ mod tests {
         trunk.health_check_enabled = Some(false); // explicitly disabled
         let cancel = CancellationToken::new();
 
-        let trunks = Arc::new(TestTrunks::new(HashMap::from([("disabled".into(), trunk)])));
+        let trunks = new_test_trunks(HashMap::from([("disabled".into(), trunk)]));
         let trunks_fn = {
             let t = trunks.clone();
-            move || t.lock().unwrap().clone()
+            move || snapshot_trunks(&t)
         };
 
         spawn_health_loop(
@@ -940,13 +952,13 @@ mod tests {
         let trunk_a = make_trunk(&responder.addr(), false, 1, 3);
         let cancel = CancellationToken::new();
 
-        let trunks = Arc::new(TestTrunks::new(HashMap::from([(
+        let trunks = new_test_trunks(HashMap::from([(
             "trunk_a".into(),
             trunk_a,
-        )])));
+        )]));
         let trunks_fn = {
             let t = trunks.clone();
-            move || t.lock().unwrap().clone()
+            move || snapshot_trunks(&t)
         };
 
         spawn_health_loop(
@@ -965,7 +977,8 @@ mod tests {
 
         // Simulate reload: remove trunk_a, add trunk_b
         let trunk_b = make_trunk(&responder.addr(), false, 1, 3);
-        *trunks.lock().unwrap() = HashMap::from([("trunk_b".into(), trunk_b)]);
+        trunks.clear();
+        trunks.insert("trunk_b".into(), trunk_b);
 
         // Wait for the next tick to clean up stale entries
         sleep(Duration::from_secs(2)).await;

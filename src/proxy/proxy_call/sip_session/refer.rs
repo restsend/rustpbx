@@ -648,8 +648,7 @@ impl SipSession {
                         {
                             let replaced_call_id = replaces.split(';').next().unwrap_or_default().trim().to_string();
                             if !replaced_call_id.is_empty() {
-                                let mut awaited =
-                                    self.server.relayed_refer_replacements.lock();
+                                let awaited = &self.server.relayed_refer_replacements;
                                 // Hygiene: drop entries from relays that
                                 // already terminated without consuming.
                                 awaited.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(60));

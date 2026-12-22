@@ -18,6 +18,7 @@ use crate::proxy::server::SipServerInner;
 use crate::proxy::user::MemoryUserBackend;
 use crate::proxy::{ProxyAction, ProxyModule};
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use rsipstack::EndpointBuilder;
 use rsipstack::dialog::dialog_layer::DialogLayer;
 use rsipstack::sip::Header;
@@ -535,7 +536,7 @@ async fn test_guest_call_allowed_extension() {
         sipflow_config: Arc::new(ArcSwap::new(Arc::new(None))),
         sip_flow: None,
         active_call_registry: Arc::new(ActiveProxyCallRegistry::new()),
-        relayed_refer_replacements: parking_lot::Mutex::new(HashMap::new()),
+        relayed_refer_replacements: DashMap::new(),
         frequency_limiter: None,
         call_record_hooks: Arc::new(Vec::new()),
         runnings_tx: Arc::new(AtomicUsize::new(0)),

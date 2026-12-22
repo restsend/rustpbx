@@ -10,6 +10,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
+
 pub type NowFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 #[derive(Debug, Clone)]
@@ -25,7 +27,7 @@ pub struct BanStore {
     branding: parking_lot::RwLock<Option<Arc<dyn crate::branding::BrandingProvider>>>,
     http: reqwest::Client,
     banned: ArcSwap<HashMap<IpAddr, Instant>>,
-    failures: parking_lot::Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    failures: DashMap<IpAddr, VecDeque<Instant>>,
     now: NowFn,
 }
 
@@ -44,7 +46,7 @@ impl BanStore {
             branding: parking_lot::RwLock::new(None),
             http: reqwest::Client::new(),
             banned: ArcSwap::from_pointee(HashMap::new()),
-            failures: parking_lot::Mutex::new(HashMap::new()),
+            failures: DashMap::new(),
             now: Arc::new(Instant::now),
         };
         store.reload_from_db().await?;
@@ -65,7 +67,7 @@ impl BanStore {
             branding: parking_lot::RwLock::new(None),
             http: reqwest::Client::new(),
             banned: ArcSwap::from_pointee(HashMap::new()),
-            failures: parking_lot::Mutex::new(HashMap::new()),
+            failures: DashMap::new(),
             now,
         }
     }
@@ -153,23 +155,37 @@ impl BanStore {
         }
         let now = (self.now)();
         let window = Duration::from_secs(self.config.window_secs);
-        let (count, reached) = {
-            let mut failures = self.failures.lock();
-            let queue = failures.entry(ip).or_default();
-            while let Some(front) = queue.front() {
-                if now.duration_since(*front) > window {
-                    queue.pop_front();
-                } else {
-                    break;
+        let (count, reached) = match self.failures.entry(ip) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                let queue = entry.get_mut();
+                while let Some(front) = queue.front() {
+                    if now.duration_since(*front) > window {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
                 }
+                queue.push_back(now);
+                let count = queue.len() as u32;
+                let reached = count >= self.config.max_failures;
+                if reached {
+                    // Atomic with the threshold check: a concurrent caller
+                    // cannot append into the same bucket before the entry is
+                    // consumed.
+                    entry.remove();
+                }
+                (count, reached)
             }
-            queue.push_back(now);
-            let count = queue.len() as u32;
-            let reached = count >= self.config.max_failures;
-            if reached {
-                failures.remove(&ip);
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let queue = entry.insert(VecDeque::from([now]));
+                let count = queue.len() as u32;
+                let reached = count >= self.config.max_failures;
+                if reached {
+                    drop(queue);
+                    self.failures.remove(&ip);
+                }
+                (count, reached)
             }
-            (count, reached)
         };
         if reached {
             if let Err(e) = self.apply_ban(ip, username, method).await {

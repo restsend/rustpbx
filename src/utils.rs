@@ -9,6 +9,8 @@ use tracing::warn;
 use crate::config::Config;
 use dashmap::DashMap;
 
+pub mod rate_limit;
+
 // ─── Node identity ──────────────────────────────────────────────────────────
 
 /// Pinned node identity — fixed by [`init_instance_identity`] at startup, or

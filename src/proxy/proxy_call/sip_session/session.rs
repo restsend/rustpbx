@@ -8372,20 +8372,16 @@ if self.meta.transferred
                             .to_string();
                         let still_armed = !replaced_call_id.is_empty() && {
                             // Short grace for an INVITE racing the NOTIFY.
-                            // No guard is held across the sleep (parking_lot
-                            // guards are !Send and the session future must
-                            // stay Send).
+                            // No map guard is held across the sleep.
                             let armed_now = self
                                 .server
                                 .relayed_refer_replacements
-                                .lock()
                                 .contains_key(&replaced_call_id);
                             if armed_now {
                                 tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                             }
                             self.server
                                 .relayed_refer_replacements
-                                .lock()
                                 .remove(&replaced_call_id)
                                 .is_some()
                         };
@@ -8453,7 +8449,6 @@ if self.meta.transferred
                         if !replaced_call_id.is_empty() {
                             self.server
                                 .relayed_refer_replacements
-                                .lock()
                                 .remove(&replaced_call_id);
                         }
                         warn!(session_id = %self.id,
@@ -8536,7 +8531,6 @@ if self.meta.transferred
                         if !replaced_call_id.is_empty() {
                             self.server
                                 .relayed_refer_replacements
-                                .lock()
                                 .remove(&replaced_call_id);
                         }
                         if let Some(Dialog::Invite(dialog)) =
@@ -15377,7 +15371,6 @@ impl SipSession {
                     if !replaced_call_id.is_empty() {
                         self.server
                             .relayed_refer_replacements
-                            .lock()
                             .remove(&replaced_call_id);
                     }
                 }

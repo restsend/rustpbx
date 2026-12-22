@@ -2432,7 +2432,6 @@ impl CallModule {
             self.inner
                 .server
                 .relayed_refer_replacements
-                .lock()
                 .remove(&replaces_call_id);
 
             // The replacement session's Call-ID — captured BEFORE any

@@ -1,4 +1,5 @@
 use anyhow::{Result, anyhow};
+use dashmap::DashMap;
 use rsipstack::dialog::DialogId;
 use rsipstack::dialog::authenticate::Credential;
 use rsipstack::dialog::dialog::{Dialog, DialogState, DialogStateReceiver, DialogStateSender};
@@ -9,7 +10,6 @@ use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::transaction::{EndpointBuilder, TransactionReceiver};
 use rsipstack::transport::TransportLayer;
 use rsipstack::transport::udp::UdpConnection;
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::select;
@@ -54,24 +54,24 @@ pub struct TestUa {
     state_receiver: Option<Arc<tokio::sync::Mutex<DialogStateReceiver>>>,
     contact_uri: Option<rsipstack::sip::Uri>,
     /// Store answer SDP per dialog for re-INVITE responses
-    answer_sdps: Arc<Mutex<HashMap<DialogId, String>>>,
+    answer_sdps: Arc<DashMap<DialogId, String>>,
     /// Store received offer SDP per dialog from incoming INVITE
-    received_offer_sdps: Arc<Mutex<HashMap<DialogId, String>>>,
+    received_offer_sdps: Arc<DashMap<DialogId, String>>,
     /// Events buffered by the background dialog-state pump; drained by
     /// `process_dialog_events` (fork semantics: accumulate between calls,
     /// never lost).
     pending_events: Arc<tokio::sync::Mutex<Vec<TestUaEvent>>>,
     /// From-user of each incoming INVITE (caller-id assertions).
-    incoming_from_users: Arc<Mutex<HashMap<DialogId, String>>>,
+    incoming_from_users: Arc<DashMap<DialogId, String>>,
     /// All headers of each incoming initial INVITE — screen-pop `Call-Info` /
     /// `User-to-User` assertions on queue-dispatched legs.
-    incoming_invite_headers: Arc<Mutex<HashMap<DialogId, Vec<(String, String)>>>>,
+    incoming_invite_headers: Arc<DashMap<DialogId, Vec<(String, String)>>>,
     /// Headers of every 1xx response seen on this UA's dialogs.
     provisional_headers: Arc<Mutex<Vec<(String, String)>>>,
     /// Headers of the 200 OK answering each outgoing INVITE.
-    answer_headers: Arc<Mutex<HashMap<DialogId, Vec<(String, String)>>>>,
+    answer_headers: Arc<DashMap<DialogId, Vec<(String, String)>>>,
     /// Store negotiated answer SDP received by caller side after INVITE 200 OK
-    negotiated_answer_sdps: Arc<Mutex<HashMap<DialogId, String>>>,
+    negotiated_answer_sdps: Arc<DashMap<DialogId, String>>,
     /// Real WebRTC PeerConnection used when `config.webrtc` is set.
     webrtc_pc: Option<Arc<rustrtc::PeerConnection>>,
     /// Inbound RTP collector (plaintext, post-SRTP-unprotect) for the
@@ -277,14 +277,14 @@ impl TestUa {
             state_sender: None,
             state_receiver: None,
             contact_uri: None,
-            answer_sdps: Arc::new(Mutex::new(HashMap::new())),
-            received_offer_sdps: Arc::new(Mutex::new(HashMap::new())),
+            answer_sdps: Arc::new(DashMap::new()),
+            received_offer_sdps: Arc::new(DashMap::new()),
             pending_events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-            incoming_from_users: Arc::new(Mutex::new(HashMap::new())),
-            incoming_invite_headers: Arc::new(Mutex::new(HashMap::new())),
+            incoming_from_users: Arc::new(DashMap::new()),
+            incoming_invite_headers: Arc::new(DashMap::new()),
             provisional_headers: Arc::new(Mutex::new(Vec::new())),
-            answer_headers: Arc::new(Mutex::new(HashMap::new())),
-            negotiated_answer_sdps: Arc::new(Mutex::new(HashMap::new())),
+            answer_headers: Arc::new(DashMap::new()),
+            negotiated_answer_sdps: Arc::new(DashMap::new()),
             webrtc_pc,
             webrtc_rx,
             refer_status: Arc::new(std::sync::atomic::AtomicU16::new(202)),
@@ -661,8 +661,7 @@ impl TestUa {
                         .await
                         .map_err(|e| anyhow!("set_remote_description(answer) failed: {}", e))?;
                 }
-                let mut sdps = self.negotiated_answer_sdps.lock().await;
-                sdps.insert(dialog.id(), answer_sdp);
+                self.negotiated_answer_sdps.insert(dialog.id(), answer_sdp);
             }
             Ok(dialog.id())
         } else {
@@ -672,8 +671,9 @@ impl TestUa {
 
     /// Get negotiated answer SDP for a successfully established outgoing INVITE.
     pub async fn get_negotiated_answer_sdp(&self, dialog_id: &DialogId) -> Option<String> {
-        let sdps = self.negotiated_answer_sdps.lock().await;
-        sdps.get(dialog_id).cloned()
+        self.negotiated_answer_sdps
+            .get(dialog_id)
+            .map(|entry| entry.value().clone())
     }
 
     /// Access the real WebRTC PeerConnection (when this is a webrtc UA).
@@ -784,14 +784,15 @@ impl TestUa {
 
     /// Set answer SDP for a dialog, used for re-INVITE responses.
     pub async fn set_answer_sdp(&self, dialog_id: &DialogId, sdp: &str) {
-        let mut sdps = self.answer_sdps.lock().await;
-        sdps.insert(dialog_id.clone(), sdp.to_string());
+        self.answer_sdps.insert(dialog_id.clone(), sdp.to_string());
     }
 
     /// Answer an incoming call with optional SDP
     /// From-user of each incoming INVITE (caller-id assertions).
     pub async fn incoming_from_user(&self, dialog_id: &DialogId) -> Option<String> {
-        self.incoming_from_users.lock().await.get(dialog_id).cloned()
+        self.incoming_from_users
+            .get(dialog_id)
+            .map(|entry| entry.value().clone())
     }
 
     /// First header `name` (case-insensitive) of the initial INVITE that
@@ -803,8 +804,6 @@ impl TestUa {
         name: &str,
     ) -> Option<String> {
         self.incoming_invite_headers
-            .lock()
-            .await
             .get(dialog_id)?
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -828,8 +827,6 @@ impl TestUa {
     /// `dialog_id`.
     pub async fn answer_header_values(&self, dialog_id: &DialogId, name: &str) -> Vec<String> {
         self.answer_headers
-            .lock()
-            .await
             .get(dialog_id)
             .map(|hs| {
                 hs.iter()
@@ -868,10 +865,8 @@ impl TestUa {
             None if self.webrtc_pc.is_some() => {
                 let offer = self
                     .received_offer_sdps
-                    .lock()
-                    .await
                     .get(dialog_id)
-                    .cloned()
+                    .map(|entry| entry.value().clone())
                     .ok_or_else(|| anyhow!("No received offer for WebRTC answer"))?;
                 let pc = self.webrtc_pc.as_ref().expect("webrtc pc");
                 let desc = rustrtc::SessionDescription::parse(rustrtc::SdpType::Offer, &offer)
@@ -901,12 +896,11 @@ impl TestUa {
                 Dialog::Invite(d) => {
                     // Store answer SDP for potential re-INVITE responses
                     if let Some(ref sdp) = sdp_answer {
-                        let mut sdps = self.answer_sdps.lock().await;
-                        sdps.insert(dialog_id.clone(), sdp.clone());
+                        self.answer_sdps.insert(dialog_id.clone(), sdp.clone());
                     }
 
                     // Record the 200 OK headers for assertions.
-                    self.answer_headers.lock().await.insert(
+                    self.answer_headers.insert(
                         dialog_id.clone(),
                         extra_headers.clone(),
                     );
@@ -1376,19 +1370,19 @@ impl TestUa {
                     DialogState::Calling(id) => {
                         debug!("TestUa: Received Calling state for {}", id);
                         // Get SDP from stored received offers
-                        let sdp = {
-                            let sdps = self.received_offer_sdps.lock().await;
-                            sdps.get(&id).cloned()
-                        };
+                        let sdp = self
+                            .received_offer_sdps
+                            .get(&id)
+                            .map(|entry| entry.value().clone());
                         events.push(TestUaEvent::IncomingCall(id, sdp));
                     }
                     DialogState::Trying(id) => {
                         debug!("TestUa: Received Trying state for {}", id);
                         // Get SDP from stored received offers
-                        let sdp = {
-                            let sdps = self.received_offer_sdps.lock().await;
-                            sdps.get(&id).cloned()
-                        };
+                        let sdp = self
+                            .received_offer_sdps
+                            .get(&id)
+                            .map(|entry| entry.value().clone());
                         events.push(TestUaEvent::IncomingCall(id, sdp));
                     }
                     DialogState::Early(id, resp) => {
@@ -1427,10 +1421,10 @@ impl TestUa {
                             }
                             _ => {
                                 // Get SDP from stored received offers
-                                let sdp = {
-                                    let sdps = self.received_offer_sdps.lock().await;
-                                    sdps.get(&id).cloned()
-                                };
+                                let sdp = self
+                                    .received_offer_sdps
+                                    .get(&id)
+                                    .map(|entry| entry.value().clone());
                                 events.push(TestUaEvent::IncomingCall(id, sdp));
                             }
                         }
@@ -1456,9 +1450,12 @@ impl TestUa {
                         };
                         events.push(TestUaEvent::CallUpdated(id.clone(), request.method, sdp));
                         // Reply with saved answer SDP if available (for re-INVITE responses)
-                        let sdps = self.answer_sdps.lock().await;
-                        if let Some(answer_sdp) = sdps.get(&id) {
-                            let body = answer_sdp.clone().into_bytes();
+                        let answer_sdp = self
+                            .answer_sdps
+                            .get(&id)
+                            .map(|entry| entry.value().clone());
+                        if let Some(answer_sdp) = answer_sdp {
+                            let body = answer_sdp.into_bytes();
                             let headers = vec![rsipstack::sip::Header::ContentType(
                                 "application/sdp".into(),
                             )];
@@ -1595,9 +1592,9 @@ impl TestUa {
         state_sender: DialogStateSender,
         contact: rsipstack::sip::Uri,
         cancel_token: CancellationToken,
-        received_sdps: Arc<Mutex<HashMap<DialogId, String>>>,
-        incoming_from_users: Arc<Mutex<HashMap<DialogId, String>>>,
-        incoming_invite_headers: Arc<Mutex<HashMap<DialogId, Vec<(String, String)>>>>,
+        received_sdps: Arc<DashMap<DialogId, String>>,
+        incoming_from_users: Arc<DashMap<DialogId, String>>,
+        incoming_invite_headers: Arc<DashMap<DialogId, Vec<(String, String)>>>,
     ) -> Result<()> {
         loop {
             select! {
@@ -1633,8 +1630,7 @@ impl TestUa {
                                     // Store SDP for later retrieval
                                     if let Some(sdp_str) = sdp {
                                         let dialog_id = dialog.id();
-                                        let mut sdps = received_sdps.lock().await;
-                                        sdps.insert(dialog_id, sdp_str);
+                                        received_sdps.insert(dialog_id, sdp_str);
                                     }
                                     // Capture the presented caller-id and
                                     // every header of the initial INVITE
@@ -1647,10 +1643,7 @@ impl TestUa {
                                         .and_then(|u| u.user().map(|s| s.to_string()));
                                     if let Some(from_user) = from_user {
                                         let dialog_id = dialog.id();
-                                        incoming_from_users
-                                            .lock()
-                                            .await
-                                            .insert(dialog_id, from_user);
+                                        incoming_from_users.insert(dialog_id, from_user);
                                     }
                                     let invite_headers: Vec<(String, String)> = tx
                                         .original
@@ -1660,10 +1653,7 @@ impl TestUa {
                                         .collect();
                                     {
                                         let dialog_id = dialog.id();
-                                        incoming_invite_headers
-                                            .lock()
-                                            .await
-                                            .insert(dialog_id, invite_headers);
+                                        incoming_invite_headers.insert(dialog_id, invite_headers);
                                     }
                                     crate::utils::spawn(async move {
                                         dialog.handle(&mut tx).await.ok();

@@ -33,6 +33,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::sip::{Auth, Param, Transport};
 use rsipstack::{
@@ -131,8 +132,7 @@ pub struct SipServerInner {
     /// materializing here (observed: sipbot accepts the REFER and NOTIFYs
     /// 200 vacuously) — the transfer must fall back to the transfer room
     /// instead of tearing down both original dialogs and killing the media.
-    pub(crate) relayed_refer_replacements:
-        parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+    pub(crate) relayed_refer_replacements: DashMap<String, std::time::Instant>,
     pub frequency_limiter: Option<Arc<dyn FrequencyLimiter>>,
     pub call_record_hooks: Arc<Vec<Box<dyn crate::callrecord::CallRecordHook>>>,
     pub runnings_tx: Arc<AtomicUsize>,
@@ -1558,7 +1558,7 @@ impl SipServerBuilder {
             }),
             sip_flow,
             active_call_registry,
-            relayed_refer_replacements: parking_lot::Mutex::new(HashMap::new()),
+            relayed_refer_replacements: DashMap::new(),
             frequency_limiter: self.frequency_limiter,
             call_record_hooks: Arc::new(self.call_record_hooks),
             runnings_tx: Arc::new(AtomicUsize::new(0)),

@@ -655,11 +655,7 @@ impl ConsoleState {
     }
 
     pub fn mfa_is_locked(&self, user_id: i64) -> bool {
-        let mut attempts = match self.mfa_attempts.lock() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
-        if let Some(record) = attempts.get_mut(&user_id)
+        if let Some(mut record) = self.mfa_attempts.get_mut(&user_id)
             && let Some(until) = record.locked_until
         {
             if Instant::now() < until {
@@ -672,11 +668,7 @@ impl ConsoleState {
     }
 
     pub fn mfa_record_failure(&self, user_id: i64) -> bool {
-        let mut attempts = match self.mfa_attempts.lock() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
-        let record = attempts.entry(user_id).or_default();
+        let mut record = self.mfa_attempts.entry(user_id).or_default();
         record.failures += 1;
         if record.failures >= crate::console::MFA_MAX_ATTEMPTS {
             record.locked_until =
@@ -688,14 +680,11 @@ impl ConsoleState {
     }
 
     pub fn mfa_clear_failures(&self, user_id: i64) {
-        if let Ok(mut attempts) = self.mfa_attempts.lock() {
-            attempts.remove(&user_id);
-        }
+        self.mfa_attempts.remove(&user_id);
     }
 
     pub fn mfa_lockout_remaining_secs(&self, user_id: i64) -> Option<u64> {
-        let attempts = self.mfa_attempts.lock().ok()?;
-        let record = attempts.get(&user_id)?;
+        let record = self.mfa_attempts.get(&user_id)?;
         let until = record.locked_until?;
         let now = Instant::now();
         if now < until {
@@ -715,12 +704,8 @@ impl ConsoleState {
     pub fn login_is_locked(&self, ip: &str, identifier: &str) -> bool {
         let ip_key = format!("ip:{}", ip);
         let id_key = format!("id:{}", identifier.to_lowercase());
-        let mut attempts = match self.login_attempts.lock() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
         for key in [ip_key, id_key] {
-            if let Some(record) = attempts.get_mut(&key)
+            if let Some(mut record) = self.login_attempts.get_mut(&key)
                 && let Some(until) = record.locked_until
             {
                 if Instant::now() < until {
@@ -738,16 +723,14 @@ impl ConsoleState {
         let ip_key = format!("ip:{}", ip);
         let id_key = format!("id:{}", identifier.to_lowercase());
         let mut triggered = false;
-        if let Ok(mut attempts) = self.login_attempts.lock() {
-            for key in [ip_key, id_key] {
-                let record = attempts.entry(key).or_default();
-                record.failures += 1;
-                if record.failures >= LOGIN_MAX_FAILURES {
-                    record.locked_until =
-                        Some(Instant::now() + Duration::from_secs(LOGIN_LOCKOUT_SECS));
-                    record.failures = 0;
-                    triggered = true;
-                }
+        for key in [ip_key, id_key] {
+            let mut record = self.login_attempts.entry(key).or_default();
+            record.failures += 1;
+            if record.failures >= LOGIN_MAX_FAILURES {
+                record.locked_until =
+                    Some(Instant::now() + Duration::from_secs(LOGIN_LOCKOUT_SECS));
+                record.failures = 0;
+                triggered = true;
             }
         }
         triggered
@@ -756,10 +739,8 @@ impl ConsoleState {
     pub fn login_clear_failures(&self, ip: &str, identifier: &str) {
         let ip_key = format!("ip:{}", ip);
         let id_key = format!("id:{}", identifier.to_lowercase());
-        if let Ok(mut attempts) = self.login_attempts.lock() {
-            attempts.remove(&ip_key);
-            attempts.remove(&id_key);
-        }
+        self.login_attempts.remove(&ip_key);
+        self.login_attempts.remove(&id_key);
     }
 
     pub(super) fn report_mfa_attempt(

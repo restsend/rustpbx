@@ -3,7 +3,6 @@ use crate::call::domain::{CallCommand, HangupCommand, LegId, MediaSource};
 use crate::callrecord::CallRecordHangupReason;
 use crate::proxy::proxy_call::sip_session::SipSessionHandle;
 use dashmap::DashMap;
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,7 +46,7 @@ struct TimerTable {
     /// Delivery counts for events already queued into `fired_timer_tx` but
     /// not yet consumed by the app event loop (`timeout_is_armed` observes
     /// them; `record_timer_consumed` retires them).
-    pending: Arc<Mutex<HashMap<String, usize>>>,
+    pending: Arc<DashMap<String, usize>>,
 }
 
 struct TimerEntry {
@@ -95,19 +94,21 @@ impl TimerTable {
     }
 
     fn bump_pending(&self, id: &str) {
-        *self.pending.lock().entry(id.to_string()).or_default() += 1;
+        *self.pending.entry(id.to_string()).or_default() += 1;
     }
 
     fn pending_count(&self, id: &str) -> usize {
-        self.pending.lock().get(id).copied().unwrap_or(0)
+        self.pending.get(id).map(|count| *count).unwrap_or(0)
     }
 
     fn consume_pending(&self, id: &str) {
-        let mut pending = self.pending.lock();
-        if let Some(count) = pending.get_mut(id) {
-            *count -= 1;
+        if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
+            self.pending.entry(id.to_string())
+        {
+            let count = entry.get_mut();
+            *count = count.saturating_sub(1);
             if *count == 0 {
-                pending.remove(id);
+                entry.remove();
             }
         }
     }
