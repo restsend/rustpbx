@@ -421,6 +421,10 @@ struct Variant {
     /// The queue's agent is registered on the home node itself: the dispatch
     /// is a leg of the routing session, not a cross-node dispatch.
     same_node_agent: bool,
+    /// The AGENT hangs up first (review row 2's second direction): the leg's
+    /// terminal event must still carry the dispatched object, and the
+    /// routing side then ends normally.
+    agent_hangs_up_first: bool,
     /// A copy of the root's object delivered to the agent node while the leg
     /// rings — the fire-and-forget replication that lost the race against the
     /// dispatch. The leg's answered callback must keep the object it was
@@ -450,6 +454,7 @@ impl Variant {
             later_root: None,
             routing_rewrite: None,
             same_node_agent: false,
+            agent_hangs_up_first: false,
             late_replica_while_ringing: None,
             late_replica_after_answer: None,
             agent_node_root_write: None,
@@ -568,6 +573,7 @@ async fn test_cluster_queue_leg_without_data_stays_unpinned_e2e() -> Result<()> 
         later_root: Some(later),
         routing_rewrite: None,
         same_node_agent: false,
+        agent_hangs_up_first: false,
         late_replica_while_ringing: None,
         late_replica_after_answer: None,
         agent_node_root_write: None,
@@ -623,6 +629,20 @@ async fn test_cluster_queue_leg_keeps_its_dispatched_object_when_a_root_replica_
     run_cluster_routing_user_data_case(Variant {
         late_replica_while_ringing: Some(first_entry()),
         ..Variant::carried("late-ring", current_access())
+    })
+    .await
+}
+
+/// Review row 2, second direction: the AGENT hangs up first (before the
+/// routing side). The leg's terminal event must still carry the dispatched
+/// object, the root's ownership must survive the release, and the routing
+/// side then ends normally.
+#[tokio::test]
+async fn test_cluster_queue_leg_agent_hangs_up_first_keeps_the_dispatched_object_e2e(
+) -> Result<()> {
+    run_cluster_routing_user_data_case(Variant {
+        agent_hangs_up_first: true,
+        ..Variant::carried("agent-first", current_access())
     })
     .await
 }
@@ -880,10 +900,17 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         // Barrier: the leg's ringing callback proves the session is up and
         // the dispatch snapshot installed. A copy of the root's object that
         // lost the replication race arrives NOW, before the answer.
-        wait_for_event(&agent_events, "agent call_ringing", |event| {
+        let ringing = wait_for_event(&agent_events, "agent call_ringing", |event| {
             event.event_type == "call_ringing" && event.call_id.as_deref() == Some(leg.as_str())
         })
         .await?;
+        // Row 1: the ringing callback ALREADY carries the dispatched object
+        // — the snapshot installs before the first callback.
+        assert_eq!(
+            ringing.payload.get("user_data"),
+            variant.expect_answered.as_ref(),
+            "the ringing callback must already carry the dispatched object"
+        );
         gateway_b
             .write()
             .apply_remote_user_data(&ROOT.to_string(), Some(replica.clone()));
@@ -935,6 +962,16 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
             "an adopted queue leg shares the root's key and carries no routing hop"
         );
     }
+
+    let owner = owners
+        .lookup_owner_checked(ROOT)
+        .await?
+        .expect("the root's ownership row must exist while the call is live");
+    assert_eq!(
+        owner,
+        format!("127.0.0.1:{port_a}"),
+        "the adopted leg must not overwrite the root's ownership row (review §3)"
+    );
 
     let queue_side = wait_for_event(
         &events_a,
@@ -1037,9 +1074,29 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     gateway_b
         .write()
         .apply_remote_user_data(&routing_session, None);
-    alice_back.hangup(&reentry).await?;
+    // Hang-up direction (review row 2): by default the ROUTING side hangs
+    // up first; the agent-hangs-up-first variant flips it — both orders
+    // must keep the leg's terminal event on the dispatched object.
+    if variant.agent_hangs_up_first {
+        delta.hangup(&agent_dialog).await?;
+        alice_back.hangup(&reentry).await?;
+    } else {
+        alice_back.hangup(&reentry).await?;
+    }
     wait_for_owner_removal(&owners, &routing_session).await?;
-    wait_for_owner_removal(&owners, &agent_leg).await?;
+    // The agent leg adopted the root's id and owns NO registry row: the
+    // root's row survives this leg's release (the reverse of the old
+    // wait-for-removal, which passed only because the leg overwrote the
+    // row and then erased it — review §3).
+    let owner = owners
+        .lookup_owner_checked(ROOT)
+        .await?
+        .expect("the root's ownership row must survive the agent leg's release");
+    assert_eq!(
+        owner,
+        format!("127.0.0.1:{port_a}"),
+        "the root's ownership must survive the agent leg's release"
+    );
     let agent_hangup = wait_for_event(
         &agent_events,
         "agent call_hangup",
@@ -1222,7 +1279,17 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
     tokio::time::sleep(Duration::from_millis(1200)).await;
     alice.hangup(&r1).await?;
     wait_for_owner_removal(&owners, &ra1).await?;
-    wait_for_owner_removal(&owners, &agent1).await?;
+    // The round-1 agent leg adopted the root's id: no ownership row of its
+    // own — the root's row (home node) must survive this release.
+    let owner = owners
+        .lookup_owner_checked(ROOT)
+        .await?
+        .expect("the root's ownership row must survive the round-1 release");
+    assert_eq!(
+        owner,
+        format!("127.0.0.1:{port_a}"),
+        "the root's ownership must survive the round-1 agent release"
+    );
     let h1 = wait_for_event(
         &events_b,
         "round-1 call_hangup",
@@ -1297,7 +1364,16 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
     tokio::time::sleep(Duration::from_millis(1200)).await;
     alice.hangup(&r2).await?;
     wait_for_owner_removal(&owners, &ra2).await?;
-    wait_for_owner_removal(&owners, &agent2).await?;
+    // Round-2's agent leg likewise owns no registry row.
+    let owner = owners
+        .lookup_owner_checked(ROOT)
+        .await?
+        .expect("the root's ownership row must survive the round-2 release");
+    assert_eq!(
+        owner,
+        format!("127.0.0.1:{port_a}"),
+        "the root's ownership must survive the round-2 agent release"
+    );
     let h2 = wait_for_event(
         &events_b,
         "round-2 call_hangup",
