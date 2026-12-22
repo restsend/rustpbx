@@ -1975,6 +1975,12 @@ impl SipSession {
                     ConstructMode::Uac => None,
                 },
                 routing_session_id,
+                // The declared dial intent of a cluster child leg: with
+                // session_id naming the root's id, this marks an ADOPTED leg
+                // — the root-keyed user data on this node belongs to the
+                // root's home node, and the leg's own object lives under its
+                // dispatch snapshot key.
+                child_leg_role: child_leg_role.clone(),
                 ..Default::default()
             };
             // A device-dialed transfer leg also marks the ROOT session's
@@ -2382,6 +2388,78 @@ impl SipSession {
             .await
     }
 
+    /// Total time a leg creation may spend fetching a dispatch object that
+    /// could not ride the INVITE. A LAN round trip is milliseconds; the bound
+    /// only matters when the dispatching node's HTTP endpoint is down while
+    /// its SIP is not.
+    const DISPATCH_USER_DATA_PULL_BUDGET: Duration = Duration::from_secs(1);
+
+    /// The object a dispatch INVITE carried by name: the resolved
+    /// `user_data` of session `source`, read from the node hosting it — the
+    /// same owner-routed `userdata get` that `call.get_userdata` uses. `None`
+    /// when the owner does not answer within
+    /// [`Self::DISPATCH_USER_DATA_PULL_BUDGET`] or answers without an object;
+    /// the caller then keeps the plain nearest-object order, exactly as if
+    /// nothing had been carried.
+    async fn fetch_dispatch_user_data(
+        server: &SipServerRef,
+        source: &str,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let self_node_id = server
+            .cluster_self_addr
+            .as_ref()
+            .map(|addr| addr.to_string());
+        let ami_path = server
+            .proxy_config
+            .load()
+            .ami_path
+            .clone()
+            .unwrap_or_else(|| crate::config::DEFAULT_AMI_PATH.to_string());
+        let fetched = tokio::time::timeout(
+            Self::DISPATCH_USER_DATA_PULL_BUDGET,
+            crate::proxy::cluster_forward::routed_op_on_owner(
+                &server.forward_registry,
+                &server.cluster_peers,
+                self_node_id.as_deref(),
+                &ami_path,
+                &server.http_client,
+                source,
+                &crate::proxy::cluster_forward::UserdataOp::Get,
+                crate::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
+            ),
+        )
+        .await;
+        let data = match fetched {
+            Ok(crate::proxy::cluster_forward::OwnerOpOutcome::Applied(status, body))
+                if status == reqwest::StatusCode::OK =>
+            {
+                body.get("data")
+                    .and_then(|data| data.as_object())
+                    // The pull is stamped only for an object too large for the
+                    // INVITE, never for an empty one, so an empty answer is
+                    // never the dispatched object. It comes from a node still
+                    // running a terminal without the liveness guard, or from
+                    // a clear that landed after the INVITE. Either way it is
+                    // a miss for this leg, never a clear.
+                    .filter(|data| !data.is_empty())
+                    .cloned()
+            }
+            _ => None,
+        };
+        if data.is_none() {
+            metrics::counter!(
+                "rwi_dispatch_user_data_carry_fallback_total",
+                "reason" => "pull_failed"
+            )
+            .increment(1);
+            warn!(
+                source,
+                "dispatch user_data could not be fetched from its owner — the leg keeps the nearest-object order"
+            );
+        }
+        data
+    }
+
     async fn serve_inner(
         server: SipServerRef,
         context: CallContext,
@@ -2461,28 +2539,30 @@ impl SipSession {
         }
 
         // Cross-node dispatch carry: the dispatching node freezes its resolved
-        // user_data into the INVITE — install it as this leg's own data BEFORE
-        // any callback, so the first ringing/answered already carry the
+        // user_data into the INVITE — install it as this leg's OWN object
+        // BEFORE any callback, so the first ringing/answered already carry the
         // current queue access's business data. Cluster user_data replication
         // is fire-and-forget and can land after them (production 2026-12-11:
         // callbacks with an EMPTY kz_GVPID). Only cluster-peer sources are
         // trusted to carry it; the header is stamped only for agent-facing
-        // peer dispatches, and an installed own entry also pins the leg
-        // against later rewrites of the routing session (attempt-scoped
-        // attribution). An object too large for the INVITE arrives by name
-        // and is fetched from its owner here — still before any callback.
+        // peer dispatches.
+        //
+        // An ADOPTED leg (this node gave the leg the logical root's id) holds
+        // the snapshot under a LEG-PRIVATE key, never under the root's: the
+        // root's key on this node stays the root's home node's business, so
+        // neither a late-arriving replica of the root's object nor a
+        // root-keyed write executed here can change what the leg reports
+        // (review rows 1-3: the shared key let both do exactly that). The
+        // leg's teardown clears its own snapshot locally.
         //
         // Not for an adopted CONSULT leg (a dispatching node that does not
         // split its consult dial — the mixed-version shape): it shares the
-        // main call's key, so the object would be installed under the main
-        // call's key here, and a later write or the leg's teardown on this
-        // node would reach the main call's object there (vendor review
-        // 2026-12-16). An adopted AGENT leg (a queue dispatch) KEEPS the
-        // install — the carry is what keeps its user_data reads race-free
-        // (production 2026-12-11, empty kz_GVPID), its teardown is
-        // separately guarded from broadcasting, and the routing session
-        // stays the data owner (its writes replicate over the installed
-        // copy). Such a leg without an install keeps the replicated copies.
+        // main call's key and installs nothing, exactly as before the
+        // leg-private keys existed (vendor review 2026-12-16). An adopted
+        // AGENT leg (a queue dispatch) KEEPS the install — the carry is what
+        // keeps its user_data reads race-free (production 2026-12-11, empty
+        // kz_GVPID). Such a leg without an install keeps the replicated
+        // copies and the nearest-object order.
         let shares_root_key = session.meta.child_leg_role.as_deref() == Some("consult")
             && session.meta.root_session_id.as_deref() == Some(session_id.as_str());
         if shares_root_key {
@@ -2496,27 +2576,32 @@ impl SipSession {
             && let Some(ref gateway) = server.rwi_gateway
             && SipSession::from_cluster_peer(&server, &session.context.cookie)
         {
-            let headers = server_dialog.initial_request().headers;
-            let carried = crate::call::session_id::carried_dispatch_user_data(&headers);
-            let pull = crate::call::session_id::carried_dispatch_pull_session_id(&headers);
-            match (carried, pull) {
-                (Some(carried), _) => {
-                    gateway.write().apply_remote_user_data(
-                        &session_id,
-                        Some(serde_json::Value::Object(carried)),
-                    );
-                }
-                (None, Some(source)) if Some(source.as_str()) != Some(&session_id) => {
-                    if let Some(data) =
-                        Self::fetch_dispatch_user_data(&server, &source).await
-                    {
-                        gateway.write().apply_remote_user_data(
-                            &session_id,
-                            Some(serde_json::Value::Object(data)),
-                        );
-                    }
-                }
-                _ => {}
+            // Owned copies only: nothing may borrow the request across the fetch.
+            let (inline, pull_from) = {
+                let headers = &server_dialog.initial_request().headers;
+                (
+                    crate::call::session_id::carried_dispatch_user_data(headers),
+                    crate::call::session_id::carried_dispatch_pull_session_id(headers),
+                )
+            };
+            let carried = match inline {
+                Some(carried) => Some(carried),
+                None => match pull_from.filter(|source| source.as_str() != session_id) {
+                    Some(source) => Self::fetch_dispatch_user_data(&server, &source).await,
+                    None => None,
+                },
+            };
+            if let Some(carried) = carried {
+                // The leg-private key: unique per leg on this node, nothing
+                // else addresses it — a fresh id, NOT the wire Call-ID (an
+                // adopted leg's wire Call-ID IS the root's id, and two
+                // parallel dispatches of one root mint identical Call-IDs).
+                let leg_key = crate::call::session_id::generate();
+                gateway.write().install_dispatch_snapshot(
+                    &session_id,
+                    &leg_key,
+                    serde_json::Value::Object(carried),
+                );
             }
         }
 
@@ -19107,69 +19192,6 @@ impl SipSession {
     /// [`update_snapshot_cache`] in sync with leg reality. Called automatically
     /// by [`update_leg_state`] on every leg transition, so callers that mutate
     /// legs through the normal path never need to think about session state.
-    /// Total time a leg creation may spend fetching a dispatch object that
-    /// rode the pull road. Bounded: when the owner does not answer, the leg
-    /// proceeds exactly as before the fetch existed.
-    const DISPATCH_USER_DATA_PULL_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
-
-    /// Fetch the resolved user_data of `source` from the node hosting that
-    /// session (owner-routed `userdata get`). Returns `None` on timeout,
-    /// transport error, non-OK answer, or an EMPTY object — an empty answer
-    /// is never the dispatched object (the pull is stamped only for objects
-    /// too large for the INVITE; an empty answer comes from a node not
-    /// hosting the session, or from a clear that landed after the INVITE).
-    async fn fetch_dispatch_user_data(
-        server: &SipServerRef,
-        source: &str,
-    ) -> Option<serde_json::Map<String, serde_json::Value>> {
-        let self_node_id = server
-            .cluster_self_addr
-            .as_ref()
-            .map(|addr| addr.to_string());
-        let ami_path = server
-            .proxy_config
-            .load()
-            .ami_path
-            .clone()
-            .unwrap_or_else(|| crate::config::DEFAULT_AMI_PATH.to_string());
-        let fetched = tokio::time::timeout(
-            Self::DISPATCH_USER_DATA_PULL_BUDGET,
-            crate::proxy::cluster_forward::routed_op_on_owner(
-                &server.session_registry,
-                &server.cluster_peers,
-                self_node_id.as_deref(),
-                &ami_path,
-                &server.http_client,
-                source,
-                &crate::proxy::cluster_forward::UserdataOp::Get,
-            ),
-        )
-        .await;
-        let data = match fetched {
-            Ok(crate::proxy::cluster_forward::OwnerOpOutcome::Applied(status, body))
-                if status == reqwest::StatusCode::OK =>
-            {
-                body.get("data")
-                    .and_then(|data| data.as_object())
-                    .filter(|data| !data.is_empty())
-                    .cloned()
-            }
-            _ => None,
-        };
-        if data.is_none() {
-            metrics::counter!(
-                "rwi_dispatch_user_data_carry_fallback_total",
-                "reason" => "pull_failed"
-            )
-            .increment(1);
-            tracing::warn!(
-                source,
-                "dispatch user_data could not be fetched from its owner — the leg keeps the nearest-object resolution"
-            );
-        }
-        data
-    }
-
     fn sync_state(&mut self) {
         let new_state = Self::derive_state(&self.legs);
         if new_state != self.state {

@@ -4597,6 +4597,20 @@ mod tests {
         assert_eq!(d(false, false, false, false, false), None);
     }
 
+    fn replace_to_header(request: &mut rsipstack::sip::Request, to_uri: rsipstack::sip::Uri) {
+        request
+            .headers
+            .retain(|header| !matches!(header, rsipstack::sip::Header::To(_)));
+        request.headers.push(
+            rsipstack::sip::typed::To {
+                display_name: None,
+                uri: to_uri,
+                params: vec![],
+            }
+            .into(),
+        );
+    }
+
     /// Regression matrix for the 2026-12-22 pre-prod incident (external trunk
     /// caller ID colliding with a local extension in `ExtensionUserBackend`).
     #[tokio::test]

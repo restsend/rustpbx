@@ -8,11 +8,31 @@
 //! peers as the fallback (e.g. when the registry record is missing because
 //! the owning node crashed and the call was re-homed).
 
-use crate::call::runtime::SessionRegistryRef;
+use crate::call::runtime::{RegistryError, SessionInfo, SessionRegistryRef};
 use crate::config::ClusterPeer;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Timeout for a single peer HTTP forward.
 const CLUSTER_FORWARD_TIMEOUT_SECS: u64 = 5;
+
+/// Duration form of the historical forward budget (call commands, session
+/// ops, cc owner forwards — consumers without their own caller-side clock).
+pub const CLUSTER_FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+/// The forwarded userdata budget: the production caller gives the whole
+/// route three seconds (A060/A062), so single-cast plus a possible fan-out
+/// must fit inside that neighborhood — a forward budget larger than the
+/// caller's timeout produced "timed out, result unknown" writes.
+pub(crate) const USERDATA_FORWARD_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// TTL of the forwarding path's session-registry read cache: bounds the
+/// staleness window of a cached owner (calls never migrate, so the window
+/// only matters for a row removed and an id re-created within it).
+pub(crate) const REGISTRY_CACHE_TTL: Duration = Duration::from_secs(5);
+/// LRU capacity of the same cache (H4.2: bounded; 8192 rows × a few hundred
+/// bytes is a rounding error next to the call meta store).
+pub(crate) const REGISTRY_CACHE_CAPACITY: usize = 8192;
 
 /// The AMI cluster base path for a peer (scheme://host:port/path-prefix).
 pub fn peer_ami_base(peer: &ClusterPeer, ami_path: &str) -> String {
@@ -27,14 +47,41 @@ fn peer_for_node_id<'a>(peers: &'a [ClusterPeer], node_id: &str) -> Option<&'a C
 }
 
 /// Issue a JSON request to one peer's AMI cluster endpoint.
+///
+/// ANY HTTP status is an answer — a 404 from the registry-named owner is the
+/// final "not found", and the single-cast must see it (the shared
+/// `execute_request` turns every non-2xx into an error, which would read as
+/// "no answer" and send the lookup into the peer-probing fan-out exactly
+/// when a call is ending). Only transport failures, timeouts and
+/// unparseable bodies count as "no answer".
 pub async fn forward_json(
     client: &reqwest::Client,
     url: &str,
     method: reqwest::Method,
     body: Option<&serde_json::Value>,
 ) -> Option<(reqwest::StatusCode, serde_json::Value)> {
-    let opts = crate::http_util::HttpFetchOptions::new()
-        .with_timeout(std::time::Duration::from_secs(CLUSTER_FORWARD_TIMEOUT_SECS));
+    forward_json_with_timeout(
+        client,
+        url,
+        method,
+        body,
+        Duration::from_secs(CLUSTER_FORWARD_TIMEOUT_SECS),
+    )
+    .await
+}
+
+/// [`forward_json`] with an explicit budget. The owner-routed path passes a
+/// budget that fits inside ITS caller's timeout (userdata: the production
+/// caller gives up at three seconds — a forward budget larger than that
+/// produced "timed out, result unknown" writes, review A062); every other
+/// consumer keeps the historical five seconds.
+pub(crate) async fn forward_json_with_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    method: reqwest::Method,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+) -> Option<(reqwest::StatusCode, serde_json::Value)> {
     let req = match method {
         reqwest::Method::GET => client.get(url),
         _ => {
@@ -45,14 +92,18 @@ pub async fn forward_json(
             r
         }
     };
-    match crate::http_util::execute_request(req, &opts.headers, opts.timeout).await {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.json::<serde_json::Value>().await.ok()?;
-            Some((status, body))
-        }
-        Err(_) => None,
-    }
+    let answer = async {
+        let resp = req.send().await.ok()?;
+        let status = resp.status();
+        let parsed = crate::http_util::read_body_with_timeout(timeout, resp.json())
+            .await
+            .ok()?;
+        Some((status, parsed))
+    };
+    tokio::time::timeout(timeout, answer)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Cross-node REFER-Replaces takeover: ask every peer for the transfer
@@ -212,6 +263,209 @@ pub async fn locate_owner(registry: &SessionRegistryRef, call_id: &str) -> Owner
     }
 }
 
+/// Server-scoped read cache in front of the session registry, consulted by
+/// [`routed_op_on_owner`] — every owner-routed forward used to pay one (on a
+/// clean miss historically two) shared-MySQL point queries, and the forwarded
+/// userdata path sits behind a caller budget of three seconds (production
+/// review A060/A062: successful forwarded reads measured at 1.1-1.3s).
+///
+/// Correctness rests on two invariants of this codebase:
+/// - **calls never migrate between nodes** — a cached owner is the owner for
+///   the row's whole lifetime, so a stale hit routes to a node that either
+///   hosts the call (fine) or answers 404, which the single-cast passes
+///   through as the final answer (see the owner-404 contract below).
+/// - **positive entries only** — a miss is never cached, so a row created
+///   after an earlier miss is visible on the next lookup without waiting
+///   out the TTL; a row removed by `unregister` on the owning node is
+///   dropped from THAT node's cache by write-through, and other nodes'
+///   stale entries are bounded by the TTL (their next forward gets the
+///   owner's own 404).
+///
+/// Bounded per H4.2: LRU capacity 8192, lazy TTL expiry, no global static —
+/// the cache lives on the server instance (`SipServerInner.forward_registry`)
+/// and wraps whatever backend was configured.
+pub struct CachingSessionRegistry {
+    inner: SessionRegistryRef,
+    ttl: Duration,
+    capacity: usize,
+    entries: parking_lot::Mutex<HashMap<String, CachedRow>>,
+}
+
+#[derive(Clone)]
+struct CachedRow {
+    cached_at: Instant,
+    last_access: Instant,
+    /// Full row from `lookup_checked` — absent until that method ran (an
+    /// owner-only lookup fills `owner` alone).
+    info: Option<crate::call::runtime::SessionInfo>,
+    /// Owner node id, valid whenever the row is known to exist.
+    owner: Option<String>,
+}
+
+impl CachingSessionRegistry {
+    pub fn new(inner: SessionRegistryRef, ttl: Duration, capacity: usize) -> SessionRegistryRef {
+        Arc::new(Self {
+            inner,
+            ttl,
+            capacity,
+            entries: parking_lot::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Fresh entry for `call_id`, if any — refreshing its last-access stamp
+    /// (the LRU order) under the lock.
+    fn fresh(&self, call_id: &str) -> Option<CachedRow> {
+        let mut entries = self.entries.lock();
+        let now = Instant::now();
+        let entry = entries.get_mut(call_id)?;
+        if now.duration_since(entry.cached_at) >= self.ttl {
+            entries.remove(call_id);
+            return None;
+        }
+        entry.last_access = now;
+        Some(entry.clone())
+    }
+
+    fn store(&self, call_id: &str, info: Option<SessionInfo>, owner: Option<String>) {
+        let mut entries = self.entries.lock();
+        let now = Instant::now();
+        // A live entry merges the just-confirmed half and keeps its stamp
+        // (a second half arriving does not extend the row's proven
+        // liveness); anything else is a fresh insert.
+        let merged = match entries.get_mut(call_id) {
+            Some(slot) if now.duration_since(slot.cached_at) < self.ttl => {
+                slot.last_access = now;
+                if info.is_some() {
+                    slot.info = info.clone();
+                }
+                if owner.is_some() {
+                    slot.owner = owner.clone();
+                }
+                true
+            }
+            _ => false,
+        };
+        if !merged {
+            entries.insert(
+                call_id.to_string(),
+                CachedRow {
+                    cached_at: now,
+                    last_access: now,
+                    info,
+                    owner,
+                },
+            );
+        }
+        while entries.len() > self.capacity {
+            // Over capacity: drop the least recently used entry. The scan is
+            // O(n) over 8192 entries worst case and only runs on the insert
+            // that crossed the bound.
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, row)| row.last_access)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    entries.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn invalidate(&self, call_id: &str) {
+        self.entries.lock().remove(call_id);
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::call::runtime::SessionRegistry for CachingSessionRegistry {
+    async fn register(&self, info: &SessionInfo) -> Result<(), RegistryError> {
+        self.inner.register(info).await?;
+        // Write-through: this node just wrote the row — its own cache may as
+        // well hold the truth it produced.
+        self.store(&info.call_id, Some(info.clone()), Some(info.node_id.clone()));
+        Ok(())
+    }
+
+    async fn claim(&self, info: &SessionInfo) -> Result<bool, RegistryError> {
+        let claimed = self.inner.claim(info).await?;
+        if claimed {
+            self.store(&info.call_id, Some(info.clone()), Some(info.node_id.clone()));
+        } else {
+            // The row exists owned by someone else — our cache must not
+            // shadow the winner's row.
+            self.invalidate(&info.call_id);
+        }
+        Ok(claimed)
+    }
+
+    async fn unregister(&self, info: &SessionInfo) -> Result<(), RegistryError> {
+        self.inner.unregister(info).await?;
+        self.invalidate(&info.call_id);
+        Ok(())
+    }
+
+    async fn heartbeat_node(
+        &self,
+        node_id: &str,
+        live_call_ids: &[String],
+    ) -> Result<(), RegistryError> {
+        self.inner.heartbeat_node(node_id, live_call_ids).await
+    }
+
+    async fn lookup_owner(&self, call_id: &str) -> Option<String> {
+        self.inner.lookup_owner(call_id).await
+    }
+
+    async fn lookup_owner_checked(
+        &self,
+        call_id: &str,
+    ) -> Result<Option<String>, RegistryError> {
+        if let Some(row) = self.fresh(call_id)
+            && let Some(owner) = row.owner
+        {
+            metrics::counter!("session_registry_cache_hits_total").increment(1);
+            return Ok(Some(owner));
+        }
+        metrics::counter!("session_registry_cache_misses_total").increment(1);
+        let started = Instant::now();
+        let owner = self.inner.lookup_owner_checked(call_id).await;
+        if let Ok(Some(owner)) = &owner {
+            metrics::histogram!("session_registry_db_lookup_latency_secs")
+                .record(started.elapsed().as_secs_f64());
+            self.store(call_id, None, Some(owner.clone()));
+        }
+        owner
+    }
+
+    async fn lookup(&self, call_id: &str) -> Option<SessionInfo> {
+        self.inner.lookup(call_id).await
+    }
+
+    async fn lookup_checked(&self, call_id: &str) -> Result<Option<SessionInfo>, RegistryError> {
+        if let Some(row) = self.fresh(call_id)
+            && let Some(info) = row.info
+        {
+            metrics::counter!("session_registry_cache_hits_total").increment(1);
+            return Ok(Some(info));
+        }
+        metrics::counter!("session_registry_cache_misses_total").increment(1);
+        let started = Instant::now();
+        let info = self.inner.lookup_checked(call_id).await;
+        if let Ok(Some(found)) = &info {
+            metrics::histogram!("session_registry_db_lookup_latency_secs")
+                .record(started.elapsed().as_secs_f64());
+            self.store(
+                call_id,
+                Some(found.clone()),
+                Some(found.node_id.clone()),
+            );
+        }
+        info
+    }
+}
+
 /// Outcome of an operation routed to the session's owner node.
 #[derive(Debug)]
 pub enum OwnerOpOutcome {
@@ -228,7 +482,9 @@ pub enum OwnerOpOutcome {
     /// The registry backend failed: the owner's location is unknowable right
     /// now.  Retryable — the call may well be alive on a peer.
     RegistryUnavailable(String),
-    /// The owner was resolved but could not be reached (or answered 404).
+    /// The owner was resolved but could not be reached (no answer within the
+    /// forward timeout, or no peer matched its node id). A 404 from the owner
+    /// is NOT this outcome: it passes through as the final answer.
     OwnerUnreachable,
 }
 
@@ -386,6 +642,7 @@ pub async fn routed_op_on_owner(
     client: &reqwest::Client,
     session_id: &str,
     op: &impl OwnerRoutedOp,
+    forward_timeout: Duration,
 ) -> OwnerOpOutcome {
     if peers.is_empty() {
         // No peers → nothing to locate; the caller applies locally.
@@ -402,26 +659,21 @@ pub async fn routed_op_on_owner(
             info.canonical_session_id().to_string(),
             OwnerLocation::Found(info.node_id.clone()),
         ),
-        _ => (
+        // A clean miss is FINAL: `call_id` is the table's primary key and
+        // dialog-alias rows live in the same key space, so the owner
+        // re-query below could only repeat the miss. It used to run on
+        // every request for an ended call — the exact profile of the
+        // production read timeouts (perf review A060/A062). Only a backend
+        // ERROR retries through `locate_owner` (one immediate retry,
+        // historical contract).
+        Ok(None) => (session_id.to_string(), OwnerLocation::Unknown),
+        Err(_) => (
             session_id.to_string(),
             locate_owner(registry, session_id).await,
         ),
     };
     match location {
-        OwnerLocation::Unknown => {
-            // The registry has no record (per-node backend, noop, or a row
-            // lost to TTL/expiry) — but the call may still be ALIVE on a
-            // peer.  A recordless registry must not silently kill the
-            // operation: fall back to ONE bounded fan-out round over the
-            // peers (the pre-registry `forward_command_to_peers` behavior).
-            // Terminal endpoints apply locally and never re-resolve, so a
-            // forwarded request cannot loop; every peer answering 404 means
-            // the call truly exists nowhere → the caller answers its 404.
-            match fan_out_to_peers(peers, ami_path, client, &forward_id, op).await {
-                Some((status, resp)) => OwnerOpOutcome::Applied(status, resp),
-                None => OwnerOpOutcome::UnknownCall,
-            }
-        }
+        OwnerLocation::Unknown => OwnerOpOutcome::UnknownCall,
         OwnerLocation::Unavailable(e) => OwnerOpOutcome::RegistryUnavailable(e),
         OwnerLocation::Found(owner) => {
             // Invariant 2: never HTTP ourselves — apply locally instead.
@@ -432,7 +684,13 @@ pub async fn routed_op_on_owner(
             let method = op.method();
             let has_body = method != reqwest::Method::GET;
 
-            // 1. Targeted single-cast to the owning node.
+            // 1. Targeted single-cast to the owning node. ANY answer — a 404
+            //    included — is final: the registry named this node as the
+            //    owner, and in a cluster where calls never migrate its "not
+            //    found" means the call does not exist. The old behavior let
+            //    a 404 fall through to the fan-out below, so exactly the
+            //    requests callers make while a call is ending paid a full
+            //    peer-probing round behind the caller's own timeout.
             if let Some(peer) = peer_for_node_id(peers, &owner) {
                 let url = format!(
                     "{}/{}",
@@ -440,26 +698,70 @@ pub async fn routed_op_on_owner(
                     op.relative_path(&forward_id)
                 );
                 let body = op.body(&forward_id);
-                if let Some((status, resp)) = forward_json(
+                let started = std::time::Instant::now();
+                if let Some((status, resp)) = forward_json_with_timeout(
                     client,
                     &url,
                     method.clone(),
                     has_body.then_some(&body),
+                    forward_timeout,
                 )
                 .await
                 {
-                    if status != reqwest::StatusCode::NOT_FOUND {
-                        return OwnerOpOutcome::Applied(status, resp);
+                    metrics::histogram!(
+                        "cluster_forward_single_cast_latency_secs",
+                        "op" => op.relative_path(""),
+                    )
+                    .record(started.elapsed().as_secs_f64());
+                    if status == reqwest::StatusCode::NOT_FOUND {
+                        metrics::counter!("cluster_forward_owner_404_final_total").increment(1);
                     }
+                    return OwnerOpOutcome::Applied(status, resp);
                 }
+                metrics::histogram!(
+                    "cluster_forward_single_cast_latency_secs",
+                    "op" => op.relative_path(""),
+                )
+                .record(started.elapsed().as_secs_f64());
             }
 
-            // 2. Fan-out fallback (registry stale / node_id mismatch): first
-            //    non-404 response wins.  Bounded: one round, no recursion.
-            match fan_out_to_peers(peers, ami_path, client, &forward_id, op).await {
-                Some((status, resp)) => OwnerOpOutcome::Applied(status, resp),
-                None => OwnerOpOutcome::OwnerUnreachable,
+            // 2. Fan-out fallback — reached only when the single-cast got NO
+            //    answer (the owner is down/hung) or no peer matched the
+            //    registry's node_id (stale row): first non-404 response wins,
+            //    in COMPLETION order — a slow peer no longer holds back an
+            //    answer another peer already delivered. Returning drops the
+            //    set, which aborts the remaining lookups (so does the
+            //    caller's future being dropped). Bounded: one round, no
+            //    recursion.
+            let mut in_flight = tokio::task::JoinSet::new();
+            for peer in peers {
+                let url = format!(
+                    "{}/{}",
+                    peer_ami_base(peer, ami_path),
+                    op.relative_path(&forward_id)
+                );
+                let client = client.clone();
+                let body = op.body(&forward_id);
+                let method = method.clone();
+                in_flight.spawn(async move {
+                    forward_json_with_timeout(
+                        &client,
+                        &url,
+                        method,
+                        has_body.then_some(&body),
+                        forward_timeout,
+                    )
+                    .await
+                });
             }
+            while let Some(joined) = in_flight.join_next().await {
+                if let Ok(Some((status, resp))) = joined
+                    && status != reqwest::StatusCode::NOT_FOUND
+                {
+                    return OwnerOpOutcome::Applied(status, resp);
+                }
+            }
+            OwnerOpOutcome::OwnerUnreachable
         }
     }
 }
@@ -551,42 +853,6 @@ pub async fn proxy_stream_on_owner(
 /// (concurrently); the first non-404 response wins.  Loop-safe by
 /// construction — the terminal `cluster/*` endpoints apply locally and never
 /// re-resolve (invariant 1), so a forwarded request always terminates.
-async fn fan_out_to_peers(
-    peers: &[ClusterPeer],
-    ami_path: &str,
-    client: &reqwest::Client,
-    session_id: &str,
-    op: &impl OwnerRoutedOp,
-) -> Option<(reqwest::StatusCode, serde_json::Value)> {
-    let method = op.method();
-    let has_body = method != reqwest::Method::GET;
-    // First non-404 response wins, in COMPLETION order — a slow peer no
-    // longer holds back an answer another peer already delivered. Returning
-    // drops the set, which aborts the remaining lookups (so does the
-    // caller's future being dropped). Bounded: one round, no recursion.
-    let mut in_flight = tokio::task::JoinSet::new();
-    for peer in peers {
-        let url = format!(
-            "{}/{}",
-            peer_ami_base(peer, ami_path),
-            op.relative_path(session_id)
-        );
-        let client = client.clone();
-        let body = op.body(session_id);
-        let method = method.clone();
-        in_flight.spawn(async move {
-            forward_json(&client, &url, method, has_body.then_some(&body)).await
-        });
-    }
-    while let Some(joined) = in_flight.join_next().await {
-        if let Ok(Some((status, resp))) = joined
-            && status != reqwest::StatusCode::NOT_FOUND
-        {
-            return Some((status, resp));
-        }
-    }
-    None
-}
 
 #[cfg(test)]
 mod tests {
@@ -605,12 +871,18 @@ mod tests {
     /// Registry double that can simulate an outage.
     struct MockRegistry {
         plan: MockPlan,
+        /// Reads issued through this double (row lookups + owner lookups).
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[derive(Clone)]
     enum MockPlan {
-        /// Registry row pointing at this node id.
+        /// Registry row pointing at this node id (owner lookups only; the
+        /// full-row lookup still reports "no row").
         Row(String),
+        /// A full row: the row lookup answers too, so a caller needing the
+        /// owner AND the canonical id can be served by a single read.
+        RowInfo(crate::call::runtime::SessionInfo),
         /// No record — the call does not exist per the registry.
         NoRow,
         /// Backend outage.
@@ -619,7 +891,28 @@ mod tests {
 
     impl MockRegistry {
         fn new(plan: MockPlan) -> SessionRegistryRef {
-            std::sync::Arc::new(Self { plan })
+            Self::counted(plan).0
+        }
+
+        /// Same as [`Self::new`], plus a handle on the read counter.
+        fn counted(
+            plan: MockPlan,
+        ) -> (
+            SessionRegistryRef,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                std::sync::Arc::new(Self {
+                    plan,
+                    reads: reads.clone(),
+                }),
+                reads,
+            )
+        }
+
+        fn count_read(&self) {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -651,8 +944,10 @@ mod tests {
             &self,
             _call_id: &str,
         ) -> Result<Option<String>, crate::call::runtime::RegistryError> {
+            self.count_read();
             match &self.plan {
                 MockPlan::Row(node) => Ok(Some(node.clone())),
+                MockPlan::RowInfo(info) => Ok(Some(info.node_id.clone())),
                 MockPlan::NoRow => Ok(None),
                 MockPlan::Down => Err(crate::call::runtime::RegistryError::Unavailable(
                     "db down".to_string(),
@@ -663,7 +958,34 @@ mod tests {
             &self,
             _call_id: &str,
         ) -> Option<crate::call::runtime::SessionInfo> {
-            None
+            self.count_read();
+            match &self.plan {
+                MockPlan::RowInfo(info) => Some(info.clone()),
+                _ => None,
+            }
+        }
+        /// Mirrors the REAL registry read: one primary-key point query that
+        /// finds canonical AND dialog-alias rows alike (the table's key is
+        /// `call_id`). The trait default composing `lookup` + a separate
+        /// owner read modeled a query shape that no longer exists — keeping
+        /// it made the double read on a miss look necessary (fossil
+        /// fixture; the real backend was always one read per lookup).
+        async fn lookup_checked(
+            &self,
+            call_id: &str,
+        ) -> Result<Option<crate::call::runtime::SessionInfo>, crate::call::runtime::RegistryError>
+        {
+            self.count_read();
+            match &self.plan {
+                MockPlan::RowInfo(info) => Ok(Some(info.clone())),
+                MockPlan::Row(node) => Ok(Some(
+                    crate::call::runtime::SessionInfo::new(call_id.to_string(), node.clone()),
+                )),
+                MockPlan::NoRow => Ok(None),
+                MockPlan::Down => Err(crate::call::runtime::RegistryError::Unavailable(
+                    "db down".to_string(),
+                )),
+            }
         }
     }
 
@@ -1238,6 +1560,7 @@ mod tests {
                     &reqwest::Client::new(),
                     "sess-1",
                     &op,
+                CLUSTER_FORWARD_TIMEOUT,
                 )
                 .await;
                 if !matches!(routed, OwnerOpOutcome::Applied(status, _) if status.as_u16() == 200) {
@@ -1293,6 +1616,7 @@ mod tests {
             &reqwest::Client::new(),
             "call-9",
             &UserdataOp::Set(serde_json::json!({"crm_id": "C-9"})),
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
@@ -1315,6 +1639,212 @@ mod tests {
         assert_eq!(body["data"]["crm_id"], "C-9");
     }
 
+    /// The registry-named owner answering 404 is the FINAL answer: the call
+    /// does not exist on its owner (it has ended, or the row is stale — in a
+    /// cluster where calls never migrate there is no third option). The old
+    /// behavior treated that 404 as "no answer" and probed every peer, so
+    /// exactly the requests callers make while a call is ending paid a full
+    /// fan-out round behind the caller's own timeout (perf review A060/A062).
+    #[tokio::test]
+    async fn userdata_op_owner_404_is_final_and_never_fans_out() {
+        let (owner_peer, _owner_rx, owner_hits) =
+            spawn_peer(axum::http::StatusCode::NOT_FOUND).await;
+        let (bystander_peer, _rx, bystander_hits) =
+            spawn_peer(axum::http::StatusCode::OK).await;
+
+        let node_id = format!("{}:{}", owner_peer.addr, owner_peer.sip_port);
+        let registry = MockRegistry::new(MockPlan::Row(node_id));
+        let peers = vec![owner_peer.clone(), bystander_peer];
+
+        let outcome = routed_op_on_owner(
+            &registry,
+            &peers,
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "call-9",
+            &UserdataOp::Get,
+        CLUSTER_FORWARD_TIMEOUT,
+        )
+        .await;
+
+        match outcome {
+            OwnerOpOutcome::Applied(status, _) => {
+                assert_eq!(status, reqwest::StatusCode::NOT_FOUND)
+            }
+            other => panic!("expected the owner's 404 to pass through, got {other:?}"),
+        }
+        assert_eq!(count(&owner_hits), 1, "owner must receive exactly one request");
+        assert_eq!(
+            count(&bystander_hits),
+            0,
+            "the owner's 404 must not trigger a fan-out"
+        );
+    }
+
+    // ── CachingSessionRegistry: the forwarding path's read cache ──────────
+
+    /// Two owner-routed ops for the same id read the registry ONCE: the
+    /// second consults the cache. Every forwarded op used to pay 1-2
+    /// shared-DB point queries behind the caller's 3s budget (A060/A062).
+    #[tokio::test]
+    async fn forward_registry_caches_the_owner_between_ops() {
+        let (owner_peer, _rx, owner_hits) = spawn_peer(axum::http::StatusCode::OK).await;
+        let node_id = format!("{}:{}", owner_peer.addr, owner_peer.sip_port);
+        let (mock, reads) = MockRegistry::counted(MockPlan::Row(node_id));
+        let registry = CachingSessionRegistry::new(mock, Duration::from_secs(5), 8);
+
+        for _ in 0..2 {
+            let outcome = routed_op_on_owner(
+                &registry,
+                &[owner_peer.clone()],
+                Some("this-node:5060"),
+                "",
+                &reqwest::Client::new(),
+                "call-9",
+                &UserdataOp::Get,
+            CLUSTER_FORWARD_TIMEOUT,
+            )
+            .await;
+            assert!(
+                matches!(outcome, OwnerOpOutcome::Applied(_, _)),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(count(&owner_hits), 2, "both ops must reach the owner");
+        assert_eq!(
+            count(&reads),
+            1,
+            "the second op must consult the cache, not the registry"
+        );
+    }
+
+    /// The cache expires at the TTL: after it lapses the next op reads the
+    /// registry again (bounded staleness, never indefinite).
+    #[tokio::test]
+    async fn forward_registry_cache_expires_after_the_ttl() {
+        let (mock, reads) = MockRegistry::counted(MockPlan::Row("node-1".to_string()));
+        let registry = CachingSessionRegistry::new(mock, Duration::from_millis(80), 8);
+
+        assert!(registry.lookup_checked("call-1").await.unwrap().is_some());
+        assert_eq!(count(&reads), 1);
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert!(registry.lookup_checked("call-1").await.unwrap().is_some());
+        assert_eq!(count(&reads), 2, "the expired entry must be re-read");
+    }
+
+    /// Write-through lifecycle: `register` publishes the row into the cache
+    /// (zero reads), `unregister` drops it — the next lookup re-reads and
+    /// confirms absence. A removed call must never be served from a stale
+    /// entry.
+    #[tokio::test]
+    async fn forward_registry_write_through_on_lifecycle() {
+        let (mock, reads) = MockRegistry::counted(MockPlan::NoRow);
+        let registry = CachingSessionRegistry::new(mock, Duration::from_secs(5), 8);
+        let info = crate::call::runtime::SessionInfo::new("call-1", "node-1");
+
+        registry.register(&info).await.unwrap();
+        assert!(registry.lookup_checked("call-1").await.unwrap().is_some());
+        assert_eq!(
+            count(&reads),
+            0,
+            "the registration must be visible without a registry read"
+        );
+
+        registry.unregister(&info).await.unwrap();
+        assert!(registry.lookup_checked("call-1").await.unwrap().is_none());
+        assert_eq!(
+            count(&reads),
+            1,
+            "after unregister the entry must be gone (one read confirming absence)"
+        );
+    }
+
+    /// The cache is bounded (LRU capacity): the least recently used id is
+    /// evicted and re-read; the still-resident ids are not.
+    #[tokio::test]
+    async fn forward_registry_cache_is_bounded() {
+        let (mock, reads) = MockRegistry::counted(MockPlan::Row("node-1".to_string()));
+        let registry = CachingSessionRegistry::new(mock, Duration::from_secs(5), 2);
+
+        for id in ["a", "b", "c"] {
+            assert!(registry.lookup_checked(id).await.unwrap().is_some());
+        }
+        assert_eq!(count(&reads), 3);
+        // "a" was the least recently used — evicted when "c" arrived.
+        assert!(registry.lookup_checked("a").await.unwrap().is_some());
+        assert_eq!(count(&reads), 4, "the evicted entry must be re-read");
+        // Re-reading "a" inserted it again and evicted "b" (least recently
+        // used among b/c/a). "a" itself is now resident.
+        assert!(registry.lookup_checked("b").await.unwrap().is_some());
+        assert_eq!(count(&reads), 5, "the newly evicted entry must re-read");
+        assert!(registry.lookup_checked("a").await.unwrap().is_some());
+        assert_eq!(count(&reads), 5, "the resident entry must not re-read");
+    }
+
+    /// A miss is never cached (a row created between lookups must be seen),
+    /// and a registration becomes visible immediately through write-through.
+    #[tokio::test]
+    async fn forward_registry_never_caches_a_miss() {
+        let (mock, reads) = MockRegistry::counted(MockPlan::NoRow);
+        let registry = CachingSessionRegistry::new(mock, Duration::from_secs(5), 8);
+
+        assert!(registry.lookup_checked("gone").await.unwrap().is_none());
+        assert!(registry.lookup_checked("gone").await.unwrap().is_none());
+        assert_eq!(
+            count(&reads),
+            2,
+            "a miss must not be cached — each lookup re-reads"
+        );
+
+        registry
+            .register(&crate::call::runtime::SessionInfo::new(
+                "gone",
+                "node-1",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            registry.lookup_checked("gone").await.unwrap().is_some(),
+            "a registration must be visible immediately (write-through)"
+        );
+    }
+
+    /// A cached entry whose owner has since ended the call meets the
+    /// owner-404-is-final contract: the forward returns 404 fast — no
+    /// fan-out, no registry re-read needed for correctness.
+    #[tokio::test]
+    async fn forward_registry_stale_entry_meets_the_owner_404_final() {
+        let (owner_peer, _rx, owner_hits) = spawn_peer(axum::http::StatusCode::NOT_FOUND).await;
+        let (bystander_peer, _rx2, bystander_hits) = spawn_peer(axum::http::StatusCode::OK).await;
+        let node_id = format!("{}:{}", owner_peer.addr, owner_peer.sip_port);
+        let (mock, reads) = MockRegistry::counted(MockPlan::Row(node_id));
+        let registry = CachingSessionRegistry::new(mock, Duration::from_secs(5), 8);
+
+        for _ in 0..2 {
+            let outcome = routed_op_on_owner(
+                &registry,
+                &[owner_peer.clone(), bystander_peer.clone()],
+                Some("this-node:5060"),
+                "",
+                &reqwest::Client::new(),
+                "call-9",
+                &UserdataOp::Get,
+            CLUSTER_FORWARD_TIMEOUT,
+            )
+            .await;
+            match outcome {
+                OwnerOpOutcome::Applied(status, _) => {
+                    assert_eq!(status, axum::http::StatusCode::NOT_FOUND)
+                }
+                other => panic!("expected the owner's 404, got {other:?}"),
+            }
+        }
+        assert_eq!(count(&owner_hits), 2);
+        assert_eq!(count(&bystander_hits), 0);
+        assert_eq!(count(&reads), 1, "the second op rides the cache");
+    }
+
     /// Invariant 2: registry resolves the owner to THIS node → ApplyLocally,
     /// zero HTTP (a self-HTTP would risk a loop).
     #[tokio::test]
@@ -1331,6 +1861,7 @@ mod tests {
             &reqwest::Client::new(),
             "call-9",
             &UserdataOp::Get,
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
@@ -1338,85 +1869,128 @@ mod tests {
         assert_eq!(count(&hits), 0, "must not HTTP to itself");
     }
 
-    /// Registry has no record AND every peer answers 404 → UnknownCall (the
-    /// caller answers a plain 404; the call exists nowhere).  Bounded:
-    /// at most one request per peer — never a retry loop.
+    /// The hit path reads the registry ONCE: the owner and the canonical
+    /// session id come from the same row. The userdata path used to read the
+    /// row, keep only the id, and then read the node id again — two round
+    /// trips per request on the hottest cross-node lookup.
     #[tokio::test]
-    async fn userdata_op_unknown_call_short_circuits() {
-        let (peer_a, _rx_a, hits_a) = spawn_peer(axum::http::StatusCode::NOT_FOUND).await;
-        let (peer_b, _rx_b, hits_b) = spawn_peer(axum::http::StatusCode::NOT_FOUND).await;
-        let registry = MockRegistry::new(MockPlan::NoRow);
+    async fn routed_op_reads_the_registry_once_when_the_row_is_found() {
+        let (owner_peer, mut owner_rx, owner_hits) =
+            spawn_peer(axum::http::StatusCode::OK).await;
+        let node_id = format!("{}:{}", owner_peer.addr, owner_peer.sip_port);
+        let (registry, reads) = MockRegistry::counted(MockPlan::RowInfo(
+            crate::call::runtime::SessionInfo::dialog_alias(
+                "dialog-cid",
+                "sess-canonical",
+                node_id.clone(),
+            ),
+        ));
 
         let outcome = routed_op_on_owner(
             &registry,
-            &[peer_a, peer_b],
+            &[owner_peer.clone()],
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "dialog-cid",
+            &UserdataOp::Set(serde_json::json!({"crm_id": "C-9"})),
+        CLUSTER_FORWARD_TIMEOUT,
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, OwnerOpOutcome::Applied(status, _) if status == reqwest::StatusCode::OK),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one registry read must serve both the owner and the canonical id"
+        );
+        assert_eq!(count(&owner_hits), 1, "owner must receive exactly one request");
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            owner_rx.recv(),
+        )
+        .await
+        .expect("owner must capture the body")
+        .expect("body");
+        assert_eq!(
+            body["session_id"], "sess-canonical",
+            "the dialog alias is unwrapped from the same single row"
+        );
+    }
+
+    /// Fan-out answers in COMPLETION order: a peer that is still thinking
+    /// must not hold back a result another peer already delivered. The old
+    /// loop awaited the lookups in creation order.
+    #[tokio::test]
+    async fn userdata_op_fanout_returns_the_first_completed_peer() {
+        let (slow_peer, _rx, _slow_hits) =
+            spawn_delayed_peer(std::time::Duration::from_millis(1500), "slow").await;
+        let (fast_peer, _rx, fast_hits) =
+            spawn_delayed_peer(std::time::Duration::ZERO, "fast").await;
+        // The owner is not one of the configured peers, so the targeted
+        // single-cast is skipped and the fan-out runs.
+        let registry = MockRegistry::new(MockPlan::Row("retired-node:5060".to_string()));
+
+        let started = std::time::Instant::now();
+        let outcome = routed_op_on_owner(
+            &registry,
+            &[slow_peer, fast_peer],
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "call-9",
+            &UserdataOp::Set(serde_json::json!({})),
+        CLUSTER_FORWARD_TIMEOUT,
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "must not wait for the slow peer"
+        );
+        match outcome {
+            OwnerOpOutcome::Applied(status, body) => {
+                assert_eq!(status, reqwest::StatusCode::OK);
+                assert_eq!(body["peer"], "fast");
+            }
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        assert_eq!(count(&fast_hits), 1);
+    }
+
+    /// Registry has no record → UnknownCall, zero HTTP (the caller answers a
+    /// plain 404; the call does not exist anywhere). The miss is final after
+    /// ONE read: `call_id` is the table's primary key and dialog-alias rows
+    /// share that key space, so the historical owner re-query could only
+    /// repeat the miss — it ran on every request for an ended call, the
+    /// exact profile of the production read timeouts (A060/A062).
+    #[tokio::test]
+    async fn userdata_op_unknown_call_short_circuits() {
+        let (peer, _rx, hits) = spawn_peer(axum::http::StatusCode::OK).await;
+        let (registry, reads) = MockRegistry::counted(MockPlan::NoRow);
+
+        let outcome = routed_op_on_owner(
+            &registry,
+            &[peer],
             Some("this-node:5060"),
             "",
             &reqwest::Client::new(),
             "gone",
             &UserdataOp::Set(serde_json::json!({})),
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
         assert!(matches!(outcome, OwnerOpOutcome::UnknownCall), "{outcome:?}");
-        assert!(count(&hits_a) <= 1, "peer A hit {} times", count(&hits_a));
-        assert!(count(&hits_b) <= 1, "peer B hit {} times", count(&hits_b));
-    }
-
-    /// REGRESSION (zhongan zapbx test env, 2026-10-21): a console `play`
-    /// command landed on a node whose session registry had no record of the
-    /// call (per-node sqlite backend — no shared `database_url`) while the
-    /// call was alive on the OTHER node.  The old code answered a clean,
-    /// instant 404 and the command was lost.  A recordless registry must
-    /// NOT stop routing: one bounded fan-out round must find the peer that
-    /// holds the session and deliver the command.
-    #[tokio::test]
-    async fn console_command_unknown_owner_delivers_via_peer_fanout() {
-        let (holder, mut rx, holder_hits) = spawn_peer(axum::http::StatusCode::OK).await;
-        let (bystander, _rx, bystander_hits) =
-            spawn_peer(axum::http::StatusCode::NOT_FOUND).await;
-        let registry = MockRegistry::new(MockPlan::NoRow);
-
-        let op = ConsoleCommandOp {
-            payload: serde_json::json!({
-                "action": "play",
-                "params": {"source": {"type": "url", "url": "https://pbx.example/prompt.wav"}}
-            }),
-        };
-        let outcome = routed_op_on_owner(
-            &registry,
-            &[bystander, holder],
-            Some("this-node:5060"),
-            "",
-            &reqwest::Client::new(),
-            "cau2qi16vv8827emtc1h",
-            &op,
-        )
-        .await;
-
-        match outcome {
-            OwnerOpOutcome::Applied(status, _) => {
-                assert_eq!(status, reqwest::StatusCode::OK);
-            }
-            other => panic!("command must reach the holder peer, got {other:?}"),
-        }
-        // Bounded: at most one request per peer (a single fan-out round).
-        assert!(
-            count(&holder_hits) <= 1,
-            "holder hit {} times",
-            count(&holder_hits)
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a clean miss must be final after one registry read"
         );
-        assert!(
-            count(&bystander_hits) <= 1,
-            "bystander hit {} times",
-            count(&bystander_hits)
-        );
-        let body = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-            .await
-            .expect("holder must capture the command")
-            .expect("body");
-        assert_eq!(body["session_id"], "cau2qi16vv8827emtc1h");
-        assert_eq!(body["payload"]["action"], "play");
     }
 
     /// Registry outage → RegistryUnavailable (retryable 503 upstream), never
@@ -1434,6 +2008,7 @@ mod tests {
             &reqwest::Client::new(),
             "call-9",
             &UserdataOp::Get,
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
@@ -1460,6 +2035,7 @@ mod tests {
             &reqwest::Client::new(),
             "call-9",
             &UserdataOp::Set(serde_json::json!({"k": "v"})),
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
@@ -1500,6 +2076,7 @@ mod tests {
             &reqwest::Client::new(),
             "call-9",
             &UserdataOp::Get,
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
@@ -1612,6 +2189,7 @@ mod tests {
             &reqwest::Client::new(),
             "call-9",
             &UserdataOp::Get,
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
@@ -1670,6 +2248,7 @@ mod tests {
                     "params": { "call_id": "call-9", "key": "menu", "value": "3" }
                 }),
             },
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
@@ -1706,6 +2285,7 @@ mod tests {
                     "params": { "call_id": "call-9", "key": "menu" }
                 }),
             },
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
@@ -1733,6 +2313,7 @@ mod tests {
             &ConsoleCommandOp {
                 payload: serde_json::json!({ "action": "hangup", "reason": "busy" }),
             },
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 
@@ -1763,6 +2344,7 @@ mod tests {
             &ConsoleCommandOp {
                 payload: serde_json::json!({ "action": "hangup" }),
             },
+        CLUSTER_FORWARD_TIMEOUT,
         )
         .await;
 

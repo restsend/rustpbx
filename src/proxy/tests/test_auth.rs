@@ -559,6 +559,7 @@ async fn test_guest_call_allowed_extension() {
         cluster_peers: vec![],
         cluster_self_addr: None,
         session_registry: Arc::new(crate::call::runtime::NoopSessionRegistry),
+        forward_registry: Arc::new(crate::call::runtime::NoopSessionRegistry),
         session_registry_heartbeat: std::sync::Mutex::new(None),
         trunk_health: None,
         session_hooks: Arc::new(Vec::new()),

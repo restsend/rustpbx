@@ -252,6 +252,40 @@ async fn wait_for_owner_removal(
     Ok(())
 }
 
+/// The callee receives the dispatch INVITE without answering: the caller
+/// decides when to answer, so a test can act between ring and answer.
+async fn wait_incoming_call(callee: &TestUa) -> Result<rsipstack::dialog::DialogId> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            for event in callee.process_dialog_events().await? {
+                if let TestUaEvent::IncomingCall(id, _) = event {
+                    return Ok(id);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("callee did not receive an INVITE within 5s"))?
+}
+
+/// Wire the real cross-node user-data replication between the two gateways:
+/// a successful write on either node is delivered to the peer exactly as the
+/// cluster hook delivers it in production.
+fn wire_real_replication(gateway_a: &RwiGatewayRef, gateway_b: &RwiGatewayRef) {
+    let (b, a) = (gateway_b.clone(), gateway_a.clone());
+    gateway_a
+        .write()
+        .set_user_data_sync(Some(std::sync::Arc::new(
+            move |id: &String, data| b.write().apply_remote_user_data(id, data),
+        )));
+    gateway_b
+        .write()
+        .set_user_data_sync(Some(std::sync::Arc::new(
+            move |id: &String, data| a.write().apply_remote_user_data(id, data),
+        )));
+}
+
 type TapLog = Arc<Mutex<Vec<EventCacheEntry>>>;
 
 /// The gateway tap is a bounded broadcast: drain it continuously so no
@@ -384,12 +418,21 @@ struct Variant {
     /// Written to the routing session AFTER the dispatch, and replicated: the
     /// leg was dispatched with its own object and must not follow.
     routing_rewrite: Option<serde_json::Value>,
-    /// Replaces the leg's own object by the leg's session id after the
-    /// dispatch — the write that does change this leg's later callbacks.
-    leg_update: Option<serde_json::Value>,
     /// The queue's agent is registered on the home node itself: the dispatch
     /// is a leg of the routing session, not a cross-node dispatch.
     same_node_agent: bool,
+    /// A copy of the root's object delivered to the agent node while the leg
+    /// rings — the fire-and-forget replication that lost the race against the
+    /// dispatch. The leg's answered callback must keep the object it was
+    /// dispatched with (vendor review row 1).
+    late_replica_while_ringing: Option<serde_json::Value>,
+    /// The same replica, delivered after the leg answered (row 2).
+    late_replica_after_answer: Option<serde_json::Value>,
+    /// A root-keyed write executed on the agent node while the leg is up,
+    /// with real replication wired between the two gateways (row 3). The
+    /// write must be refused: the root's object belongs to its home node,
+    /// and the leg keeps the object it was dispatched with.
+    agent_node_root_write: Option<serde_json::Value>,
 }
 
 impl Variant {
@@ -406,8 +449,10 @@ impl Variant {
             expect_hangup: Some(routing),
             later_root: None,
             routing_rewrite: None,
-            leg_update: None,
             same_node_agent: false,
+            late_replica_while_ringing: None,
+            late_replica_after_answer: None,
+            agent_node_root_write: None,
         }
     }
 }
@@ -522,24 +567,30 @@ async fn test_cluster_queue_leg_without_data_stays_unpinned_e2e() -> Result<()> 
         expect_hangup: Some(later.clone()),
         later_root: Some(later),
         routing_rewrite: None,
-        leg_update: None,
         same_node_agent: false,
+        late_replica_while_ringing: None,
+        late_replica_after_answer: None,
+        agent_node_root_write: None,
     })
     .await
 }
 
-/// The dispatched object is the leg's OWN object (review 2026-12-14 §3). A
-/// later rewrite of the routing session does not reach the leg; the write
-/// that does change its later callbacks is one addressed to the leg's own
-/// session id.
+/// The dispatched object is the leg's OWN object for the leg's whole
+/// lifetime (review 2026-12-14 §3): a later rewrite of the routing session
+/// does not reach it, and neither does a root-keyed write on the agent node —
+/// that write is refused outright (review row 3: the shared root key once let
+/// the leg's view replicate over the home node's object), the root's object
+/// survives on its home node, and the leg reports the dispatched object to
+/// the end.
 #[tokio::test]
-async fn test_cluster_queue_leg_keeps_its_dispatched_object_until_replaced_by_leg_id_e2e(
+async fn test_cluster_queue_leg_keeps_its_dispatched_object_and_refuses_a_root_keyed_write_e2e(
 ) -> Result<()> {
-    let update = serde_json::json!({"kz_GVPID": "session-1_1700000700", "kz_connid": "conn-1"});
+    let mut merged = first_entry();
+    merged["main_update"] = serde_json::json!("u1");
     run_cluster_routing_user_data_case(Variant {
         routing_rewrite: Some(serde_json::json!({"kz_GVPID": "session-1_1700000680", "kz_connid": "conn-1"})),
-        leg_update: Some(update.clone()),
-        expect_hangup: Some(update),
+        agent_node_root_write: Some(merged),
+        expect_hangup: Some(current_access()),
         ..Variant::carried("pinned", current_access())
     })
     .await
@@ -558,6 +609,47 @@ async fn test_cluster_queue_leg_on_the_dispatching_node_follows_later_writes_e2e
         routing_rewrite: Some(rewrite.clone()),
         expect_hangup: Some(rewrite),
         ..Variant::carried("same-node", current_access())
+    })
+    .await
+}
+
+/// A copy of the root's object that lost the fire-and-forget replication
+/// race arrives while the leg rings — after the dispatch snapshot is
+/// installed. The leg's answered callback must carry the object it was
+/// dispatched with, not the root's replica (vendor review row 1).
+#[tokio::test]
+async fn test_cluster_queue_leg_keeps_its_dispatched_object_when_a_root_replica_lands_while_ringing_e2e(
+) -> Result<()> {
+    run_cluster_routing_user_data_case(Variant {
+        late_replica_while_ringing: Some(first_entry()),
+        ..Variant::carried("late-ring", current_access())
+    })
+    .await
+}
+
+/// The same replica landing after the leg answered must not reach the hangup
+/// callback either (vendor review row 2).
+#[tokio::test]
+async fn test_cluster_queue_leg_keeps_its_dispatched_object_when_a_root_replica_lands_after_answer_e2e(
+) -> Result<()> {
+    run_cluster_routing_user_data_case(Variant {
+        late_replica_after_answer: Some(first_entry()),
+        ..Variant::carried("late-answer", current_access())
+    })
+    .await
+}
+
+/// With real replication wired, a root-keyed write on the agent node while
+/// the leg is up must be refused (vendor review row 3): the root's object on
+/// its home node survives unchanged, and the leg keeps the object it was
+/// dispatched with instead of the written-over one.
+#[tokio::test]
+async fn test_cluster_root_keyed_write_on_the_agent_node_is_refused_e2e() -> Result<()> {
+    let mut merged = first_entry();
+    merged["main_update"] = serde_json::json!("u1");
+    run_cluster_routing_user_data_case(Variant {
+        agent_node_root_write: Some(merged),
+        ..Variant::carried("root-write", current_access())
     })
     .await
 }
@@ -777,7 +869,29 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     // DTMF 1 transfers the re-entry into the queue; the agent is registered
     // on the other node, so the agent leg is dispatched to a peer.
     alice_back.send_dtmf_info(&reentry, "1").await?;
-    let agent_dialog = answer_next_call(&delta, &sdp).await?;
+    let agent_dialog = if let Some(replica) = &variant.late_replica_while_ringing {
+        let dialog = wait_incoming_call(&delta).await?;
+        let leg = agent_registry
+            .get_handle_by_dialog(&dialog.call_id)
+            .expect("the agent leg session is up while it rings")
+            .session_id()
+            .to_string();
+        delta.ring_call(&dialog).await?;
+        // Barrier: the leg's ringing callback proves the session is up and
+        // the dispatch snapshot installed. A copy of the root's object that
+        // lost the replication race arrives NOW, before the answer.
+        wait_for_event(&agent_events, "agent call_ringing", |event| {
+            event.event_type == "call_ringing" && event.call_id.as_deref() == Some(leg.as_str())
+        })
+        .await?;
+        gateway_b
+            .write()
+            .apply_remote_user_data(&ROOT.to_string(), Some(replica.clone()));
+        delta.answer_call(&dialog, Some(sdp.clone())).await?;
+        dialog
+    } else {
+        answer_next_call(&delta, &sdp).await?
+    };
     let agent_leg = agent_registry
         .get_handle_by_dialog(&agent_dialog.call_id)
         .expect("the node hosting the agent owns its dialog")
@@ -877,6 +991,28 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         "the agent-answer callback must carry the current queue access's business data"
     );
 
+    // A root-object copy that lost the replication race can also arrive
+    // after the leg answered (row 2). The dispatched object must outlive it.
+    if let Some(replica) = &variant.late_replica_after_answer {
+        gateway_b
+            .write()
+            .apply_remote_user_data(&ROOT.to_string(), Some(replica.clone()));
+    }
+    // A root-keyed write on the agent node while the leg is up (row 3): the
+    // root's data belongs to its home node, so the write must be refused —
+    // nothing of it may reach either node's view of the call.
+    if let Some(merged) = &variant.agent_node_root_write {
+        wire_real_replication(&gateway_a, &gateway_b);
+        let attempted = gateway_b.write().set_user_data(
+            &ROOT.to_string(),
+            merged.as_object().expect("an object").clone(),
+        );
+        assert!(
+            attempted.is_err(),
+            "a root-keyed write on the agent node must be refused: the root's object belongs to its home node"
+        );
+    }
+
     // An access that never had data must not have pinned anything to the
     // leg: data written to the root afterwards is reported by the same leg.
     if let Some(later) = &variant.later_root {
@@ -887,15 +1023,13 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     }
     // After the dispatch the routing session may be rewritten (the
     // application prepares the next access): the leg keeps the object it was
-    // dispatched with. Only a write to the leg's own session id changes it.
+    // dispatched with — a root-keyed write on the agent node cannot change it
+    // either (it is refused, see above).
     if let Some(rewrite) = &variant.routing_rewrite {
         set_user_data(&gateway_a, &routing_session, rewrite.clone());
         gateway_b
             .write()
             .apply_remote_user_data(&routing_session, Some(rewrite.clone()));
-    }
-    if let Some(update) = &variant.leg_update {
-        set_user_data(&gateway_b, &agent_leg, update.clone());
     }
 
     // The caller hangs up: the routing session ends on its home node first
@@ -930,6 +1064,17 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     })
     .await
     .map_err(|_| anyhow!("the deferred removal of the routing session's data was never released"))?;
+
+    // The root's object on its home node must have survived the agent leg's
+    // whole lifetime untouched (row 3's write never reached it).
+    if variant.agent_node_root_write.is_some() {
+        let root_now = gateway_a.read().get_user_data(&ROOT.to_string());
+        assert_eq!(
+            serde_json::Value::Object(root_now),
+            variant.root.clone().expect("the root-write variant seeds root data"),
+            "the root's object on its home node must survive the agent leg untouched"
+        );
+    }
 
     alice_root.hangup(&root_call).await?;
     wait_for_owner_removal(&owners, ROOT).await?;
@@ -1686,6 +1831,135 @@ async fn test_cluster_consult_leg_carries_the_dispatching_session_user_data_e2e(
         "the main call's object did not outlive the consult leg",
     );
     assert!(broken.is_empty(), "broken: {broken:#?}");
+    rig.caller.hangup(&rig.main_call).await?;
+    Ok(())
+}
+
+/// Row 4 of the vendor review: the consult flow's dial sent with the QUEUE's
+/// purpose (`Agent`) does not split — the receiving node adopts the main
+/// call's id and the leg must then behave exactly like a queue dispatch. The
+/// dispatched object must not land under the main call's key, a root-keyed
+/// write on the agent node must be refused, the main call's object must
+/// survive untouched (and stay writable on its home node), and the leg's
+/// callbacks must keep the dispatched object to the end.
+#[tokio::test]
+async fn test_cluster_agent_purpose_dial_from_the_consult_flow_stays_leg_private_e2e() -> Result<()>
+{
+    let rig = run_consult_case(&ConsultCase {
+        tag: "ap",
+        via_child: true,
+        same_node: false,
+        pull: false,
+    })
+    .await?;
+    let main_object = serde_json::json!({"test_owner": "main", "main_only": "m1"});
+    let older = serde_json::json!({"test_owner": "main", "main_only": "m0"});
+    let consult_object = serde_json::json!({"test_owner": "consult", "child_only": "c1"});
+    set_user_data(&rig.gateway(0), &rig.main, main_object.clone());
+    set_user_data(&rig.gateway(0), &rig.dispatcher, consult_object.clone());
+    rig.gateway(1)
+        .write()
+        .apply_remote_user_data(&rig.main, Some(older.clone()));
+    rig.wire_replication();
+
+    // The consult flow's dial, sent with the queue's purpose — everything
+    // else identical to the consult test above.
+    rig.server(0)
+        .get_inner()
+        .active_call_registry
+        .get_handle(&rig.dispatcher)
+        .expect("the dispatching session is live")
+        .send_command(CallCommand::LegAdd {
+            source_leg: Some(LegId::new("callee")),
+            target: rig.expert_user.clone(),
+            leg_id: Some(LegId::new("consult")),
+            headers: Default::default(),
+            purpose: Some(LegPurpose::Agent),
+        })?;
+    let expert_dialog = wait_incoming_call(&rig.expert).await?;
+    rig.expert.ring_call(&expert_dialog).await?;
+    let consulted = rig
+        .server(rig.expert_node())
+        .get_inner()
+        .active_call_registry
+        .get_handle_by_dialog(&expert_dialog.call_id)
+        .expect("the node hosting the expert owns the leg")
+        .session_id()
+        .to_string();
+
+    // An agent-purpose dial does not split: the leg adopts the main call's
+    // id (the queue callbacks' correlation contract).
+    assert_eq!(
+        consulted, rig.main,
+        "an agent-purpose dial adopts the main call's id"
+    );
+    assert!(rig.hosts(1, &rig.main), "the agent node hosts the adopted leg");
+
+    let is_leg = |event: &RwiEvent| event.call_id.as_deref() == Some(consulted.as_str());
+    let mark = rig.events(1).lock().unwrap().len();
+    let ringing = wait_for_event_since(
+        rig.events(1),
+        mark,
+        "leg ringing",
+        |event| event.event_type == "call_ringing" && is_leg(event),
+    )
+    .await?;
+    assert_eq!(
+        ringing.payload.get("user_data"),
+        Some(&consult_object),
+        "the adopted leg's first callback carries the dispatched object"
+    );
+    rig.answer_expert(&expert_dialog).await?;
+    let answered = wait_for_event_since(
+        rig.events(1),
+        mark,
+        "leg answered",
+        |event| event.event_type == "call_answered" && is_leg(event),
+    )
+    .await?;
+    assert_eq!(
+        answered.payload.get("user_data"),
+        Some(&consult_object),
+        "the adopted leg's answered callback carries the dispatched object"
+    );
+
+    // The read-modify-write the console would execute for the main call's id
+    // lands on the agent node (the leg hosts that id here) — and must be
+    // refused there: the main call's object belongs to its home node.
+    let mut seen = object_of(&rig.gateway(1), &rig.main);
+    seen["main_update"] = serde_json::json!("u1");
+    let refused = rig.gateway(1).write().set_user_data(
+        &rig.main,
+        seen.as_object().expect("an object").clone(),
+    );
+    assert!(
+        refused.is_err(),
+        "a root-keyed write on the agent node must be refused"
+    );
+    assert_eq!(
+        object_of(&rig.gateway(0), &rig.main),
+        main_object,
+        "the main call's object on its home node must survive the refused write"
+    );
+
+    // The leg keeps the dispatched object to the end, and the main call's
+    // object stays writable on its home node.
+    rig.release_consult_leg()?;
+    let hangup = wait_for_event_since(
+        rig.events(1),
+        mark,
+        "leg hangup",
+        |event| event.event_type == "call_hangup" && is_leg(event),
+    )
+    .await?;
+    assert_eq!(
+        hangup.payload.get("user_data"),
+        Some(&consult_object),
+        "the adopted leg's last callback carries the dispatched object"
+    );
+    let mut main_updated = main_object.clone();
+    main_updated["main_update"] = serde_json::json!("u1");
+    set_user_data(&rig.gateway(0), &rig.main, main_updated);
     rig.caller.hangup(&rig.main_call).await?;
     Ok(())
 }
