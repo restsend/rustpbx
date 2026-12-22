@@ -263,13 +263,11 @@ async fn wait_for_owner_removal(
 }
 
 #[tokio::test]
-#[ignore = "known divergence from 7eb1aeaf adoption semantics (2026-12-18 absorption): agent legs now adopt the logical root instead of splitting, which changes which node's recording gates apply on the in-session-REFER flow - conflicts with our G1 owner-records contract (674f35c2). The adopted leg's node records where the contract says the owner does. Needs a dedicated two-node session to reconcile the recording-ownership markers with the new correlation semantics."]
 async fn test_cluster_reentry_adopts_root_same_node_and_cross_node_e2e() -> Result<()> {
     assert_trunk_round_trip(false).await
 }
 
 #[tokio::test]
-#[ignore = "known divergence from 7eb1aeaf adoption semantics (2026-12-18 absorption): agent legs now adopt the logical root instead of splitting, which changes which node's recording gates apply on the in-session-REFER flow - conflicts with our G1 owner-records contract (674f35c2). The adopted leg's node records where the contract says the owner does. Needs a dedicated two-node session to reconcile the recording-ownership markers with the new correlation semantics."]
 async fn test_cluster_reentry_adopts_root_for_in_session_refer_e2e() -> Result<()> {
     assert_trunk_round_trip(true).await
 }
@@ -522,6 +520,8 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     wait_for_owner_removal(owners, &third_id).await?;
 
     let mut recorded = std::collections::BTreeSet::new();
+    let mut root_recorded_cdrs = 0usize;
+    let mut root_unrecorded_cdrs = 0usize;
     for _ in 0..5 {
         let cdr = tokio::time::timeout(Duration::from_secs(5), cdrs.recv())
             .await?
@@ -547,7 +547,20 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
                 path.starts_with(recording_dir.path())
                     && path.extension().is_some_and(|ext| ext == "wav")
             });
-        if cdr.call_id == agent_id {
+        if cdr.call_id == agent_id && agent_id == ROOT {
+            // Queue-dispatched agent legs adopt `ROOT` (`agent_id == ROOT`), so
+            // two CDRs share `call_id == ROOT`: Node A's `first` (recorded) and
+            // Node B's adopted child leg (unrecorded under `OwnerRecordsCall`).
+            if let Some(recording_file) = own_recording {
+                assert!(
+                    recording_file.metadata()?.len() >= 44,
+                    "expected finalized WAV"
+                );
+                root_recorded_cdrs += 1;
+            } else {
+                root_unrecorded_cdrs += 1;
+            }
+        } else if cdr.call_id == agent_id {
             // The session the agent's node adopted for the call makes no
             // recording of its own: the call's recording is the dispatching
             // node's (`fourth_id`).
@@ -563,6 +576,13 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
             );
         }
         recorded.insert(cdr.call_id);
+    }
+    if agent_id == ROOT {
+        assert_eq!(
+            (root_recorded_cdrs, root_unrecorded_cdrs),
+            (1, 1),
+            "expected one recorded root CDR (Node A) and one unrecorded adopted-leg CDR (Node B)"
+        );
     }
     assert_eq!(
         recorded,
