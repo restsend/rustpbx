@@ -158,6 +158,17 @@ JSON-over-WebSocket for in-call control: `originate`, `answer`, `hangup`, `bridg
 | [RWI Protocol](docs/rwi.md) | WebSocket Interface |
 | [Outbound Dial SSE API](docs/outbound_dial_api.md) | Predictive outbound dialing |
 | [Live Transcript SSE API](docs/live_transcript_api.md) | Real-time transcription |
+| [Engineering Guidelines](docs/engineering_guidelines.md) | Coding standards, collaboration & quality gates ([中文](docs/engineering_guidelines_zh.md)) |
+
+## Contributing
+
+Major features start with an issue — agree the design with the maintainers
+before opening a PR. Keep PRs small and focused; mass PRs mixing features
+with bulk mechanical changes are not accepted. Commit messages, comments
+and logs are English-only; docs ship as English/Chinese pairs. Console UI
+is server-rendered templates + Alpine.js + Tailwind — no SPA frameworks.
+See the [Engineering Guidelines](docs/engineering_guidelines.md)
+([中文版](docs/engineering_guidelines_zh.md)) for the full rulebook.
 
 ## Troubleshooting
 
