@@ -312,6 +312,14 @@ media_proxy = "auto"
 #                        call-forward-on-busy and the voicemail fallback apply.
 # Queues skip DND agents either way. Hot-reloadable.
 # dnd_action = "ignore"
+
+# Call pickup. Dialing <pickup_prefix><extension> (e.g. **201) answers the
+# call currently ringing at that extension: the ringing phone stops and the
+# caller is connected to the picking phone. Unset (default) disables the
+# feature code. BLF pickup (the phone sends INVITE with Replaces naming the
+# ringing dialog it learned from the dialog event package) works regardless.
+# Hot-reloadable.
+# pickup_prefix = "**"
 # Base directory for generated routing/trunk/ACL files
 generated_dir = "./config"
 routes_files = ["config/routes/*.toml"]
