@@ -34,6 +34,87 @@ pub fn urls() -> axum::Router<Arc<ConsoleState>> {
     axum::Router::new().route("/reports", axum::routing::get(reports_page))
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ReportingSchedulerPayload {
+    enabled: bool,
+}
+
+/// Current node's scheduled report maintenance switch (shared by core CDR
+/// rollup and CC hourly calibration).
+async fn get_reporting_scheduler(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+) -> Response {
+    if !has_reports_access(&state, &user, true).await {
+        return crate::console::config_helpers::permission_denied();
+    }
+    let Some(app_state) = state.app_state() else {
+        return crate::console::config_helpers::json_error(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "Application state is unavailable.",
+        );
+    };
+    let enabled = app_state.reporting_gate.is_enabled().await;
+    let editable = app_state.config_path.is_some();
+    Json(json!({
+        "status": "ok",
+        "data": {"enabled": enabled, "editable": editable},
+    }))
+    .into_response()
+}
+
+/// Toggle this node's `[reporting].enabled` in config.toml. The schedulers
+/// hot-reload the value on their next 30s poll; no restart is required.
+async fn update_reporting_scheduler(
+    State(state): State<Arc<ConsoleState>>,
+    AuthRequired(user): AuthRequired,
+    Json(payload): Json<ReportingSchedulerPayload>,
+) -> Response {
+    use crate::console::config_helpers::{
+        ensure_table_mut, get_config_path, json_error, load_document, parse_config_from_str,
+        persist_document,
+    };
+    if let Err(resp) = state.require_permission(&user, "system", "write").await {
+        return resp;
+    }
+    let config_path = match get_config_path(&state) {
+        Ok(path) => path,
+        Err(resp) => return resp,
+    };
+    let mut doc = match load_document(&config_path) {
+        Ok(doc) => doc,
+        Err(resp) => return resp,
+    };
+    let table = ensure_table_mut(&mut doc, "reporting");
+    // Drop the serde alias so config parsing cannot see both keys.
+    let _ = table.remove("enable");
+    table["enabled"] = toml_edit::value(payload.enabled);
+    let doc_text = doc.to_string();
+    let config = match parse_config_from_str(&doc_text) {
+        Ok(config) => config,
+        Err(resp) => return resp,
+    };
+    if config.reporting.enabled != payload.enabled {
+        return json_error(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "Failed to set [reporting].enabled",
+        );
+    }
+    if let Err(resp) = persist_document(&config_path, doc_text) {
+        return resp;
+    }
+    let enabled = match state.app_state() {
+        Some(app_state) => app_state.reporting_gate.is_enabled().await,
+        None => payload.enabled,
+    };
+    Json(json!({
+        "status": "ok",
+        "data": {"enabled": enabled, "editable": true},
+        "message": "Applied; takes effect within 30s",
+    }))
+    .into_response()
+}
+
 // ════════════════════════════════════════════════════════════════════
 // Domain report API — /console/api/reports/v2/{domain}
 // ════════════════════════════════════════════════════════════════════
@@ -494,6 +575,220 @@ pub fn api_urls() -> Router<Arc<ConsoleState>> {
         .route("/reports/v2/voicemail", get(domain_voicemail))
         .route("/reports/v2/voicemail/export", get(domain_voicemail_export))
         .route("/reports/v2/locator", get(domain_locator))
-        .route("/reports/v2/locator/export", get(domain_locator_export));
+        .route("/reports/v2/locator/export", get(domain_locator_export))
+        .route(
+            "/reports/scheduler",
+            get(get_reporting_scheduler).patch(update_reporting_scheduler),
+        );
     router
+}
+
+#[cfg(test)]
+mod scheduler_toggle_tests {
+    use super::*;
+    use crate::config::ConsoleConfig;
+    use crate::console::middleware::ApiTokenAuth;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use sea_orm_migration::MigratorTrait;
+    use tower::ServiceExt;
+
+    fn superuser() -> crate::models::user::Model {
+        use chrono::Utc;
+        crate::models::user::Model {
+            id: 1,
+            email: "root@local".to_string(),
+            username: "root".to_string(),
+            password_hash: String::new(),
+            reset_token: None,
+            reset_token_expires: None,
+            last_login_at: None,
+            last_login_ip: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            is_active: true,
+            is_superuser: true,
+            is_staff: false,
+            mfa_enabled: false,
+            mfa_secret: None,
+            auth_source: "local".to_string(),
+        }
+    }
+
+    fn restricted_user() -> crate::models::user::Model {
+        let mut user = superuser();
+        user.id = 2;
+        user.is_superuser = false;
+        user.username = "viewer".to_string();
+        user
+    }
+
+    async fn setup(
+        with_config_path: bool,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<ConsoleState>,
+        axum::Router,
+    ) {
+        use chrono::Utc;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let db_path = dir.path().join("console.db");
+        if with_config_path {
+            std::fs::write(
+                &config_path,
+                format!(
+                    "database_url = \"sqlite://{}?mode=rwc\"\n\n[proxy]\naddr = \"127.0.0.1\"\n\n[reporting]\nenabled = false\n",
+                    db_path.display()
+                ),
+            )
+            .unwrap();
+        }
+        let mut config = crate::config::Config::default();
+        config.database_url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let mut builder = crate::app::AppStateBuilder::new()
+            .with_config(config)
+            .with_skip_sip_bind();
+        if with_config_path {
+            builder = builder.with_config_metadata(
+                Some(config_path.to_string_lossy().into_owned()),
+                Utc::now(),
+            );
+        }
+        let app = builder.build().await.unwrap();
+        let db = app.db().clone();
+        crate::models::migration::Migrator::up(&db, None).await.unwrap();
+        let state = ConsoleState::initialize(db, ConsoleConfig::default(), None)
+            .await
+            .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        let router = api_urls().with_state(state.clone());
+        (dir, state, router)
+    }
+
+    async fn call(
+        router: axum::Router,
+        method: Method,
+        uri: &str,
+        user: crate::models::user::Model,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let body = body
+            .map(|value| Body::from(value.to_string()))
+            .unwrap_or_else(Body::empty);
+        let mut request = builder.body(body).unwrap();
+        request.extensions_mut().insert(ApiTokenAuth(user));
+        let response = router.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn scheduler_toggle_persists_and_gate_sees_live_value() {
+        let (dir, state, router) = setup(true).await;
+        let config_path = dir.path().join("config.toml");
+
+        let (status, body) = call(
+            router.clone(),
+            Method::GET,
+            "/reports/scheduler",
+            superuser(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["data"]["enabled"], false);
+        assert_eq!(body["data"]["editable"], true);
+
+        let (status, body) = call(
+            router.clone(),
+            Method::PATCH,
+            "/reports/scheduler",
+            superuser(),
+            Some(serde_json::json!({"enabled": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["data"]["enabled"], true);
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(text.contains("[reporting]"), "file: {text}");
+        assert!(text.contains("enabled = true"), "file: {text}");
+        assert!(state.app_state().unwrap().reporting_gate.current());
+
+        let (status, body) = call(
+            router.clone(),
+            Method::PATCH,
+            "/reports/scheduler",
+            superuser(),
+            Some(serde_json::json!({"enabled": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["data"]["enabled"], false);
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(text.contains("enabled = false"), "file: {text}");
+        assert!(!state.app_state().unwrap().reporting_gate.current());
+    }
+
+    #[tokio::test]
+    async fn scheduler_toggle_requires_system_write_and_report_read() {
+        let (dir, _state, router) = setup(true).await;
+        let config_path = dir.path().join("config.toml");
+        let before = std::fs::read_to_string(&config_path).unwrap();
+
+        let (status, _) = call(
+            router.clone(),
+            Method::PATCH,
+            "/reports/scheduler",
+            restricted_user(),
+            Some(serde_json::json!({"enabled": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+
+        let (status, _) = call(
+            router,
+            Method::GET,
+            "/reports/scheduler",
+            restricted_user(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn scheduler_toggle_without_config_path_reports_not_editable() {
+        let (_dir, _state, router) = setup(false).await;
+        let (status, body) = call(
+            router.clone(),
+            Method::GET,
+            "/reports/scheduler",
+            superuser(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["data"]["enabled"], false);
+        assert_eq!(body["data"]["editable"], false);
+
+        let (status, body) = call(
+            router,
+            Method::PATCH,
+            "/reports/scheduler",
+            superuser(),
+            Some(serde_json::json!({"enabled": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    }
 }

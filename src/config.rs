@@ -638,6 +638,9 @@ pub struct Config {
     /// Local stats log refresh interval in seconds. Default 5.
     #[serde(default = "default_stats_interval")]
     pub stats_interval: u64,
+    /// Scheduled report maintenance (`[reporting]`). See [`ReportingConfig`].
+    #[serde(default)]
+    pub reporting: ReportingConfig,
     #[serde(default)]
     pub log_rotation: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -738,6 +741,31 @@ pub struct Config {
     /// console (queue prompts, voicemail prompts, ...). Defaults to 20 MB.
     #[serde(default = "default_max_audio_download_bytes")]
     pub max_audio_download_bytes: u64,
+}
+
+/// The `[reporting]` section: scheduled report maintenance on this node.
+///
+/// The scheduler runs only when `enabled` is true. Disabled by default to
+/// avoid every cluster node writing the same pre-aggregations on upgrade;
+/// enable it on exactly one node (via `config.toml` or the console Reports
+/// page). The flag is hot-reloaded from `config.toml` on every scheduler
+/// poll, so toggling it needs no restart.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReportingConfig {
+    /// Default false. Set true on one cluster node to run the scheduled
+    /// report pre-aggregation jobs.
+    #[serde(default = "default_reporting_enabled", alias = "enable")]
+    pub enabled: bool,
+}
+
+fn default_reporting_enabled() -> bool {
+    false
+}
+
+impl Default for ReportingConfig {
+    fn default() -> Self {
+        Self { enabled: false }
+    }
 }
 
 /// The `[cipher]` section.
@@ -2705,6 +2733,7 @@ impl Default for Config {
             log_file: None,
             stats_log: None,
             stats_interval: default_stats_interval(),
+            reporting: ReportingConfig::default(),
             log_rotation: String::new(),
             http_access_skip_paths: Vec::new(),
             proxy: ProxyConfig::default(),
@@ -4424,4 +4453,28 @@ session_secret = "e1.cfg.sk-real"
         assert!(CipherConfig::retaining_active_http(Some(&active), None).is_none());
     }
 
+    #[test]
+    fn reporting_defaults_disabled_and_parses_toggle() {
+        let absent: Config = toml::from_str("[proxy]\naddr = \"127.0.0.1\"\n").unwrap();
+        assert!(
+            !absent.reporting.enabled,
+            "scheduled reporting defaults off"
+        );
+        assert!(!Config::default().reporting.enabled);
+
+        let enabled: Config =
+            toml::from_str("[proxy]\naddr = \"127.0.0.1\"\n[reporting]\nenabled = true\n")
+                .unwrap();
+        assert!(enabled.reporting.enabled);
+
+        let disabled: Config =
+            toml::from_str("[proxy]\naddr = \"127.0.0.1\"\n[reporting]\nenabled = false\n")
+                .unwrap();
+        assert!(!disabled.reporting.enabled);
+
+        let alias: Config =
+            toml::from_str("[proxy]\naddr = \"127.0.0.1\"\n[reporting]\nenable = true\n")
+                .unwrap();
+        assert!(alias.reporting.enabled);
+    }
 }

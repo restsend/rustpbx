@@ -28,17 +28,21 @@ struct DailyAggRow {
 /// idempotent semantics; the row count per day is bounded by the
 /// direction × department × trunk combinations actually seen).
 ///
-/// Concurrency: every cluster node runs this on a 5-min tick against one
-/// shared database. The delete-then-insert refresh is only safe under a
-/// SINGLE writer — concurrent refreshes erase each other's rows (surfacing
-/// as sea-orm `RecordNotFound: Failed to find inserted item` when the
-/// post-insert read-after-write misses) and pile up duplicate dimension
-/// rows (the `(day, direction, department_id, sip_trunk_id)` index is not
-/// UNIQUE because MySQL unique indexes treat NULLs as distinct). The whole
-/// refresh therefore runs inside a transaction holding a cluster-wide
-/// advisory lock (MySQL `GET_LOCK` / Postgres `pg_try_advisory_lock`);
-/// a node that cannot take the lock skips the tick — the winner computes
-/// from the same shared CDRs anyway.
+/// Concurrency: the scheduler is normally enabled on one node via
+/// `[reporting].enabled`, but a misconfigured cluster or an overlapping
+/// hot-reload handover can still put two instances on the same database.
+/// The delete-then-insert refresh is only safe under a SINGLE writer —
+/// concurrent refreshes erase each other's rows (surfacing as sea-orm
+/// `RecordNotFound: Failed to find inserted item` when the post-insert
+/// read-after-write misses) and pile up duplicate dimension rows (the
+/// `(day, direction, department_id, sip_trunk_id)` index is not UNIQUE
+/// because MySQL unique indexes treat NULLs as distinct). The whole refresh
+/// therefore runs inside a transaction holding a cluster-wide advisory lock
+/// (MySQL `GET_LOCK` / Postgres `pg_try_advisory_lock`); a node that cannot
+/// take the lock skips the tick — the winner computes from the same shared
+/// CDRs anyway. Scheduled callers use [`crate::report::lock::lock_connection`]
+/// so cancelling the job future cannot strand a session-scoped lock on a
+/// pooled connection.
 ///
 /// Returns the number of rollup rows written (0 when skipped for the lock).
 pub async fn rollup_cdr_daily<C>(conn: &C, day_start: DateTime<Utc>) -> anyhow::Result<usize>
@@ -60,66 +64,11 @@ where
 
 const ROLLUP_LOCK_NAME: &str = "rustpbx_cdr_daily_rollup";
 
-/// Acquire the cross-node rollup advisory lock on the transaction's own
-/// connection (session-scoped, so all statements must go through `txn`).
-/// SQLite has no cluster peers sharing the file — always proceed.
-async fn acquire_rollup_lock<C: ConnectionTrait>(txn: &C) -> anyhow::Result<bool> {
-    let backend = txn.get_database_backend();
-    let stmt = match backend {
-        sea_orm::DbBackend::MySql => sea_orm::Statement::from_string(
-            backend,
-            format!("SELECT GET_LOCK('{ROLLUP_LOCK_NAME}', 0) AS lock_ok"),
-        ),
-        sea_orm::DbBackend::Postgres => sea_orm::Statement::from_string(
-            backend,
-            format!("SELECT pg_try_advisory_lock(hashtext('{ROLLUP_LOCK_NAME}')) AS lock_ok"),
-        ),
-        _ => return Ok(true),
-    };
-    let Some(row) = txn
-        .query_one_raw(stmt)
-        .await
-        .map_err(|e| anyhow::anyhow!("rollup lock query failed: {e}"))?
-    else {
-        return Ok(false);
-    };
-    // MySQL GET_LOCK yields 1/0/NULL (integer); Postgres yields bool.
-    let acquired = row
-        .try_get::<Option<bool>>("", "lock_ok")
-        .ok()
-        .flatten()
-        .or_else(|| {
-            row.try_get::<Option<i64>>("", "lock_ok")
-                .ok()
-                .flatten()
-                .map(|v| v == 1)
-        })
-        .unwrap_or(false);
-    Ok(acquired)
-}
-
-/// Release the advisory lock on the same connection that acquired it. Must
-/// run on EVERY exit path: MySQL session locks survive commit/rollback and
-/// would stay held by the pooled connection.
-async fn release_rollup_lock<C: ConnectionTrait>(txn: &C) {
-    let backend = txn.get_database_backend();
-    let sql = match backend {
-        sea_orm::DbBackend::MySql => format!("DO RELEASE_LOCK('{ROLLUP_LOCK_NAME}')"),
-        sea_orm::DbBackend::Postgres => {
-            format!("SELECT pg_advisory_unlock(hashtext('{ROLLUP_LOCK_NAME}'))")
-        }
-        _ => return,
-    };
-    if let Err(e) = txn.execute_unprepared(&sql).await {
-        tracing::warn!(error = %e, "failed to release cdr daily rollup lock");
-    }
-}
-
 async fn refresh_window_locked<C: ConnectionTrait>(
     txn: &C,
     day_start: DateTime<Utc>,
 ) -> anyhow::Result<usize> {
-    if !acquire_rollup_lock(txn).await? {
+    if !crate::report::lock::try_lock(txn, ROLLUP_LOCK_NAME).await? {
         tracing::info!(
             day = %day_start,
             "cdr daily rollup skipped: another node holds the rollup lock"
@@ -127,7 +76,7 @@ async fn refresh_window_locked<C: ConnectionTrait>(
         return Ok(0);
     }
     let result = recompute_window(txn, day_start).await;
-    release_rollup_lock(txn).await;
+    crate::report::lock::unlock(txn, ROLLUP_LOCK_NAME).await;
     result
 }
 
@@ -405,5 +354,96 @@ mod tests {
         let rows = cdr_daily::Entity::find().all(&db).await.unwrap();
         assert_eq!(rows.len(), 1, "re-rollup must not duplicate rows");
         assert_eq!(rows[0].total_calls, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTPBX_ROLLUP_TEST_URL pointing at an isolated MySQL database"]
+    async fn rollup_lock_skips_and_releases_on_connection_return() {
+        use sea_orm::{ColumnTrait, DbBackend, EntityTrait, QueryFilter, TransactionTrait};
+
+        let url = std::env::var("RUSTPBX_ROLLUP_TEST_URL")
+            .expect("RUSTPBX_ROLLUP_TEST_URL must point at an isolated MySQL database");
+        let db = Database::connect(&url).await.unwrap();
+        assert_eq!(db.get_database_backend(), DbBackend::MySql);
+        crate::models::migration::Migrator::up(&db, None).await.unwrap();
+
+        let day = Utc.with_ymd_and_hms(2031, 1, 15, 10, 0, 0).unwrap();
+        let day_start_ts = day_start(day);
+        let day_end = day_start_ts + chrono::Duration::days(1);
+        cdr_daily::Entity::delete_many()
+            .filter(cdr_daily::Column::Day.gte(day_start_ts))
+            .filter(cdr_daily::Column::Day.lt(day_end))
+            .exec(&db)
+            .await
+            .unwrap();
+        call_record::Entity::delete_many()
+            .filter(call_record::Column::CallId.eq("rollup-lock-1"))
+            .exec(&db)
+            .await
+            .unwrap();
+        cdr_row("rollup-lock-1", "inbound", "answered", 60, day)
+            .insert(&db)
+            .await
+            .unwrap();
+
+        let lock_name = ROLLUP_LOCK_NAME;
+        let locked = crate::report::lock::lock_connection(&db);
+        let holder = locked.begin().await.unwrap();
+        assert!(
+            crate::report::lock::try_lock(&holder, lock_name)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            rollup_cdr_daily(&db, day_start_ts).await.unwrap(),
+            0,
+            "lock holder must make the other connection skip"
+        );
+        assert_eq!(
+            cdr_daily::Entity::find()
+                .filter(cdr_daily::Column::Day.gte(day_start_ts))
+                .filter(cdr_daily::Column::Day.lt(day_end))
+                .all(&db)
+                .await
+                .unwrap()
+                .len(),
+            0,
+            "held lock must prevent any rollup write"
+        );
+
+        // Drop the holder transaction without explicit unlock: the dedicated
+        // lock connection's after_release hook must release every session lock.
+        drop(holder);
+        let mut written = 0;
+        for _ in 0..50 {
+            written = rollup_cdr_daily(&db, day_start_ts).await.unwrap();
+            if written > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(written > 0, "cancelled holder must release the rollup lock");
+        assert!(
+            cdr_daily::Entity::find()
+                .filter(cdr_daily::Column::Day.gte(day_start_ts))
+                .filter(cdr_daily::Column::Day.lt(day_end))
+                .all(&db)
+                .await
+                .unwrap()
+                .len()
+                > 0
+        );
+
+        cdr_daily::Entity::delete_many()
+            .filter(cdr_daily::Column::Day.gte(day_start_ts))
+            .filter(cdr_daily::Column::Day.lt(day_end))
+            .exec(&db)
+            .await
+            .unwrap();
+        call_record::Entity::delete_many()
+            .filter(call_record::Column::CallId.eq("rollup-lock-1"))
+            .exec(&db)
+            .await
+            .unwrap();
     }
 }

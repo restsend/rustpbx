@@ -143,6 +143,15 @@ database_url = "sqlite://rustpbx.sqlite3"
 #     { addr = "10.0.0.2", sip_port = 5060, ami_port = 8080 },
 # ]
 
+# Scheduled report maintenance on this node: core daily CDR rollup
+# (`rustpbx_cdr_daily`) and CC hourly skill-group stats calibration
+# (`cc_skill_group_hourly_stats`). Disabled by default. Clusters sharing one
+# database should enable it on exactly one node via this file or
+# Console -> Reports -> Scheduled reports. The flag is hot-reloaded from this
+# file on the next scheduler poll.
+[reporting]
+enabled = false
+
 [console]
 #session_secret = "please_change_me_to_a_random_secret"
 base_path = "/console"

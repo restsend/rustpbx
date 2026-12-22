@@ -3,6 +3,36 @@
 > 统一报表层（`crate::report` + `cc::report_service`）的指标定义、数据源与 API 参考。
 > 所有报表端点共享本文件定义的口径，禁止在 handler 内私自重复定义。
 
+## 0. 定时预聚合调度与开关
+
+定时写报表预聚合的任务只有两个：
+
+- core 每日 CDR rollup（`rustpbx_cdr_daily`，每 5 分钟重算昨/今两日）
+- CC 每小时技能组统计校准（`cc_skill_group_hourly_stats`，每小时重算最近 2 小时）
+
+行为约定：
+
+- 节点级开关 `[reporting] enabled`（缺省 `false`）。只有该节点 `enabled = true`
+  时才执行上述任务；集群共用数据库时只在**一个节点**开启，其余节点保持
+  `false`，不选主、不自动故障切换。
+- 开启方式：在选定节点的 `config.toml` 写 `[reporting] enabled = true`，或用
+  Console → Reports → **Scheduled reports** 开关（`PATCH /reports/scheduler`，需
+  `system:write` 权限，只改当前节点 config.toml，不做集群广播）。升级后默认为
+  关闭，需要预聚合的部署要按上述方式显式开启一个节点。
+- 开关热生效：调度循环每 30s 读一次 `config.toml` 的 `[reporting].enabled`，
+  改文件后下一轮询生效，无需重启；解析失败或文件缺失保留上一次的值。
+- 两个任务仍各带单次 advisory lock（MySQL `GET_LOCK` / PG advisory lock）兜底，
+  防止配置误开多节点时并发重写；锁名按当前 database/schema 隔离，同机多库互不
+  阻塞。只有调度任务使用的专用锁连接（`after_release` 执行
+  `RELEASE_ALL_LOCKS` / `pg_advisory_unlock_all`）保证事务取消/连接归还时释放锁；
+  直接用普通池连接调用 `rollup_cdr_daily` / `calibrate_hourly_stats` 的外部代码
+  不享有该保证。
+- `cc_skill_group_hourly_stats` 是全局聚合表：校准按 `(queue_id, hour)` upsert
+  （不再按本机 `instance_id` 匹配），写入/更新时 `instance_id = NULL`；换启用
+  节点不会产生重复行，历史重复行在下次校准时合并。
+- 优雅关闭（token cancel）会立即停止调度循环并取消在途刷新，不等待下一个 tick；
+  core rollup 与 CC 校准任务句柄均在 shutdown 收尾阶段有界等待。
+
 ## 1. 数据源
 
 | 表 | 角色 | 说明 |
@@ -10,7 +40,7 @@
 | `rustpbx_call_records` | PBX core CDR 事实表 | 主 CDR = `session_id IS NULL OR session_id = call_id`；`hangup_reason`/`sip_status_code` 为提升后的报表列 |
 | `rustpbx_cdr_daily` | core 每日预聚合 | (day, direction, department, trunk) 维度，每 5 分钟重算昨日+今日，幂等 |
 | `cc_calls` | CC per-call 事实表（唯一） | 含 direction/hangup_by/answered_at/ended_at/disposition + `(created_at)`、`(queue_id, created_at)`、`(agent_id, created_at)` 索引 |
-| `cc_skill_group_hourly_stats` | CC 小时预聚合 | 每小时从 `cc_calls` 校准（自愈），事件增量写入 |
+| `cc_skill_group_hourly_stats` | CC 小时预聚合（全局单行/queue/hour） | 每小时从 `cc_calls` 校准（自愈）；`instance_id = NULL` 表示调度校准写入 |
 | `cc_queue_snapshots` | 30s 实时快照 | 累计列 + `delta_*` 区间增量列；区间图表必须用 delta |
 | `cc_agent_status_history` | 坐席状态流水 | 迁移即一行（离开 from_status 时写入）；`SUM(duration_secs) GROUP BY from_status` = 分状态时长 |
 | `cc_alert_history` | 告警历史（含 ack） | `dispatch_alert` 落库 |

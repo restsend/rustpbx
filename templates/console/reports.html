@@ -23,6 +23,32 @@
             </div>
         </div>
 
+        <!-- Scheduled report maintenance (per-node, hot-reloaded) -->
+        <div class="rounded-xl bg-white p-4 shadow-sm ring-1 ring-black/5">
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                    <h2 class="text-sm font-semibold text-slate-700">{{ "reports.scheduler_title" | t }}</h2>
+                    <p class="mt-1 text-xs text-slate-500">{{ "reports.scheduler_hint" | t }}</p>
+                    <p class="mt-1 text-xs text-slate-400">{{ "reports.scheduler_applies" | t }}</p>
+                </div>
+                <div class="flex items-center gap-3">
+                    <span class="text-xs font-semibold"
+                        :class="schedulerEnabled ? 'text-emerald-600' : 'text-slate-400'"
+                        x-text="schedulerEnabled ? '{{ "reports.scheduler_enabled" | t }}' : '{{ "reports.scheduler_disabled" | t }}'"></span>
+                    <button type="button" role="switch" :aria-checked="schedulerEnabled"
+                        :disabled="!schedulerCanWrite || !schedulerEditable || schedulerSaving"
+                        @click="toggleScheduler()"
+                        class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition focus:outline-none focus:ring-2 focus:ring-sky-200 disabled:cursor-not-allowed disabled:opacity-50"
+                        :class="schedulerEnabled ? 'bg-sky-600' : 'bg-slate-300'">
+                        <span class="inline-block h-5 w-5 transform rounded-full bg-white shadow transition"
+                            :class="schedulerEnabled ? 'translate-x-5' : 'translate-x-0.5'"></span>
+                    </button>
+                </div>
+            </div>
+            <p class="mt-2 text-xs text-slate-400" x-show="!schedulerEditable && schedulerLoaded">{{ "reports.scheduler_embedded" | t }}</p>
+            <p class="mt-2 text-xs text-slate-400" x-show="schedulerEditable && !schedulerCanWrite">{{ "reports.scheduler_readonly" | t }}</p>
+        </div>
+
         <!-- Domain tabs (routing/call-record style: carded tablist) -->
         <div class="rounded-xl bg-white p-2 shadow-sm ring-1 ring-black/5">
             <nav class="inline-flex w-full flex-wrap gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1 text-xs font-semibold text-slate-600"
@@ -627,11 +653,51 @@
             agentGroupRows: [],
             ccHeat: { answered: [[], [], [], [], [], [], []], wait: [[], [], [], [], [], [], []] },
             dow: ['{{ "reports.dow_mon" | t }}', '{{ "reports.dow_tue" | t }}', '{{ "reports.dow_wed" | t }}', '{{ "reports.dow_thu" | t }}', '{{ "reports.dow_fri" | t }}', '{{ "reports.dow_sat" | t }}', '{{ "reports.dow_sun" | t }}'],
+            schedulerEnabled: false,
+            schedulerEditable: false,
+            schedulerLoaded: false,
+            schedulerSaving: false,
+            schedulerCanWrite: {{ current_user.can_write_system | json }},
             charts: {},
+
+            async loadScheduler() {
+                if (!window.apiGet) return;
+                try {
+                    const data = await window.apiGet('/reports/scheduler');
+                    this.schedulerEnabled = !!(data && data.enabled);
+                    this.schedulerEditable = !!(data && data.editable);
+                } catch (e) {
+                    console.error('scheduler status failed', e);
+                } finally {
+                    this.schedulerLoaded = true;
+                }
+            },
+
+            async toggleScheduler() {
+                if (!this.schedulerCanWrite || !this.schedulerEditable || this.schedulerSaving) return;
+                const next = !this.schedulerEnabled;
+                this.schedulerSaving = true;
+                try {
+                    const data = await window.apiPatch('/reports/scheduler', { enabled: next });
+                    this.schedulerEnabled = data ? !!data.enabled : next;
+                    this.$dispatch('toast', {
+                        title: '{{ "reports.scheduler_saved" | t }}',
+                        message: '{{ "reports.scheduler_applies" | t }}',
+                    });
+                } catch (e) {
+                    this.$dispatch('toast', {
+                        title: '{{ "reports.scheduler_failed" | t }}',
+                        message: e?.message || 'Request failed',
+                    });
+                } finally {
+                    this.schedulerSaving = false;
+                }
+            },
 
             init() {
                 const params = new URLSearchParams(location.search);
                 const t = params.get('tab');
+                this.loadScheduler();
                 this.featuresVoicemail = {{ features.voicemail | json | safe }};
                 this.tabs = this.tabs.filter(x => !x.gated || x.gated !== 'voicemail' || this.featuresVoicemail);
                 this.tab = (t && this.tabs.some(x => x.key === t)) ? t : 'call';
