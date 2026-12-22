@@ -734,36 +734,6 @@ impl CallModule {
     /// webhook direction flipped and the seat attribution was lost.
     ///
     /// Unauthenticated (guest) callers are still classified by realm.
-    pub(crate) async fn caller_belongs_to_this_server(
-        &self,
-        original: &rsipstack::sip::Request,
-        cookie: &TransactionCookie,
-        caller: &SipUser,
-    ) -> bool {
-        if self
-            .inner
-            .server
-            .is_same_realm(caller.realm.as_deref().unwrap_or(""))
-            .await
-        {
-            return true;
-        }
-        if cookie
-            .get_extension::<crate::call::cookie::AuthenticatedSipUser>()
-            .is_none()
-        {
-            return false;
-        }
-        matches!(
-            self.inner
-                .server
-                .user_backend
-                .get_user(&caller.username, caller.realm.as_deref(), Some(original))
-                .await,
-            Ok(Some(user)) if user.enabled
-        )
-    }
-
     /// Root id a CLUSTER PEER declares for a child leg of an existing logical
     /// call: a CC UUI `leg=` intent (`agent` / `consult` / `transfer`) plus
     /// the root id on the `Session-ID` header (UUI data fallback).
@@ -875,50 +845,35 @@ impl CallModule {
             .default_media_config()
             .with_ice_lite(self.inner.server.rtp_config.load().ice_lite || caller.ice_lite);
 
-        let caller_is_same_realm = self
-            .caller_belongs_to_this_server(original, &cookie, &caller)
-            .await;
-        let callee_is_same_realm = self.inner.server.is_same_realm(&callee_realm).await;
-
+        // Direction classification — 3 clean layers:
+        // 1. Authenticated local user -> Internal (callee local/cluster) or Outbound.
+        // 2. Recognized trunk         -> Inbound.
+        // 3. Unauthenticated fallback -> From/To realms (cluster peers, guests, 403 open-relay).
         let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
-
-        // Registration-identity first (prd-cc 2026-12-20): the direction is
-        // judged from the caller's identity, not the From host.
-        // caller_is_same_realm is left untouched — it feeds routing decisions
-        // beyond the direction label.
-        let caller_is_local_user = !caller_is_same_realm
+        let auth_realm = cookie
+            .get_user()
+            .and_then(|u| u.realm)
+            .or_else(|| caller.realm.clone());
+        let caller_is_authenticated_user = cookie
+            .get_extension::<crate::call::cookie::AuthenticatedSipUser>()
+            .is_some()
             && self
                 .inner
                 .server
                 .user_backend
-                .get_user(
-                    caller.username.as_str(),
-                    None,
-                    Some(original),
-                )
+                .get_user(caller.username.as_str(), auth_realm.as_deref(), Some(original))
                 .await
-                .map(|user| user.is_some())
+                .map(|user| user.is_some_and(|u| u.enabled))
                 .unwrap_or(false);
-        let callee_is_local_user = if caller_is_local_user {
-            self.inner
-                .server
-                .user_backend
-                .get_user(
-                    callee_uri.user().unwrap_or_default(),
-                    None,
-                    Some(original),
-                )
-                .await
-                .map(|user| user.is_some())
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        // The callee lookups stay lazy — only this branch needs them.
-        let untrusted_resolution = if !caller_is_local_user
-            && caller_is_same_realm
-            && callee_is_same_realm
-            && !is_from_trunk
+        let caller_is_same_realm = self
+            .inner
+            .server
+            .is_same_realm(caller.realm.as_deref().unwrap_or(""))
+            .await;
+        let callee_is_same_realm = self.inner.server.is_same_realm(&callee_realm).await;
+
+        let (callee_is_local_user, callee_display) = if caller_is_authenticated_user
+            || (!is_from_trunk && caller_is_same_realm && callee_is_same_realm)
         {
             match self
                 .inner
@@ -931,32 +886,25 @@ impl CallModule {
                 )
                 .await
             {
+                Ok(Some(user)) => (true, user.display_name),
                 Ok(None) => {
-                    // User not found locally — check if the callee is
-                    // registered on a cluster peer.
                     let in_cluster = matches!(
                         self.inner.server.locator.lookup(&callee_uri).await,
                         Ok(locs) if !locs.is_empty()
                     );
-                    Some(UntrustedCalleeResolution::ResolvedOutsideLocal(in_cluster))
+                    (in_cluster, None)
                 }
-                Ok(Some(user)) => Some(UntrustedCalleeResolution::LocalUser(user.display_name)),
-                Err(_) => Some(UntrustedCalleeResolution::LookupFailed),
+                Err(_) => (true, None),
             }
         } else {
-            None
-        };
-        let callee_display = match &untrusted_resolution {
-            Some(UntrustedCalleeResolution::LocalUser(Some(display))) => Some(display.clone()),
-            _ => None,
+            (false, None)
         };
         let direction = dial_direction_from(
-            caller_is_local_user,
+            caller_is_authenticated_user,
             callee_is_local_user,
             caller_is_same_realm,
             callee_is_same_realm,
             is_from_trunk,
-            untrusted_resolution,
         );
         let Some(direction) = direction else {
             warn!(dialog_id, caller_realm = ?caller.realm, callee_realm, "Both caller and callee are external realm, reject");
@@ -3934,66 +3882,31 @@ impl ProxyModule for CallModule {
     }
 }
 
-/// Resolution of the same-realm untrusted callee lookup (the only branch
-/// that needs extra lookups — they stay lazy at the call site).
-enum UntrustedCalleeResolution {
-    /// Found in the local user backend; carries the display name for the
-    /// CalleeDisplayName extension.
-    LocalUser(Option<String>),
-    /// Not in the local backend; the bool is "found on a cluster peer".
-    ResolvedOutsideLocal(bool),
-    /// The user-backend lookup errored — treated as found-locally (the
-    /// historical arm shape: `res => Internal`).
-    LookupFailed,
-}
-
-/// Pure dial-direction decision table (R4 anchor); None = reject.
+/// Pure dial-direction decision table (R4 anchor); None = reject (403).
 fn dial_direction_from(
-    caller_local_user: bool,
+    caller_authenticated_user: bool,
     callee_local_user: bool,
     caller_same_realm: bool,
     callee_same_realm: bool,
     is_from_trunk: bool,
-    untrusted_resolution: Option<UntrustedCalleeResolution>,
 ) -> Option<DialDirection> {
-    use UntrustedCalleeResolution::*;
-    // Registration identity first: a registered local user dialling out is
-    // Outbound whatever the From host (and a user-to-user pair is internal).
-    if caller_local_user && callee_local_user {
-        Some(DialDirection::Internal)
-    } else if caller_local_user {
-        Some(DialDirection::Outbound)
+    if caller_authenticated_user {
+        Some(if callee_local_user {
+            DialDirection::Internal
+        } else {
+            DialDirection::Outbound
+        })
     } else if is_from_trunk {
-        // Recognized trunk ingress is inbound regardless of URI realms (the
-        // trunk branch precedes the realm arms: a same-realm-source trunk
-        // entry must not classify outbound — test_call.rs pins it, and the
-        // reporting contract's "module/trunk entry stays Inbound").
         Some(DialDirection::Inbound)
     } else if caller_same_realm && callee_same_realm {
-        debug_assert!(
-            untrusted_resolution.is_some(),
-            "the lazy lookup must be computed for this branch"
-        );
-        match untrusted_resolution {
-            Some(LocalUser(_)) | Some(LookupFailed) => Some(DialDirection::Internal),
-            Some(ResolvedOutsideLocal(in_cluster)) => {
-                if in_cluster {
-                    Some(DialDirection::Internal)
-                } else {
-                    Some(DialDirection::Outbound)
-                }
-            }
-            None => Some(DialDirection::Outbound),
-        }
-    } else if caller_same_realm && callee_same_realm {
+        Some(if callee_local_user {
+            DialDirection::Internal
+        } else {
+            DialDirection::Outbound
+        })
+    } else if caller_same_realm {
         Some(DialDirection::Outbound)
-    } else if caller_same_realm && !callee_same_realm {
-        Some(DialDirection::Outbound)
-    } else if !caller_same_realm && callee_same_realm {
-        Some(DialDirection::Inbound)
-    } else if is_from_trunk {
-        // A call from a trusted trunk may reach an internal destination even
-        // when the caller realm does not match (no external-to-external).
+    } else if callee_same_realm {
         Some(DialDirection::Inbound)
     } else {
         None
@@ -6940,57 +6853,20 @@ mod tests {
     /// reachability shape, docs/reporting.md "registration identity first").
     #[test]
     fn dial_direction_table_covers_every_shape() {
-        use UntrustedCalleeResolution::*;
-        let d = |caller_local: bool,
-                 callee_local: bool,
-                 caller_same: bool,
-                 callee_same: bool,
-                 trunk: bool,
-                 res: Option<UntrustedCalleeResolution>| {
-            dial_direction_from(caller_local, callee_local, caller_same, callee_same, trunk, res)
-        };
-        // Registered local user → registered local user: internal.
-        assert_eq!(d(true, true, false, false, false, None), Some(DialDirection::Internal));
-        // Registered local user dialling out (From host arbitrary): outbound.
-        assert_eq!(d(true, false, false, true, false, None), Some(DialDirection::Outbound));
-        assert_eq!(d(true, false, true, true, true, None), Some(DialDirection::Outbound));
-        // Same-realm pair (no trunk): a local user → internal; not local but
-        // in the cluster → internal; neither → outbound; lookup failure →
-        // internal (the historical arm's shape).
-        assert_eq!(
-            d(false, false, true, true, false, Some(LocalUser(None))),
-            Some(DialDirection::Internal)
-        );
-        assert_eq!(
-            d(false, false, true, true, false, Some(ResolvedOutsideLocal(true))),
-            Some(DialDirection::Internal)
-        );
-        assert_eq!(
-            d(false, false, true, true, false, Some(ResolvedOutsideLocal(false))),
-            Some(DialDirection::Outbound)
-        );
-        assert_eq!(
-            d(false, false, true, true, false, Some(LookupFailed)),
-            Some(DialDirection::Internal)
-        );
-        // Same-realm pair arriving via a recognized trunk: Inbound. The
-        // trunk branch precedes the realm arms (reconciliation of a107d57f's
-        // original row, which classified this shape outbound and broke the
-        // same-realm-caller trunk entry in build_dialplan — the callee stops
-        // resolving and the call dies with CALLEE_OFFLINE; the reporting
-        // contract's own "module/trunk entry stays Inbound" and the pinned
-        // recognized_trunk_resolves_inbound_regardless_of_uri_realms both
-        // require Inbound).
-        assert_eq!(d(false, false, true, true, true, None), Some(DialDirection::Inbound));
-        // Same-realm caller → other-realm callee: outbound.
-        assert_eq!(d(false, false, true, false, false, None), Some(DialDirection::Outbound));
-        // External caller → same-realm callee: inbound (the module/trunk
-        // entry shape, R7/R8).
-        assert_eq!(d(false, false, false, true, false, None), Some(DialDirection::Inbound));
-        assert_eq!(d(false, false, false, true, true, None), Some(DialDirection::Inbound));
-        // Both external: trunk admits inbound, otherwise refused
-        // (None = Forbidden).
-        assert_eq!(d(false, false, false, false, true, None), Some(DialDirection::Inbound));
-        assert_eq!(d(false, false, false, false, false, None), None);
+        let d = dial_direction_from;
+        // 1. Authenticated local user -> Internal if callee local, else Outbound.
+        assert_eq!(d(true, true, false, false, false), Some(DialDirection::Internal));
+        assert_eq!(d(true, false, false, true, false), Some(DialDirection::Outbound));
+        assert_eq!(d(true, false, true, true, true), Some(DialDirection::Outbound));
+        // 2. Recognized trunk -> Inbound regardless of URI realms.
+        assert_eq!(d(false, false, true, true, true), Some(DialDirection::Inbound));
+        assert_eq!(d(false, false, false, true, true), Some(DialDirection::Inbound));
+        assert_eq!(d(false, false, false, false, true), Some(DialDirection::Inbound));
+        // 3. Unauthenticated fallback -> From/To realms.
+        assert_eq!(d(false, true, true, true, false), Some(DialDirection::Internal));
+        assert_eq!(d(false, false, true, true, false), Some(DialDirection::Outbound));
+        assert_eq!(d(false, false, true, false, false), Some(DialDirection::Outbound));
+        assert_eq!(d(false, false, false, true, false), Some(DialDirection::Inbound));
+        assert_eq!(d(false, false, false, false, false), None);
     }
 }

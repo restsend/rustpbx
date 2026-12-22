@@ -1646,6 +1646,144 @@ async fn recognized_trunk_resolves_inbound_regardless_of_uri_realms() {
 }
 
 #[tokio::test]
+async fn dial_direction_requires_auth_for_local_user_and_keeps_trunk_inbound() {
+    use crate::proxy::routing::{DestConfig, RouteAction};
+    let mut proxy_config = ProxyConfig::default();
+    proxy_config.realms = Some(vec!["rustpbx.com".to_string()]);
+    proxy_config.trunks.insert(
+        "inbound-trunk".to_string(),
+        TrunkConfig {
+            dest: "sip:1.2.3.4:5060".to_string(),
+            ..Default::default()
+        },
+    );
+    proxy_config.trunks.insert(
+        "outbound-trunk".to_string(),
+        TrunkConfig {
+            dest: "sip:5.6.7.8:5060".to_string(),
+            ..Default::default()
+        },
+    );
+    proxy_config.routes = Some(vec![
+        RouteRule {
+            direction: Default::default(),
+            name: "trunk-inbound".to_string(),
+            source_trunks: vec!["inbound-trunk".to_string()],
+            action: RouteAction {
+                dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        RouteRule {
+            direction: Default::default(),
+            name: "outbound-default".to_string(),
+            action: RouteAction {
+                dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ]);
+
+    let (server, config) = create_test_server_with_config(proxy_config).await;
+    server
+        .user_backend
+        .create_user(SipUser {
+            id: 1001,
+            username: "1001".to_string(),
+            enabled: true,
+            realm: Some("rustpbx.com".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("create local user 1001");
+    let module = CallModule::new(config, server);
+
+    // Layer 1: Trunk ingress whose From username collides with a local user stays Inbound.
+    {
+        let cookie = TransactionCookie::default();
+        cookie.insert_extension(TrunkContext {
+            id: None,
+            name: "inbound-trunk".to_string(),
+            did_numbers: vec![],
+        });
+        let mut request = crate::proxy::tests::common::create_test_request(
+            rsipstack::sip::Method::Invite,
+            "1001",
+            None,
+            "carrier.example.com",
+            None,
+        );
+        let to_uri: rsipstack::sip::Uri = "sip:13800138000@rustpbx.com".parse().unwrap();
+        request.uri = to_uri.clone();
+        replace_to_header(&mut request, to_uri);
+        let (mut tx, _endpoint) =
+            crate::proxy::tests::common::create_transaction(request).await;
+        let caller = SipUser::try_from(&tx).unwrap();
+        let plan = module
+            .build_dialplan(&mut tx, cookie, &caller)
+            .await
+            .expect("trunk call should route inbound");
+        assert_eq!(plan.direction, DialDirection::Inbound);
+    }
+
+    // Layer 3: Unauthenticated external-to-external INVITE spoofing a local From user is rejected (403).
+    {
+        let cookie = TransactionCookie::default();
+        let mut request = crate::proxy::tests::common::create_test_request(
+            rsipstack::sip::Method::Invite,
+            "1001",
+            None,
+            "attacker.example.com",
+            None,
+        );
+        let to_uri: rsipstack::sip::Uri = "sip:victim@external.example.com".parse().unwrap();
+        request.uri = to_uri.clone();
+        replace_to_header(&mut request, to_uri);
+        let (mut tx, _endpoint) =
+            crate::proxy::tests::common::create_transaction(request).await;
+        let caller = SipUser::try_from(&tx).unwrap();
+        let err = module
+            .build_dialplan(&mut tx, cookie, &caller)
+            .await
+            .expect_err("unauthenticated external-to-external spoof must be rejected");
+        assert_eq!(err.status, Some(rsipstack::sip::StatusCode::Forbidden));
+    }
+
+    // Layer 2: Authenticated local user with a non-matching From host dialing out is Outbound.
+    {
+        let cookie = TransactionCookie::default();
+        cookie.set_user(SipUser {
+            id: 1001,
+            username: "1001".to_string(),
+            enabled: true,
+            realm: Some("rustpbx.com".to_string()),
+            ..Default::default()
+        });
+        cookie.insert_extension(crate::call::cookie::AuthenticatedSipUser);
+        let mut request = crate::proxy::tests::common::create_test_request(
+            rsipstack::sip::Method::Invite,
+            "1001",
+            None,
+            "phone.lan",
+            None,
+        );
+        let to_uri: rsipstack::sip::Uri = "sip:13800138000@rustpbx.com".parse().unwrap();
+        request.uri = to_uri.clone();
+        replace_to_header(&mut request, to_uri);
+        let (mut tx, _endpoint) =
+            crate::proxy::tests::common::create_transaction(request).await;
+        let caller = SipUser::try_from(&tx).unwrap();
+        let plan = module
+            .build_dialplan(&mut tx, cookie, &caller)
+            .await
+            .expect("authenticated local user dialing out should succeed");
+        assert_eq!(plan.direction, DialDirection::Outbound);
+    }
+}
+
+#[tokio::test]
 async fn default_route_uses_acl_context_for_source_trunk() {
     let mut proxy_config = ProxyConfig::default();
     proxy_config.generated_dir =
