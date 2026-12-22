@@ -229,9 +229,8 @@ impl SipSession {
                                         .send(CallCommand::Hangup(HangupCommand {
                                             leg_id: None,
                                             cascade: HangupCascade::All,
-                                            initiator: HangupInitiator::System {
-                                                reason: crate::call::domain::SystemHangupReason::InternalError,
-                                                details: Some("realtime hangup tool invoked".into()),
+                                            initiator: HangupInitiator::Local {
+                                                source: "realtime_hangup_tool".into(),
                                             },
                                             reason: Some(
                                                 crate::callrecord::CallRecordHangupReason::BySystem,

@@ -761,7 +761,7 @@ fn peer_registry() -> crate::call::runtime::SessionRegistryRef {
 
 /// A main-call session on `server`, ready to accept a REFER from its agent.
 async fn transferor_on(server: SipServerRef) -> SipSession {
-    let (mut session, _handle, _tap) = session_on(server, "main-call", true).await;
+    let (session, _handle, _tap) = session_on(server, "main-call", true).await;
     session
         .pending_dynamic_dialogs
         .insert(transferor_dialog(), LegId::from("callee"));
@@ -1212,7 +1212,7 @@ async fn review_pairing_main_is_the_logical_root_on_both_sides() {
 /// possible, not the dialog's shape.
 #[tokio::test]
 async fn review_cross_node_consult_alias_confirms_the_pairing() {
-    use crate::call::runtime::{SessionInfo, SessionRegistry};
+    use crate::call::runtime::SessionInfo;
     let registry = peer_registry();
     registry
         .register(
@@ -1274,7 +1274,7 @@ async fn review_cross_node_consult_alias_confirms_the_pairing() {
 /// parent the consult recorded.
 #[tokio::test]
 async fn review_cross_node_main_alias_confirms_the_consult_side_pairing() {
-    use crate::call::runtime::{SessionInfo, SessionRegistry};
+    use crate::call::runtime::SessionInfo;
     let registry = peer_registry();
     registry
         .register(&SessionInfo::dialog_alias(
@@ -1316,7 +1316,7 @@ async fn review_cross_node_main_alias_confirms_the_consult_side_pairing() {
 /// unmarked consult, or an older peer), no row, and a registry outage.
 #[tokio::test]
 async fn review_cross_node_lookup_without_a_matching_parent_confirms_nothing() {
-    use crate::call::runtime::{SessionInfo, SessionRegistry};
+    use crate::call::runtime::SessionInfo;
     for (label, row) in [
         (
             "parented by another main",
@@ -1488,7 +1488,7 @@ async fn marked_consult_session(server: SipServerRef, session_id: &str) -> SipSe
 #[tokio::test]
 async fn review_marked_consult_of_a_peer_homed_main_records_and_publishes_its_parent() {
     use crate::call::app::agent_registry::{AgentRegistry, MemoryRegistry, PresenceState};
-    use crate::call::runtime::{SessionInfo, SessionRegistry};
+    use crate::call::runtime::SessionInfo;
     let gateway = crate::rwi::gateway::RwiGateway::new();
     let (mut server, _) = create_test_server_with_rwi_gateway(
         Default::default(),
@@ -1661,7 +1661,7 @@ async fn review_marked_consult_without_a_local_main_stays_unmarked_on_a_single_n
 /// confirmation holds for a row a peer node wrote.
 #[tokio::test(flavor = "multi_thread")]
 async fn review_cross_node_consult_alias_confirms_the_pairing_on_the_db_registry() {
-    use crate::call::runtime::{DbSessionRegistry, SessionInfo, SessionRegistry};
+    use crate::call::runtime::{DbSessionRegistry, SessionInfo};
     let temp_db = tempfile::NamedTempFile::new().expect("temp db file");
     let db = crate::models::create_db(
         &format!("sqlite://{}", temp_db.path().display()),

@@ -4531,7 +4531,7 @@ mod tests {
             RecordingUploadHook::with_runtime_and_db(runtime, Some(db.clone()), Arc::new(rustpbx_crypto::IdentityCipher))
                 .expect("hook with db");
         let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
-        let mut events = gateway.read().subscribe_events();
+        let _events = gateway.read().subscribe_events();
         let hook = hook.with_rwi_gateway(gateway);
 
         let now = chrono::Utc::now();
