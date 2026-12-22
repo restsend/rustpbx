@@ -15832,6 +15832,30 @@ impl SipSession {
         if self.session_registry_guard.is_some() {
             return;
         }
+        // An ADOPTED cluster leg (declared child role, own id == the logical
+        // root's id) registers NO ownership row. A plain row keyed by the
+        // root's id would overwrite `cluster_sessions.node_id` with THIS
+        // node, flipping every owner-routed operation for the live main
+        // call back to here — where the userdata guard then refuses it —
+        // and erase the row when this leg releases, orphaning the
+        // still-live main call (review §3). The leg is identified by the
+        // in-memory active-call registry and the gateway meta; the root's
+        // home node owns the registry row for as long as the root lives.
+        let adopted_root_key_leg = self.meta.child_leg_role.is_some()
+            && self.meta.root_session_id.as_deref() == Some(self.id.0.as_str());
+        if adopted_root_key_leg {
+            info!(
+                session_id = %self.id.0,
+                role = ?self.meta.child_leg_role,
+                "adopted cluster leg registers no ownership row: the root's home node owns it"
+            );
+            // The caller-dialog identity (alias keyed by the leg's wire
+            // Call-ID, never by the root's id) still publishes — it gives
+            // the leg its own refer/lookup identity without touching the
+            // root's row.
+            self.register_caller_dialog_owner().await;
+            return;
+        }
         let claimed = self.context.dialplan.extensions
             .get::<Arc<crate::proxy::call::TrunkPrimaryRegistration>>()
             .filter(|registration| registration.call_id == self.id.0)

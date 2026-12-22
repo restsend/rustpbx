@@ -646,27 +646,76 @@ pub async fn routed_op_on_owner(
         return OwnerOpOutcome::UnknownCall;
     }
 
+    // The route shares ONE deadline (review §4.1): the registry lookup, the
+    // request, the full response body, the retry and the probing round are
+    // all bounded by it — a per-request budget let the fan-out chain a
+    // second full wait behind the first, landing outside the caller's own
+    // timeout (perf review A060/A062).
+    let deadline = tokio::time::Instant::now() + forward_timeout;
+    let remaining = move || {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            Duration::from_millis(0)
+        } else {
+            deadline - now
+        }
+    };
+
     // Prefer the canonical session id when handed a dialog Call-ID alias, and
     // take the owner from the same registry row: one read on the hit path.
-    // A miss or a backend failure keeps the historical second read
-    // (`locate_owner`), so the not-found / unavailable outcomes — and the
-    // fallback to the caller's id — stay exactly what they were.
-    let (forward_id, location) = match registry.lookup_checked(session_id).await {
-        Ok(Some(info)) => (
+    // A clean miss is FINAL (`call_id` is the primary key; alias rows live
+    // in the same key space). A backend ERROR retries the SAME full-row
+    // read — the retry must land on the canonical id when the row is an
+    // alias (forwarding the caller's alias id would 404 on the owner).
+    let (forward_id, location) = match tokio::time::timeout(remaining(), async {
+        registry.lookup_checked(session_id).await
+    })
+    .await
+    {
+        Ok(Ok(Some(info))) => (
             info.canonical_session_id().to_string(),
             OwnerLocation::Found(info.node_id.clone()),
         ),
         // A clean miss is FINAL: `call_id` is the table's primary key and
-        // dialog-alias rows live in the same key space, so the owner
-        // re-query below could only repeat the miss. It used to run on
-        // every request for an ended call — the exact profile of the
-        // production read timeouts (perf review A060/A062). Only a backend
-        // ERROR retries through `locate_owner` (one immediate retry,
-        // historical contract).
-        Ok(None) => (session_id.to_string(), OwnerLocation::Unknown),
+        // dialog-alias rows live in the same key space, so a repeated read
+        // could only repeat the miss. It used to run on every request for
+        // an ended call — the exact profile of the production read
+        // timeouts (perf review A060/A062). Only a backend ERROR retries
+        // the full-row read (one immediate retry; the retry must surface
+        // the canonical id when the row is an alias).
+        Ok(Ok(None)) => (session_id.to_string(), OwnerLocation::Unknown),
+        Ok(Err(_)) => {
+            // The retry repeats the FULL-ROW read: when it lands on an
+            // alias row the caller needs the CANONICAL session id as the
+            // forwarded id (the owner resolves rows by canonical key —
+            // forwarding the caller's alias id would 404 there).
+            let retried = tokio::time::timeout(remaining(), async {
+                registry.lookup_checked(session_id).await
+            })
+            .await;
+            match retried {
+                Ok(Ok(Some(info))) => (
+                    info.canonical_session_id().to_string(),
+                    OwnerLocation::Found(info.node_id.clone()),
+                ),
+                Ok(Ok(None)) => (session_id.to_string(), OwnerLocation::Unknown),
+                Ok(Err(e)) => (
+                    session_id.to_string(),
+                    OwnerLocation::Unavailable(e.to_string()),
+                ),
+                Err(_) => (
+                    session_id.to_string(),
+                    OwnerLocation::Unavailable(
+                        "session registry lookup exceeded the forward deadline".to_string(),
+                    ),
+                ),
+            }
+        }
         Err(_) => (
             session_id.to_string(),
-            locate_owner(registry, session_id).await,
+            OwnerLocation::Unavailable(
+                "session registry lookup exceeded the forward deadline".to_string(),
+            ),
         ),
     };
 
@@ -682,14 +731,16 @@ pub async fn routed_op_on_owner(
             let method = op.method();
             let has_body = method != reqwest::Method::GET;
 
-            // 1. Targeted single-cast to the owning node. ANY answer — a 404
-            //    included — is final: the registry named this node as the
-            //    owner, and in a cluster where calls never migrate its "not
-            //    found" means the call does not exist. The old behavior let
-            //    a 404 fall through to the fan-out below, so exactly the
-            //    requests callers make while a call is ending paid a full
-            //    peer-probing round behind the caller's own timeout.
-            if let Some(peer) = peer_for_node_id(peers, &owner) {
+            // 1. Targeted single-cast to the owning node — under the route's
+            //    remaining budget. ANY answer — a 404 included — is final:
+            //    the registry named this node as the owner, and in a cluster
+            //    where calls never migrate its "not found" means the call
+            //    does not exist. The old behavior let a 404 fall through to
+            //    the fan-out below, so exactly the requests callers make
+            //    while a call is ending paid a full peer-probing round
+            //    behind the caller's own timeout.
+            let cast_peer = peer_for_node_id(peers, &owner);
+            if let Some(peer) = &cast_peer {
                 let url = format!(
                     "{}/{}",
                     peer_ami_base(peer, ami_path),
@@ -702,7 +753,7 @@ pub async fn routed_op_on_owner(
                     &url,
                     method.clone(),
                     has_body.then_some(&body),
-                    forward_timeout,
+                    remaining(),
                 )
                 .await
                 {
@@ -723,16 +774,42 @@ pub async fn routed_op_on_owner(
                 .record(started.elapsed().as_secs_f64());
             }
 
-            // 2. Fan-out fallback — reached only when the single-cast got NO
-            //    answer (the owner is down/hung) or no peer matched the
-            //    registry's node_id (stale row): first non-404 response wins,
-            //    in COMPLETION order — a slow peer no longer holds back an
-            //    answer another peer already delivered. Returning drops the
-            //    set, which aborts the remaining lookups (so does the
-            //    caller's future being dropped). Bounded: one round, no
-            //    recursion.
+            // 2. Fan-out fallback. Two shapes:
+            //    - the owner never matched a configured peer (stale/foreign
+            //      node_id): this round IS the first delivery — every peer
+            //      is probed, reads and writes alike (the historical
+            //      contract these tests pin);
+            //    - the owner WAS asked and stayed silent: reads may probe
+            //      the remaining peers (first non-404 wins, completion
+            //      order), but a WRITE never repeats its delivery — the
+            //      first one may still be in flight on the owner, and a
+            //      duplicate can land after a newer value (v1 late over
+            //      v2 — review §4.2). Writes answer "result unknown" and
+            //      the caller re-reads.
+            //    Bounded: one round over the budget the single-cast left;
+            //    when the deadline is spent the route answers
+            //    OwnerUnreachable without probing (the caller already timed
+            //    out; a probe cannot help them anymore).
+            let cast_happened = cast_peer.is_some();
+            let probing = if cast_happened {
+                method == reqwest::Method::GET
+            } else {
+                true
+            };
+            if !probing || remaining() <= Duration::from_millis(50) {
+                return OwnerOpOutcome::OwnerUnreachable;
+            }
             let mut in_flight = tokio::task::JoinSet::new();
             for peer in peers {
+                // The silent owner was already asked once — a repeat would
+                // be the v1-late rewrite the review forbids.
+                if cast_happened
+                    && let Some(cast) = &cast_peer
+                    && cast.addr == peer.addr
+                    && cast.sip_port == peer.sip_port
+                {
+                    continue;
+                }
                 let url = format!(
                     "{}/{}",
                     peer_ami_base(peer, ami_path),
@@ -747,7 +824,7 @@ pub async fn routed_op_on_owner(
                         &url,
                         method,
                         has_body.then_some(&body),
-                        forward_timeout,
+                        remaining(),
                     )
                     .await
                 });
@@ -876,6 +953,10 @@ mod tests {
         /// A full row: the row lookup answers too, so a caller needing the
         /// owner AND the canonical id can be served by a single read.
         RowInfo(crate::call::runtime::SessionInfo),
+        /// First full-row lookup FAILS (transient backend hiccup), the
+        /// retry finds an alias row — the caller's id is the alias, and the
+        /// forwarded id must come out as the canonical one.
+        ErrThenAlias(crate::call::runtime::SessionInfo),
         /// No record — the call does not exist per the registry.
         NoRow,
         /// Backend outage.
@@ -941,6 +1022,7 @@ mod tests {
             match &self.plan {
                 MockPlan::Row(node) => Ok(Some(node.clone())),
                 MockPlan::RowInfo(info) => Ok(Some(info.node_id.clone())),
+                MockPlan::ErrThenAlias(info) => Ok(Some(info.node_id.clone())),
                 MockPlan::NoRow => Ok(None),
                 MockPlan::Down => Err(crate::call::runtime::RegistryError::Unavailable(
                     "db down".to_string(),
@@ -974,6 +1056,16 @@ mod tests {
                 MockPlan::Row(node) => Ok(Some(
                     crate::call::runtime::SessionInfo::new(call_id.to_string(), node.clone()),
                 )),
+                // First read ERRORS; the retry (second read) finds the alias.
+                MockPlan::ErrThenAlias(info) => {
+                    if self.reads.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                        Ok(Some(info.clone()))
+                    } else {
+                        Err(crate::call::runtime::RegistryError::Unavailable(
+                            "transient db hiccup".to_string(),
+                        ))
+                    }
+                }
                 MockPlan::NoRow => Ok(None),
                 MockPlan::Down => Err(crate::call::runtime::RegistryError::Unavailable(
                     "db down".to_string(),
@@ -1552,6 +1644,84 @@ mod tests {
         assert_eq!(body["data"]["crm_id"], "C-9");
     }
 
+    /// §4.1 slow-body: the owner accepts the request and answers 200 with a
+    /// 3.2s-delayed body — beyond the production caller's three-second
+    /// budget. The route must give up inside the userdata budget and answer
+    /// structured-unavailable: the budget is SHARED by the registry lookup,
+    /// the request, the full response body and the probing round — not per
+    /// request (a per-request budget lets the fan-out chain a second full
+    /// wait, landing at ~3s — inside neither the caller's budget nor this
+    /// assertion).
+    #[tokio::test]
+    async fn userdata_op_slow_body_fits_the_caller_budget() {
+        let (owner_peer, _rx, owner_hits) =
+            spawn_delayed_peer(Duration::from_millis(3200), "slow-owner").await;
+        let node_id = format!("{}:{}", owner_peer.addr, owner_peer.sip_port);
+        let registry = MockRegistry::new(MockPlan::Row(node_id));
+
+        let started = std::time::Instant::now();
+        let outcome = routed_op_on_owner(
+            &registry,
+            &[owner_peer.clone()],
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "call-9",
+            &UserdataOp::Get,
+            USERDATA_FORWARD_TIMEOUT,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        match outcome {
+            OwnerOpOutcome::OwnerUnreachable => {}
+            other => panic!("expected structured unavailability, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "the shared deadline must hold, took {elapsed:?}"
+        );
+        assert_eq!(count(&owner_hits), 1, "exactly one request to the owner");
+    }
+
+    /// §4.2: a WRITE op with a silent owner must NOT probe peers — the first
+    /// delivery may still be in flight on the owner, and a duplicate write
+    /// can land after a newer value (v1 late over v2). One request to the
+    /// named owner, a structured "result unknown", nothing else.
+    #[tokio::test]
+    async fn userdata_put_with_a_silent_owner_never_fans_out() {
+        // The owner peer answers with connection-refused (a FAST failure, so
+        // budget remains after the single-cast) and a bystander stands by to
+        // answer 200 — the old write fan-out would have applied the write
+        // there and returned its 200.
+        let owner_peer = peer("127.0.0.1", 1, 1);
+        let (bystander_peer, _rx2, bystander_hits) = spawn_peer(axum::http::StatusCode::OK).await;
+        let node_id = format!("{}:{}", owner_peer.addr, owner_peer.sip_port);
+        let registry = MockRegistry::new(MockPlan::Row(node_id));
+
+        let outcome = routed_op_on_owner(
+            &registry,
+            &[owner_peer.clone(), bystander_peer.clone()],
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "call-9",
+            &UserdataOp::Set(serde_json::json!({"k": "v"})),
+            USERDATA_FORWARD_TIMEOUT,
+        )
+        .await;
+
+        match outcome {
+            OwnerOpOutcome::OwnerUnreachable => {}
+            other => panic!("expected result-unknown unavailability, got {other:?}"),
+        }
+        assert_eq!(
+            count(&bystander_hits),
+            0,
+            "a write must never fan out to peers"
+        );
+    }
+
     /// The registry-named owner answering 404 is the FINAL answer: the call
     /// does not exist on its owner (it has ended, or the row is stale — in a
     /// cluster where calls never migrate there is no third option). The old
@@ -1903,6 +2073,50 @@ mod tests {
             reads.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "a clean miss must be final after one registry read"
+        );
+    }
+
+    /// §4.3/M4: a backend ERROR on the first lookup retries — and when the
+    /// retry finds an ALIAS row, the forwarded id must be the CANONICAL
+    /// session id (the owner resolves rows by canonical key; forwarding the
+    /// caller's alias id would 404 there). The forwarded body carries
+    /// `session_id` — assert it is the canonical id, not the alias.
+    #[tokio::test]
+    async fn routed_op_retry_forwards_the_canonical_session_id() {
+        let (owner_peer, mut owner_rx, owner_hits) = spawn_peer(axum::http::StatusCode::OK).await;
+        let node_id = format!("{}:{}", owner_peer.addr, owner_peer.sip_port);
+        let alias_info = crate::call::runtime::SessionInfo::dialog_alias(
+            "alias-dialog-id",
+            "sess-canonical",
+            node_id.clone(),
+        );
+        let (registry, _reads) = MockRegistry::counted(MockPlan::ErrThenAlias(alias_info));
+
+        let outcome = routed_op_on_owner(
+            &registry,
+            &[owner_peer.clone()],
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "alias-dialog-id",
+            &UserdataOp::Get,
+            USERDATA_FORWARD_TIMEOUT,
+        )
+        .await;
+
+        match outcome {
+            OwnerOpOutcome::Applied(status, _) => {
+                assert_eq!(status, axum::http::StatusCode::OK)
+            }
+            other => panic!("expected the owner to answer, got {other:?}"),
+        }
+        let body = tokio::time::timeout(Duration::from_secs(2), owner_rx.recv())
+            .await
+            .expect("the owner must capture the forward")
+            .expect("body");
+        assert_eq!(
+            body["session_id"], "sess-canonical",
+            "the forwarded id must be the canonical session id, not the caller's alias id"
         );
     }
 

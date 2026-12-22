@@ -992,8 +992,8 @@ mod tests {
             "a non-hosted call must route out, not answer locally"
         );
         assert!(
-            elapsed < std::time::Duration::from_secs(6),
-            "the userdata forward budget must stay inside the caller's 3s neighborhood, took {elapsed:?}"
+            elapsed < std::time::Duration::from_millis(2500),
+            "the userdata forward budget must answer inside the caller's 3s window, took {elapsed:?}"
         );
         app.token().cancel();
     }

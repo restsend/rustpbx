@@ -1921,9 +1921,20 @@ impl SipSession {
                 trace_context,
             } => {
                 info!(session_id = %self.id, %leg_id, endpoint = %endpoint, sample_rate, codec = %codec, ?return_app, ?trace_context, "Handling Bridge transfer");
-                self.mark_transferred_with(Some(
-                    serde_json::json!({ "target": endpoint, "kind": "bridge" }),
-                ));
+                // An IVR Bridge hop swaps the caller's media to an external
+                // app endpoint and returns to the IVR flow — nobody leaves
+                // the call, so this is NOT a transfer and the sticky
+                // `transferred` flag must stay false. Stamping it here made
+                // the first queue answer look like a post-transfer re-entry
+                // (root cc_calls row truncated to 0 talk secs + a phantom
+                // receiver row; vendor repro 2026-12-22). The leg timeline
+                // still records the hop (`kind: "bridge"`) for observability.
+                self.record_leg_event(
+                    "caller",
+                    crate::callrecord::LegTimelineEventType::Transferred,
+                    None,
+                    Some(serde_json::json!({ "target": endpoint, "kind": "bridge" })),
+                );
                 let result = self
                     .connect_bridge(
                         leg_id,

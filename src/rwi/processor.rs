@@ -619,13 +619,15 @@ impl RwiCommandProcessor {
                     crate::proxy::cluster_forward::UserdataOp::Set(serde_json::Value::Object(
                         data.clone(),
                     )),
-                );
+                )
+                .await
             }
             RwiCommandPayload::GetUserData { call_id } => {
                 return self.userdata_op_local(
                     call_id,
                     crate::proxy::cluster_forward::UserdataOp::Get,
-                );
+                )
+                .await
             }
             RwiCommandPayload::SipMessage {
                 call_id,
@@ -2307,11 +2309,55 @@ impl RwiCommandProcessor {
     }
 
     /// Local (non-forwarded) userdata op — the previous inline behavior.
-    fn userdata_op_local(
+    ///
+    /// An ADOPTED leg hosting the root's id must NOT serve root-keyed
+    /// userdata from the leg's private snapshot (review: a GET must return
+    /// the MAIN call's object, not the agent-side view) — the op routes to
+    /// the owner like the REST handler does. Without a cluster route the
+    /// command fails closed with a clear error instead of answering
+    /// agent-side data. Commands other than userdata keep their local
+    /// semantics: for them the leg IS the live session.
+    async fn userdata_op_local(
         &self,
         call_id: &str,
         op: crate::proxy::cluster_forward::UserdataOp,
     ) -> Result<CommandResult, CommandError> {
+        // An ADOPTED leg hosting the root's id serves the leg's private
+        // snapshot through the resolution order — never the root's object.
+        // Route to the owner (whose registry row the §3 ownership fix keeps
+        // intact); fail closed when no cluster route exists.
+        if self
+            .gateway
+            .read()
+            .meta_store
+            .get_sync(call_id)
+            .is_some_and(|meta| meta.is_adopted_root_key(call_id))
+        {
+            match self.route_to_owner(call_id, &op).await? {
+                RoutedOutcome::Local => {
+                    return Err(CommandError::CommandFailed(format!(
+                        "call '{call_id}' resolves to this node only through an adopted leg; \
+                         its userdata lives on the owner node"
+                    )));
+                }
+                RoutedOutcome::Forwarded(status, body) => {
+                    return match status {
+                        reqwest::StatusCode::OK => Ok(CommandResult::UserData {
+                            user_data: body
+                                .get("data")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Object(Default::default())),
+                        }),
+                        reqwest::StatusCode::NOT_FOUND => {
+                            Err(CommandError::CallNotFound(call_id.to_string()))
+                        }
+                        other => Err(CommandError::CommandFailed(format!(
+                            "owner returned {other}"
+                        ))),
+                    };
+                }
+            }
+        }
         match op {
             crate::proxy::cluster_forward::UserdataOp::Set(data) => {
                 let Some(map) = data.as_object().cloned() else {
@@ -4071,6 +4117,55 @@ mod tests {
     use super::*;
     use crate::call::domain::{ReferNotifyEvent, ReferNotifyEventType};
     use crate::proxy::tests::common::create_test_server;
+    use crate::rwi::RwiGateway;
+
+    /// §RWI GET: an ADOPTED leg hosting the root's id must NOT serve
+    /// root-keyed userdata from the leg's private snapshot — a
+    /// `call.get_userdata` for the root id on the agent node must not
+    /// return the agent-side view (review: reads must return the MAIN
+    /// call's object). Without a cluster server the route cannot forward,
+    /// so the command fails closed with a clear error; a cluster node
+    /// forwards to the owner instead.
+    #[tokio::test]
+    async fn rwi_get_userdata_on_an_adopted_leg_node_does_not_return_the_leg_snapshot() {
+        let gateway: RwiGatewayRef = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+        let processor = RwiCommandProcessor::new(
+            Arc::new(ActiveProxyCallRegistry::new()),
+            gateway.clone(),
+            Arc::new(ConferenceManager::new()),
+        );
+        let root = "adopted-get-call";
+        gateway.write().meta_store.insert(
+            root.to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some(root.to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+        // The leg's dispatched snapshot (installed by the carry, then
+        // shadowed by a late replica of the root's object — the exact
+        // shared-key state the snapshot fix exists to prevent serving).
+        gateway.write().apply_remote_user_data(
+            &root.to_string(),
+            Some(serde_json::json!({"agent_side": true})),
+        );
+
+        let result = processor
+            .userdata_op_local(root, crate::proxy::cluster_forward::UserdataOp::Get)
+            .await;
+
+        match result {
+            Ok(CommandResult::UserData { user_data }) => panic!(
+                "the adopted leg's snapshot must not be served as the root's userdata: {user_data}"
+            ),
+            Ok(other) => panic!("expected the command to fail closed, got {other:?}"),
+            Err(_) => {
+                // Fail-closed: without a cluster route this node cannot
+                // produce the main call's object.
+            }
+        }
+    }
 
     #[tokio::test]
     async fn transfer_listener_drop_removes_own_sender_and_preserves_other_listeners() {
