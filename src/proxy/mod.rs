@@ -25,6 +25,7 @@ pub mod locator;
 pub mod locator_db;
 pub mod locator_error_catalog;
 pub mod locator_webhook;
+pub(crate) mod message_store;
 pub mod nat;
 pub mod number_pool;
 pub mod dialog_event;

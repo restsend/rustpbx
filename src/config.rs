@@ -2217,6 +2217,30 @@ pub struct IvrEndpointConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct MessageStoreConfig {
+    pub enabled: bool,
+    pub expiration_secs: u64,
+    pub max_messages_per_user: usize,
+    pub max_body_bytes: usize,
+    pub delivery_delay_ms: u64,
+    pub delivery_pace_ms: u64,
+}
+
+impl Default for MessageStoreConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            expiration_secs: 2_592_000,
+            max_messages_per_user: 100,
+            max_body_bytes: 65_536,
+            delivery_delay_ms: 2_000,
+            delivery_pace_ms: 250,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProxyConfig {
     pub modules: Option<Vec<String>>,
     pub addr: String,
@@ -2322,6 +2346,8 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub locator: LocatorConfig,
     pub locator_webhook: Option<LocatorWebhookConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_store: Option<MessageStoreConfig>,
     #[serde(default)]
     pub media_proxy: MediaProxyMode,
     /// Global failure-tone profile (`[proxy.audio_profile]`): the base
@@ -3393,6 +3419,7 @@ impl Default for ProxyConfig {
             user_backends: default_user_backends(),
             locator: LocatorConfig::default(),
             locator_webhook: None,
+            message_store: None,
             media_proxy: MediaProxyMode::default(),
             audio_profile: None,
             audio_codecs: None,

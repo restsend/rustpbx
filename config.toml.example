@@ -362,6 +362,19 @@ users = [
 [[proxy.user_backends]]
 type = "extension"
 
+# Durable RFC 3428 MESSAGE delivery between local users. The call module
+# accepts offline messages with 202 and the presence module drains the queue
+# on fresh registrations. SIP MESSAGE continues to follow the proxy's ACLs.
+# Queues are scoped to user@domain. A full queue evicts its oldest message.
+# A zero queue capacity rejects offline messages with 503.
+# [proxy.message_store]
+# enabled = false
+# expiration_secs = 2592000
+# max_messages_per_user = 100
+# max_body_bytes = 65536
+# delivery_delay_ms = 2000
+# delivery_pace_ms = 250
+
 # JWT Fast Registration — skip 401/407 Digest challenge for JWT-authenticated clients.
 # Required for CC Agent-ID (cc-phone JWT) login mode. See docs/cc_agent_login_modes.md.
 # See docs/config/03-auth-users.md for full documentation.

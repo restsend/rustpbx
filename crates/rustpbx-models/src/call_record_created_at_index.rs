@@ -72,15 +72,18 @@ mod tests {
     const MIGRATION: &str = "call_record_created_at_index";
     const PREVIOUS_MIGRATION: &str = "m20261012_000001_config_entries_mediumtext";
 
-    struct LegacyMigrator;
+    struct CreatedAtMigrator;
 
     #[async_trait::async_trait]
-    impl MigratorTrait for LegacyMigrator {
+    impl MigratorTrait for CreatedAtMigrator {
         fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-            Migrator::migrations()
-                .into_iter()
-                .filter(|migration| migration.name() != MIGRATION)
-                .collect()
+            let mut migrations = Migrator::migrations();
+            let index = migrations
+                .iter()
+                .position(|migration| migration.name() == MIGRATION)
+                .expect("created_at migration is registered");
+            migrations.truncate(index + 1);
+            migrations
         }
     }
 
@@ -88,26 +91,27 @@ mod tests {
     async fn rolls_back_only_the_created_at_index_after_manual_creation() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         let manager = SchemaManager::new(&db);
-        LegacyMigrator::up(&db, None).await.unwrap();
+        let legacy_steps = CreatedAtMigrator::migrations().len() as u32 - 1;
+        CreatedAtMigrator::up(&db, Some(legacy_steps)).await.unwrap();
         db.execute_unprepared(
             "CREATE INDEX idx_rustpbx_call_records_created_at ON rustpbx_call_records (created_at)",
         )
         .await
         .unwrap();
-        Migrator::up(&db, Some(1)).await.unwrap();
+        CreatedAtMigrator::up(&db, Some(1)).await.unwrap();
         assert!(
-            Migrator::get_pending_migrations(&db)
+            CreatedAtMigrator::get_pending_migrations(&db)
                 .await
                 .unwrap()
                 .is_empty()
         );
 
-        Migrator::down(&db, Some(1)).await.unwrap();
-        let pending = Migrator::get_pending_migrations(&db).await.unwrap();
+        CreatedAtMigrator::down(&db, Some(1)).await.unwrap();
+        let pending = CreatedAtMigrator::get_pending_migrations(&db).await.unwrap();
         let pending_names: Vec<_> = pending.iter().map(|migration| migration.name()).collect();
         assert_eq!(pending_names, [MIGRATION]);
         assert!(
-            Migrator::get_migration_models(&db)
+            CreatedAtMigrator::get_migration_models(&db)
                 .await
                 .unwrap()
                 .iter()
@@ -115,10 +119,10 @@ mod tests {
         );
         assert!(!manager.has_index(TABLE, INDEX).await.unwrap());
 
-        Migrator::up(&db, Some(1)).await.unwrap();
+        CreatedAtMigrator::up(&db, Some(1)).await.unwrap();
         assert!(manager.has_index(TABLE, INDEX).await.unwrap());
         assert!(
-            Migrator::get_pending_migrations(&db)
+            CreatedAtMigrator::get_pending_migrations(&db)
                 .await
                 .unwrap()
                 .is_empty()
@@ -128,13 +132,13 @@ mod tests {
     #[tokio::test]
     async fn rolls_back_the_created_at_migration_when_the_index_is_already_absent() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
-        Migrator::up(&db, None).await.unwrap();
+        CreatedAtMigrator::up(&db, None).await.unwrap();
         db.execute_unprepared("DROP INDEX idx_rustpbx_call_records_created_at")
             .await
             .unwrap();
 
-        Migrator::down(&db, Some(1)).await.unwrap();
-        let pending = Migrator::get_pending_migrations(&db).await.unwrap();
+        CreatedAtMigrator::down(&db, Some(1)).await.unwrap();
+        let pending = CreatedAtMigrator::get_pending_migrations(&db).await.unwrap();
         let pending_names: Vec<_> = pending.iter().map(|migration| migration.name()).collect();
         assert_eq!(pending_names, [MIGRATION]);
     }

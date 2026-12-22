@@ -3615,14 +3615,12 @@ impl CallModule {
         Some((call_id?, to_tag?, from_tag?))
     }
 
-    /// Handle incoming SIP MESSAGE request from CC Phone.
-    /// Supports consult transfer commands via JSON body.
+    /// Handle cluster control messages and opt-in local pager delivery.
     pub(crate) async fn handle_message(
         &self,
         tx: &mut Transaction,
-        _cookie: &TransactionCookie,
+        cookie: &TransactionCookie,
     ) -> Result<()> {
-        let body = String::from_utf8_lossy(tx.original.body());
         let content_type = tx.original.headers.iter().find_map(|h| match h {
             rsipstack::sip::Header::ContentType(ct) => Some(ct.value().to_string()),
             rsipstack::sip::Header::Other(name, value)
@@ -3633,13 +3631,7 @@ impl CallModule {
             _ => None,
         });
 
-        // Admin relays carry client credentials; never include their envelope in logs.
-        let logged_body = if content_type.as_deref() == Some(crate::call::sip::ADMIN_CMD_RELAY_CT) {
-            "[redacted admin command]"
-        } else {
-            body.as_ref()
-        };
-        info!(content_type = ?content_type, body = %logged_body, "Received SIP MESSAGE");
+        info!(content_type = ?content_type, bytes = tx.original.body().len(), "Received SIP MESSAGE");
         if content_type.as_deref() == Some(crate::call::sip::ADMIN_CMD_RELAY_CT) {
             // 节点间管理指令中继：peer 节点把 console 指令转给本坐席的
             // home 节点。信任边界与 CALL_LEG_EVENT_CT 相同（cluster peer）。
@@ -3739,7 +3731,13 @@ impl CallModule {
             tx.reply(rsipstack::sip::StatusCode::OK).await?;
             return Ok(());
         }
-        // Default: accept but do nothing
+        if super::message_store::handle_message(&self.inner.server, tx, cookie, content_type.as_deref())
+            .await?
+        {
+            return Ok(());
+        }
+
+        // Retain the legacy acknowledgement when local pager delivery does not apply.
         tx.reply_with(rsipstack::sip::StatusCode::OK, vec![], None)
             .await?;
         Ok(())

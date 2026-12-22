@@ -46,6 +46,7 @@ impl MigratorTrait for Migrator {
             Box::new(super::audit_log::Migration),
             Box::new(super::route_direction_any::Migration),
             Box::new(super::call_record_created_at_index::Migration),
+            Box::new(super::stored_message::Migration),
             // The queue addon migration is registered in the addon's own migrator.
         ]
     }
