@@ -154,11 +154,6 @@ audio_codecs = ["opus", "pcmu", "pcma", "g729"]
 # are stripped automatically. Defaults to ["H264"] when not set.
 # video_codecs = ["H264"]
 
-# Codec selection strategy for WebRTC endpoints.
-# "performance" (default): avoid transcoding, keep only caller-offered codecs.
-# "quality": prefer Opus > G729 > G722 > G711 (may require transcoding).
-codec_strategy = "performance"
-
 # Enable NAT media latching (helps with RTP behind NAT, default: true)
 enable_latching = true
 
@@ -319,9 +314,6 @@ passthrough_failure = true
 # the call rings until answered or the caller cancels. Per-trunk and per-route
 # `max_ring_time` override this global value. Hot-reloadable (new calls only).
 # max_ring_time = 60
-
-# Maximum items for SIP flow storage (per dialog)
-sip_flow_max_items = 1000
 ```
 
 ## In-Dialog Authentication Cache
@@ -347,7 +339,7 @@ dialog_auth_cache = { enabled = false }
 
 ## Channel Capacity
 
-Controls the size of internal async channels used for session and media command/event passing. Increasing these values may help under high concurrency at the cost of memory, while decreasing them can reduce backpressure latency.
+Controls the size of internal async channels used for session command and state passing. Increasing these values may help under high concurrency at the cost of memory, while decreasing them can reduce backpressure latency.
 
 ```toml
 [proxy]
@@ -355,16 +347,10 @@ Controls the size of internal async channels used for session and media command/
 session_cmd_channel_capacity = 256
 # Session state change channel capacity (default: 256)
 session_state_channel_capacity = 256
-# Media engine command channel capacity (default: 512)
-media_cmd_channel_capacity = 512
-# Media engine event channel capacity (default: 1024)
-media_event_channel_capacity = 1024
 ```
 
 - **`session_cmd_channel_capacity`**: Max pending commands per SIP session (e.g., hangup, transfer, play). Default: `256`.
 - **`session_state_channel_capacity`**: Max pending state-change notifications per session. Default: `256`.
-- **`media_cmd_channel_capacity`**: Max pending commands per media engine instance (e.g., play, stop, record). Default: `512`.
-- **`media_event_channel_capacity`**: Max pending media events per engine instance (e.g., DTMF, playback complete). Default: `1024`.
 
 ## DoS Protection
 
