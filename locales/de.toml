@@ -326,6 +326,8 @@ portal_login_hint = "Legt fest, ob sich Softphones oder Web-Clients anmelden dü
 voicemail_hint = "Unbeantwortete Anrufe dürfen Voicemail-Nachrichten hinterlassen."
 public_calls_hint = "Anonyme SIP-INVITEs dürfen diese Nebenstelle erreichen."
 public_calls_note = "Die Registrierung erfordert auch bei aktivierten öffentlichen Anrufen Zugangsdaten."
+do_not_disturb = "Nicht stören"
+dnd_hint = "Wird als Presence „dnd“ angezeigt. Mit dnd_action = \"busy\" bekommen direkte Anrufe besetzt, statt zu klingeln. Bleibt nach einem Neustart des Telefons erhalten."
 forwarding_configure_hint = "Ziel und Wartezeit konfigurieren. Deaktivierte Felder werden bei ausgeschalteter Umleitung ignoriert."
 forwarding_disabled_hint = "Aktivieren Sie oben einen Umleitungsmodus, um Ziele zu konfigurieren."
 destination_type = "Zieltyp"

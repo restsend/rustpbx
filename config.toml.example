@@ -306,7 +306,10 @@ media_proxy = "auto"
 # blind_transfer_use_refer = false
 
 # Direct calls to an extension whose presence is "dnd" (set by the phone via
-# SIP PUBLISH, e.g. a PIDF note "Do Not Disturb", or by the CC addon):
+# SIP PUBLISH, e.g. a PIDF note "Do Not Disturb", by the CC addon, or through
+# the REST API: "do_not_disturb" in PUT /api/extensions or
+# PATCH /api/extensions/{id}, stored on the extension and kept across a
+# phone reboot):
 #   "ignore" (default) - DND is informational only, the phone rings.
 #   "busy"             - fail with 486 Busy Here without ringing, so
 #                        call-forward-on-busy and the voicemail fallback apply.

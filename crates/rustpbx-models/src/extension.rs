@@ -2,7 +2,7 @@ use sea_orm::entity::prelude::*;
 use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr, QueryFilter};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::schema::{
-    boolean, integer_null, string_len, string_len_null, text_null,
+    boolean, boolean_null, integer_null, string_len, string_len_null, text_null,
     timestamp_with_time_zone as timestamp, timestamp_with_time_zone_null as timestamp_null,
 };
 use sea_orm_migration::sea_query::ColumnDef;
@@ -30,6 +30,10 @@ pub struct Model {
     pub call_forwarding_mode: Option<String>,
     pub call_forwarding_destination: Option<String>,
     pub call_forwarding_timeout: Option<i32>,
+    /// Do-Not-Disturb, set through the REST API or the console. Persistent,
+    /// unlike the volatile presence status it is projected into. `None`
+    /// (never set) means off.
+    pub do_not_disturb: Option<bool>,
     #[sea_orm(column_type = "DateTime")]
     pub registered_at: Option<DateTimeUtc>,
     pub notes: Option<String>,
@@ -139,6 +143,7 @@ impl MigrationTrait for Migration {
                     .col(string_len_null(Column::CallForwardingMode, 32))
                     .col(string_len_null(Column::CallForwardingDestination, 160))
                     .col(integer_null(Column::CallForwardingTimeout))
+                    .col(boolean_null(Column::DoNotDisturb))
                     .col(timestamp_null(Column::RegisteredAt))
                     .col(text_null(Column::Notes))
                     .col(timestamp(Column::CreatedAt).default(Expr::current_timestamp()))
