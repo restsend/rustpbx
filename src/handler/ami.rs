@@ -2578,6 +2578,10 @@ pub fn apply_userdata_set_local(
             let status = match e {
                 crate::rwi::SetUserDataError::SessionNotFound => StatusCode::NOT_FOUND,
                 crate::rwi::SetUserDataError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+                // The forwarding layer treats non-404 errors as the owner's
+                // answer; a refusal here is terminal for the root-keyed
+                // write (the forwarding layer cannot fix it either).
+                crate::rwi::SetUserDataError::AdoptedLegKey => StatusCode::CONFLICT,
             };
             (status, serde_json::json!({ "message": e.to_string() }))
         }
@@ -2587,11 +2591,12 @@ pub fn apply_userdata_set_local(
 /// Terminal: read the whole user-data object of a session hosted here.
 ///
 /// A session this node does not host is not found — the answer the set
-/// terminal already gives. An error status is also the only kind of answer an
-/// owner-routed fan-out skips without letting the answering node win: a node
-/// answering an empty object for somebody else's session beats the node
-/// actually hosting it. A hosted session with no object is a different fact
-/// and still reads as an empty object.
+/// terminal already gives. In the fan-out fallback (owner down / node_id
+/// unmatched), that 404 lets another node win; the owner-routed single-cast
+/// itself passes any owner answer — 404 included — through as final, instead
+/// of probing peers for a node that is actually hosting the call. A hosted
+/// session with no object is a different fact and still reads as an empty
+/// object.
 pub fn apply_userdata_get_local(
     gateway: &RwiGatewayRef,
     session_id: &str,

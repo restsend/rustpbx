@@ -61,6 +61,7 @@ async fn userdata_set_from_non_owner_lands_on_owner() {
                 "params": { "call_id": "call-1", "data": {"crm_id": "C-1"} }
             }),
         },
+    rustpbx::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
     )
     .await;
 
@@ -132,6 +133,7 @@ async fn userdata_get_from_non_owner_reads_owner() {
                 "params": { "call_id": "call-2" }
             }),
         },
+    rustpbx::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
     )
     .await;
 
@@ -178,6 +180,7 @@ async fn call_vars_route_to_owner_node() {
         &client(),
         "call-3",
         &rustpbx::proxy::cluster_forward::RwiCommandOp { command: var_set },
+    rustpbx::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
     )
     .await;
     assert!(matches!(outcome, OwnerOpOutcome::Applied(_, _)), "{outcome:?}");
@@ -191,6 +194,7 @@ async fn call_vars_route_to_owner_node() {
         &client(),
         "call-3",
         &rustpbx::proxy::cluster_forward::RwiCommandOp { command: var_get },
+    rustpbx::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
     )
     .await;
     match outcome {
@@ -224,6 +228,7 @@ async fn stale_self_owner_resolves_locally_without_http() {
         &client(),
         "ghost",
         &UserdataOp::Set(serde_json::json!({"k": "v"})),
+    rustpbx::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
     )
     .await;
 
@@ -266,6 +271,7 @@ async fn stale_owner_row_is_rescued_by_bounded_fanout() {
                 "params": { "call_id": "call-4", "data": {"k": "v"} }
             }),
         },
+    rustpbx::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
     )
     .await;
 
@@ -322,7 +328,7 @@ async fn hop_canary_rejects_already_forwarded_envelope() {
 /// Stale-registry ping-pong guard: the registry claims the owner is node B,
 /// but the call actually lives on node A.  Node B (entry) forwards to A; A's
 /// terminal finds no local state and answers 404 — it must NOT bounce the
-/// request back to B.  Total requests stay bounded (≤ 1 per peer).
+/// request back to B.  Total requests: the named owner once, nobody else.
 #[tokio::test]
 async fn stale_registry_cannot_ping_pong() {
     let registry = shared_registry();
@@ -348,16 +354,20 @@ async fn stale_registry_cannot_ping_pong() {
                 "params": { "call_id": "call-7", "data": {"k": "v"} }
             }),
         },
+    rustpbx::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
     )
     .await;
 
-    // Terminal on B: no local state → 404 → fan-out exhausted → unreachable.
-    assert!(
-        matches!(outcome, OwnerOpOutcome::OwnerUnreachable),
-        "{outcome:?}"
-    );
-    // Bounded: at most one targeted + one fan-out round per peer — never a
-    // ping-pong (a loop would show hits >> 1).
-    assert!(node_a.hits() <= 2, "A hit {} times", node_a.hits());
-    assert!(node_b.hits() <= 2, "B hit {} times", node_b.hits());
+    // The registry-named owner answering 404 is the FINAL answer (the
+    // owner-404-is-final contract): no ping-pong to A, the caller gets the
+    // owner's own 404, and the total request count is bounded to the single
+    // targeted cast (a loop would show hits >> 1).
+    match outcome {
+        OwnerOpOutcome::Applied(status, _) => {
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND)
+        }
+        other => panic!("expected the owner's 404 to pass through, got {other:?}"),
+    }
+    assert_eq!(node_a.hits(), 0, "A must never be contacted");
+    assert_eq!(node_b.hits(), 1, "B (the named owner) is asked once");
 }

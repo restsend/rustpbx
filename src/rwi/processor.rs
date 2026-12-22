@@ -2279,13 +2279,14 @@ impl RwiCommandProcessor {
             .clone()
             .unwrap_or_else(|| crate::config::DEFAULT_AMI_PATH.to_string());
         match crate::proxy::cluster_forward::routed_op_on_owner(
-            &server.session_registry,
+            &server.forward_registry,
             &server.cluster_peers,
             self_node_id.as_deref(),
             &ami_path,
             &server.http_client,
             call_id,
             op,
+            crate::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
         )
         .await
         {
@@ -2332,7 +2333,8 @@ impl RwiCommandProcessor {
                         crate::rwi::SetUserDataError::SessionNotFound => {
                             CommandError::CallNotFound(call_id.to_string())
                         }
-                        crate::rwi::SetUserDataError::TooLarge { .. } => {
+                        crate::rwi::SetUserDataError::TooLarge { .. }
+                        | crate::rwi::SetUserDataError::AdoptedLegKey => {
                             CommandError::CommandFailed(e.to_string())
                         }
                     }

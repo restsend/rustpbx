@@ -370,9 +370,15 @@ the leg's session id:
 - A **queue-dispatched agent leg** adopts the business root's id as its own
   session id (`call_id == sessionId == the queue call's id`) so every
   callback of the leg correlates with the call the consumer already tracks.
-  The install lands under that shared key; the leg's teardown never removes
-  or broadcasts it, and the routing session stays the data owner — its
-  writes replicate over the installed copy.
+  The dispatched object is installed under a leg-private key (never under
+  the root's) and is the leg's own object for its whole lifetime: neither a
+  late-arriving replica of the root's object nor a root-keyed write can
+  change what the leg reports (`late-ring` / `late-answer` / `pinned`
+  variants). The leg's teardown clears its own snapshot and never removes
+  or broadcasts the root's. The root's object is owned by its home node: a
+  root-keyed `call.set_userdata` or REST PUT arriving at the agent's node
+  is refused there (`refused-write` / consult `Agent`-purpose variants) and
+  the root remains writable on its home node only.
 - A **consult leg** is a session of its own on the agent's node — its
   `call_id` is never the business root's id — with the dispatching session
   as its `routing_session_id` (when that is not the root itself) and the
@@ -393,13 +399,16 @@ fetch, or answer without an object — an empty answer is never taken for a
 clear — the leg follows the order above on its own node.
 
 The dispatched object is the leg's own object for the rest of the leg's
-lifetime: a later `call.set_userdata` on the routing session or on the root
-changes their events and later dispatches, not this leg's callbacks. To
-change what one leg reports, call `call.set_userdata` with that leg's own
-session id (the `call_id` of its events). Only a leg on another node keeps a
-dispatched object: a leg on the dispatching node itself is a leg of that
-session and reports the session's current object, so a later
-`call.set_userdata` on the session does reach it.
+lifetime: a later `call.set_userdata` on the routing session changes that
+session's events and later dispatches, not this leg's callbacks. A
+`call.set_userdata` addressed to the root's id while the leg is live on the
+agent's node is refused there — the root's id means the root's object, and
+that belongs to its home node; write it there instead. For a **consult
+leg** (a session of its own) the leg's own session id still addresses its
+object, as before. Only a leg on another node keeps a dispatched object: a
+leg on the dispatching node itself is a leg of that session and reports the
+session's current object, so a later `call.set_userdata` on the session
+does reach it.
 
 ### 5.3 Media Commands
 

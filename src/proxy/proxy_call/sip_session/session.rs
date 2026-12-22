@@ -2089,6 +2089,12 @@ impl SipSession {
                 },
                 consult_parent_session_id: consult_parent_session_id.clone(),
                 consult_session_id: consult_session_id.clone(),
+                // The declared dial intent of a cluster child leg: with
+                // session_id naming the root's id, this marks an ADOPTED leg
+                // — the root-keyed user data on this node belongs to the
+                // root's home node, and the leg's own object lives under its
+                // dispatch snapshot key.
+                child_leg_role: child_leg_role.clone(),
                 ..Default::default()
             };
             // A device-dialed transfer leg also marks the ROOT session's
@@ -2496,13 +2502,14 @@ impl SipSession {
         let fetched = tokio::time::timeout(
             Self::DISPATCH_USER_DATA_PULL_BUDGET,
             crate::proxy::cluster_forward::routed_op_on_owner(
-                &server.session_registry,
+                &server.forward_registry,
                 &server.cluster_peers,
                 self_node_id.as_deref(),
                 &ami_path,
                 &server.http_client,
                 source,
                 &crate::proxy::cluster_forward::UserdataOp::Get,
+                crate::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
             ),
         )
         .await;
@@ -2604,28 +2611,30 @@ impl SipSession {
         }
 
         // Cross-node dispatch carry: the dispatching node freezes its resolved
-        // user_data into the INVITE — install it as this leg's own data
+        // user_data into the INVITE — install it as this leg's OWN object
         // BEFORE any callback, so the first ringing/answered already carry the
         // current queue access's business data. Cluster user_data replication
         // is fire-and-forget and can land after them (production 2026-12-11:
         // callbacks with an EMPTY kz_GVPID). Only cluster-peer sources are
         // trusted to carry it; the header is stamped only for agent-facing
-        // peer dispatches, and an installed own entry also pins the leg
-        // against later rewrites of the routing session (attempt-scoped
-        // attribution). An object too large for the INVITE arrives by name
-        // and is fetched from its owner here — still before any callback.
+        // peer dispatches.
+        //
+        // An ADOPTED leg (this node gave the leg the logical root's id) holds
+        // the snapshot under a LEG-PRIVATE key, never under the root's: the
+        // root's key on this node stays the root's home node's business, so
+        // neither a late-arriving replica of the root's object nor a
+        // root-keyed write executed here can change what the leg reports
+        // (review rows 1-3: the shared key let both do exactly that). The
+        // leg's teardown clears its own snapshot locally.
         //
         // Not for an adopted CONSULT leg (a dispatching node that does not
         // split its consult dial — the mixed-version shape): it shares the
-        // main call's key, so the object would be installed under the main
-        // call's key here, and a later write or the leg's teardown on this
-        // node would reach the main call's object there (vendor review
-        // 2026-12-16). An adopted AGENT leg (a queue dispatch) KEEPS the
-        // install — the carry is what keeps its user_data reads race-free
-        // (production 2026-12-11, empty kz_GVPID), its teardown is
-        // separately guarded from broadcasting, and the routing session
-        // stays the data owner (its writes replicate over the installed
-        // copy). Such a leg without an install keeps the replicated copies.
+        // main call's key and installs nothing, exactly as before the
+        // leg-private keys existed (vendor review 2026-12-16). An adopted
+        // AGENT leg (a queue dispatch) KEEPS the install — the carry is what
+        // keeps its user_data reads race-free (production 2026-12-11, empty
+        // kz_GVPID). Such a leg without an install keeps the replicated
+        // copies and the nearest-object order.
         let shares_root_key = session.meta.child_leg_role.as_deref() == Some("consult")
             && session.meta.root_session_id.as_deref() == Some(session_id.as_str());
         if shares_root_key {
@@ -2667,9 +2676,16 @@ impl SipSession {
                 },
             };
             if let Some(carried) = carried {
-                gateway
-                    .write()
-                    .apply_remote_user_data(&session_id, Some(serde_json::Value::Object(carried)));
+                // The leg-private key: unique per leg on this node, nothing
+                // else addresses it — a fresh id, NOT the wire Call-ID (an
+                // adopted leg's wire Call-ID IS the root's id, and two
+                // parallel dispatches of one root mint identical Call-IDs).
+                let leg_key = crate::call::session_id::generate();
+                gateway.write().install_dispatch_snapshot(
+                    &session_id,
+                    &leg_key,
+                    serde_json::Value::Object(carried),
+                );
             }
         }
 

@@ -193,6 +193,7 @@ async fn create_test_server_with_dependencies(
         cluster_peers: vec![],
         cluster_self_addr: None,
         session_registry: Arc::new(crate::call::runtime::NoopSessionRegistry),
+        forward_registry: Arc::new(crate::call::runtime::NoopSessionRegistry),
         session_registry_heartbeat: None,
         trunk_health: None,
         session_hooks: Arc::new(session_hooks),

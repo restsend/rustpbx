@@ -158,6 +158,14 @@ pub struct SipServerInner {
     /// Backend selected by `[cluster].session_registry_backend`; no-op when
     /// cluster is not configured.
     pub session_registry: crate::call::runtime::SessionRegistryRef,
+    /// The SAME registry behind a TTL+LRU read cache, consulted by the
+    /// owner-routed forwarding paths only. Everything that must observe the
+    /// registry the moment this node itself writes it (session lifecycle,
+    /// consult routing, cc owner routing, e2e polling) reads
+    /// `session_registry` directly; the cache exists because a forwarded
+    /// userdata op behind a caller budget of three seconds cannot afford one
+    /// or two shared-DB point queries per request (perf review A060/A062).
+    pub forward_registry: crate::call::runtime::SessionRegistryRef,
     /// Keeps the owning node's sessions alive (single batch update per tick).
     pub session_registry_heartbeat: Option<crate::call::runtime::NodeHeartbeat>,
     /// Trunk health check states (populated by trunk_health background loop).
@@ -1300,6 +1308,15 @@ impl SipServerBuilder {
                 _ => (Arc::new(NoopSessionRegistry), None),
             }
         };
+        // The forwarding path's cached view of the same registry. Built for
+        // whichever backend was selected (caching a noop/memory backend is
+        // harmless and uniform); `session_registry` itself stays uncached.
+        let forward_registry: crate::call::runtime::SessionRegistryRef =
+            crate::proxy::cluster_forward::CachingSessionRegistry::new(
+                session_registry.clone(),
+                crate::proxy::cluster_forward::REGISTRY_CACHE_TTL,
+                crate::proxy::cluster_forward::REGISTRY_CACHE_CAPACITY,
+            );
 
         // Create trunk health state map BEFORE inner so inner.trunk_health is populated
         // (the health loop itself is spawned after inner since it needs endpoint/cancel_token).
@@ -1372,6 +1389,7 @@ impl SipServerBuilder {
                 .unwrap_or_default(),
             cluster_self_addr,
             session_registry,
+            forward_registry,
             session_registry_heartbeat,
             trunk_health: self.trunk_health.clone(),
             session_hooks: Arc::new(self.session_hooks),
