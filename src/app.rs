@@ -134,6 +134,12 @@ pub struct AppStateInner {
     /// lifetime of this `AppState`. Compiled in unit tests only.
     #[cfg(test)]
     _test_generated_dir: Option<tempfile::TempDir>,
+    /// Handle for the core scheduled report task, awaited during shutdown so
+    /// the tick loop exits cleanly instead of being aborted with the runtime.
+    pub reporting_rollup_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Shared live `[reporting].enabled` gate used by core and CC scheduled
+    /// report jobs and the console Reports scheduler toggle.
+    pub reporting_gate: Arc<crate::report::gate::ReportingGate>,
 }
 
 impl CoreContext {
@@ -889,6 +895,10 @@ impl AppStateBuilder {
             });
         }
 
+        let reporting_gate = Arc::new(crate::report::gate::ReportingGate::new(
+            config.reporting.enabled,
+            config_path.clone(),
+        ));
         let app_state = Arc::new(AppStateInner {
             core: core.clone(),
             sip_server,
@@ -899,7 +909,7 @@ impl AppStateBuilder {
             total_failed_calls: total_failed_calls_counter.clone(),
             uptime: chrono::Utc::now(),
             config_loaded_at,
-            config_path,
+            config_path: config_path.clone(),
             reload_requested: AtomicBool::new(false),
             addon_registry: addon_registry.clone(),
             call_errors: {
@@ -931,6 +941,8 @@ impl AppStateBuilder {
             ),
             #[cfg(test)]
             _test_generated_dir: test_generated_dir,
+            reporting_rollup_task: std::sync::Mutex::new(None),
+            reporting_gate,
         });
 
         // Register SIP TLS reloader if TLS is enabled
@@ -1065,32 +1077,40 @@ impl AppStateBuilder {
         crate::metrics_sampler::spawn(core.token.child_token());
 
         // ── Daily CDR rollup (rustpbx_cdr_daily) ─────────────────────────
-        // Recomputes today + yesterday aggregates every `cdr_rollup_interval`
-        // seconds (default 300) so the daily trunk report reads aggregates
-        // instead of raw CDRs. 0 turns it off.
+        // Recomputes today + yesterday aggregates via the shared report
+        // scheduler. The `[reporting].enabled` gate is hot-reloaded from
+        // config.toml on each 30s poll; `cdr_rollup_interval` still controls
+        // the run interval when > 0 and 0 disables the job entirely.
         if config.cdr_rollup_interval == 0 {
             tracing::info!("cdr daily rollup disabled (cdr_rollup_interval = 0)");
         } else {
-            let rollup_interval = std::time::Duration::from_secs(config.cdr_rollup_interval);
-            let rollup_db = app_state.db().clone();
+            tracing::info!(
+                instance_id = %crate::utils::instance_id(),
+                reporting_enabled = config.reporting.enabled,
+                "scheduled reporting configuration"
+            );
+            let reporting_gate = app_state.reporting_gate.clone();
+            let rollup_db = crate::report::lock::lock_connection(app_state.db());
             let rollup_cancel = core.token.child_token();
-            crate::utils::spawn(async move {
-                let mut tick = tokio::time::interval(rollup_interval);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                // The first interval tick fires immediately, so the loop's
-                // first iteration rolls up right after boot.
-                loop {
-                    tokio::select! {
-                        _ = rollup_cancel.cancelled() => break,
-                        _ = tick.tick() => {}
-                    }
-                    if let Err(e) =
-                        crate::report::rollup::rollup_recent_days(&rollup_db).await
-                    {
-                        tracing::warn!(error = %e, "cdr daily rollup failed");
-                    }
-                }
+            let run_interval = std::time::Duration::from_secs(config.cdr_rollup_interval);
+            let handle = crate::utils::spawn(async move {
+                crate::report::scheduler::run_periodic_report_job(
+                    "cdr_daily_rollup",
+                    reporting_gate,
+                    rollup_cancel,
+                    std::time::Duration::from_secs(30),
+                    run_interval,
+                    || {
+                        let db = rollup_db.clone();
+                        async move { crate::report::rollup::rollup_recent_days(&db).await }
+                    },
+                )
+                .await;
+                let _ = rollup_db.close().await;
             });
+            if let Ok(mut slot) = app_state.reporting_rollup_task.lock() {
+                *slot = Some(handle);
+            }
         }
 
         // ── Runtime snapshots (locator / capacity watermarks) ────────────
@@ -1677,6 +1697,18 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
 
     // Shutdown addons (release background tasks, connections, etc.)
     state.addon_registry.shutdown_all().await;
+
+    let rollup_task = state
+        .reporting_rollup_task
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(handle) = rollup_task {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
+            Ok(_) => {}
+            Err(_) => warn!("cdr daily rollup task did not stop within shutdown timeout"),
+        }
+    }
 
     Ok(())
 }

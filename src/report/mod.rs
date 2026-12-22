@@ -15,7 +15,10 @@
 //! Cluster semantics: additive counters are SUMmed across `instance_id`
 //! rows; gauge-like columns (waiting depth) take MAX / AVG at read time.
 
+pub mod gate;
+pub mod lock;
 pub mod rollup;
+pub mod scheduler;
 
 pub mod domain_report;
 
