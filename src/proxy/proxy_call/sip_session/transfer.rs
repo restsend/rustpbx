@@ -2243,7 +2243,6 @@ impl SipSession {
                         ));
                         self.handle_remove_leg(leg_id.clone(), None).await?;
                     }
-                    self.emit_blind_transfer_app_event(&leg_id, &format!("toivr:{name}"), "route_point");
                 } else if let Err(error) = &result {
                     self.fail_suspended_ivr_handoff(
                         "handoff_start_failed",
