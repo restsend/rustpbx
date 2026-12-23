@@ -5204,7 +5204,7 @@ impl SipSession {
         // Mode B (DEC-6): rewrite the offer's image m-line to the TARGET
         // side's relay socket; rewrite the ANSWER's image m-line back to the
         // ORIGINAL side's socket. M0 stripping applies when the relay is off.
-        let offer_body = if self.image_relay_enabled() {
+        let offer_body = if self.image_relay_enabled() && offer_body.contains("m=image") {
             self.rewrite_image_relay_for(&offer_body, target_side == DialogSide::Caller)
                 .await
         } else if let Some(stripped) =
@@ -5227,9 +5227,9 @@ impl SipSession {
         let status = response.status_code.clone();
         let mut answer_sdp = Self::extract_sdp(response.body());
         if let Some(ref mut sdp) = answer_sdp {
-            if self.image_relay_enabled() {
+            if self.image_relay_enabled() && sdp.contains("m=image") {
                 *sdp = self
-                    .rewrite_image_relay_for(sdp, target_side == DialogSide::Caller)
+                    .rewrite_image_relay_for(sdp, target_side != DialogSide::Caller)
                     .await;
             } else if let Some(stripped) =
                 crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(sdp)
@@ -10914,7 +10914,7 @@ if self.meta.transferred
             {
                 answer = stripped;
             }
-            if self.image_relay_enabled() {
+            if self.image_relay_enabled() && answer.contains("m=image") {
                 answer = self.rewrite_image_relay_for(&answer, true).await;
             } else if let Some(stripped) =
                 crate::media::negotiate::MediaNegotiator::strip_image_from_sdp(&answer)
@@ -17926,7 +17926,7 @@ impl SipSession {
             {
                 answer = stripped;
             }
-            if self.image_relay_enabled() {
+            if self.image_relay_enabled() && answer.contains("m=image") {
                 answer = self.rewrite_image_relay_for(&answer, false).await;
             } else if let Some(stripped) = MediaNegotiator::strip_image_from_sdp(&answer) {
                 answer = stripped;
@@ -18609,7 +18609,7 @@ impl SipSession {
         // forwarded offer carries the image m-line rewritten to the CALLEE
         // relay socket; the answer coming back is rewritten to the CALLER
         // relay socket on its way out.
-        let sdp_offer = if self.image_relay_enabled() {
+        let sdp_offer = if self.image_relay_enabled() && sdp_offer.contains("m=image") {
             self.rewrite_image_relay_for_bypass(&sdp_offer).await
         } else {
             sdp_offer
