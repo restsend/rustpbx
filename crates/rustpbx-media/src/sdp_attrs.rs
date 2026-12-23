@@ -34,16 +34,18 @@ pub const STANDARD_SDP_ATTRIBUTES: &[&str] = &[
     "inactive",
     "ptime",
     "maxptime",
-    // RFC 5888 grouping / media streams.
+    // RFC 5888 / RFC 8843 (BUNDLE) grouping / media streams.
     "group",
+    "bundle-only",
     "mid",
     "msid",
     "msid-semantic",
-    // RFC 4566 / RFC 4856 / RFC 5583 codec & media descriptions.
+    // RFC 4566 / RFC 4856 / RFC 5583 / RFC 8858 codec & media descriptions.
     "rtpmap",
     "fmtp",
     "rtcp",
     "rtcp-mux",
+    "rtcp-mux-only",
     "rtcp-rsize",
     "rtcp-fb",
     "rtcp-xr",
@@ -53,7 +55,7 @@ pub const STANDARD_SDP_ATTRIBUTES: &[&str] = &[
     "rid",
     "simulcast",
     "content",
-    // RFC 8445 / RFC 5245 ICE, RFC 5766, DTLS (RFC 5764).
+    // RFC 8445 / RFC 5245 ICE, RFC 5766, RFC 4145, DTLS (RFC 5764 / RFC 8842).
     "candidate",
     "end-of-candidates",
     "ice-options",
@@ -61,8 +63,11 @@ pub const STANDARD_SDP_ATTRIBUTES: &[&str] = &[
     "ice-ufrag",
     "ice-lite",
     "ice-pacing",
+    "ice-mismatch",
     "fingerprint",
     "setup",
+    "connection",
+    "tls-id",
     "crypto",
     "zrtp-hash",
     // RFC 3556 / RFC 8841 (SCTP over DTLS data channels).
@@ -265,12 +270,80 @@ a=x-video-marking:iso\r\n";
 
     #[test]
     fn classifies_standard_vs_custom() {
-        for standard in ["rtpmap", "fmtp", "mid", "ice-ufrag", "sendrecv"] {
+        for standard in [
+            "rtpmap",
+            "fmtp",
+            "mid",
+            "ice-ufrag",
+            "sendrecv",
+            "rtcp-mux",
+            "rtcp-mux-only",
+            "bundle-only",
+            "tls-id",
+            "connection",
+            "ice-mismatch",
+        ] {
             assert!(!is_custom_attr(standard), "{standard} must be standard");
         }
         for custom in ["x-anything", "yx-record", "vendor-attr"] {
             assert!(is_custom_attr(custom), "{custom} must be custom");
         }
+    }
+
+    #[test]
+    fn webrtc_transport_attrs_do_not_leak_onto_plain_rtp_offer() {
+        let webrtc_offer = parse(
+            "v=0\r\n\
+o=- 123 123 IN IP4 10.10.0.23\r\n\
+s=WebRTC\r\n\
+c=IN IP4 10.10.0.23\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\n\
+a=mid:0\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+a=rtcp-mux\r\n\
+a=rtcp-mux-only\r\n\
+a=bundle-only\r\n\
+a=tls-id:abc123\r\n\
+a=connection:new\r\n\
+a=ice-mismatch\r\n\
+a=x-vendor-context:keep-me\r\n",
+            rustrtc::SdpType::Offer,
+        );
+        let mut plain_rtp_offer = parse(
+            "v=0\r\n\
+o=- 456 456 IN IP4 10.10.0.10\r\n\
+s=rustpbx\r\n\
+c=IN IP4 10.10.0.10\r\n\
+t=0 0\r\n\
+m=audio 20000 RTP/AVP 0\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+a=sendrecv\r\n",
+            rustrtc::SdpType::Offer,
+        );
+
+        passthrough_custom_attrs(&webrtc_offer, &mut plain_rtp_offer);
+        let text = plain_rtp_offer.to_sdp_string();
+
+        for forbidden in [
+            "a=rtcp-mux-only",
+            "a=rtcp-mux",
+            "a=bundle-only",
+            "a=tls-id",
+            "a=connection",
+            "a=ice-mismatch",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "WebRTC transport attribute {forbidden} must not leak onto plain RTP offer:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("a=x-vendor-context:keep-me"),
+            "custom vendor attributes must still pass through"
+        );
     }
 
     #[test]
