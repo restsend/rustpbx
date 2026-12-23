@@ -69,6 +69,10 @@ impl AddonRegistry {
         #[cfg(feature = "addon-transcript")]
         addons.push(Arc::new(super::transcript::TranscriptAddon::new()));
 
+        // Phonebook Addon (remote directory for desk phones)
+        #[cfg(feature = "addon-phonebook")]
+        addons.push(Arc::new(super::phonebook::PhonebookAddon::new()));
+
         // Queue Addon
         addons.push(Arc::new(super::queue::QueueAddon::new()));
 

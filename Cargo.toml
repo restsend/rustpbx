@@ -62,6 +62,8 @@ addon-acme = ["console", "instant-acme"]
 addon-archive = ["console", "dep:async-compression", "dep:csv-async"]
 addon-transcript = ["console"]
 addon-observability = ["metrics-exporter-prometheus"]
+# Remote phonebook (XML/CSV directory for desk phones); no console needed.
+addon-phonebook = []
 
 default = [
     "console",
@@ -69,6 +71,7 @@ default = [
     "addon-transcript",
     "addon-archive",
     "addon-observability",
+    "addon-phonebook",
 ]
 
 

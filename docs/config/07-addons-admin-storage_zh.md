@@ -97,6 +97,44 @@ archive_time = "03:00:00"
 retention_days = 90
 ```
 
+## Phonebook 插件
+将分机目录以远程电话簿的形式提供给桌面话机，用户可以在话机上按姓名搜索同事，内部来电也会显示姓名。
+条目为所有分机（显示名称，未设置时使用号码）以及可选的静态联系人，按名称排序。
+
+| URL | 话机 |
+|-----|------|
+| `/phonebook/yealink.xml`（别名 `fanvil.xml`） | Yealink、Fanvil |
+| `/phonebook/snom.xml` | Snom |
+| `/phonebook/grandstream/phonebook.xml` | Grandstream（服务器路径 `…/phonebook/grandstream`） |
+| `/phonebook/phonebook.csv` | CSV 导入 |
+
+```toml
+[proxy]
+addons = ["phonebook"]
+
+[addons.phonebook]
+# path = "/phonebook"          # 基础路径
+# sip_auth = true              # 使用分机 SIP 用户名/密码进行 HTTP Basic 认证
+# allowed_ips = ["192.168.10.0/24"]  # 仅允许这些客户端访问
+# tokens = ["at-least-16-chars-random"]  # ?token=… 或 /phonebook/t/<token>/…；需要 allowed_ips
+# require_tls = false          # 拒绝明文 HTTP
+# include_disabled = false     # 同时列出已禁用登录的分机
+# title = "Phonebook"          # Snom 显示的标题
+
+# [[addons.phonebook.contacts]]
+# name = "Reception"
+# number = "03023125000"
+```
+
+每个请求都必须认证，电话簿不会公开：
+
+- **SIP 凭据（默认）：** 在话机的远程电话簿设置中填写 URL 以及该话机自己的 SIP 用户名和密码（HTTP Basic）。用户必须存在于已配置的用户后端且处于启用状态。
+- **Token：** 适用于无法为每台话机单独配置凭据的自动配置模板。Token 仅在客户端位于 `allowed_ips` 内且长度不少于 16 个字符时有效，否则被忽略。URL 中的 Token 可能出现在日志中，话机支持时请优先使用 SIP 凭据。
+- `allowed_ips` 对所有请求生效，包括使用 SIP 凭据的请求。
+- 认证失败与 SIP 认证失败一样计入 `[security.bans]` 阈值，被封禁的地址返回 `403`。
+- Basic 认证通过 HTTP 明文传输密码；话机跨不可信网络获取电话簿时请使用 HTTPS（并设置 `require_tls = true`）。
+  位于反向代理之后时请设置 `trust_forward_headers = true`，以便从代理头中获取客户端地址和协议。
+
 ## Wholesale 插件
 
 在代理配置中启用该插件。
