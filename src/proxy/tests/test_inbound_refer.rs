@@ -431,8 +431,14 @@ async fn relay_attended_transfer(refer_to: fn(&str) -> String) {
         },
         ..Default::default()
     }]);
-        // The customer arrives via a Replaces-capable trunk (refer_replaces
+    // The customer arrives via a Replaces-capable trunk (refer_replaces
     // defaults to true) — the REFER-Replaces relay path engages.
+    config.modules = Some(vec![
+        "acl".to_string(),
+        "auth".to_string(),
+        "registrar".to_string(),
+        "call".to_string(),
+    ]);
     config.trunks.insert(
         "pstn_test".to_string(),
         crate::proxy::routing::TrunkConfig {
@@ -441,7 +447,7 @@ async fn relay_attended_transfer(refer_to: fn(&str) -> String) {
             ..Default::default()
         },
     );
-let server = E2eTestServer::start_with_config(config).await.unwrap();
+    let server = E2eTestServer::start_with_config(config).await.unwrap();
     for mut user in super::test_helpers::standard_test_users() {
         user.is_support_webrtc = false;
         server
@@ -451,7 +457,17 @@ let server = E2eTestServer::start_with_config(config).await.unwrap();
             .await
             .unwrap();
     }
-    let alice = server.create_ua("alice").await.unwrap();
+    // Unregistered, unauthenticated trunk UA representing the inbound PSTN customer.
+    let mut alice = super::test_ua::TestUa::new(super::test_ua::TestUaConfig {
+        webrtc: false,
+        username: "customer".to_string(),
+        password: String::new(),
+        realm: "127.0.0.1".to_string(),
+        local_port: portpicker::pick_unused_port().unwrap_or(25000),
+        proxy_addr: server.proxy_addr,
+        extra_invite_headers: Vec::new(),
+    });
+    alice.start().await.unwrap();
     let bob = server.create_ua("bob").await.unwrap();
     let charlie = server.create_ua("charlie").await.unwrap();
     let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 23456 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_string();

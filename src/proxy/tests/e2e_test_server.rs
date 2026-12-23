@@ -176,7 +176,9 @@ impl E2eTestServer {
         proxy_config.tls_port = base.tls_port;
         proxy_config.ws_port = base.ws_port;
         proxy_config.useragent = base.useragent;
-        proxy_config.modules = base.modules;
+        if proxy_config.modules.is_none() {
+            proxy_config.modules = base.modules;
+        }
         proxy_config.ensure_user = Some(false);
 
         let config = Arc::new(proxy_config);

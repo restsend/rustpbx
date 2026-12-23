@@ -76,9 +76,12 @@ pub fn standard_test_users() -> Vec<SipUser> {
 }
 
 pub fn register_standard_modules(builder: SipServerBuilder) -> SipServerBuilder {
-    use crate::proxy::{auth::AuthModule, call::CallModule, registrar::RegistrarModule};
+    use crate::proxy::{
+        acl::AclModule, auth::AuthModule, call::CallModule, registrar::RegistrarModule,
+    };
 
     builder
+        .register_module("acl", AclModule::create)
         .register_module("registrar", |inner, config| {
             Ok(Box::new(RegistrarModule::new(inner, config)))
         })
