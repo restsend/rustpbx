@@ -33,12 +33,7 @@ pub struct LocalFileOverflowHandler {
 
 impl LocalFileOverflowHandler {
     pub fn from_config(config: &CallRecordConfig) -> Option<Arc<Self>> {
-        let dir = config
-            .fallback_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        Some(Self::new(PathBuf::from(dir)))
+        Some(Self::new(PathBuf::from(config.resolved_fallback_dir()?)))
     }
 
     pub fn new(dir: PathBuf) -> Arc<Self> {
@@ -430,6 +425,8 @@ mod tests {
                 channel_capacity: 4,
                 batch_size: 1,
                 track_queue_latency: false,
+                fallback_replay_interval_secs: 0,
+                fallback_replay_batch: 1,
                 fallback_dir: None,
                 storage: CallRecordStorageConfig::Local {
                     root: primary_dir.to_string_lossy().into_owned(),

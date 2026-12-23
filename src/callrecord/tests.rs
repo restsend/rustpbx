@@ -40,13 +40,13 @@ fn make_record() -> CallRecord {
     }
 }
 
-async fn in_memory_db() -> DatabaseConnection {
+pub(crate) async fn in_memory_db() -> DatabaseConnection {
     crate::models::connect_db("sqlite::memory:", None)
         .await
         .unwrap()
 }
 
-async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
+pub(crate) async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
     use sea_orm::{ConnectionTrait, Statement};
     let backend = db.get_database_backend();
     let result = db
@@ -828,6 +828,8 @@ async fn test_database_saver_without_url_needs_main_db() {
             channel_capacity: 2048,
             batch_size: 64,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Database {
                 database_url: None,
@@ -877,6 +879,8 @@ async fn test_local_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local { root: root.clone() },
         })
@@ -905,6 +909,8 @@ async fn test_builder_uses_configured_channel_and_batch_settings() {
             channel_capacity: 17,
             batch_size: 3,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local {
                 root: tmp.path().to_string_lossy().into_owned(),
@@ -927,6 +933,8 @@ async fn test_http_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Http {
                 url: "http://127.0.0.1:1/cdr".to_string(),
@@ -963,6 +971,8 @@ async fn test_s3_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::S3 {
                 vendor: crate::config::S3Vendor::Minio,
@@ -994,6 +1004,8 @@ async fn test_database_with_url_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Database {
                 database_url: Some("sqlite::memory:".to_string()),
@@ -1029,6 +1041,8 @@ async fn test_local_saver_does_not_write_to_db() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local { root: root.clone() },
         })
@@ -3889,7 +3903,7 @@ async fn enabled_cipher_end_to_end_normal_flow() {
 }
 
 #[tokio::test]
-async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() {
+async fn test_save_failure_routes_batch_to_overflow_and_completed_hooks_still_run() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3979,8 +3993,8 @@ async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() 
     assert_eq!(enriched.load(Ordering::SeqCst), 2);
     assert_eq!(
         completed.load(Ordering::SeqCst),
-        0,
-        "on_record_completed must not run for records that failed to save"
+        2,
+        "completed hooks still run for save-failed records: the recording chain must stay intact; their row write-backs are gated off by DatabaseSaveFailed"
     );
 
     let captured = overflow.0.lock().unwrap();
@@ -4751,4 +4765,6 @@ async fn test_serve_publishes_flush_state() {
         flush_rx.has_changed().is_err(),
         "serve exit must drop the flush sender"
     );
+
+
 }

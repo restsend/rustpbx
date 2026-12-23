@@ -6228,6 +6228,8 @@ mod cipher_view_tests {
                 channel_capacity: 16,
                 batch_size: 8,
                 track_queue_latency: false,
+                fallback_replay_interval_secs: 0,
+                fallback_replay_batch: 1,
                 storage: crate::config::CallRecordStorageConfig::Local {
                     root: dir.path().to_string_lossy().into_owned(),
                 },
@@ -6506,6 +6508,8 @@ mod cipher_view_tests {
             channel_capacity: 16,
             batch_size: 8,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: crate::config::CallRecordStorageConfig::Local {
                 root: dir.path().to_string_lossy().into_owned(),

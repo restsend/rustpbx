@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 pub mod database;
+pub mod fallback_replay;
 pub mod overflow;
 pub mod recording_artifacts;
 pub mod recording_upload;
@@ -1243,10 +1244,19 @@ impl CallRecordManagerBuilder {
         let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
         let track_queue_latency = config.as_ref().is_some_and(|c| c.track_queue_latency);
         let overflow: Option<Arc<dyn CallRecordOverflowHandler>> = overflow_handler.or_else(|| {
-            config
-                .as_ref()
-                .and_then(LocalFileOverflowHandler::from_config)
-                .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
+            let from_config = |c: &CallRecordConfig| {
+                LocalFileOverflowHandler::from_config(c)
+                    .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
+            };
+            match config.as_ref() {
+                // Explicit config wins: a Some(dir) enables the archive,
+                // None / empty string disables it (read-only filesystems).
+                Some(c) => from_config(c),
+                // No [callrecord] section at all: the default archive
+                // directory still applies so an overloaded database never
+                // loses the record.
+                None => from_config(&CallRecordConfig::default()),
+            }
         });
         let saver: Box<dyn CallRecordSaver> = match config.map(|c| c.storage) {
             // No [callrecord] section → default: database → rustpbx_call_records
@@ -2224,7 +2234,8 @@ impl CallRecordManager {
                     let save_started = Instant::now();
                     let save_result = save_with_retry(saver, &mut records).await;
                     let save_elapsed = save_started.elapsed();
-                    let save_succeeded = match save_result {
+                    let save_failed = save_result.is_err();
+                    match save_result {
                         Ok(file_names) => {
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {
@@ -2273,38 +2284,39 @@ impl CallRecordManager {
                                 Some(detail),
                                 crate::db_report::THROTTLE_COOLDOWN,
                             );
-                            if let Some(overflow) = overflow {
-                                let count = records.len();
-                                for mut record in records.drain(..) {
-                                    stamp_node_identity(&mut record);
-                                    overflow.on_overflow(record);
-                                }
-                                warn!(
-                                    batch_size = count,
-                                    reason = "save_failed",
-                                    "CallRecordManager routed failed batch to overflow handler"
-                                );
-                            }
                             false
                         }
                     };
 
-                    if !save_succeeded {
-                        // Overflow handler owns the records now; nothing
-                        // further runs for this batch.
-                        let _ = flush_tx.send(FlushState {
-                            pending: receiver.len(),
-                            batch_active: false,
-                        });
-                        continue;
-                    }
-
                     let completed_started = Instant::now();
+
+                    // The completed hooks run for save-failed records too:
+                    // recording archive/upload and their failure markers are
+                    // database-independent and self-heal through the retry
+                    // worker, while the hook-internal row write-backs are
+                    // gated off by the saver's `DatabaseSaveFailed` stamp.
+                    // They run BEFORE the overflow drain so the archived
+                    // snapshot carries their metadata side-effects.
                     for hook in hooks {
                         if let Err(e) = hook.on_record_completed(&mut records).await {
                             warn!(batch_size = records.len(), "CallRecordHook failed: {}", e);
                         }
                     }
+                    if save_failed
+                        && let Some(overflow) = overflow
+                    {
+                        let count = records.len();
+                        for mut record in records.drain(..) {
+                            stamp_node_identity(&mut record);
+                            overflow.on_overflow(record);
+                        }
+                        warn!(
+                            batch_size = count,
+                            reason = "save_failed",
+                            "CallRecordManager routed failed batch to overflow handler"
+                        );
+                    }
+
                     // Batch fully processed (saver + all hooks — including
                     // the slow media uploads): publish idle so the artifact
                     // flush can observe a settled window.

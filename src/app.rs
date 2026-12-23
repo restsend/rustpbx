@@ -557,6 +557,10 @@ impl AppStateBuilder {
         let mut callrecord_stats = None;
         let mut callrecord_overflow = None;
         let mut callrecord_manager = None;
+        // (archive dir, scan interval secs, per-scan batch) for the fallback
+        // replay worker; filled only when the core-local overflow archive is
+        // in play (no addon override).
+        let mut fallback_replay: Option<(String, u64, usize)> = None;
         let mut recording_upload_manager: Option<RecordingUploadManager> = None;
         // Late-bound handle to the SipFlow wrapper, shared with the call-record
         // upload hooks. Filled in as soon as the SIP server (owning SipFlow)
@@ -659,8 +663,21 @@ impl AppStateBuilder {
             for hook in addon_registry.get_call_record_hooks(&config, &db_conn) {
                 builder = builder.with_hook(hook);
             }
-            if let Some(handler) = addon_registry.get_call_record_overflow_handler(&config) {
-                builder = builder.with_overflow_handler(handler);
+            // An addon override relocates the archive; the core replay
+            // worker only scans the core-local fallback directory.
+            let addon_overflow = addon_registry.get_call_record_overflow_handler(&config);
+            if let Some(handler) = addon_overflow.as_ref() {
+                builder = builder.with_overflow_handler(handler.clone());
+            }
+            if addon_overflow.is_none() {
+                let cdr_config = config.callrecord.clone().unwrap_or_default();
+                fallback_replay = cdr_config.resolved_fallback_dir().map(|dir| {
+                    (
+                        dir.to_string(),
+                        cdr_config.fallback_replay_interval_secs,
+                        cdr_config.fallback_replay_batch,
+                    )
+                });
             }
 
             // Core hook maintaining the lifetime call counters read by
@@ -1024,6 +1041,21 @@ impl AppStateBuilder {
                     .await;
                 })
             }));
+        }
+
+        if let Some((dir, interval_secs, batch)) = fallback_replay
+            && interval_secs > 0
+        {
+            let worker = crate::callrecord::fallback_replay::FallbackReplayWorker::new(
+                std::path::PathBuf::from(dir),
+                db_conn.clone(),
+                cipher.cdr.clone(),
+                std::time::Duration::from_secs(interval_secs),
+                batch,
+            );
+            crate::utils::spawn(async move {
+                worker.serve().await;
+            });
         }
 
         // Start RWI webhook handler if configured.
@@ -1682,6 +1714,23 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
     // sender clones (0 ms when idle, still bounded by the 5 s hard cap).
     token.cancel();
     state.core.callrecord_sender.store(None);
+
+    // Wait for CallRecordManager to finish draining queued CDRs and flushing
+    // overflow before shutting down addons (which may own the overflow handler).
+    if let Some(handle) = state.callrecord_handle.lock().await.take()
+        && let Err(err) = handle.await
+    {
+        if err.is_cancelled() {
+            warn!("CallRecordManager task was cancelled during shutdown");
+        } else {
+            tracing::error!(error = %err, "CallRecordManager task failed during shutdown");
+        }
+    }
+
+    // Ensure cancellation is signalled before waiting on background tasks so
+    // `CallRecordManager::serve` enters its shutdown drain even if the main
+    // select! exited due to HTTP/SIP server termination.
+    token.cancel();
 
     // Wait for CallRecordManager to finish draining queued CDRs and flushing
     // overflow before shutting down addons (which may own the overflow handler).

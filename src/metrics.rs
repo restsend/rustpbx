@@ -336,6 +336,17 @@ pub mod cdr {
     pub fn fallback_failed(n: u64, reason: &'static str) {
         metrics::counter!("cdr_records_fallback_failed_total", "reason" => reason).increment(n);
     }
+
+    /// Overflow files consumed by the fallback replay worker — inserted
+    /// rows plus redundant replays whose row already existed (both are
+    /// successful consumptions; the file is deleted either way).
+    pub fn fallback_replayed(n: u64) {
+        metrics::counter!("cdr_fallback_replayed_total").increment(n);
+    }
+
+    pub fn fallback_replay_failed(n: u64, reason: &'static str) {
+        metrics::counter!("cdr_fallback_replay_failed_total", "reason" => reason).increment(n);
+    }
 }
 
 pub mod recording {
@@ -376,6 +387,16 @@ pub mod recording {
     pub fn retry_attempt(destination: &str) {
         metrics::counter!(
             "rustpbx_recording_upload_retry_total",
+            "destination" => destination.to_string()
+        )
+        .increment(1);
+    }
+
+    /// An exhausted retry budget was revived after its quiet window
+    /// (`[recording] retry_revival_after_secs`).
+    pub fn retry_revived(destination: &str) {
+        metrics::counter!(
+            "rustpbx_recording_upload_retry_revived_total",
             "destination" => destination.to_string()
         )
         .increment(1);
