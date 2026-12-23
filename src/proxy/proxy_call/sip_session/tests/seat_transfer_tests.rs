@@ -1005,7 +1005,6 @@ async fn review_refer_acceptance_stores_the_pairing() {
             &transferor_dialog(),
             "consult-dialog;to-tag=ct;from-tag=cf",
             &replaces_uri("consult-dialog"),
-            None,
         )
         .await
         .unwrap();

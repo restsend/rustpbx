@@ -182,21 +182,8 @@ impl SipSession {
                     }
                 }
             }
-            // The REFERer's User-Agent identifies the transferee's engine: a
-            // restsend-family UA natively executes Refer-To with Replaces
-            // (RFC 5589 transfer target, auto mode), so the REFER-Replaces
-            // chain applies without a trunk.
-            let transferee_ua = request.headers.iter().find_map(|header| match header {
-                rsipstack::sip::Header::UserAgent(value) => Some(value.value().to_string()),
-                rsipstack::sip::Header::Other(name, value)
-                    if name.eq_ignore_ascii_case("User-Agent") =>
-                {
-                    Some(value.clone())
-                }
-                _ => None,
-            });
             return self
-                .handle_refer_replaces(&dialog_id, replaces, &refer_to, transferee_ua.as_deref())
+                .handle_refer_replaces(&dialog_id, replaces, &refer_to)
                 .await;
         }
         let in_session = replaces_header.is_none()
@@ -296,6 +283,39 @@ impl SipSession {
     /// natively). Registered UAs (the restsend clients) do not implement the
     /// transferee role yet — they fall back to the transfer room until the
     /// client transferee batch ships.
+    fn transferee_user_agent(&self, peer_leg: &LegId) -> Option<String> {
+        let peer_dialog = if peer_leg == &LegId::from("caller") {
+            self.caller_dialog.clone()
+        } else {
+            self.legs.get_dialog(peer_leg).and_then(|dialog| match dialog {
+                Dialog::Invite(invite) => Some(invite.clone()),
+                _ => None,
+            })
+        }?;
+        let extract = |headers: &rsipstack::sip::Headers| {
+            headers.iter().find_map(|header| match header {
+                rsipstack::sip::Header::UserAgent(value) => Some(value.value().to_string()),
+                rsipstack::sip::Header::Other(name, value)
+                    if name.eq_ignore_ascii_case("User-Agent") =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+        };
+        match peer_dialog.role() {
+            rsipstack::transaction::key::TransactionRole::Server => {
+                extract(&peer_dialog.initial_request().headers)
+            }
+            rsipstack::transaction::key::TransactionRole::Client => match peer_dialog.state() {
+                rsipstack::dialog::dialog::DialogState::Confirmed(_, response) => {
+                    extract(&response.headers)
+                }
+                _ => None,
+            },
+        }
+    }
+
     fn relay_transfer_refer_supported(
         &self,
         peer_leg: &LegId,
@@ -493,7 +513,6 @@ impl SipSession {
         source_dialog: &DialogId,
         replaces: &str,
         refer_to_raw: &str,
-        transferee_ua: Option<&str>,
     ) -> Result<()> {
         let result: Result<(), (u16, String)> = async {
             let mut fields = replaces.split(';');
@@ -583,13 +602,15 @@ impl SipSession {
             } else {
                 LegId::from("caller")
             };
+            let transferee_ua = self.transferee_user_agent(&peer_leg);
             let relay_enabled = self.server.proxy_config.load().refer_replaces_relay;
-            let trunk_relay = self.relay_transfer_refer_supported(&peer_leg, transferee_ua);
+            let trunk_relay =
+                self.relay_transfer_refer_supported(&peer_leg, transferee_ua.as_deref());
             info!(
                 session_id = %self.id,
                 relay_enabled,
                 cross_node,
-                transferee_ua = transferee_ua.unwrap_or("<none>"),
+                transferee_ua = transferee_ua.as_deref().unwrap_or("<none>"),
                 trunk_relay,
                 "REFER-Replaces relay decision"
             );
