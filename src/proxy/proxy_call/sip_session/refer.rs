@@ -296,7 +296,11 @@ impl SipSession {
     /// natively). Registered UAs (the restsend clients) do not implement the
     /// transferee role yet — they fall back to the transfer room until the
     /// client transferee batch ships.
-    fn relay_transfer_refer_supported(&self, transferee_ua: Option<&str>) -> bool {
+    fn relay_transfer_refer_supported(
+        &self,
+        peer_leg: &LegId,
+        transferee_ua: Option<&str>,
+    ) -> bool {
         // A restsend-family engine natively executes the transferee role
         // (Refer-To with Replaces, RFC 5589 auto mode) — relay regardless of
         // trunk membership.
@@ -304,6 +308,18 @@ impl SipSession {
             if ua.to_ascii_lowercase().contains("restsend") {
                 return true;
             }
+        }
+        // CallerPeerContext is the A-leg (caller) peer address; it only
+        // identifies an inbound trunk when the transferee IS the caller leg
+        // and the caller did not authenticate as a local SIP user.
+        if peer_leg != &LegId::from("caller")
+            || self
+                .context
+                .cookie
+                .get_extension::<crate::call::cookie::AuthenticatedSipUser>()
+                .is_some()
+        {
+            return false;
         }
         // Otherwise resolve the transferee's trunk from the A-leg peer
         // address (the cookie TrunkContext only exists when the ACL
@@ -555,8 +571,20 @@ impl SipSession {
             // Observability for the relay gate (production 2026-11-14: the
             // decision silently fell to the transfer room and the falling
             // input was invisible in the logs).
+            // The transferee = the PEER of the REFER's dialog (the REFER
+            // arrives on the transferor's customer-side dialog; the peer
+            // is the customer's leg).
+            let peer_leg = if self
+                .caller_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.id() == *source_dialog)
+            {
+                self.resolve_transfer_leg()
+            } else {
+                LegId::from("caller")
+            };
             let relay_enabled = self.server.proxy_config.load().refer_replaces_relay;
-            let trunk_relay = self.relay_transfer_refer_supported(transferee_ua);
+            let trunk_relay = self.relay_transfer_refer_supported(&peer_leg, transferee_ua);
             info!(
                 session_id = %self.id,
                 relay_enabled,
@@ -602,18 +630,6 @@ impl SipSession {
                 ));
             }
             if relay_enabled && (cross_node || trunk_relay) {
-                // The transferee = the PEER of the REFER's dialog (the REFER
-                // arrives on the transferor's customer-side dialog; the peer
-                // is the customer's leg).
-                let peer_leg = if self
-                    .caller_dialog
-                    .as_ref()
-                    .is_some_and(|dialog| dialog.id() == *source_dialog)
-                {
-                    self.resolve_transfer_leg()
-                } else {
-                    LegId::from("caller")
-                };
                 self.meta.transfer_in_progress = true;
                 self.sync_rtp_timeout_pause();
                 match self.relay_transfer_refer(&peer_leg, refer_to_raw).await {
