@@ -312,6 +312,12 @@ pub struct ClusterAgentStatusMessage {
     /// Monotonic snapshot revision for stale-write rejection.
     #[serde(default)]
     pub revision: i64,
+    /// The owner's shared_status_since (epoch millis). Lets a peer stamp
+    /// its memory copy so the next presence reconcile sees the alignment
+    /// and skips a writer-pin re-read (P0-2). `0` = unknown — the peer
+    /// keeps its current value; the next reconcile pass adopts the row's.
+    #[serde(default)]
+    pub status_since_ms: i64,
     /// Definition generation (cc_agents.id) at the sender. Peers reject
     /// snapshots from a superseded generation (recreated definitions) —
     /// `0` = a legacy sender without the field; the revision guard alone
@@ -1713,6 +1719,7 @@ mod tests {
             priority: 10,
             instance_id: "node-a".to_string(),
             revision: 1,
+            status_since_ms: 42,
         };
         let body = ClusterMessageBody::AgentStatus(msg.clone());
         let json = serde_json::to_string(&body).unwrap();
@@ -1723,6 +1730,7 @@ mod tests {
                 assert_eq!(m.status, "idle");
                 assert_eq!(m.max_concurrency, 2);
                 assert_eq!(m.instance_id, "node-a");
+                assert_eq!(m.status_since_ms, 42);
             }
             _ => panic!("expected AgentStatus variant"),
         }
@@ -1741,6 +1749,7 @@ mod tests {
             priority: 0,
             instance_id: "node-b".to_string(),
             revision: 2,
+            status_since_ms: 0,
         };
         let json = serde_json::to_string(&ClusterMessageBody::AgentStatus(msg)).unwrap();
         assert!(
