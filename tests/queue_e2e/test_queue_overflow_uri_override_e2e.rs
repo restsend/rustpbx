@@ -20,7 +20,7 @@
 #[cfg(feature = "addon-cc")]
 mod overflow_uri_e2e {
     use rustpbx::addons::cc::SkillGroupConfigEntry;
-    use rustpbx::addons::cc::SkillGroupTomlCache;
+    use rustpbx::addons::cc::SkillGroupCache;
     use rustpbx::addons::cc::acd::{AcdConfig, AcdEngine};
     use rustpbx::addons::cc::agent::{AgentRegistry, AgentStatus};
     use rustpbx::addons::cc::agent_registry_adapter::CcAgentRegistryAdapter;
@@ -50,6 +50,7 @@ mod overflow_uri_e2e {
         max_wait_secs: i32,
     ) -> SkillGroupConfigEntry {
         SkillGroupConfigEntry {
+            is_active: true,
             skill_group_id: id.to_string(),
             display_name: None,
             skills_required: skills.iter().map(|s| s.to_string()).collect(),
@@ -202,7 +203,7 @@ action = {{ type = "transfer", target = "{queue_target}" }}
     /// (both with EMPTY `overflow_groups` — the widening can only come
     /// from the URI) and the tree-IVR route.
     async fn start_harness(port: u16, mode: Option<&str>) -> Harness {
-        let mut cache = SkillGroupTomlCache::default();
+        let mut cache = SkillGroupCache::default();
         cache.groups.insert(
             PRIMARY_GROUP.to_string(),
             group(PRIMARY_GROUP, &["sales"], &[], 60),

@@ -312,6 +312,12 @@ pub struct ClusterAgentStatusMessage {
     /// Monotonic snapshot revision for stale-write rejection.
     #[serde(default)]
     pub revision: i64,
+    /// Definition generation (cc_agents.id) at the sender. Peers reject
+    /// snapshots from a superseded generation (recreated definitions) —
+    /// `0` = a legacy sender without the field; the revision guard alone
+    /// applies for those.
+    #[serde(default)]
+    pub database_id: i64,
 }
 
 /// Wire format for ACD queue events forwarded between cluster peers.
@@ -1697,6 +1703,7 @@ mod tests {
     #[test]
     fn test_agent_status_message_round_trip() {
         let msg = ClusterAgentStatusMessage {
+            database_id: 1,
             agent_id: "agent-001".to_string(),
             status: "idle".to_string(),
             skills: serde_json::json!(["support", "english"]),
@@ -1724,6 +1731,7 @@ mod tests {
     #[test]
     fn test_agent_status_message_tagged_correctly() {
         let msg = ClusterAgentStatusMessage {
+            database_id: 1,
             agent_id: "a1".to_string(),
             status: "busy".to_string(),
             skills: serde_json::json!([]),

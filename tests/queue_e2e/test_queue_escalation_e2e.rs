@@ -21,7 +21,7 @@
 #[cfg(feature = "addon-cc")]
 mod escalation_e2e {
     use rustpbx::addons::cc::SkillGroupConfigEntry;
-    use rustpbx::addons::cc::SkillGroupTomlCache;
+    use rustpbx::addons::cc::SkillGroupCache;
     use rustpbx::addons::cc::acd::{AcdConfig, AcdEngine};
     use rustpbx::addons::cc::agent::{AgentRegistry, AgentStatus};
     use rustpbx::addons::cc::agent_registry_adapter::CcAgentRegistryAdapter;
@@ -46,6 +46,7 @@ mod escalation_e2e {
         max_wait_secs: i32,
     ) -> SkillGroupConfigEntry {
         SkillGroupConfigEntry {
+            is_active: true,
             skill_group_id: id.to_string(),
             display_name: None,
             skills_required: skills.iter().map(|s| s.to_string()).collect(),
@@ -165,7 +166,7 @@ mod escalation_e2e {
         // addon initialization) ──────────────────────────────────────────
         // Primary group `support` overflows to `support_l2` after 2 queued
         // seconds, fairly.
-        let mut cache = SkillGroupTomlCache::default();
+        let mut cache = SkillGroupCache::default();
         cache.groups.insert(
             "support".to_string(),
             group("support", &["support"], &["support_l2"], 2),
@@ -790,10 +791,11 @@ mod escalation_e2e {
         // actually happen after the first offer's ring timeout (with
         // max_wait == threshold the queue would fall back right after the
         // first widened offer ends).
-        let mut cache = SkillGroupTomlCache::default();
+        let mut cache = SkillGroupCache::default();
         cache.groups.insert(
             "support".to_string(),
             SkillGroupConfigEntry {
+                is_active: true,
                 skill_group_id: "support".to_string(),
                 display_name: None,
                 skills_required: vec!["support".to_string()],

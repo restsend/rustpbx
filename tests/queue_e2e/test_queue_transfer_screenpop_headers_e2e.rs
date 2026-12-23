@@ -550,16 +550,17 @@ async fn queue_dispatch_relays_consult_leg_and_caller_to_agent_invite() -> Resul
 #[tokio::test]
 async fn queue_overflow_escalation_agent_invite_carries_screenpop_headers() -> Result<()> {
     use rustpbx::addons::cc::agent::AgentRegistry as InMemoryAgentRegistry;
-    use rustpbx::addons::cc::{SkillGroupConfigEntry, SkillGroupTomlCache};
+    use rustpbx::addons::cc::{SkillGroupConfigEntry, SkillGroupCache};
     use std::time::Instant;
 
     let _ = tracing_subscriber::fmt().try_init();
 
     // Primary `support` overflows to `support_l2` after 2 queued seconds.
-    let mut cache = SkillGroupTomlCache::default();
+    let mut cache = SkillGroupCache::default();
     cache.groups.insert(
         "support".to_string(),
         SkillGroupConfigEntry {
+            is_active: true,
             skill_group_id: "support".to_string(),
             display_name: None,
             skills_required: vec!["support".to_string()],
@@ -574,6 +575,7 @@ async fn queue_overflow_escalation_agent_invite_carries_screenpop_headers() -> R
     cache.groups.insert(
         "support_l2".to_string(),
         SkillGroupConfigEntry {
+            is_active: true,
             skill_group_id: "support_l2".to_string(),
             display_name: None,
             skills_required: vec!["support_l2".to_string()],
