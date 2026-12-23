@@ -3988,6 +3988,7 @@ async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() 
             enriched: enriched.clone(),
             completed: completed.clone(),
         })],
+        flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
     };
 
     let mut r1 = make_record();
@@ -4719,3 +4720,80 @@ async fn cdr_json_file_seals_leg_timeline_and_restores_it() {
 }
 
 
+
+/// The serve loop must publish its queue/processing state so the post-drain
+/// artifact flush can tell "settled" from "mid-upload": a slow saver shows
+/// up as `batch_active=true`, and after the last batch the state returns to
+/// `pending == 0 && !batch_active` (the window `flush_artifacts` waits on).
+#[tokio::test]
+async fn test_serve_publishes_flush_state() {
+    struct SlowSaver;
+    #[async_trait::async_trait]
+    impl CallRecordSaver for SlowSaver {
+        async fn save(&self, _records: &[CallRecord]) -> Result<Vec<String>> {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(vec![String::new()])
+        }
+    }
+
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    let manager = CallRecordManager {
+        batch_size: 4,
+        sender: sender.clone(),
+        overflow: None,
+        stats: Arc::new(CallRecordStats::new()),
+        channel_capacity: 8,
+        track_queue_latency: false,
+        cancel_token: CancellationToken::new(),
+        receiver,
+        saver: Box::new(SlowSaver),
+        hooks: vec![],
+        flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
+    };
+    let flush_rx = manager.flush_state();
+    let serve_handle = tokio::spawn(manager.serve());
+
+    sender.send(make_record()).await.unwrap();
+    drop(sender);
+
+    // While the (slow) batch is in flight the state must read busy.
+    let mut saw_batch_active = false;
+    for _ in 0..50 {
+        if flush_rx.borrow().batch_active {
+            saw_batch_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_batch_active,
+        "slow batch must publish batch_active=true"
+    );
+
+    // After the batch completes the state must settle to idle
+    // (`pending == 0 && !batch_active` — the window flush_artifacts waits on).
+    let mut settled = false;
+    for _ in 0..50 {
+        let s = *flush_rx.borrow();
+        if s.pending == 0 && !s.batch_active {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(settled, "after the last batch the state must settle idle");
+
+    // Terminal publish: once serve() exits (receiver closed), the final
+    // state must be idle AND the sender dropped — a flush observer that
+    // samples after exit settles instead of waiting on a frozen snapshot.
+    let _ = serve_handle.await;
+    let s = *flush_rx.borrow();
+    assert!(
+        s.pending == 0 && !s.batch_active,
+        "terminal state must be idle: {s:?}"
+    );
+    assert!(
+        flush_rx.has_changed().is_err(),
+        "serve exit must drop the flush sender"
+    );
+}

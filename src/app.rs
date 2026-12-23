@@ -121,6 +121,12 @@ pub struct AppStateInner {
     /// `pub` (not pub(crate)): the rustpbx-cc/wholesale crates re-assemble
     /// `AppStateInner` from a built instance in their test fixtures.
     pub callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Artifact producers that must settle before the process exits after
+    /// a drain (recordings/CDRs/sipflow uploads, webhook deliveries) — see
+    /// `crate::shutdown::flush_artifacts`. Downstream binaries that bring
+    /// their own call-record plumbing (e.g. zapbx via
+    /// `with_callrecord_sender`) register their producers here too.
+    pub artifact_flush: Arc<crate::shutdown::ArtifactFlushRegistry>,
     /// Audit trail writer: entries for mutating console/API requests and for
     /// AMI/RWI actions. Synchronous, bounded, never blocks the caller.
     pub audit: crate::audit::AuditWriter,
@@ -909,6 +915,7 @@ impl AppStateBuilder {
             cluster_config: std::sync::RwLock::new(config.cluster.clone()),
             ami_config: arc_swap::ArcSwap::from_pointee(config.ami.clone()),
             rolling: self.rolling.clone(),
+            artifact_flush: Arc::new(crate::shutdown::ArtifactFlushRegistry::default()),
             outbound_limiter: config
                 .outbound
                 .as_ref()
@@ -937,6 +944,29 @@ impl AppStateBuilder {
 
         if let Some(manager) = recording_upload_manager {
             let mut manager = manager.with_cancel_token(core.token.child_token());
+            // Post-drain artifact flush for the background WAV/JSONL
+            // upload queue ([recording] upload policy): settled = queue
+            // empty AND no upload in flight for the quiet window.
+            let flush_rx = manager.flush_state();
+            app_state
+                .artifact_flush
+                .register(Arc::new(move |budget| {
+                    let rx = flush_rx.clone();
+                    Box::pin(async move {
+                        crate::shutdown::wait_quiet(
+                            || {
+                                if rx.has_changed().is_err() {
+                                    0
+                                } else {
+                                    rx.borrow().observe()
+                                }
+                            },
+                            crate::shutdown::FLUSH_QUIET_PERIOD,
+                            budget,
+                        )
+                        .await;
+                    })
+                }));
             crate::utils::spawn(async move {
                 manager.serve().await;
             });
@@ -956,6 +986,35 @@ impl AppStateBuilder {
         }
 
         if let Some(manager) = callrecord_manager {
+            // Register the post-drain artifact flush BEFORE moving the
+            // manager into its task: waits for queue empty + last batch
+            // (saver + hooks = the slow uploads) settled, so drain_and_stop
+            // gives the tail uploads their window before token.cancel().
+            let flush_rx = manager.flush_state();
+            app_state
+                .artifact_flush
+                .register(Arc::new(move |budget| {
+                    let rx = flush_rx.clone();
+                    Box::pin(async move {
+                        crate::shutdown::wait_quiet(
+                            || {
+                                if rx.has_changed().is_err() {
+                                    // The manager exited (any exit path —
+                                    // queue drained or the 5s shutdown cap):
+                                    // nothing more will be processed.
+                                    // Waiting on a frozen snapshot would
+                                    // just burn the budget.
+                                    0
+                                } else {
+                                    rx.borrow().observe()
+                                }
+                            },
+                            crate::shutdown::FLUSH_QUIET_PERIOD,
+                            budget,
+                        )
+                        .await;
+                    })
+                }));
             let handle = crate::utils::spawn(async move {
                 manager.serve().await;
             });

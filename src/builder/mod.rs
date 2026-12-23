@@ -67,6 +67,12 @@ pub async fn drain_and_stop(state: &crate::app::AppState) {
     )
     .await;
     crate::shutdown::log_drain_outcome(outcome);
+    // Post-drain artifact flush: the last calls' recordings/CDRs/sipflow
+    // are still being uploaded on background tasks — cancelling the token
+    // now would kill them mid-flight (process exit follows the cancel).
+    // Bounded by [graceful_shutdown] artifact_flush_secs (default 120s);
+    // no registered producers (idle node) → returns immediately.
+    crate::shutdown::flush_artifacts(state).await;
     state.token().cancel();
 }
 

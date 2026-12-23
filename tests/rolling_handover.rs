@@ -397,8 +397,25 @@ async fn rolling_handover_relays_live_call_and_serves_new_traffic() -> Result<()
     // rolling tasks are a FIXED residual set (successor outbound/inbound
     // pumps; the predecessor is gone). Idle-time task growth would mean a
     // leaking loop (reporter/eviction/flush that never exits).
+    //
+    // Deterministic settle first: app::run's shutdown JOINS the
+    // call-record manager, which lingers up to 5 s past its token cancel
+    // (the shutdown queue-drain cap) under the task metrics — a fixed
+    // sleep races that guard decrement against reset_task_metrics below
+    // (a decrement of a pre-reset spawn drives the global count negative
+    // → the drift check reads a wrapped usize). Await the predecessor's
+    // run task itself so every task it owns is dead before the reset;
+    // run_new stays alive (the successor keeps serving) and is aborted at
+    // the end.
+    let _ = tokio::time::timeout(Duration::from_secs(30), run_old).await;
     sleep(Duration::from_secs(5)).await;
-    rustpbx::utils::reset_task_metrics();
+    // NO reset_task_metrics here: the reset clears the per-location map
+    // while tasks spawned pre-reset are still alive, so their later
+    // guard-drop decrements the global count below zero (read back as a
+    // wrapped usize → a phantom "leak"). The trunk-health loop can
+    // legitimately outlive the cancel by up to one probe round; the
+    // snapshot-diff below tolerates task DEATHS (drift only counts
+    // growth) without corrupting the counters.
     sleep(Duration::from_secs(5)).await;
     let steady_baseline = rustpbx::utils::active_task_count();
     sleep(Duration::from_secs(6)).await;
@@ -410,7 +427,6 @@ async fn rolling_handover_relays_live_call_and_serves_new_traffic() -> Result<()
     );
 
     run_new.abort();
-    run_old.abort();
     Ok(())
 }
 

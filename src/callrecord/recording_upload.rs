@@ -629,6 +629,12 @@ pub struct RecordingUploadManager {
     /// See [`RecordingUploadHook::cipher`].
     cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
     cancel_token: CancellationToken,
+    /// Publishes the queue/processing state for the post-drain artifact
+    /// flush — same contract as [`crate::callrecord::FlushState`]:
+    /// `pending` = WAV/JSONL artifacts still queued, `batch_active` = one
+    /// upload in flight. Settled = 0/0 sustained for the flush quiet
+    /// window, or the sender dropped (serve exited).
+    flush_tx: tokio::sync::watch::Sender<crate::callrecord::FlushState>,
 }
 
 const RECORDING_UPLOAD_CHANNEL_CAPACITY: usize = 65_536;
@@ -693,6 +699,7 @@ impl RecordingUploadHook {
             // and the retry worker seal trace appends like the saver did.
             cipher: Some(cipher.clone()),
             cancel_token: CancellationToken::new(),
+            flush_tx: tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0,
         });
 
         Ok((
@@ -793,6 +800,13 @@ impl RecordingUploadHook {
 }
 
 impl RecordingUploadManager {
+    /// A watch receiver mirroring the manager's queue/processing state for
+    /// the post-drain artifact flush. Clone BEFORE handing the manager to
+    /// `serve()` (which consumes `self` via `&mut`).
+    pub fn flush_state(&self) -> tokio::sync::watch::Receiver<crate::callrecord::FlushState> {
+        self.flush_tx.subscribe()
+    }
+
     pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
         self.cancel_token = token;
         self
@@ -807,6 +821,13 @@ impl RecordingUploadManager {
     pub async fn serve(&mut self) {
         let mut draining = false;
         loop {
+            // Top-of-loop idle publish: the previous upload finished, the
+            // queue depth is what remains — the flush observer reads this
+            // as "settled" only when it holds for the quiet window.
+            let _ = self.flush_tx.send(crate::callrecord::FlushState {
+                pending: self.receiver.len(),
+                batch_active: false,
+            });
             let pending = if draining {
                 match self.receiver.try_recv() {
                     Ok(pending) => pending,
@@ -825,6 +846,11 @@ impl RecordingUploadManager {
                     }
                 }
             };
+            // Upload in flight (the slow part — S3 PUT of the artifact).
+            let _ = self.flush_tx.send(crate::callrecord::FlushState {
+                pending: self.receiver.len(),
+                batch_active: true,
+            });
             let call_id = pending.call_id.as_deref();
             let resolved = match self.runtime.resolve_targets() {
                 Ok(Some((policy, targets))) => Some((policy, targets)),
@@ -1076,6 +1102,15 @@ impl RecordingUploadManager {
             .await;
             settle_uploaded_local(policy.effective_keep_local_days(), &pending.path, call_id).await;
         }
+        // Terminal state + drop the original sender (replaced with a fresh
+        // one — we cannot move out of `&mut self`): flush observers settle
+        // on sender-drop instead of waiting on a frozen snapshot for the
+        // whole budget.
+        let _ = self.flush_tx.send(crate::callrecord::FlushState {
+            pending: self.receiver.len(),
+            batch_active: false,
+        });
+        self.flush_tx = tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0;
     }
 }
 
@@ -2876,6 +2911,7 @@ mod tests {
             db: None,
             cancel_token: CancellationToken::new(),
             cipher: None,
+            flush_tx: tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0,
         };
         let uploader = crate::utils::spawn(async move {
             manager.serve().await;
@@ -3896,6 +3932,7 @@ mod tests {
             db: None,
             cancel_token: CancellationToken::new(),
             cipher: None,
+            flush_tx: tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0,
         };
         let uploader = crate::utils::spawn(async move { manager.serve().await });
         sender
@@ -4625,6 +4662,7 @@ mod tests {
             db: Some(db.clone()),
             cancel_token: CancellationToken::new(),
         cipher: None,
+        flush_tx: tokio::sync::watch::channel(crate::callrecord::FlushState::default()).0,
         };
         manager.serve().await;
 
@@ -5174,4 +5212,38 @@ mod tests {
             .expect("retry worker task ok");
         server_task.abort();
     }
+}
+
+/// The upload manager must publish its flush state like the call-record
+/// manager: idle snapshots at the loop top, busy while an upload is in
+/// flight, and — critically — drop the sender on exit so a flush observer
+/// settles instead of waiting on a frozen snapshot for the whole budget.
+#[tokio::test]
+async fn test_upload_manager_publishes_flush_state_and_drops_sender() {
+    let runtime = Arc::new(RecordingUploadRuntime::for_policy(None));
+    let (hook, manager, _storage) =
+        RecordingUploadHook::with_runtime_and_db(runtime, None, Arc::new(rustpbx_crypto::IdentityCipher))
+            .expect("manager builds without a policy");
+    let mut manager = manager.expect("manager present when the channel is wired");
+
+    let flush_rx = manager.flush_state();
+    assert!(!flush_rx.has_changed().is_err(), "sender alive before serve");
+
+    // The hook owns the queue sender: drop it so the channel closes and
+    // serve() exits — exercising the terminal path.
+    drop(hook);
+    let handle = tokio::spawn(async move { manager.serve().await });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+        .await
+        .expect("serve exits once the channel closes");
+
+    assert!(
+        flush_rx.has_changed().is_err(),
+        "serve exit must drop the flush sender"
+    );
+    let s = *flush_rx.borrow();
+    assert!(
+        s.pending == 0 && !s.batch_active,
+        "terminal state must be idle: {s:?}"
+    );
 }

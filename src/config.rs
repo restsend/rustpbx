@@ -2892,6 +2892,14 @@ pub struct GracefulShutdownConfig {
     /// the flag). Default `false`.
     #[serde(default)]
     pub enabled_at_startup: bool,
+    /// Post-drain artifact flush budget in seconds: after the active calls
+    /// have drained, the call-record producers (CDR/recording/sipflow
+    /// uploads, CDR-webhook deliveries) get this window to finish before
+    /// the runtime token is cancelled and the process exits. Without it
+    /// the last call's recording is killed mid-upload on every drain
+    /// (rolling handover, docker stop). Default 120s; `0` waits forever.
+    #[serde(default = "default_graceful_shutdown_artifact_flush_secs")]
+    pub artifact_flush_secs: u64,
 }
 
 impl Default for GracefulShutdownConfig {
@@ -2899,6 +2907,7 @@ impl Default for GracefulShutdownConfig {
         Self {
             drain_timeout_secs: default_graceful_shutdown_drain_timeout(),
             enabled_at_startup: false,
+            artifact_flush_secs: default_graceful_shutdown_artifact_flush_secs(),
         }
     }
 }
@@ -2910,12 +2919,26 @@ fn default_graceful_shutdown_drain_timeout() -> u64 {
     3600
 }
 
+fn default_graceful_shutdown_artifact_flush_secs() -> u64 {
+    // Room for one large recording (a max-duration call's WAV is tens of
+    // MB) over a slow uplink; typical uploads finish in seconds so this
+    // only bites when the storage endpoint is actually unreachable.
+    120
+}
+
 impl GracefulShutdownConfig {
     /// Effective drain timeout: `None` (wait indefinitely) only when the
     /// user explicitly configured zero.
     pub fn effective_timeout(&self) -> Option<std::time::Duration> {
         (self.drain_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(self.drain_timeout_secs))
+    }
+
+    /// Effective artifact-flush budget: `None` (wait indefinitely) only
+    /// when the user explicitly configured zero.
+    pub fn effective_artifact_flush(&self) -> Option<std::time::Duration> {
+        (self.artifact_flush_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.artifact_flush_secs))
     }
 }
 
@@ -3566,6 +3589,18 @@ impl Config {
         match &self.graceful_shutdown {
             Some(c) => c.effective_timeout(),
             None => Some(std::time::Duration::from_secs(300)),
+        }
+    }
+
+    /// Post-drain artifact flush budget (recordings/CDRs/sipflow
+    /// uploads). Section absent → default 120s; `artifact_flush_secs = 0`
+    /// → `None` (wait forever).
+    pub fn artifact_flush_timeout(&self) -> Option<std::time::Duration> {
+        match &self.graceful_shutdown {
+            Some(c) => c.effective_artifact_flush(),
+            None => Some(std::time::Duration::from_secs(
+                default_graceful_shutdown_artifact_flush_secs(),
+            )),
         }
     }
 

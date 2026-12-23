@@ -417,7 +417,15 @@ fn spawn_health_loop_with_timeout(
                 });
             }
 
-            tokio::time::sleep(Duration::from_secs(next_tick)).await;
+            // Sleep the tick BUT wake immediately on cancel: this loop is
+            // spawned under the task metrics and must not linger up to a
+            // full interval (≤10s) past shutdown — post-cancel probes are
+            // wasted work and the lingering task races test harnesses
+            // that measure task counts after the drain (rolling_handover).
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(next_tick)) => {}
+            }
         }
 
         info!("trunk health check stopped");

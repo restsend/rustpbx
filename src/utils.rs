@@ -325,6 +325,15 @@ pub fn test_time_lock() -> std::sync::MutexGuard<'static, ()> {
 static TASK_LOCATIONS: std::sync::LazyLock<DashMap<String, AtomicI64>> =
     std::sync::LazyLock::new(DashMap::new);
 
+/// Snapshot of the per-location alive-task counters (leak diagnostics:
+/// pairs with [`active_task_count`]).
+pub fn task_location_snapshot() -> Vec<(String, i64)> {
+    TASK_LOCATIONS
+        .iter()
+        .map(|e| (e.key().clone(), e.value().load(Ordering::Relaxed)))
+        .collect()
+}
+
 pub struct TaskGuard {
     loc: String,
 }

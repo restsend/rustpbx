@@ -975,6 +975,14 @@ impl RollingRuntime {
                 .await;
         }
         crate::shutdown::log_drain_outcome(outcome);
+        // Post-drain artifact flush BEFORE the token cancel: the drain-cap
+        // hangups (above) queue their CDRs too, and the last call's
+        // recording/CDR/sipflow uploads run on background tasks that the
+        // cancel + process exit would kill mid-flight. Bounded by
+        // [graceful_shutdown] artifact_flush_secs (default 120s); the
+        // successor already owns the public listeners, so this only
+        // extends the predecessor's loopback-only lifetime.
+        crate::shutdown::flush_artifacts(state).await;
         self.token.cancel();
         info!(
             elapsed_s = started.elapsed().as_secs(),
