@@ -386,6 +386,14 @@ pub struct RecordingPolicy {
     /// Default 30 (~30 min at 60s interval).
     #[serde(default)]
     pub retry_max_attempts: Option<u32>,
+    /// Revive an exhausted retry budget once the marker has been quiet for
+    /// this long (seconds): storage outages longer than the retry horizon
+    /// recover automatically instead of stranding recordings forever. Every
+    /// retry failure rewrites the marker file, refreshing its mtime, so the
+    /// cadence becomes retry bursts separated by this much cool-down.
+    /// Default 21600 (6 h); `0` disables revival.
+    #[serde(default)]
+    pub retry_revival_after_secs: Option<u64>,
     /// Upload completion SLA window in seconds (hangup/first-fail → success).
     /// Default 600 (10 minutes). Breaches increment a Prometheus counter.
     #[serde(default)]
@@ -541,6 +549,12 @@ impl RecordingPolicy {
 
     pub fn effective_retry_max_attempts(&self) -> u32 {
         self.retry_max_attempts.unwrap_or(30).max(1)
+    }
+
+    /// Quiet-window revival of an exhausted retry budget; see
+    /// `retry_revival_after_secs`.
+    pub fn effective_retry_revival_after_secs(&self) -> u64 {
+        self.retry_revival_after_secs.unwrap_or(21_600)
     }
 
     /// Hangup/fail → upload-success SLA window (default 10 minutes).
@@ -1130,8 +1144,35 @@ pub struct CallRecordConfig {
     /// excluded; disabled by default.
     #[serde(default)]
     pub track_queue_latency: bool,
+    /// Local directory where overflow CDRs are written when the primary
+    /// CDR channel is full/closed or the batch save failed after retries.
+    /// Defaults to `./config/cdr-fallback` so an overloaded database never
+    /// loses the record entirely; set it to an empty string to disable the
+    /// local overflow archive.
+    #[serde(default = "default_call_record_fallback_dir")]
+    pub fallback_dir: Option<String>,
+    /// Interval between fallback-archive replay scans in seconds. Each scan
+    /// re-ingests the overflow CDR files written while the database was
+    /// unavailable; `0` disables the replay worker.
+    #[serde(default = "default_call_record_fallback_replay_interval_secs")]
+    pub fallback_replay_interval_secs: u64,
+    /// Maximum overflow files re-ingested per scan so a long outage cannot
+    /// turn one recovery tick into an unbounded insert stampede.
+    #[serde(default = "default_call_record_fallback_replay_batch")]
+    pub fallback_replay_batch: usize,
     #[serde(flatten)]
     pub storage: CallRecordStorageConfig,
+}
+
+impl CallRecordConfig {
+    /// The resolved overflow archive directory: trimmed, with the empty
+    /// string meaning disabled (read-only filesystem escape hatch).
+    pub fn resolved_fallback_dir(&self) -> Option<&str> {
+        self.fallback_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Serialize)]
@@ -1282,6 +1323,20 @@ fn default_call_record_root() -> String {
 
 fn default_call_record_local_root() -> String {
     "./config/cdr".to_string()
+}
+
+/// Default overflow CDR archive directory: local best-effort storage so a
+/// saturated database or a full channel never loses the record entirely.
+fn default_call_record_fallback_dir() -> Option<String> {
+    Some("./config/cdr-fallback".to_string())
+}
+
+fn default_call_record_fallback_replay_interval_secs() -> u64 {
+    300
+}
+
+fn default_call_record_fallback_replay_batch() -> usize {
+    200
 }
 
 pub use rustpbx_sipflow::config::{
@@ -2711,6 +2766,9 @@ impl Default for CallRecordConfig {
             channel_capacity: default_call_record_channel_capacity(),
             batch_size: default_call_record_batch_size(),
             track_queue_latency: false,
+            fallback_dir: default_call_record_fallback_dir(),
+            fallback_replay_interval_secs: default_call_record_fallback_replay_interval_secs(),
+            fallback_replay_batch: default_call_record_fallback_replay_batch(),
             storage: CallRecordStorageConfig::Local {
                 #[cfg(target_os = "windows")]
                 root: "./config/cdr".to_string(),
@@ -3475,6 +3533,33 @@ bucket = "default-recordings"
             DEFAULT_CALL_RECORD_CHANNEL_CAPACITY
         );
         assert_eq!(defaulted.batch_size, DEFAULT_CALL_RECORD_BATCH_SIZE);
+        // The overflow archive is on by default: a saturated DB or a full
+        // channel must never lose the record entirely.
+        assert_eq!(
+            defaulted.fallback_dir.as_deref(),
+            Some("./config/cdr-fallback")
+        );
+        assert!(
+            crate::callrecord::LocalFileOverflowHandler::from_config(&defaulted).is_some(),
+            "the default config must enable the local overflow handler"
+        );
+        // The replay worker is on by default at a 300s cadence, 200 files
+        // per scan.
+        assert_eq!(defaulted.fallback_replay_interval_secs, 300);
+        assert_eq!(defaulted.fallback_replay_batch, 200);
+
+        // An explicit empty string disables the archive (escape hatch for
+        // read-only filesystems).
+        let disabled: CallRecordConfig = toml::from_str(
+            r#"
+            type = "local"
+            root = "./cdr"
+            fallback_dir = ""
+            "#,
+        )
+        .unwrap();
+        assert_eq!(disabled.fallback_dir.as_deref(), Some(""));
+        assert!(crate::callrecord::LocalFileOverflowHandler::from_config(&disabled).is_none());
     }
 
     #[test]

@@ -1308,20 +1308,50 @@ impl RecordingRetryWorker {
             let _ = tokio::fs::remove_file(marker_path).await;
             return Ok(());
         }
-        let marker: UploadFailedMarker =
+        let mut marker: UploadFailedMarker =
             serde_json::from_slice(&tokio::fs::read(marker_path).await?)?;
         if marker.attempts >= max_attempts {
+            // Budget exhausted. A long storage outage should not strand the
+            // recording forever: once the marker has been quiet for
+            // `[recording] retry_revival_after_secs`, revive the budget and
+            // let the burst restart at the normal retry cadence. Every retry
+            // failure rewrites the marker (refreshing its mtime), so the
+            // cadence becomes bursts separated by that much cool-down. The
+            // marker's `time` field is deliberately untouched — it anchors
+            // the upload SLA (first failure → success).
+            let revival_secs = policy.effective_retry_revival_after_secs();
+            let quiet_secs = marker_mtime_age_secs(marker_path).await;
+            let revived = revival_secs > 0
+                && quiet_secs.is_some_and(|quiet| quiet >= revival_secs as f64);
+            if !revived {
+                let dest = match policy.effective_recording_type() {
+                    RecordingType::Http => "http",
+                    RecordingType::S3 => "s3",
+                    _ => "unknown",
+                };
+                if let Some(age) = marker_age_secs(&marker)
+                    && age > policy.effective_upload_sla_secs() as f64
+                {
+                    crate::metrics::recording::upload_sla_breach(dest);
+                }
+                return Ok(());
+            }
+            info!(
+                path = %marker_path.display(),
+                attempts = marker.attempts,
+                quiet_secs = ?quiet_secs,
+                "recording upload retry budget revived after quiet window"
+            );
             let dest = match policy.effective_recording_type() {
                 RecordingType::Http => "http",
                 RecordingType::S3 => "s3",
                 _ => "unknown",
             };
-            if let Some(age) = marker_age_secs(&marker)
-                && age > policy.effective_upload_sla_secs() as f64
-            {
-                crate::metrics::recording::upload_sla_breach(dest);
+            crate::metrics::recording::retry_revived(dest);
+            marker.attempts = 0;
+            if let Ok(body) = serde_json::to_vec_pretty(&marker) {
+                let _ = tokio::fs::write(marker_path, body).await;
             }
-            return Ok(());
         }
         let dest = match policy.effective_recording_type() {
             RecordingType::Http => "http",
@@ -1523,6 +1553,19 @@ fn marker_age_secs(marker: &UploadFailedMarker) -> Option<f64> {
     let t = chrono::DateTime::parse_from_rfc3339(&marker.time).ok()?;
     let age = chrono::Utc::now().signed_duration_since(t.with_timezone(&chrono::Utc));
     Some(age.num_milliseconds().max(0) as f64 / 1000.0)
+}
+
+/// Age of the marker FILE, not of the marker's `time` field: every retry
+/// failure rewrites the file (refreshing the mtime) while `time` stays
+/// pinned at the first failure for the SLA. The quiet window for budget
+/// revival reads the mtime. A future mtime (clock step-back) counts as
+/// elapsed — waiting for the wall clock would strand the recording.
+async fn marker_mtime_age_secs(path: &Path) -> Option<f64> {
+    let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    Some(match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age.as_secs_f64(),
+        Err(_) => f64::INFINITY,
+    })
 }
 
 async fn collect_upload_failed_markers(root: &Path) -> Result<Vec<PathBuf>> {
@@ -3193,6 +3236,7 @@ mod tests {
                 url: Some(format!("http://{addr}/recording")),
                 retry_interval_secs: Some(60),
                 retry_max_attempts: Some(5),
+                retry_revival_after_secs: None,
                 upload_sla_secs: Some(600),
                 keep_local_days: Some(keep_local_days),
                 ..Default::default()
@@ -4919,5 +4963,180 @@ mod tests {
             .expect("trace array");
         let entry = trace_entry(trace, "recording.policy_missing");
         assert_eq!(entry["severity"], "warn");
+    }
+
+    /// Shared fixture: a recording + exhausted marker (attempts == max) and
+    /// an HTTP endpoint counting uploads. `marker_age_secs` backdates the
+    /// marker FILE mtime (the revival quiet-window clock); the marker's
+    /// `time` field stays fresh so the SLA branch is silent.
+    async fn revival_fixture(
+        dir: &tempfile::TempDir,
+        revival_secs: u64,
+    ) -> (RecordingRetryWorker, Arc<std::sync::atomic::AtomicUsize>, std::path::PathBuf) {
+        use axum::{Router, body::Bytes, routing::post};
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let path = dir.path().join("revive.wav");
+        tokio::fs::write(&path, b"wav-bytes").await.expect("write recording");
+        let marker = crate::callrecord::upload_failed_marker_path(&path);
+        let body = serde_json::json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "address": "http://placeholder",
+            "duration_ms": 1,
+            "error": "previous failure",
+            "attempts": 5,
+            "call_id": "revive-call",
+        });
+        tokio::fs::write(&marker, serde_json::to_vec_pretty(&body).unwrap())
+            .await
+            .expect("write marker");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hit_flag = hits.clone();
+        let app = Router::new().route(
+            "/recording",
+            post(move |_body: Bytes| {
+                let hit_flag = hit_flag.clone();
+                async move {
+                    hit_flag.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr: SocketAddr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            url: Some(format!("http://{addr}/recording")),
+            retry_interval_secs: Some(60),
+            retry_max_attempts: Some(5),
+            retry_revival_after_secs: Some(revival_secs),
+            upload_sla_secs: Some(600),
+            // Keep the source across scans: with the default (delete on
+            // upload success) the first successful retry removes the wav
+            // and the next scan would treat the marker as an orphan.
+            keep_local_days: Some(1),
+            ..Default::default()
+        };
+        let worker = RecordingRetryWorker::with_runtime(Arc::new(
+            RecordingUploadRuntime::for_policy(Some(policy)),
+        ));
+        (worker, hits, marker)
+    }
+
+    fn backdate_marker_mtime(marker: &Path, age_secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(marker)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs),
+            ))
+            .unwrap();
+    }
+
+    /// An exhausted marker inside the quiet window is still skipped —
+    /// revival must not collapse the cool-down into per-tick retries.
+    #[tokio::test]
+    async fn exhausted_marker_inside_the_quiet_window_is_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (worker, hits, marker) = revival_fixture(&dir, 21_600).await;
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "budget exhausted and marker fresh: no retry");
+        assert!(marker.exists(), "marker kept");
+    }
+
+    /// After the quiet window the budget revives: the retry fires, and a
+    /// successful upload clears the marker — the stranded recording
+    /// recovers without operator intervention.
+    #[tokio::test]
+    async fn exhausted_marker_is_revived_after_the_quiet_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (worker, hits, marker) = revival_fixture(&dir, 21_600).await;
+        backdate_marker_mtime(&marker, 7 * 3600);
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "revived retry fired");
+        assert!(!marker.exists(), "successful retry clears the marker");
+    }
+
+    /// Revival only reopens the budget after the quiet window: a marker
+    /// rewritten by a failed retry (fresh mtime, attempts beyond max) is
+    /// not retried again until the window elapses.
+    #[tokio::test]
+    async fn revived_budget_still_respects_the_next_quiet_window() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (worker, hits, marker) = revival_fixture(&dir, 21_600).await;
+        backdate_marker_mtime(&marker, 7 * 3600);
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Simulate another failure after revival: attempts beyond max, but
+        // the marker was just rewritten (fresh mtime).
+        let body = serde_json::json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "address": "http://placeholder",
+            "duration_ms": 1,
+            "error": "failed again after revival",
+            "attempts": 6,
+            "call_id": "revive-call",
+        });
+        tokio::fs::write(&marker, serde_json::to_vec_pretty(&body).unwrap())
+            .await
+            .expect("rewrite marker");
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "fresh marker mtime inside the quiet window: no second retry"
+        );
+
+        backdate_marker_mtime(&marker, 7 * 3600);
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "next window revives again");
+        assert!(!marker.exists());
+    }
+
+    /// `retry_revival_after_secs = 0` disables revival entirely: an
+    /// exhausted marker is never retried, however old it is.
+    #[tokio::test]
+    async fn revival_disabled_never_retries_an_exhausted_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (worker, hits, marker) = revival_fixture(&dir, 0).await;
+        backdate_marker_mtime(&marker, 30 * 3600);
+
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "revival off: no retry");
+        assert!(marker.exists());
     }
 }

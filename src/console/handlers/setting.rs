@@ -4889,6 +4889,9 @@ mod tests {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
+            fallback_dir: None,
             storage: CallRecordStorageConfig::S3 {
                 vendor: crate::storage::S3Vendor::Minio,
                 bucket: "public".into(),

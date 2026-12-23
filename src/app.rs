@@ -109,6 +109,10 @@ pub struct AppStateInner {
     /// Shared live `[reporting].enabled` gate used by core and CC scheduled
     /// report jobs and the console Reports scheduler toggle.
     pub reporting_gate: Arc<crate::report::gate::ReportingGate>,
+    /// Background `CallRecordManager::serve` task handle, awaited during
+    /// shutdown before `addon_registry.shutdown_all()` so queued CDRs finish
+    /// draining and overflow handlers flush before addons tear down.
+    pub(crate) callrecord_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl CoreContext {
@@ -430,7 +434,12 @@ impl AppStateBuilder {
             };
 
         let mut callrecord_stats = None;
+        let mut callrecord_overflow = None;
         let mut callrecord_manager = None;
+        // (archive dir, scan interval secs, per-scan batch) for the fallback
+        // replay worker; filled only when the core-local overflow archive is
+        // in play (no addon override).
+        let mut fallback_replay: Option<(String, u64, usize)> = None;
         let mut recording_upload_manager: Option<RecordingUploadManager> = None;
         let mut recording_retry_policy: Option<crate::config::RecordingPolicy> = None;
         // Late-bound handle to the SipFlow wrapper, shared with the call-record
@@ -524,9 +533,22 @@ impl AppStateBuilder {
             for hook in addon_registry.get_call_record_hooks(&config, &db_conn) {
                 builder = builder.with_hook(hook);
             }
+            // An addon override relocates the archive; the core replay
+            // worker only scans the core-local fallback directory.
+            let addon_overflow = addon_registry.get_call_record_overflow_handler(&config);
+            if let Some(handler) = addon_overflow.as_ref() {
+                builder = builder.with_overflow_handler(handler.clone());
+            }
+            if addon_overflow.is_none() {
+                let cdr_config = config.callrecord.clone().unwrap_or_default();
+                fallback_replay = cdr_config
+                    .resolved_fallback_dir()
+                    .map(|dir| (dir.to_string(), cdr_config.fallback_replay_interval_secs, cdr_config.fallback_replay_batch));
+            }
 
             let manager = builder.build().await?;
             let sender = manager.sender.clone();
+            callrecord_overflow = manager.overflow.clone();
             callrecord_stats = Some(manager.stats.clone());
             callrecord_manager = Some(manager);
             Some(sender)
@@ -603,6 +625,7 @@ impl AppStateBuilder {
                     .with_cluster_peers(cluster_peers)
                     .with_cancel_token(core.token.child_token())
                     .with_callrecord_sender(core.callrecord_sender.clone())
+                    .with_callrecord_overflow(callrecord_overflow.clone())
                     .with_rtp_config(config.rtp_config())
                     .with_sip_contact_config(config.sip_contact_config())
                     .with_network_profiles(
@@ -751,6 +774,7 @@ impl AppStateBuilder {
                 .map(|c| Arc::new(tokio::sync::Semaphore::new(c.max_concurrent.max(1)))),
             reporting_rollup_task: std::sync::Mutex::new(None),
             reporting_gate,
+            callrecord_handle: tokio::sync::Mutex::new(None),
         });
 
         // Register SIP TLS reloader if TLS is enabled
@@ -777,8 +801,24 @@ impl AppStateBuilder {
         }
 
         if let Some(mut manager) = callrecord_manager {
-            crate::utils::spawn(async move {
+            let handle = crate::utils::spawn(async move {
                 manager.serve().await;
+            });
+            *app_state.callrecord_handle.lock().await = Some(handle);
+        }
+
+        if let Some((dir, interval_secs, batch)) = fallback_replay
+            && interval_secs > 0
+        {
+            let worker = crate::callrecord::fallback_replay::FallbackReplayWorker::new(
+                std::path::PathBuf::from(dir),
+                db_conn.clone(),
+                cipher.cdr.clone(),
+                std::time::Duration::from_secs(interval_secs),
+                batch,
+            );
+            crate::utils::spawn(async move {
+                worker.serve().await;
             });
         }
 
@@ -1287,6 +1327,23 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
     // code achieved this by dropping the serve future inside select!, which
     // closed the listener. abort() reclaims the listener before addon drain.
     http_join.abort();
+
+    // Ensure cancellation is signalled before waiting on background tasks so
+    // `CallRecordManager::serve` enters its shutdown drain even if the main
+    // select! exited due to HTTP/SIP server termination.
+    token.cancel();
+
+    // Wait for CallRecordManager to finish draining queued CDRs and flushing
+    // overflow before shutting down addons (which may own the overflow handler).
+    if let Some(handle) = state.callrecord_handle.lock().await.take()
+        && let Err(err) = handle.await
+    {
+        if err.is_cancelled() {
+            warn!("CallRecordManager task was cancelled during shutdown");
+        } else {
+            tracing::error!(error = %err, "CallRecordManager task failed during shutdown");
+        }
+    }
 
     // Shutdown addons (release background tasks, connections, etc.)
     state.addon_registry.shutdown_all().await;

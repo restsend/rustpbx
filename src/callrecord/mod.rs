@@ -33,12 +33,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 pub(crate) mod database;
+pub mod fallback_replay;
+pub mod overflow;
 pub mod recording_artifacts;
 pub mod recording_upload;
 pub mod sipflow;
 pub mod sipflow_remote_upload;
 pub mod sipflow_upload;
 pub mod storage;
+pub use overflow::{CallRecordOverflowHandler, LocalFileOverflowHandler, send_call_record};
 #[cfg(test)]
 mod tests;
 
@@ -1114,6 +1117,7 @@ pub fn format_sipflow_signaling_file_name(record: &CallRecord) -> String {
 pub struct CallRecordManager {
     pub batch_size: usize,
     pub sender: CallRecordSender,
+    pub overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     pub stats: Arc<CallRecordStats>,
     channel_capacity: usize,
     track_queue_latency: bool,
@@ -1129,6 +1133,7 @@ pub struct CallRecordManagerBuilder {
     pub channel_capacity: Option<usize>,
     pub batch_size: Option<usize>,
     hooks: Vec<Box<dyn CallRecordHook>>,
+    overflow_handler: Option<Arc<dyn CallRecordOverflowHandler>>,
     main_db: Option<DatabaseConnection>,
     pool_config: Option<DatabasePoolConfig>,
     cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
@@ -1148,6 +1153,7 @@ impl CallRecordManagerBuilder {
             channel_capacity: None,
             batch_size: None,
             hooks: Vec::new(),
+            overflow_handler: None,
             main_db: None,
             pool_config: None,
             cipher: Arc::new(rustpbx_crypto::IdentityCipher),
@@ -1186,6 +1192,14 @@ impl CallRecordManagerBuilder {
         self
     }
 
+    pub fn with_overflow_handler(
+        mut self,
+        handler: Arc<dyn CallRecordOverflowHandler>,
+    ) -> Self {
+        self.overflow_handler = Some(handler);
+        self
+    }
+
     pub fn with_channel_capacity(mut self, channel_capacity: usize) -> Self {
         self.channel_capacity = Some(channel_capacity.max(1));
         self
@@ -1203,6 +1217,7 @@ impl CallRecordManagerBuilder {
             channel_capacity,
             batch_size,
             hooks,
+            overflow_handler,
             main_db,
             pool_config,
             cipher,
@@ -1218,6 +1233,21 @@ impl CallRecordManagerBuilder {
             .max(1);
         let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
         let track_queue_latency = config.as_ref().is_some_and(|c| c.track_queue_latency);
+        let overflow: Option<Arc<dyn CallRecordOverflowHandler>> = overflow_handler.or_else(|| {
+            let from_config = |c: &CallRecordConfig| {
+                LocalFileOverflowHandler::from_config(c)
+                    .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
+            };
+            match config.as_ref() {
+                // Explicit config wins: a Some(dir) enables the archive,
+                // None / empty string disables it (read-only filesystems).
+                Some(c) => from_config(c),
+                // No [callrecord] section at all: the default archive
+                // directory still applies so an overloaded database never
+                // loses the record.
+                None => from_config(&CallRecordConfig::default()),
+            }
+        });
         let saver: Box<dyn CallRecordSaver> = match config.map(|c| c.storage) {
             // No [callrecord] section → default: database → rustpbx_call_records
             None => {
@@ -1361,6 +1391,7 @@ impl CallRecordManagerBuilder {
             track_queue_latency,
             cancel_token,
             sender,
+            overflow,
             receiver,
             saver,
             hooks,
@@ -1566,8 +1597,10 @@ impl CallRecordRow {
 
         let caller_uri = crate::models::call_record::normalize_endpoint_uri(&record.caller);
         let callee_uri = crate::models::call_record::normalize_endpoint_uri(&record.callee);
-        let media_quality =
-            crate::callrecord::extract_trunk_media_quality(metadata.as_ref(), &direction);
+        let media_quality = crate::callrecord::extract_trunk_media_quality(
+            metadata.as_ref().and_then(|m| m.get("media_quality")),
+            &direction,
+        );
 
         Self {
             call_id: record.call_id.clone(),
@@ -2052,6 +2085,23 @@ pub fn derive_daily_url(base_url: &str, date: &str) -> String {
     format!("{}{}", prefix, full.display())
 }
 
+/// Stamp this node's `self_ip` and `hostname` into `record.details.metadata`
+/// (if not already present) using the process-wide cached helpers so
+/// overflowed records carry the same node identity as records processed by
+/// [`CallRecordManager::serve`].
+pub(crate) fn stamp_node_identity(record: &mut CallRecord) {
+    let metadata = record.details.metadata.get_or_insert_with(Default::default);
+    metadata.entry("self_ip".to_string()).or_insert_with(|| {
+        let self_ip = crate::proxy::sip_contact::pick_local_interface_ip()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        serde_json::Value::String(self_ip)
+    });
+    metadata
+        .entry("hostname".to_string())
+        .or_insert_with(|| serde_json::Value::String(crate::utils::instance_id()));
+}
+
 impl CallRecordManager {
     pub async fn serve(&mut self) {
         let token = self.cancel_token.clone();
@@ -2070,13 +2120,7 @@ impl CallRecordManager {
         let receiver = &mut self.receiver;
         let saver = self.saver.as_ref();
         let hooks = &self.hooks;
-        // Identity of the node processing this call — stamped into every
-        // record's metadata so the console can tell which machine handled a
-        // CDR in multi-node deployments. Reuses the Contact-advertising
-        // address resolved once per process at startup.
-        let self_ip = crate::proxy::sip_contact::pick_local_interface_ip()
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let overflow = self.overflow.as_deref();
         let mut records = Vec::with_capacity(batch_size);
         let mut receiver_closed = false;
         let mut shutting_down = false;
@@ -2108,13 +2152,7 @@ impl CallRecordManager {
 
                     let started_at = Instant::now();
                     for record in records.iter_mut() {
-                        let metadata = record.details.metadata.get_or_insert_with(Default::default);
-                        metadata
-                            .entry("self_ip".to_string())
-                            .or_insert_with(|| serde_json::Value::String(self_ip.clone()));
-                        metadata
-                            .entry("hostname".to_string())
-                            .or_insert_with(|| serde_json::Value::String(crate::utils::instance_id()));
+                        stamp_node_identity(record);
                     }
                     for hook in hooks {
                         if let Err(e) = hook.on_record_enrich(&mut records).await {
@@ -2122,7 +2160,11 @@ impl CallRecordManager {
                         }
                     }
 
-                    match save_with_retry(saver, &mut records).await {
+                    let save_started = Instant::now();
+                    let save_result = save_with_retry(saver, &mut records).await;
+                    let save_elapsed = save_started.elapsed();
+                    let save_failed = save_result.is_err();
+                    match save_result {
                         Ok(file_names) => {
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {
@@ -2137,30 +2179,67 @@ impl CallRecordManager {
                             }
                             info!(
                                 elapsed = ?started_at.elapsed(),
+                                save_ms = save_elapsed.as_millis() as u64,
                                 batch_size = records.len(),
                                 "CallRecordManager saved batch"
                             );
                         }
                         Err(err) => {
                             crate::metrics::cdr::push_failed(records.len() as u64);
+                            let duplicate_call_ids = find_duplicate_call_ids(&records);
+                            if !duplicate_call_ids.is_empty() || is_call_id_conflict_error(&err) {
+                                tracing::error!(
+                                    batch_size = records.len(),
+                                    duplicate_call_ids = ?duplicate_call_ids,
+                                    first_call_id = records.first().map(|r| r.call_id.as_str()).unwrap_or("-"),
+                                    error = %err,
+                                    "CallRecordManager batch save hit call_id conflict"
+                                );
+                            }
+                            let mut detail = serde_json::json!({ "batch_size": records.len() });
+                            if !duplicate_call_ids.is_empty() {
+                                detail["duplicate_call_ids"] = serde_json::json!(duplicate_call_ids);
+                            }
                             // The call record IS the record here — nothing to
                             // attach a trace to; error! + db_write_failed
                             // webhook is the only signal.
                             crate::db_report::report_db_write_failure_with_detail(
                                 "rustpbx_call_records",
                                 "insert",
-                                None,
+                                duplicate_call_ids.first().copied(),
                                 &err,
-                                Some(serde_json::json!({ "batch_size": records.len() })),
+                                Some(detail),
                                 crate::db_report::THROTTLE_COOLDOWN,
                             );
                         }
-                    }
+                    };
 
+                    // The completed hooks run for save-failed records too:
+                    // recording archive/upload and their failure markers are
+                    // database-independent and self-heal through the retry
+                    // worker, while the hook-internal row write-backs are
+                    // gated off by the saver's `DatabaseSaveFailed` stamp.
+                    // They run BEFORE the overflow drain so the archived
+                    // snapshot carries their metadata side-effects.
                     for hook in hooks {
                         if let Err(e) = hook.on_record_completed(&mut records).await {
                             warn!(batch_size = records.len(), "CallRecordHook failed: {}", e);
                         }
+                    }
+
+                    if save_failed
+                        && let Some(overflow) = overflow
+                    {
+                        let count = records.len();
+                        for mut record in records.drain(..) {
+                            stamp_node_identity(&mut record);
+                            overflow.on_overflow(record);
+                        }
+                        warn!(
+                            batch_size = count,
+                            reason = "save_failed",
+                            "CallRecordManager routed failed batch to overflow handler"
+                        );
                     }
                 }
                 _ = gauge_interval.tick(), if !shutting_down => {
@@ -2180,8 +2259,43 @@ impl CallRecordManager {
                 }
             }
         }
+        receiver.close();
+        if let Some(overflow) = overflow {
+            let mut drained = 0usize;
+            while let Ok(mut record) = receiver.try_recv() {
+                stamp_node_identity(&mut record);
+                overflow.on_overflow(record);
+                drained += 1;
+            }
+            if drained > 0 {
+                warn!(
+                    drained,
+                    "CallRecordManager drained remaining queued records to overflow handler on exit"
+                );
+            }
+            overflow.flush();
+        }
         info!(pending = receiver.len(), "CallRecordManager exiting");
     }
+}
+
+fn find_duplicate_call_ids(records: &[CallRecord]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::with_capacity(records.len());
+    let mut dups = Vec::new();
+    for record in records {
+        let id = record.call_id.as_str();
+        if !seen.insert(id) && !dups.contains(&id) {
+            dups.push(id);
+        }
+    }
+    dups
+}
+
+fn is_call_id_conflict_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<sea_orm::DbErr>())
+        .and_then(sea_orm::DbErr::sql_err)
+        .is_some_and(|sql_err| matches!(sql_err, sea_orm::SqlErr::UniqueConstraintViolation(_)))
 }
 
 // ── Model conversion ──────────────────────────────────────────────────

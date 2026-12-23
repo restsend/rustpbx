@@ -846,6 +846,31 @@ async fn upsert_call_record_models(
     Ok(())
 }
 
+/// Re-ingest one overflowed CDR into `rustpbx_call_records` unless a row
+/// with the same call_id already exists. Returns whether a row was written.
+///
+/// Replay must never overwrite: the overflow file is the snapshot taken at
+/// save-failure time and lacks later write-backs (recording_url, trace) — a
+/// pre-existing row means the call's row was written after all, and the
+/// fresher data must win. `ON CONFLICT DO NOTHING` keeps the claim atomic
+/// against a peer node replaying its own overflow copy of the same carried
+/// call.
+pub(crate) async fn insert_call_record_if_absent(
+    db: &DatabaseConnection,
+    record: &CallRecord,
+    cipher: &dyn FieldCipher,
+) -> anyhow::Result<bool> {
+    use rustpbx_models::call_record::{Column, Entity};
+    use sea_orm::sea_query::OnConflict;
+    let enciphered = encipher_cdr_fields(std::slice::from_ref(record), cipher).await?;
+    let model = build_active_model(db, record, &enciphered[0]).await?;
+    let inserted = Entity::insert(model)
+        .on_conflict(OnConflict::column(Column::CallId).do_nothing().to_owned())
+        .exec_without_returning(db)
+        .await?;
+    Ok(inserted > 0)
+}
+
 /// Wait until the rows of `records` exist — the nodes that minted their call
 /// ids write them — or `budget` runs out.
 ///

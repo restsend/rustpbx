@@ -513,6 +513,7 @@ async fn test_guest_call_allowed_extension() {
         call_router: None,
         locator,
         callrecord_sender: None,
+        callrecord_overflow: None,
         endpoint,
         local_listen_addrs: Vec::new(),
         dialog_layer,
