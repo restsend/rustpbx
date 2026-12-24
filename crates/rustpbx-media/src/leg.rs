@@ -37,7 +37,7 @@ use rustrtc::{
     SessionDescription,
     config::BufferDropStrategy,
     media::MediaKind,
-    media::track::sample_track,
+    media::track::{SampleStreamSource, sample_track},
     rtp::{RtpHeader, RtpPacket},
 };
 use tokio::sync::{broadcast, oneshot};
@@ -215,6 +215,11 @@ pub struct LegInner {
     /// Egress pipeline — always alive; the source is switched via the command
     /// channel. For [`EgressSource::RewriteRelay`] the pacing loop parks.
     egress: EgressPipeline,
+    /// Keeps the idle video `RtpSender`'s `SampleStreamTrack` channel open for
+    /// the lifetime of the leg so rustrtc's `RtpSender` task stays alive
+    /// (emitting periodic RTCP SR/RR and running sender interceptors) while
+    /// relayed video bypasses the track on the fast path. Dropped on `stop()`.
+    idle_video_source: Mutex<Option<SampleStreamSource>>,
     /// Volume-sampler wiring for the paced egress: (stats config, session id)
     /// captured once by the session/bridge layer; `set_egress_source_with_
     /// ingress` builds the per-call sampler from the input leg on every
@@ -476,16 +481,22 @@ impl LegInner {
         // video capabilities. Its presence makes rustrtc emit `a=ssrc` on the
         // video m-line (fixing the browser's 2–3 s unsignaled-SSRC demux delay)
         // and provides the video sender SSRC used as the relay destination.
-        // The sender's source stays idle — relayed video bypasses it entirely.
+        // The sender's source stays idle (relayed video bypasses it), and we
+        // hold `video_source` on `LegInner` until `stop()` so `RtpSender`'s
+        // transport loop stays alive to send periodic RTCP SR/RR and run
+        // sender interceptors instead of exiting on `MediaError::Closed`.
+        let mut idle_video_source = None;
         if let Some(first_video) = video_caps.first() {
-            let (_, video_track, _) = sample_track(MediaKind::Video, 8);
+            let (video_source, video_track, _) = sample_track(MediaKind::Video, 8);
             let video_params = RtpCodecParameters {
                 payload_type: first_video.payload_type,
                 name: first_video.codec_name.clone(),
                 clock_rate: first_video.clock_rate,
                 channels: 0,
             };
-            let _ = pc.add_track(video_track, video_params);
+            if pc.add_track(video_track, video_params).is_ok() {
+                idle_video_source = Some(video_source);
+            }
         }
 
         let audio_payload_types = codecs
@@ -555,6 +566,7 @@ impl LegInner {
             pc,
             tap,
             egress,
+            idle_video_source: Mutex::new(idle_video_source),
             ingress_volume_config: std::sync::OnceLock::new(),
             negotiated: Mutex::new(None),
             advertised_addr: Mutex::new(None),
@@ -596,6 +608,17 @@ impl LegInner {
             return;
         }
         self.pc.add_observer(self.tap.clone());
+    }
+
+    /// Ensure an idle video sender exists for a video m-line introduced by a
+    /// re-INVITE, keeping its `SampleStreamSource` alive on this leg until
+    /// [`Self::stop`] so rustrtc's `RtpSender` loop continues emitting periodic
+    /// RTCP SR/RR and running sender interceptors.
+    pub fn ensure_video_sender(&self, capability: &rustrtc::config::VideoCapability) -> Result<()> {
+        if let Some(source) = ensure_video_sender_for_pc_with_source(&self.pc, capability)? {
+            *self.idle_video_source.lock() = Some(source);
+        }
+        Ok(())
     }
 
     /// Attach the existing ingress observer to transports created by a later
@@ -1693,6 +1716,7 @@ impl LegInner {
         }
         self.disarm_rtp_timeout();
         self.egress.stop();
+        self.idle_video_source.lock().take();
         // Tear the shared analysis tap down synchronously (Drop cancels its
         // decode task and deactivates the packet observer).
         {
@@ -1999,6 +2023,14 @@ pub fn ensure_video_sender_for_pc(
     pc: &PeerConnection,
     capability: &rustrtc::config::VideoCapability,
 ) -> Result<()> {
+    let _ = ensure_video_sender_for_pc_with_source(pc, capability)?;
+    Ok(())
+}
+
+fn ensure_video_sender_for_pc_with_source(
+    pc: &PeerConnection,
+    capability: &rustrtc::config::VideoCapability,
+) -> Result<Option<SampleStreamSource>> {
     let params = RtpCodecParameters {
         payload_type: capability.payload_type,
         name: capability.codec_name.clone(),
@@ -2013,13 +2045,13 @@ pub fn ensure_video_sender_for_pc(
     {
         if let Some(sender) = transceiver.sender() {
             sender.set_params(params);
-            return Ok(());
+            return Ok(None);
         }
     }
 
-    let (_, video_track, _) = sample_track(MediaKind::Video, 8);
+    let (video_source, video_track, _) = sample_track(MediaKind::Video, 8);
     pc.add_track(video_track, params)?;
-    Ok(())
+    Ok(Some(video_source))
 }
 
 /// The audio sender SSRC of a PC.
@@ -2181,6 +2213,34 @@ mod tests {
             .filter_map(|value| value.strip_prefix(&prefix))
             .map(str::to_string)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn idle_video_source_stays_open_until_stop() {
+        let mut with_video = LegConfig::rtp_pcmu();
+        with_video.video_codecs = vec![rustrtc::config::VideoCapability::default()];
+        let initial_leg = LegInner::new("initial-video", &with_video, None).expect("leg");
+        assert!(
+            initial_leg.idle_video_source.lock().is_some(),
+            "initial video leg must retain its idle video source so RtpSender RTCP stays alive"
+        );
+        initial_leg.stop();
+        assert!(
+            initial_leg.idle_video_source.lock().is_none(),
+            "stop() must release the idle video source"
+        );
+
+        let added_leg = LegInner::new("added-video", &LegConfig::rtp_pcmu(), None).expect("leg");
+        assert!(added_leg.idle_video_source.lock().is_none());
+        added_leg
+            .ensure_video_sender(&rustrtc::config::VideoCapability::default())
+            .expect("ensure_video_sender");
+        assert!(
+            added_leg.idle_video_source.lock().is_some(),
+            "mid-call ensure_video_sender must retain its idle video source"
+        );
+        added_leg.stop();
+        assert!(added_leg.idle_video_source.lock().is_none());
     }
 
     #[tokio::test]

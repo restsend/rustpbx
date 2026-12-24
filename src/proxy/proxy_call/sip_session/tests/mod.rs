@@ -8098,7 +8098,7 @@ a=rtcp:42001\r\n";
         &crate::media::negotiate::MediaNegotiator::extract_video_codecs(reinvite),
         &crate::config::default_video_codecs(),
     );
-    let draft = SipSession::prepare_local_answer(leg.pc(), reinvite, Some(&video_caps))
+    let draft = SipSession::prepare_local_answer(&leg, reinvite, Some(&video_caps))
         .await
         .expect("prepare video re-INVITE answer");
     let answer = leg.commit_local_answer(&draft, rustrtc::SdpType::Answer).await.unwrap();

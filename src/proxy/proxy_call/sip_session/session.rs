@@ -12341,10 +12341,11 @@ if self.meta.transferred
 
 
     async fn prepare_local_answer(
-        pc: &rustrtc::PeerConnection,
+        leg: &crate::media::leg::Leg,
         offer_sdp: &str,
         video_caps: Option<&[rustrtc::VideoCapability]>,
     ) -> Result<String> {
+        let pc = leg.pc();
         let offer = Self::parse_sdp(rustrtc::SdpType::Offer, offer_sdp, "re-INVITE offer")?;
         let has_video = offer
             .media_sections
@@ -12361,7 +12362,7 @@ if self.meta.transferred
             .map_err(|e| anyhow!("Failed to apply re-INVITE offer: {}", e))?;
 
         if has_video && let Some(first_cap) = video_caps.and_then(|caps| caps.first()) {
-            crate::media::leg::ensure_video_sender_for_pc(pc, first_cap)?;
+            leg.ensure_video_sender(first_cap)?;
         }
 
         let answer = pc
@@ -12489,7 +12490,7 @@ if self.meta.transferred
 
         let leg = self.media_leg(leg_id).ok_or_else(|| anyhow!("Missing media leg {leg_id}"))?;
         let mut answer_sdp =
-            Self::prepare_local_answer(leg.pc(), offer_sdp, offered_video_caps.as_deref()).await?;
+            Self::prepare_local_answer(&leg, offer_sdp, offered_video_caps.as_deref()).await?;
         if has_audio {
             let preferred_peer_sdp = peer_leg_id
                 .as_ref()

@@ -290,7 +290,7 @@ impl SipSession {
             .collect();
 
         target_leg.pc().set_video_capabilities(target_video_caps.clone());
-        crate::media::leg::ensure_video_sender_for_pc(target_leg.pc(), &target_video_caps[0])?;
+        target_leg.ensure_video_sender(&target_video_caps[0])?;
         if let Some(transceiver) = target_leg
             .pc()
             .get_transceivers()
