@@ -813,3 +813,337 @@ async fn outgoing_refer_is_accepted_with_200_or_202() {
         server.stop();
     }
 }
+
+/// An unanswered outbound REFER must not stall the session for the 32 s RFC
+/// 3261 Timer F window: peer BYE aborts it immediately, and a silent peer that
+/// stays on the line times out at `REFER_RESPONSE_TIMEOUT` (~5 s).
+#[tokio::test]
+async fn outgoing_refer_unanswered_aborts_on_peer_bye_and_timeout() {
+    use super::test_ua::TestUaEvent;
+    use crate::call::domain::{CallCommand, LegId};
+    use std::time::{Duration, Instant};
+
+    async fn start_transfer_command(
+        handle: crate::proxy::proxy_call::sip_session::SipSessionHandle,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        let mut retry = tokio::time::interval(Duration::from_millis(50));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                retry.tick().await;
+                let (completion, mut result_rx) = tokio::sync::oneshot::channel();
+                handle
+                    .send_command(CallCommand::TransferWithCompletion {
+                        leg_id: LegId::from("caller"),
+                        target: "sip:charlie@example.com".to_string(),
+                        headers: Default::default(),
+                        completion: Some(completion),
+                    })
+                    .unwrap();
+                match tokio::time::timeout(Duration::from_millis(120), &mut result_rx).await {
+                    Ok(Ok(Err(error))) if error.contains("invalid state Initializing") => continue,
+                    Ok(Ok(res)) => {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let _ = tx.send(res);
+                        return rx;
+                    }
+                    Ok(Err(e)) => panic!("completion channel dropped: {e}"),
+                    Err(_) => return result_rx,
+                }
+            }
+        })
+        .await
+        .expect("transfer command must start")
+    }
+
+    // Case 1: peer ignores REFER and immediately sends BYE.
+    {
+        let config = ProxyConfig {
+            blind_transfer_use_refer: true,
+            ..Default::default()
+        };
+        let (server, alice, bob, alice_dialog, _bob_dialog) = established_call(config).await;
+        alice.set_refer_status(0);
+
+        let session_id = server
+            .wait_for_active_call(Duration::from_secs(5))
+            .await
+            .expect("active call");
+        let handle = server.registry.get_handle(&session_id).unwrap();
+        let result_rx = start_transfer_command(handle).await;
+
+        let referred = next_event(&alice, Duration::from_secs(5), |event| match event {
+            TestUaEvent::Referred(_, refer_to) => Some(refer_to),
+            _ => None,
+        })
+        .await
+        .expect("alice must receive the outbound REFER");
+        assert_eq!(referred, "<sip:charlie@example.com>");
+
+        let bye_started = Instant::now();
+        alice.hangup(&alice_dialog).await.unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(8), result_rx)
+            .await
+            .expect("peer BYE must abort unanswered REFER well before 32s Timer F")
+            .expect("completion channel must deliver result");
+        assert!(result.is_err(), "aborted REFER must fail, got: {result:?}");
+        assert!(
+            bye_started.elapsed() < Duration::from_secs(8),
+            "peer BYE must not stall REFER for Timer F, took {:?}",
+            bye_started.elapsed()
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let _ = alice.process_dialog_events().await;
+                let _ = bob.process_dialog_events().await;
+                if server.registry.count() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("session must tear down cleanly after peer BYE");
+        server.stop();
+    }
+
+    // Case 2: peer stays silent (never replies, never sends BYE) -> times out at ~5s, not 32s.
+    {
+        let config = ProxyConfig {
+            blind_transfer_use_refer: true,
+            ..Default::default()
+        };
+        let (server, alice, _bob, _alice_dialog, _bob_dialog) = established_call(config).await;
+        alice.set_refer_status(0);
+
+        let session_id = server
+            .wait_for_active_call(Duration::from_secs(5))
+            .await
+            .expect("active call");
+        let handle = server.registry.get_handle(&session_id).unwrap();
+        let started = Instant::now();
+        let result_rx = start_transfer_command(handle).await;
+
+        let referred = next_event(&alice, Duration::from_secs(5), |event| match event {
+            TestUaEvent::Referred(_, refer_to) => Some(refer_to),
+            _ => None,
+        })
+        .await
+        .expect("alice must receive the outbound REFER");
+        assert_eq!(referred, "<sip:charlie@example.com>");
+
+        let result = tokio::time::timeout(Duration::from_secs(8), result_rx)
+            .await
+            .expect("silent REFER must time out at ~5s instead of 32s Timer F")
+            .expect("completion channel must deliver result");
+        let err = result.expect_err("silent REFER must fail with timeout");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() >= Duration::from_secs(4),
+            "REFER should wait for REFER_RESPONSE_TIMEOUT before timing out, elapsed={:?}",
+            started.elapsed()
+        );
+        server.stop();
+    }
+}
+
+/// Regression test for the relayed REFER + peer BYE stall:
+/// When an attended REFER is relayed to a transferee UA that never responds to
+/// the REFER and instead sends BYE, the relay must abort immediately (never
+/// treating `Ok(None)` as 202), skip the transfer-room fallback, report 487 to
+/// the transferor, and tear down the customer session without stalling 32 s.
+#[tokio::test]
+async fn relayed_refer_aborts_cleanly_when_transferee_sends_bye_without_answering() {
+    use super::e2e_test_server::E2eTestServer;
+    use super::test_ua::TestUaEvent;
+    use crate::proxy::routing::{
+        MatchConditions, RouteAction, RouteQueueConfig, RouteQueueStrategyConfig,
+        RouteQueueTargetConfig, RouteRule, TrunkConfig,
+    };
+    use std::time::{Duration, Instant};
+    use tokio::time::{sleep, timeout};
+
+    let mut config = ProxyConfig::default();
+    config.media_proxy = crate::config::MediaProxyMode::All;
+    config.queues.insert(
+        "support".into(),
+        RouteQueueConfig {
+            name: Some("support".into()),
+            strategy: RouteQueueStrategyConfig {
+                targets: vec![RouteQueueTargetConfig {
+                    uri: "sip:bob@127.0.0.1".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+            accept_immediately: false,
+            ..Default::default()
+        },
+    );
+    config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
+        name: "support".into(),
+        priority: 10,
+        match_conditions: MatchConditions {
+            to_user: Some("support".into()),
+            ..Default::default()
+        },
+        action: RouteAction {
+            queue: Some("support".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    }]);
+    config.modules = Some(vec![
+        "acl".to_string(),
+        "auth".to_string(),
+        "registrar".to_string(),
+        "call".to_string(),
+    ]);
+    config.trunks.insert(
+        "pstn_test".to_string(),
+        TrunkConfig {
+            dest: "sip:pstn.example.com:5060".to_string(),
+            inbound_hosts: vec!["127.0.0.1".to_string()],
+            ..Default::default()
+        },
+    );
+    let server = E2eTestServer::start_with_config(config).await.unwrap();
+    for mut user in super::test_helpers::standard_test_users() {
+        user.is_support_webrtc = false;
+        server
+            .server_ref
+            .user_backend
+            .create_user(user)
+            .await
+            .unwrap();
+    }
+    let mut alice = super::test_ua::TestUa::new(super::test_ua::TestUaConfig {
+        webrtc: false,
+        username: "customer".to_string(),
+        password: String::new(),
+        realm: "127.0.0.1".to_string(),
+        local_port: portpicker::pick_unused_port().unwrap_or(25001),
+        proxy_addr: server.proxy_addr,
+        extra_invite_headers: Vec::new(),
+    });
+    alice.start().await.unwrap();
+    // Simulate a transferee UA that never replies to incoming REFER.
+    alice.set_refer_status(0);
+
+    let bob = server.create_ua("bob").await.unwrap();
+    let charlie = server.create_ua("charlie").await.unwrap();
+    let sdp = REFER_TEST_SDP.to_string();
+    let mut calls = Vec::new();
+    for (caller, callee, target) in [(&alice, &bob, "support"), (&bob, &charlie, "charlie")] {
+        let caller = caller.clone();
+        let offer = sdp.clone();
+        let dial =
+            crate::utils::spawn(
+                async move { caller.make_call(target, Some(offer)).await.unwrap() },
+            );
+        let incoming = timeout(Duration::from_secs(5), async {
+            loop {
+                for event in callee.process_dialog_events().await.unwrap() {
+                    if let TestUaEvent::IncomingCall(id, _) = event {
+                        callee.answer_call(&id, Some(sdp.clone())).await.unwrap();
+                        return id;
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        calls.push((dial.await.unwrap(), incoming));
+    }
+
+    bob.send_reinvite(&calls[0].1, Some(sdp.replace("sendrecv", "sendonly")))
+        .await
+        .unwrap();
+    let consult = &calls[1].0;
+    let replaces = format!(
+        "{};to-tag={};from-tag={}",
+        consult.call_id, consult.remote_tag, consult.local_tag
+    );
+    let target = format!(
+        "sip:charlie@{}?Replaces={}",
+        server.proxy_addr,
+        urlencoding::encode(&replaces)
+    );
+    assert_eq!(bob.send_refer(&calls[0].1, &target).await.unwrap(), 202);
+
+    // Confirm the PBX relayed the REFER to alice (who does NOT reply).
+    let referred = next_event(&alice, Duration::from_secs(5), |event| match event {
+        TestUaEvent::Referred(_, refer_to) => Some(refer_to),
+        _ => None,
+    })
+    .await
+    .expect("REFER must be relayed to alice");
+    assert!(referred.contains("Replaces="), "unexpected Refer-To: {referred}");
+
+    // Alice hangs up without ever replying to REFER.
+    let bye_started = Instant::now();
+    alice.hangup(&calls[0].0).await.unwrap();
+
+    // Bob must get the 487 final NOTIFY promptly (not 200, not 32s Timer F),
+    // and the customer-side leg must tear down without entering a transfer room.
+    let (notify_status, terminated) = timeout(Duration::from_secs(8), async {
+        let mut notify_status = None;
+        let mut terminated = false;
+        loop {
+            for event in bob.process_dialog_events().await.unwrap() {
+                match event {
+                    TestUaEvent::ReferNotify(id, status) if id == calls[0].1 => {
+                        notify_status = Some(status);
+                    }
+                    TestUaEvent::CallTerminated(id) if id == calls[0].1 => {
+                        terminated = true;
+                    }
+                    _ => {}
+                }
+            }
+            if notify_status.is_some() && terminated {
+                return (notify_status.unwrap(), terminated);
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("transferor must receive 487 NOTIFY and teardown promptly after transferee BYE");
+    assert_eq!(notify_status, 487, "aborted REFER relay must report 487");
+    assert!(terminated);
+    assert!(
+        bye_started.elapsed() < Duration::from_secs(8),
+        "teardown stalled after transferee BYE: {:?}",
+        bye_started.elapsed()
+    );
+
+    let rooms = server
+        .server_ref
+        .conference_server
+        .list_conferences_detail()
+        .await;
+    assert!(
+        !rooms.iter().any(|room| room.participant_count() >= 2),
+        "must not fall back to a transfer room once the transferee dialog is terminated"
+    );
+
+    // Hanging up the consult call leaves zero active sessions.
+    bob.hangup(&calls[1].0).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            for ua in [&alice, &bob, &charlie] {
+                let _ = ua.process_dialog_events().await;
+            }
+            if server.registry.count() == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("all sessions must release cleanly");
+    server.stop();
+}

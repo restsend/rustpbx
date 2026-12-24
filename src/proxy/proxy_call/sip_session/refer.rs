@@ -9,6 +9,12 @@ use rsipstack::dialog::dialog_layer::DialogLayer;
 /// Matches the client-side REFER dial timeout family.
 pub(super) const RELAYED_REFER_TIMEOUT_SECS: u64 = 35;
 
+/// How long an outbound REFER waits for the peer's initial SIP response
+/// (`202`/`200`/`4xx`/`5xx`) before giving up and dropping the client
+/// transaction so Timer E retransmissions stop instead of stalling the
+/// session loop for the full 32 s Timer F window.
+pub(super) const REFER_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone)]
 pub(super) struct FrozenAttendedPairing {
     pub main_session_id: String,
@@ -20,6 +26,39 @@ pub(super) struct FrozenAttendedPairing {
 
 
 impl SipSession {
+    /// Send an outbound in-dialog `REFER` bounded by [`REFER_RESPONSE_TIMEOUT`]
+    /// and [`Self::cancel_token`] so an unresponsive peer cannot freeze the
+    /// session loop for the full 32 s RFC 3261 Timer F window.
+    ///
+    /// Returns a boxed future directly (rather than an `async fn` wrapper) so
+    /// the inner `select!` + `timeout` + `InviteDialog::refer` state machine is
+    /// not inlined into `SipSession`'s large transfer futures in debug builds.
+    pub(super) fn send_dialog_refer_bounded(
+        &self,
+        invite: &rsipstack::dialog::invite_dialog::InviteDialog,
+        refer_to: impl Into<rsipstack::sip::ReferTo>,
+        headers: Vec<rsipstack::sip::Header>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<rsipstack::sip::Response>>> + Send>,
+    > {
+        let cancel = self.cancel_token.clone();
+        let invite = invite.clone();
+        let refer_to = refer_to.into();
+        Box::pin(async move {
+            let refer_fut = invite.refer(refer_to, Some(headers), None);
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(None),
+                result = tokio::time::timeout(REFER_RESPONSE_TIMEOUT, refer_fut) => {
+                    match result {
+                        Ok(Ok(resp)) => Ok(resp),
+                        Ok(Err(e)) => Err(anyhow!("REFER failed: {e}")),
+                        Err(_) => Ok(None),
+                    }
+                }
+            }
+        })
+    }
+
     /// Resolve and execute the raw REFER delivered to this session.
     pub(super) async fn handle_received_refer(
         &mut self,
@@ -481,18 +520,20 @@ impl SipSession {
         }
         let response = match peer_dialog {
             Dialog::Invite(invite) => {
-                invite
-                    // The URI carries `?Replaces=`: RFC 8217 requires brackets.
-                    .refer(format!("<{refer_to}>"), Some(relay_headers), None)
+                // The URI carries `?Replaces=`: RFC 8217 requires brackets.
+                self.send_dialog_refer_bounded(&invite, format!("<{refer_to}>"), relay_headers)
                     .await
                     .map_err(|e| anyhow!("REFER relay failed: {e}"))?
             }
             _ => return Err(anyhow!("Transferee dialog does not support REFER")),
         };
-        let code = response
-            .as_ref()
-            .map(|r| u16::from(r.status_code().clone()))
-            .unwrap_or(202);
+        let Some(response) = response else {
+            return Err(anyhow!(
+                "Transferee dialog ended or did not respond to REFER within {}s",
+                REFER_RESPONSE_TIMEOUT.as_secs()
+            ));
+        };
+        let code = u16::from(response.status_code().clone());
         if !(200..300).contains(&code) {
             return Err(anyhow!("Transferee rejected the REFER with {code}"));
         }
@@ -712,6 +753,23 @@ impl SipSession {
                     Err(error) => {
                         self.meta.transfer_in_progress = false;
                         self.sync_rtp_timeout_pause();
+                        if self.cancel_token.is_cancelled()
+                            || self
+                                .legs
+                                .get_dialog(&peer_leg)
+                                .is_none_or(|dialog| dialog.state().is_terminated())
+                        {
+                            tracing::info!(
+                                session_id = %self.context.session_id,
+                                %peer_leg,
+                                %error,
+                                "Transferee dialog terminated during REFER relay — skipping transfer room fallback"
+                            );
+                            return Err((
+                                487,
+                                "transferee dialog terminated during REFER relay".into(),
+                            ));
+                        }
                         tracing::warn!(
                             session_id = %self.context.session_id,
                             %error,
@@ -914,6 +972,7 @@ impl SipSession {
         // transferee reports the replacement outcome (handle_dialog_notify).
         if self.pending_relayed_refer.is_none()
             && let Some(Dialog::Invite(dialog)) = self.server.dialog_layer.get_dialog(source_dialog)
+            && !dialog.state().is_terminated()
         {
             if let Err(error) = SipSession::notify_refer_bounded(&dialog, StatusCode::from(status), "terminated;reason=noresource").await {
                 warn!(session_id = %self.id, %error, "Failed to send final attended REFER NOTIFY");

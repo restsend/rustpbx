@@ -2381,8 +2381,8 @@ impl SipSession {
 
                 info!(session_id = %self.id, %leg_id, target = %uri, "Sending REFER for blind transfer");
 
-                match server_dialog
-                    .refer(refer_to_uri.clone(), Some(refer_headers), None)
+                match self
+                    .send_dialog_refer_bounded(server_dialog, refer_to_uri.clone(), refer_headers)
                     .await
                 {
                     Ok(Some(response)) => {

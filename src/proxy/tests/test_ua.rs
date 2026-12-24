@@ -78,7 +78,11 @@ pub struct TestUa {
     /// WebRTC PeerConnection. Attached via [`TestUa::attach_webrtc_rx_tap`].
     webrtc_rx: Option<Arc<WebRtcRxTap>>,
     /// Status answered to an incoming REFER, see [`TestUa::set_refer_status`].
+    /// `0` parks the transaction handle without replying (simulates a silent peer).
     refer_status: Arc<std::sync::atomic::AtomicU16>,
+    /// Transaction handles parked when `refer_status == 0` so dropping them
+    /// does not trigger `rsipstack`'s automatic `501 Not Implemented`.
+    parked_refer_handles: Arc<Mutex<Vec<rsipstack::dialog::dialog::TransactionHandle>>>,
 }
 
 /// One inbound RTP packet observed on a WebRTC PeerConnection after SRTP
@@ -288,10 +292,11 @@ impl TestUa {
             webrtc_pc,
             webrtc_rx,
             refer_status: Arc::new(std::sync::atomic::AtomicU16::new(202)),
+            parked_refer_handles: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Answer incoming REFERs with `status` instead of 202.
+    /// Answer incoming REFERs with `status` instead of 202 (`0` = never reply).
     pub fn set_refer_status(&self, status: u16) {
         self.refer_status
             .store(status, std::sync::atomic::Ordering::Relaxed);
@@ -1562,14 +1567,19 @@ impl TestUa {
                             }
                         }
                         if let Some(target) = target {
-                            // Accept the REFER (202 unless the test chose otherwise)
+                            // Accept the REFER (202 unless the test chose otherwise;
+                            // 0 holds the handle without replying to simulate a silent peer).
                             let status = self
                                 .refer_status
                                 .load(std::sync::atomic::Ordering::Relaxed);
-                            tx_handle
-                                .respond(rsipstack::sip::StatusCode::from(status), None, None)
-                                .await
-                                .ok();
+                            if status == 0 {
+                                self.parked_refer_handles.lock().await.push(tx_handle);
+                            } else {
+                                tx_handle
+                                    .respond(rsipstack::sip::StatusCode::from(status), None, None)
+                                    .await
+                                    .ok();
+                            }
                             events.push(TestUaEvent::Referred(id.clone(), target));
                         } else {
                             tx_handle
