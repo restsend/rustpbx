@@ -42,14 +42,6 @@ log_rotation = "daily"
 
 > **关于 `log_file` 与轮转**：`log_file` 被视为文件名前缀。例如，设置 `log_file = "/var/log/rustpbx/app.log"` 和 `log_rotation = "daily"` 时，实际写入的文件为 `/var/log/rustpbx/app.log.2026-04-10`。进程启动前，该目录必须已存在且可写。旧的轮转文件**不会**自动删除；请使用 `logrotate` 或类似工具实施保留策略。
 
-## 媒体缓存
-
-媒体文件（例如回铃音、IVR 提示音）的本地缓存目录。通过 Console UI 管理，不会解析到 `Config` 结构体中。
-
-```toml
-media_cache_path = "./config/mediacache"
-```
-
 ## 数据库
 
 主数据库连接。支持 SQLite、PostgreSQL 和 MySQL。

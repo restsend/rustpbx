@@ -27,8 +27,8 @@ secure_cookie = false # Set true behind HTTPS proxy
 # Default locale and available locales (i18n)
 # locale_default = "en"
 # [console.locales]
-# en = { label = "English", flag = "🇬🇧" }
-# zh = { label = "中文", flag = "🇨🇳" }
+# en = { name = "English", native_name = "English" }
+# zh = { name = "Chinese", native_name = "中文" }
 
 # API tokens for programmatic access to console REST APIs
 # [[console.api_tokens]]
@@ -86,7 +86,7 @@ Auto-archives old data.
 ```toml
 [archive]
 enabled = true
-archive_time = "03:00:00"
+archive_time = "03:00" # HH:MM
 retention_days = 90
 ```
 

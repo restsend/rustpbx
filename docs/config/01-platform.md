@@ -43,13 +43,6 @@ log_rotation = "daily"
 > Old rotated files are **not** deleted automatically — use `logrotate` or similar tools
 > for retention policies.
 
-## Media Cache
-Local cache directory for media files (e.g., ringback tones, IVR prompts). Managed via the Console UI; not parsed into the `Config` struct.
-
-```toml
-media_cache_path = "./config/mediacache"
-```
-
 ## Database
 Primary database connection. Supports SQLite, PostgreSQL, and MySQL.
 

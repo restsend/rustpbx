@@ -11,6 +11,15 @@
 设置所有通话的默认值。存在中继级配置时，由中继级配置覆盖。
 
 ```toml
+# Top-level keys, set before the [proxy] section
+# RTP external IP
+# external_ip = "203.0.113.1"   # IP advertised in SDP c=/o= and ICE candidates
+# auto_external_ip = "http://ifconfig.me"  # Auto-detect external IP
+
+# RTP port range
+# rtp_start_port = 10000
+# rtp_end_port   = 20000
+
 [proxy]
 # Modes: 
 # - "auto": Bridge RTP only when necessary (e.g. WebRTC <-> UDP, or NAT detected)
@@ -21,16 +30,7 @@
 media_proxy = "auto"
 
 # Codec Negotiation
-codecs = ["opus", "pcmu", "pcma", "g729"]
-
-# RTP external/bind IP
-# external_ip = "203.0.113.1"   # IP advertised in SDP c=/o= and ICE candidates
-# auto_external_ip = "http://ifconfig.me"  # Auto-detect external IP
-# bind_ip = "0.0.0.0"           # Local RTP socket bind address
-
-# RTP port range
-# rtp_start_port = 10000
-# rtp_end_port   = 20000
+audio_codecs = ["opus", "pcmu", "pcma", "g729"]
 
 # Latching (learn callee's actual RTP address from first received packet)
 # enable_latching = true
@@ -95,13 +95,6 @@ RTP。日志位于 `target/sipp-media-network/`。
 [proxy]
 enable_latching = true
 latching_probation_max_packets = 6
-```
-
-**中继级覆盖：**
-
-```toml
-[proxy.trunks.example]
-enable_latching = false
 ```
 
 ### ICE-Lite（`ice_lite`）
