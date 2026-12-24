@@ -219,11 +219,22 @@ pub async fn execute_dial_core(
                                 // Non-blocking drain: forward RWI events
                                 // already produced by the dispatcher
                                 // (call_bridged, queue_joined, ...).
-                                while let Ok(entry) = event_rx.try_recv() {
-                                    if entry.call_id == call_id
-                                        && tx.send(encode_rwi_event(&entry)).await.is_err()
-                                    {
-                                        break;
+                                loop {
+                                    match event_rx.try_recv() {
+                                        Ok(entry) => {
+                                            if entry.call_id == call_id
+                                                && tx.send(encode_rwi_event(&entry)).await.is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(
+                                            _,
+                                        )) => continue,
+                                        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                                        | Err(
+                                            tokio::sync::broadcast::error::TryRecvError::Closed,
+                                        ) => break,
                                     }
                                 }
 
