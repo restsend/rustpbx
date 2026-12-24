@@ -6,7 +6,7 @@
 
 控制 RTP 流量的处理方式，可在两个层级配置：
 
-### 服务器级（`[proxy]`）
+### 服务器级（顶层与 `[proxy]`）
 
 设置所有通话的默认值。存在中继级配置时，由中继级配置覆盖。
 
@@ -58,7 +58,7 @@ media_mode = "force_transcode"
 external_ip = "100.64.10.1"
 bind_ip = "100.64.10.2"
 
-# Codecs (overrides server-level codecs)
+# Codecs (overrides server-level audio_codecs)
 codec = ["opus", "pcmu"]
 ```
 

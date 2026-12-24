@@ -235,6 +235,11 @@ redirect = "sip:voicemail@local" # or a queue URI, e.g. "queue:overflow?overflow
 # failure_reason = "No agents available"
 
 # Voice prompts (played to caller while waiting)
+# [proxy.queues.support_main.voice_prompts]
+# position_prompt = "sounds/position.wav"
+# # Other optional prompt fields: transfer_prompt, busy_prompt, off_hours_prompt,
+# # no_answer_prompt, final_destination_prompt, service_prompt,
+# # callback_offer_prompt, callback_confirm_prompt
 # [[proxy.queues.support_main.voice_prompts.comfort_prompts]]
 # audio_file = "sounds/thank_you.wav"
 # interval_secs = 60

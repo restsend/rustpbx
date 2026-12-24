@@ -4,7 +4,7 @@
 
 Controls how RTP traffic is handled. Configurable at two levels:
 
-### Server-level (`[proxy]`)
+### Server-level (top-level & `[proxy]`)
 
 Sets the default for all calls. Trunk-level config overrides this when present.
 
@@ -58,7 +58,7 @@ media_mode = "force_transcode"
 external_ip = "100.64.10.1"
 bind_ip = "100.64.10.2"
 
-# Codecs (overrides server-level codecs)
+# Codecs (overrides server-level audio_codecs)
 codec = ["opus", "pcmu"]
 ```
 
