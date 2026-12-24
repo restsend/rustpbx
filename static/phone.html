@@ -2231,12 +2231,61 @@
         }
 
         function attachMedia(peerconnection) {
+            if (!peerconnection || peerconnection._mediaAttached) return;
+            peerconnection._mediaAttached = true;
+
             const remoteAudioStream = new MediaStream();
             const remoteVideoStream = new MediaStream();
+
+            const ensurePlayback = (element, label) => {
+                if (!element || !element.srcObject) return;
+                const playPromise = element.play();
+                if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch((err) => {
+                        if (err && err.name !== 'AbortError') {
+                            log(`Remote ${label} play failed: ${err.message || err}`);
+                        }
+                    });
+                }
+            };
+
+            const bindRemoteTrack = (stream, element, track, label) => {
+                for (const existing of stream.getTracks()) {
+                    if (existing.id !== track.id && (existing.readyState === 'ended' || existing.kind === track.kind)) {
+                        stream.removeTrack(existing);
+                    }
+                }
+                const alreadyAttached = stream.getTracks().some((existing) => existing.id === track.id);
+                if (!alreadyAttached) {
+                    stream.addTrack(track);
+                }
+                // Reassigning srcObject (even to the same MediaStream) triggers
+                // HTMLMediaElement resource selection and resets playback to
+                // paused/readyState=0 in Chrome when ontrack fires again after
+                // a recvonly/inactive -> sendrecv re-INVITE.
+                if (element.srcObject !== stream) {
+                    element.srcObject = stream;
+                }
+                if (!track._remotePlayBound) {
+                    track._remotePlayBound = true;
+                    track.addEventListener('unmute', () => {
+                        if (element.srcObject === stream) {
+                            ensurePlayback(element, label);
+                        }
+                    });
+                }
+                ensurePlayback(element, label);
+                log(`Remote ${label} track ${alreadyAttached ? 're-verified' : 'attached'}`);
+            };
+
             peerconnection.addEventListener('track', (event) => {
                 const { track } = event;
-                if (track.kind === 'audio') { remoteAudioStream.addTrack(track); remoteAudio.srcObject = remoteAudioStream; log('Remote audio track attached'); }
-                else if (track.kind === 'video') { remoteVideoStream.addTrack(track); remoteVideo.srcObject = remoteVideoStream; videoContainer.classList.add('active'); log('Remote video track attached'); }
+                if (track.kind === 'audio') {
+                    bindRemoteTrack(remoteAudioStream, remoteAudio, track, 'audio');
+                } else if (track.kind === 'video') {
+                    videoContainer.classList.add('active');
+                    bindRemoteTrack(remoteVideoStream, remoteVideo, track, 'video');
+                }
             });
         }
 
