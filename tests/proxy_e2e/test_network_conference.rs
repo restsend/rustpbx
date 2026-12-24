@@ -1333,7 +1333,7 @@ async fn test_attended_refer_publishes_the_mq_a_pairing() {
     // A leaves with her own BYEs; U and B keep talking in the transfer room.
     let mut collected = rwi_events_of(&mut rwi_events, "call_transferred");
     assert_eq!(collected.len(), 1, "exactly one confirmed transfer");
-    let mut rest = release_transferor_and_settle(&mut rwi_events, &scene).await;
+    let rest = release_transferor_and_settle(&mut rwi_events, &scene).await;
     collected.extend(
         rest
             .iter()
@@ -1411,7 +1411,7 @@ async fn test_consult_side_attended_refer_publishes_the_same_pairing() {
     assert_eq!(scene.alice.send_refer(&consult, &target).await.unwrap(), 202);
     wait_refer_outcome(&scene.alice, "SIP/2.0 200").await;
 
-    let mut collected = rwi_events_of(&mut rwi_events, "call_transferred");
+    let collected = rwi_events_of(&mut rwi_events, "call_transferred");
     assert_eq!(collected.len(), 1, "exactly one confirmed transfer");
     let rest = release_transferor_and_settle(&mut rwi_events, &scene).await;
     assert!(

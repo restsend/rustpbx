@@ -1008,7 +1008,7 @@ action = {{ type = "transfer", target = "queue:{QUEUE2}" }}
     let registry_a = server_a.get_inner().active_call_registry.clone();
     let owners = server_a.get_inner().session_registry.clone();
     let registry_b = server_b.get_inner().active_call_registry.clone();
-    let events_a = collect_tap(&gateway_a).await;
+    let _events_a = collect_tap(&gateway_a).await;
     let events_b = collect_tap(&gateway_b).await;
 
     // 根存活 + 第一次入口的 v0 写在根上（副本落 node B）。

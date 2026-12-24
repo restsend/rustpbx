@@ -28,8 +28,6 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use rsipstack::dialog::DialogId;
-
 /// In-process mock "OpenAI Realtime" endpoint. Records the client handshake
 /// (session.update payload + the ordered client→server message types),
 /// replies `session.created`, then delivers one model function call.

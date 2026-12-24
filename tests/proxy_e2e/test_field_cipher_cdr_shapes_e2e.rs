@@ -200,11 +200,11 @@ async fn field_cipher_cdr_shapes_end_to_end() -> Result<()> {
 
     let sender = manager.sender.clone();
     let manager_task = tokio::spawn({
-        let mut manager = manager;
+        let manager = manager;
         async move { manager.serve().await }
     });
 
-    let server = start_node(&locator_url, port, sender).await?;
+    let _server = start_node(&locator_url, port, sender).await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     let proxy: SocketAddr = format!("127.0.0.1:{port}").parse()?;

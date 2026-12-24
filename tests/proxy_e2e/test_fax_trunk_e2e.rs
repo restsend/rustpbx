@@ -19,8 +19,6 @@ use std::time::Duration;
 use rustpbx::config::{MediaProxyMode, ProxyConfig};
 use rustpbx::proxy::routing::{RouteAction, RouteRule, TrunkConfig, TrunkDirection};
 use anyhow::Result;
-use rsipstack::sip::Method;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 const FAX_NUMBER: &str = "fax01";
@@ -31,7 +29,6 @@ struct FaxRig {
     fax: TestUa,
     carrier: TestUa,
     fax_port: u16,
-    carrier_port: u16,
 }
 
 use crate::common::test_ua::{TestUa, TestUaConfig};
@@ -117,7 +114,6 @@ async fn start_rig(t38_relay: bool, bypass: bool) -> Result<FaxRig> {
         fax,
         carrier,
         fax_port,
-        carrier_port,
     })
 }
 
