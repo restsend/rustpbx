@@ -116,8 +116,9 @@ pub(crate) struct TapStats {
     pub recording_queue_drops: u64,
     /// Video-queue drops (recorded while video capture is enabled).
     pub video_queue_drops: u64,
-    /// Ingress packets whose payload type is outside the negotiated audio
-    /// and DTMF sets (carrier codec passthrough — undecodable downstream).
+    /// Ingress packets whose payload type is outside the negotiated audio,
+    /// DTMF, and video (including RTX) sets (carrier codec passthrough —
+    /// undecodable downstream).
     pub unknown_pt_packets: u64,
     /// The offending payload type (last seen).
     pub unknown_pt: u8,
@@ -212,8 +213,13 @@ pub struct IngressTap {
     /// bitmask. Refreshed from the negotiated leg profile inside
     /// `set_recording_profile` (which the leg calls on every re-INVITE), so a
     /// renegotiated video m-line re-arms the allowlist without extra wiring.
-    /// Consulted only while `video_capture_enabled` is set.
+    /// Consulted for video capture (while `video_capture_enabled` is set) and
+    /// to avoid flagging negotiated video packets as `unknown_pt_packets`.
     video_pt_mask: PtMask,
+    /// Negotiated video RTX payload types (`a=fmtp:<rtx> apt=<primary>`). Kept
+    /// separate from `video_pt_mask` so RTX retransmissions are not misreported
+    /// as `unknown_pt_packets` while staying excluded from video recording.
+    video_rtx_pt_mask: PtMask,
     /// Whether negotiated video packets are forwarded to the recording task's
     /// video queue. Off by default; the session turns it on only after an
     /// MP4-capable recorder is installed in the task, so plain audio
@@ -270,6 +276,7 @@ impl IngressTap {
             dtmf_tx,
             audio_pt_mask: PtMask::new(),
             video_pt_mask: PtMask::new(),
+            video_rtx_pt_mask: PtMask::new(),
             video_capture_enabled: AtomicBool::new(false),
             recording_profile: parking_lot::RwLock::new(None),
             capture_ingress_channel: AtomicU8::new(default_route.0),
@@ -334,7 +341,13 @@ impl IngressTap {
 
     pub(crate) fn set_recording_profile(&self, profile: crate::negotiate::NegotiatedLegProfile) {
         let video_pts: Vec<u8> = profile.video.iter().map(|c| c.payload_type).collect();
+        let video_rtx_pts: Vec<u8> = profile
+            .video
+            .iter()
+            .filter_map(|c| c.rtx_payload_type)
+            .collect();
         self.video_pt_mask.set(&video_pts);
+        self.video_rtx_pt_mask.set(&video_rtx_pts);
         *self.recording_profile.write() = Some(Arc::new(profile));
     }
 
@@ -408,11 +421,15 @@ impl IngressTap {
         }
     }
 
-    /// Negotiated audio/DTMF payload types as a CSV (diagnostics).
+    /// Negotiated audio/DTMF/video payload types as a CSV (diagnostics).
     fn negotiated_pts_csv(&self) -> String {
         let mut pts: Vec<String> = Vec::new();
         for pt in 0u8..=127 {
-            if self.audio_pt_mask.contains(pt) || self.dtmf_pt_mask.contains(pt) {
+            if self.audio_pt_mask.contains(pt)
+                || self.dtmf_pt_mask.contains(pt)
+                || self.video_pt_mask.contains(pt)
+                || self.video_rtx_pt_mask.contains(pt)
+            {
                 pts.push(pt.to_string());
             }
         }
@@ -456,7 +473,11 @@ impl IngressTap {
                 // the peer or the recorder (e.g. VOS3000 answering PCMU but
                 // passing G.729 through as a dynamic PT after connect).
                 let pt = packet.header.payload_type;
-                if !self.audio_pt_mask.contains(pt) && !self.dtmf_pt_mask.contains(pt) {
+                if !self.audio_pt_mask.contains(pt)
+                    && !self.dtmf_pt_mask.contains(pt)
+                    && !self.video_pt_mask.contains(pt)
+                    && !self.video_rtx_pt_mask.contains(pt)
+                {
                     let seen = self.unknown_pt_packets.fetch_add(1, Ordering::Relaxed);
                     self.unknown_pt.store(pt, Ordering::Relaxed);
                     self.unknown_pt_ssrc.store(packet.header.ssrc as u64, Ordering::Relaxed);
@@ -627,6 +648,39 @@ mod tests {
         assert_eq!(s.unknown_pt, 102);
         assert_eq!(s.unknown_pt_ssrc, 5678);
         assert_eq!(s.negotiated_pts, "0");
+    }
+
+    /// Negotiated video primary and RTX payload types must not trip the
+    /// carrier codec passthrough detector (`proxy.pt_mismatch`), while truly
+    /// unnegotiated PTs are still counted.
+    #[test]
+    fn negotiated_video_and_rtx_pts_are_not_counted_as_unknown() {
+        let tap = IngressTap::new(8, vec![111], None);
+        tap.set_dtmf_payload_types(vec![110, 126]);
+        tap.set_recording_profile(crate::negotiate::NegotiatedLegProfile {
+            video: vec![crate::negotiate::NegotiatedVideoCodec {
+                name: "VP8".to_string(),
+                payload_type: 96,
+                clock_rate: 90000,
+                fmtp: None,
+                rtcp_fbs: Vec::new(),
+                rtx_payload_type: Some(97),
+            }],
+            ..Default::default()
+        });
+
+        tap.on_ingress(&make_packet(111, 1, 960, 1001, vec![1u8; 80]), test_addr());
+        tap.on_ingress(&make_packet(96, 1, 3000, 2002, vec![2u8; 200]), test_addr());
+        tap.on_ingress(&make_packet(97, 2, 3000, 2003, vec![3u8; 200]), test_addr());
+        // Truly unnegotiated PT still trips the detector.
+        tap.on_ingress(&make_packet(105, 1, 160, 3003, vec![4u8; 40]), test_addr());
+
+        let s = tap.stats();
+        assert_eq!(s.ingress_packets, 4);
+        assert_eq!(s.unknown_pt_packets, 1);
+        assert_eq!(s.unknown_pt, 105);
+        assert_eq!(s.unknown_pt_ssrc, 3003);
+        assert_eq!(s.negotiated_pts, "96,97,110,111,126");
     }
 
     /// The RTCP relay looks up the peer's real sender SSRC via the ingress
