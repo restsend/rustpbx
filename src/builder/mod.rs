@@ -25,57 +25,6 @@ use tracing_subscriber::{
     fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
-/// Signal-triggered graceful shutdown: enter drain mode (new calls and
-/// registrations rejected with 503, OPTIONS/health report 500 — the
-/// in-front load balancer stops routing here within one probe), wait
-/// for active calls to finish, then cancel the runtime token.
-///
-/// Same behaviour as AMI `POST /shutdown`: `docker stop` /
-/// `systemctl stop` and the HTTP endpoint are interchangeable. The
-/// drain timeout comes from `[graceful_shutdown].drain_timeout_secs`
-/// (default 3600s, 0 = wait forever).
-
-pub async fn drain_and_stop(state: &crate::app::AppState) {
-    let first = crate::shutdown::initiate();
-    let timeout = state.config().graceful_shutdown_timeout();
-    let sip = state.sip_server();
-    if first {
-        let active_calls = sip.inner.active_call_registry.count();
-        info!(
-            ?timeout,
-            active_calls,
-            "draining: rejecting new calls/registrations, waiting for active calls to end"
-        );
-    } else {
-        // Already draining (AMI /shutdown raced the signal): join the
-        // same wait instead of cancelling now — an immediate cancel
-        // would cut active calls the drain is protecting. Cancelling
-        // the token afterwards is idempotent.
-        info!("already draining; joining the drain wait");
-    }
-    let outcome = crate::shutdown::wait_until_drained(
-        || {
-            sip.inner.active_call_registry.count() == 0
-                && !sip.inner.dialog_layer.all_dialog_ids().iter().any(|id| {
-                    matches!(
-                        sip.inner.dialog_layer.get_dialog_with(id),
-                        Some(rsipstack::dialog::dialog::Dialog::Invite(_))
-                    )
-                })
-        },
-        timeout,
-    )
-    .await;
-    crate::shutdown::log_drain_outcome(outcome);
-    // Post-drain artifact flush: the last calls' recordings/CDRs/sipflow
-    // are still being uploaded on background tasks — cancelling the token
-    // now would kill them mid-flight (process exit follows the cancel).
-    // Bounded by [graceful_shutdown] artifact_flush_secs (default 120s);
-    // no registered producers (idle node) → returns immediately.
-    crate::shutdown::flush_artifacts(state).await;
-    state.token().cancel();
-}
-
 /// Full process entry for downstream app binaries: installs the crypto and
 /// database drivers, parses the CLI, and runs the server with the given
 /// extra addons. A downstream `main` reduces to constructing the addon list.
@@ -171,8 +120,6 @@ impl AppBuilder {
             rt.block_on(dump_ddl(&url, &extra_addons))?;
             return Ok(());
         }
-
-        crate::utils::init_instance_identity(&config);
 
         println!("Start at {}", Utc::now());
         println!("{}", version::get_version_info());
@@ -575,7 +522,7 @@ impl AppBuilder {
                         crate::shutdown::initiate();
                         info!(
                             "booting in drain mode ([graceful_shutdown].enabled_at_startup = true): \
-                             new calls/registrations rejected until restart"
+                             WS upgrades refused, OPTIONS report 500 until restart"
                         );
                     }
 
@@ -620,7 +567,10 @@ impl AppBuilder {
                                 // practice by docker's SIGKILL).
                                 let drainer = {
                                     let state = state.clone();
-                                    tokio::spawn(async move { drain_and_stop(&state).await })
+                                    tokio::spawn(async move {
+                                        let timeout = state.config().graceful_shutdown_timeout();
+                                        crate::shutdown::drain_and_stop(&state, timeout).await;
+                                    })
                                 };
                                 let _ = (&mut app_future).await;
                                 let _ = drainer.await;
@@ -652,7 +602,11 @@ impl AppBuilder {
                                     info!("received SIGTERM, initiating graceful drain");
                                     let drainer = {
                                         let state = state.clone();
-                                        tokio::spawn(async move { drain_and_stop(&state).await })
+                                        tokio::spawn(async move {
+                                            let timeout =
+                                                state.config().graceful_shutdown_timeout();
+                                            crate::shutdown::drain_and_stop(&state, timeout).await;
+                                        })
                                     };
                                     let _ = (&mut app_future).await;
                                     let _ = drainer.await;
@@ -675,7 +629,10 @@ impl AppBuilder {
                                 info!("received CTRL+C, initiating graceful drain");
                                 let drainer = {
                                     let state = state.clone();
-                                    tokio::spawn(async move { drain_and_stop(&state).await })
+                                    tokio::spawn(async move {
+                                        let timeout = state.config().graceful_shutdown_timeout();
+                                        crate::shutdown::drain_and_stop(&state, timeout).await;
+                                    })
                                 };
                                 let _ = (&mut app_future).await;
                                 let _ = drainer.await;

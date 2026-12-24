@@ -850,7 +850,8 @@ impl RollingRuntime {
     pub async fn handle_termination(self: &Arc<Self>, state: &AppState, router: Router) {
         if self.is_predecessor() {
             // Double SIGTERM during the window: join the existing drain.
-            crate::builder::drain_and_stop(state).await;
+            let timeout = state.config().graceful_shutdown_timeout();
+            crate::shutdown::drain_and_stop(state, timeout).await;
             return;
         }
         if !self.successor_heartbeat_fresh() {
@@ -858,7 +859,8 @@ impl RollingRuntime {
                 "rolling: no fresh successor heartbeat — falling back to plain drain \
                  (start the successor container first, then docker stop the predecessor)"
             );
-            crate::builder::drain_and_stop(state).await;
+            let timeout = state.config().graceful_shutdown_timeout();
+            crate::shutdown::drain_and_stop(state, timeout).await;
             return;
         }
         info!("rolling: fresh successor heartbeat — starting handover");
@@ -870,7 +872,8 @@ impl RollingRuntime {
             }
             Err(e) => {
                 warn!(error = %e, "rolling: handover failed — falling back to plain drain");
-                crate::builder::drain_and_stop(state).await;
+                let timeout = state.config().graceful_shutdown_timeout();
+                crate::shutdown::drain_and_stop(state, timeout).await;
             }
         }
     }
@@ -946,15 +949,7 @@ impl RollingRuntime {
         // 14:46:02: 'Drain timeout reached; force exiting with active
         // calls remaining' -> UA 481s on the successor, CDR lost).
         let timeout = Some(self.drain_cap());
-        let drain_pred = || {
-            sip.inner.active_call_registry.count() == 0
-                && !sip.inner.dialog_layer.all_dialog_ids().iter().any(|id| {
-                    matches!(
-                        sip.inner.dialog_layer.get_dialog_with(id),
-                        Some(rsipstack::dialog::dialog::Dialog::Invite(_))
-                    )
-                })
-        };
+        let drain_pred = || crate::shutdown::calls_drained(&sip.inner);
         let mut outcome = crate::shutdown::wait_until_drained(drain_pred, timeout).await;
         if outcome == crate::shutdown::DrainOutcome::Timeout {
             // Hard cap reached: hang up the remaining live calls THROUGH
@@ -964,7 +959,11 @@ impl RollingRuntime {
                 cap_secs = self.drain_cap().as_secs(),
                 "rolling: drain cap reached — hanging up remaining live calls so their CDRs complete"
             );
-            let hung = hangup_remaining_calls(&sip.inner.dialog_layer, &sip.inner.active_call_registry);
+            let hung = crate::proxy::drain::hangup_live_calls_with_details(
+                &sip.inner.dialog_layer,
+                &sip.inner.active_call_registry,
+                "rolling drain cap reached",
+            );
             if hung > 0 {
                 info!(hung, "rolling: remaining live calls hung up through their sessions");
             }
@@ -1311,53 +1310,6 @@ impl RollingRuntime {
 /// exactly this reason.
 fn live_call_ids(layer: &rsipstack::dialog::dialog_layer::DialogLayer) -> Vec<String> {
     layer.dialog_ids().iter().map(|id| id.call_id.clone()).collect()
-}
-
-/// Hang up the remaining live calls THROUGH their sessions so every CDR
-/// completes before exit — a bare force-exit orphans the in-flight call
-/// and loses its record (dev-1 2026-12-09 14:46:02). The registry indexes
-/// dialog ownership by BARE Call-ID; a DialogId's Display form
-/// (`{call_id}-{local}-{remote}`) never matches those keys, so lookups
-/// must go through the typed identity's `call_id`. Only INVITE dialogs
-/// count (the drain predicate waits on calls, not subscriptions) and
-/// sessions are deduped — caller and callee legs are separate dialogs of
-/// one session and must receive exactly one Hangup.
-fn hangup_remaining_calls(
-    layer: &rsipstack::dialog::dialog_layer::DialogLayer,
-    registry: &crate::proxy::active_call_registry::ActiveProxyCallRegistry,
-) -> usize {
-    let mut sessions: HashSet<String> = HashSet::new();
-    let mut sent = 0usize;
-    for id in layer.dialog_ids() {
-        if !matches!(
-            layer.get_dialog(&id),
-            Some(rsipstack::dialog::dialog::Dialog::Invite(_))
-        ) {
-            continue;
-        }
-        let Some(handle) = registry.get_handle_by_dialog(&id.call_id) else {
-            continue;
-        };
-        if !sessions.insert(handle.session_id().to_string()) {
-            continue;
-        }
-        let _ = handle.send_command(crate::call::domain::CallCommand::Hangup(
-            crate::call::domain::HangupCommand {
-                leg_id: None,
-                cascade: crate::call::domain::HangupCascade::All,
-                initiator: crate::call::domain::HangupInitiator::System {
-                    reason: crate::call::domain::SystemHangupReason::InternalError,
-                    details: Some("rolling drain cap reached".into()),
-                },
-                reason: Some(crate::callrecord::CallRecordHangupReason::BySystem),
-                code: None,
-                rtp_timeout_side: None,
-                trace_detail: None,
-            },
-        ));
-        sent += 1;
-    }
-    sent
 }
 
 /// Legacy bare-key derivation (`{call_id}-…` → everything before the
@@ -2478,7 +2430,11 @@ mod tests {
         registry.register_call_id("cap-caller-leg".to_string(), handle.clone());
         registry.register_call_id("a859f71f1a805afa-r2".to_string(), handle);
 
-        let hung = hangup_remaining_calls(&layer, &registry);
+        let hung = crate::proxy::drain::hangup_live_calls_with_details(
+            &layer,
+            &registry,
+            "rolling drain cap reached",
+        );
         assert_eq!(hung, 1, "one session, one Hangup");
         let cmd = cmd_rx
             .try_recv()

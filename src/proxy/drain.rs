@@ -191,6 +191,17 @@ pub fn hangup_live_calls(
     layer: &rsipstack::dialog::dialog_layer::DialogLayer,
     registry: &crate::proxy::active_call_registry::ActiveProxyCallRegistry,
 ) -> usize {
+    hangup_live_calls_with_details(layer, registry, "drain timeout reached")
+}
+
+/// Shared implementation of [`hangup_live_calls`] with a caller-provided
+/// `SystemHangupReason::InternalError` details string (used by both plain
+/// drain timeouts and rolling drain caps).
+pub fn hangup_live_calls_with_details(
+    layer: &rsipstack::dialog::dialog_layer::DialogLayer,
+    registry: &crate::proxy::active_call_registry::ActiveProxyCallRegistry,
+    details: &str,
+) -> usize {
     let mut sessions: HashSet<String> = HashSet::new();
     let mut sent = 0usize;
     for id in layer.dialog_ids() {
@@ -212,7 +223,7 @@ pub fn hangup_live_calls(
                 cascade: crate::call::domain::HangupCascade::All,
                 initiator: crate::call::domain::HangupInitiator::System {
                     reason: crate::call::domain::SystemHangupReason::InternalError,
-                    details: Some("drain timeout reached".into()),
+                    details: Some(details.into()),
                 },
                 reason: Some(crate::callrecord::CallRecordHangupReason::BySystem),
                 code: None,

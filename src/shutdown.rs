@@ -196,7 +196,7 @@ fn live_invite_call_ids(
     crate::proxy::drain::live_invite_call_ids(&inner.dialog_layer)
 }
 
-fn calls_drained(inner: &crate::proxy::server::SipServerInner) -> bool {
+pub(crate) fn calls_drained(inner: &crate::proxy::server::SipServerInner) -> bool {
     inner.active_call_registry.count() == 0 && live_invite_call_ids(inner).is_empty()
 }
 
@@ -477,15 +477,10 @@ pub(crate) fn drain_state_lock() -> parking_lot::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::Mutex;
-
-    /// `DRAINING` / `DRAIN_REPLY_5XX` are process-global: every test that
-    /// writes them holds this lock (the test runner is multi-threaded).
-    static STATE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_drain_reject_code_matrix() {
-        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = drain_state_lock();
         use rsipstack::sip::Method;
         use rsipstack::sip::StatusCode::*;
         let ping = Method::Other("PING".to_string());
@@ -552,7 +547,7 @@ mod tests {
 
     #[test]
     fn test_drain_reply_5xx_switch() {
-        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = drain_state_lock();
         set_drain_reply_5xx(true);
         assert!(drain_reply_5xx(), "default: a draining node answers 5xx");
         set_drain_reply_5xx(false);
