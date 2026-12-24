@@ -374,9 +374,10 @@ impl AppBuilder {
             let max_retries = 10;
             let retry_interval = Duration::from_secs(5);
             let mut first_boot = true;
+            let mut active_cipher_section: Option<rustpbx_crypto::http::CipherHttpConfig> = None;
 
             loop {
-                let config = if let Some(cfg) = cached_config.take() {
+                let mut config = if let Some(cfg) = cached_config.take() {
                     cfg
                 } else if let Some(ref path) = next_config_path {
                     match Config::load_async(path).await {
@@ -406,6 +407,30 @@ impl AppBuilder {
                 } else {
                     Config::default()
                 };
+
+                // Cipher reload policy: every boot (including a reload boot)
+                // rebuilds the app with a fresh cipher runtime. Enabling or
+                // retargeting `[cipher.http]` is adopted; disabling an active
+                // cipher via reload is refused because switching to
+                // IdentityCipher would orphan stored envelopes (restart to
+                // disable).
+                let new_cipher_section = config.cipher.as_ref().and_then(|c| c.http.clone());
+                if rustpbx_crypto::reload::reload_decision(
+                    active_cipher_section.as_ref(),
+                    new_cipher_section.as_ref(),
+                ) == rustpbx_crypto::reload::ReloadDecision::Retain
+                {
+                    tracing::error!(
+                        "[cipher.http] cannot be disabled via reload; \
+                         keeping the previous cipher (restart required to disable)"
+                    );
+                    config.cipher = crate::config::CipherConfig::retaining_active_http(
+                        active_cipher_section.as_ref(),
+                        config.cipher.take(),
+                    );
+                } else {
+                    active_cipher_section = new_cipher_section;
+                }
 
                 if !first_boot {
                     crate::handler::middleware::clientaddr::set_trust_forwarded_headers(

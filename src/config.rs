@@ -1105,8 +1105,14 @@ impl CipherConfig {
         active_http: Option<&rustpbx_crypto::http::CipherHttpConfig>,
         fresh: Option<CipherConfig>,
     ) -> Option<CipherConfig> {
-        let http = active_http.cloned();
-        fresh.map(|fresh| CipherConfig { http, ..fresh })
+        match (active_http.cloned(), fresh) {
+            (None, fresh) => fresh,
+            (http, Some(fresh)) => Some(CipherConfig { http, ..fresh }),
+            (Some(http), None) => Some(CipherConfig {
+                http: Some(http),
+                ..Default::default()
+            }),
+        }
     }
 }
 
@@ -5420,8 +5426,18 @@ session_secret = "e1.cfg.sk-real"
         assert_eq!(masking.reveal_rate_limit_per_min, 7);
         assert_eq!(retained.value_markers, vec!["KMS_SECRET[".to_string()]);
         assert_eq!(retained.on_encode_error, rustpbx_crypto::OnEncodeError::Mask);
-        // No freshly loaded section at all → nothing to run with.
-        assert!(CipherConfig::retaining_active_http(Some(&active), None).is_none());
+        // Deleting the entire `[cipher]` section on reload must still keep the
+        // previously active `[cipher.http]` instead of silently disabling it.
+        let retained_from_none =
+            CipherConfig::retaining_active_http(Some(&active), None).unwrap();
+        assert_eq!(
+            retained_from_none.http.as_ref().unwrap().endpoint,
+            "http://old/"
+        );
+        assert!(retained_from_none.masking.is_none());
+        assert!(retained_from_none.value_markers.is_empty());
+        // Neither active nor freshly configured → stays None.
+        assert!(CipherConfig::retaining_active_http(None, None).is_none());
     }
 
 }
