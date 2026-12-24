@@ -22,7 +22,6 @@ mod test_recording_scopes;
 mod test_drain_eviction;
 mod test_proxy;
 #[cfg(test)]
-#[cfg(test)]
 mod test_registrar;
 pub mod test_ua;
 #[cfg(test)]

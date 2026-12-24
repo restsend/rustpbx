@@ -1,6 +1,8 @@
 use crate::config::Config;
 use crate::console::ConsoleState;
-use crate::console::config_helpers::json_error;
+use crate::console::config_helpers::{
+    ensure_table_mut, get_config_path, load_document, parse_config_from_str, persist_document,
+};
 use crate::console::middleware::AuthRequired;
 use axum::{
     Router,
@@ -13,7 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::fs;
 use std::sync::Arc;
-use toml_edit::{Array, DocumentMut, Item, Table, Value};
+use toml_edit::{Array, Item, Value};
 
 pub fn urls() -> Router<Arc<ConsoleState>> {
     let router = Router::new()
@@ -288,80 +290,6 @@ pub async fn detail(
     } else {
         (StatusCode::NOT_FOUND, "Addon not found").into_response()
     }
-}
-
-#[allow(clippy::result_large_err)]
-pub(super) fn get_config_path(state: &ConsoleState) -> Result<String, Response> {
-    let Some(app_state) = state.app_state() else {
-        return Err(json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Application state is unavailable.",
-        ));
-    };
-    let Some(path) = app_state.config_path.clone() else {
-        return Err(json_error(
-            StatusCode::BAD_REQUEST,
-            "Configuration file path is unknown. Start the service with --conf to enable editing.",
-        ));
-    };
-    Ok(path)
-}
-
-#[allow(clippy::result_large_err)]
-pub(super) fn load_document(path: &str) -> Result<DocumentMut, Response> {
-    let contents = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) => {
-            return Err(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to read configuration file: {}", err),
-            ));
-        }
-    };
-
-    contents.parse::<DocumentMut>().map_err(|err| {
-        json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Configuration file is not valid TOML: {}", err),
-        )
-    })
-}
-
-#[allow(clippy::result_large_err)]
-pub(super) fn persist_document(path: &str, contents: String) -> Result<(), Response> {
-    fs::write(path, contents).map_err(|err| {
-        json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to write configuration file: {}", err),
-        )
-    })
-}
-
-#[allow(clippy::result_large_err)]
-pub(super) fn parse_config_from_str(contents: &str) -> Result<Config, Response> {
-    toml::from_str::<Config>(contents).map_err(|err| {
-        json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Configuration validation failed: {}", err),
-        )
-    })
-}
-
-fn ensure_table_mut<'doc>(doc: &'doc mut DocumentMut, key: &str) -> &'doc mut Table {
-    let needs_init = doc
-        .as_table()
-        .get(key)
-        .map(|item| !item.is_table())
-        .unwrap_or(true);
-
-    if needs_init {
-        doc.insert(key, Item::Table(Table::new()));
-    }
-
-    doc.as_table_mut()
-        .get_mut(key)
-        .and_then(Item::as_table_mut)
-        .expect("table")
 }
 
 fn license_status_label(status: &crate::license::LicenseStatus) -> String {

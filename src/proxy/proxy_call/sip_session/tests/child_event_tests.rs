@@ -964,7 +964,6 @@ async fn local_three_way_agent_merge_emits_releases_and_main_call_face() {
         connected: true,
     });
     session.meta.consult_parent_session_id = Some("root-call".into());
-    session.meta.consult_parent_session_id = Some("root-call".into());
     session.update_leg_state(&LegId::from("caller"), crate::call::domain::LegState::Connected);
     let consult = LegId::from("consult-x");
     let mut consult_leg = crate::call::domain::Leg::new(consult.clone());

@@ -5,16 +5,7 @@ pub fn dtmf_code_to_char(code: u8) -> Option<char> {
 
 /// RFC 4733 character to telephone-event code mapping.
 pub fn dtmf_char_to_code(c: char) -> Option<u8> {
-    match c {
-        '0'..='9' => Some(c as u8 - b'0'),
-        '*' => Some(10),
-        '#' => Some(11),
-        'A' | 'a' => Some(12),
-        'B' | 'b' => Some(13),
-        'C' | 'c' => Some(14),
-        'D' | 'd' => Some(15),
-        _ => None,
-    }
+    rustpbx_record_common::dtmf_char_to_code(c)
 }
 
 /// Heuristic check: does this RTP payload look like an RFC 4733 telephone-event

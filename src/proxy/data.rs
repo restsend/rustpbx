@@ -1637,7 +1637,7 @@ pub(crate) async fn load_routes_from_db(
     Ok(routes)
 }
 
-fn recording_policy_from_metadata(value: &serde_json::Value) -> Option<RecordingPolicy> {
+pub(crate) fn recording_policy_from_metadata(value: &serde_json::Value) -> Option<RecordingPolicy> {
     value
         .get("recording")
         .and_then(|entry| serde_json::from_value::<RecordingPolicy>(entry.clone()).ok())

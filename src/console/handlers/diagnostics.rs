@@ -1,6 +1,6 @@
 use crate::{
     call::{DialDirection, Location, RoutingState},
-    config::{Config, ProxyConfig, RecordingPolicy, RouteResult, UserBackendConfig},
+    config::{Config, ProxyConfig, RouteResult, UserBackendConfig},
     console::{
         ConsoleState,
         handlers::{bad_request, normalize_optional_string},
@@ -8,7 +8,7 @@ use crate::{
     },
     models::sip_trunk,
     proxy::{
-        data::load_routes_from_db,
+        data::{load_routes_from_db, recording_policy_from_metadata},
         routing::{
             self, SourceTrunk, TrunkDirection, build_source_trunk,
             matcher::{RouteResourceLookup, RouteTrace, match_invite_with_trace},
@@ -814,12 +814,6 @@ fn push_unique_string(list: &mut Vec<String>, value: String) {
     if !list.iter().any(|existing| existing == &value) {
         list.push(value);
     }
-}
-
-fn recording_policy_from_metadata(value: &JsonValue) -> Option<RecordingPolicy> {
-    value
-        .get("recording")
-        .and_then(|entry| serde_json::from_value::<RecordingPolicy>(entry.clone()).ok())
 }
 
 pub async fn list_dialogs(

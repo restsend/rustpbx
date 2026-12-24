@@ -44,7 +44,7 @@ fn hash_reset_token(token: &str) -> String {
 }
 
 /// Constant-time byte slice comparison to avoid timing oracles on HMAC checks.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

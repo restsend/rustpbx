@@ -541,11 +541,6 @@ async fn active_call_stats(state: &ConsoleState, limit: usize) -> (usize, Vec<Ac
     if previews.len() > limit {
         previews.truncate(limit);
     }
-
-    previews.sort_by_key(|b| std::cmp::Reverse(b.started_at_ts));
-    if previews.len() > limit {
-        previews.truncate(limit);
-    }
     (active_count, previews)
 }
 

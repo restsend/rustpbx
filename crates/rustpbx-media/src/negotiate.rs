@@ -2683,7 +2683,6 @@ a=rtpmap:96 VP8/90000\r\n";
     }
 
     #[test]
-    #[test]
     fn strip_image_from_sdp_forces_t38_mline_inactive() {
         let offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 5000 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\nm=image 5002 udptl t38\r\na=T38FaxVersion:0\r\n";
         let stripped = MediaNegotiator::strip_image_from_sdp(offer)
@@ -2721,6 +2720,7 @@ m=image 6002 udptl t38\r\n";
             .contains(" 0 "));
     }
 
+    #[test]
     fn strip_video_from_sdp_returns_none_when_no_video() {
         let sdp = "v=0\r\nm=audio 4000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
         assert!(MediaNegotiator::strip_video_from_sdp(sdp).is_none());

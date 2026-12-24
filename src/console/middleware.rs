@@ -144,7 +144,7 @@ pub async fn csrf_guard(request: axum::extract::Request, next: axum::middleware:
             .map(|s| s.trim().to_string());
 
         let valid = match (cookie_token, header_token) {
-            (Some(c), Some(h)) => constant_time_eq(c.as_bytes(), h.as_bytes()),
+            (Some(c), Some(h)) => crate::console::auth::constant_time_eq(c.as_bytes(), h.as_bytes()),
             _ => false,
         };
 
@@ -163,18 +163,6 @@ pub async fn csrf_guard(request: axum::extract::Request, next: axum::middleware:
     let mut response = next.run(request).await;
     ensure_csrf_cookie(&headers, &mut response);
     response
-}
-
-/// Constant-time byte slice comparison to avoid timing oracles.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 pub struct RenderTemplate<'a> {

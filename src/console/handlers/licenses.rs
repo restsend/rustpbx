@@ -47,8 +47,9 @@ fn verify_offline_console_key(
 }
 
 pub async fn verify_license_key(_state: Arc<ConsoleState>, license_key: String) -> Response {
-    use super::addons::{get_config_path, load_document, parse_config_from_str, persist_document};
-    use crate::console::config_helpers::json_error;
+    use crate::console::config_helpers::{
+        get_config_path, json_error, load_document, parse_config_from_str, persist_document,
+    };
     use toml_edit::{Item, Table};
 
     let license_key = license_key.trim().to_string();

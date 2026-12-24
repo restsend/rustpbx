@@ -1266,51 +1266,6 @@ async fn test_save_with_http_with_custom_headers() {
 }
 
 #[tokio::test]
-async fn test_save_with_s3_like_with_custom_headers() {
-    let mut headers = HashMap::new();
-    headers.insert("Authorization".to_string(), "Bearer test_token".to_string());
-    headers.insert("Vendor-Custom-Header".to_string(), "test_value".to_string());
-
-    let record = CallRecord {
-        call_id: "test_call_headers_789".to_string(),
-        start_time: Utc::now(),
-        end_time: Utc::now(),
-        caller: "+1234567890".to_string(),
-        callee: "+0987654321".to_string(),
-        status_code: 200,
-        hangup_reason: Some(CallRecordHangupReason::ByCaller),
-        ..Default::default()
-    };
-
-    let url = "http://httpbin.org/post".to_string();
-
-    let result = HttpCallRecordSaver {
-        storage: crate::storage::Storage::from_http(crate::storage::HttpUploadConfig {
-            url,
-            headers: Some(headers),
-            body_field: Some("calllog.json".to_string()),
-            ..Default::default()
-        })
-        .unwrap(),
-        cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher),
-    }
-    .save(std::slice::from_ref(&record))
-    .await;
-
-    if result.is_ok() {
-        println!(
-            "HTTP upload with headers test passed: {:?}",
-            result.unwrap()
-        );
-    } else {
-        println!(
-            "HTTP upload with headers test failed (expected if no internet): {:?}",
-            result.err()
-        );
-    }
-}
-
-#[tokio::test]
 async fn test_save_with_s3_like_with_media() {
     // Create a temporary media file
     let mut temp_file = NamedTempFile::new().unwrap();
