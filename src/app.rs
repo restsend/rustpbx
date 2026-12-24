@@ -942,31 +942,10 @@ impl AppStateBuilder {
             }
         }
 
+        let mut upload_flush_rx = None;
         if let Some(manager) = recording_upload_manager {
             let mut manager = manager.with_cancel_token(core.token.child_token());
-            // Post-drain artifact flush for the background WAV/JSONL
-            // upload queue ([recording] upload policy): settled = queue
-            // empty AND no upload in flight for the quiet window.
-            let flush_rx = manager.flush_state();
-            app_state
-                .artifact_flush
-                .register(Arc::new(move |budget| {
-                    let rx = flush_rx.clone();
-                    Box::pin(async move {
-                        crate::shutdown::wait_quiet(
-                            || {
-                                if rx.has_changed().is_err() {
-                                    0
-                                } else {
-                                    rx.borrow().observe()
-                                }
-                            },
-                            crate::shutdown::FLUSH_QUIET_PERIOD,
-                            budget,
-                        )
-                        .await;
-                    })
-                }));
+            upload_flush_rx = Some(manager.flush_state());
             crate::utils::spawn(async move {
                 manager.serve().await;
             });
@@ -985,40 +964,55 @@ impl AppStateBuilder {
             });
         }
 
+        let mut cdr_flush_rx = None;
         if let Some(manager) = callrecord_manager {
-            // Register the post-drain artifact flush BEFORE moving the
-            // manager into its task: waits for queue empty + last batch
-            // (saver + hooks = the slow uploads) settled, so drain_and_stop
-            // gives the tail uploads their window before token.cancel().
-            let flush_rx = manager.flush_state();
-            app_state
-                .artifact_flush
-                .register(Arc::new(move |budget| {
-                    let rx = flush_rx.clone();
-                    Box::pin(async move {
-                        crate::shutdown::wait_quiet(
-                            || {
-                                if rx.has_changed().is_err() {
-                                    // The manager exited (any exit path —
-                                    // queue drained or the 5s shutdown cap):
-                                    // nothing more will be processed.
-                                    // Waiting on a frozen snapshot would
-                                    // just burn the budget.
-                                    0
-                                } else {
-                                    rx.borrow().observe()
-                                }
-                            },
-                            crate::shutdown::FLUSH_QUIET_PERIOD,
-                            budget,
-                        )
-                        .await;
-                    })
-                }));
+            cdr_flush_rx = Some(manager.flush_state());
             let handle = crate::utils::spawn(async move {
                 manager.serve().await;
             });
             *app_state.callrecord_handle.lock().await = Some(handle);
+        }
+
+        // Register one joint post-drain flush hook covering both the
+        // call-record manager and the async S3 recording uploader: settled
+        // only when BOTH queues are empty and neither has a batch/upload in
+        // flight for the quiet window. Observing them jointly eliminates the
+        // registration-order race (CallRecordManager feeds RecordingUploadManager)
+        // and keeps idle shutdown to a single ~2s quiet window instead of ~4s.
+        if cdr_flush_rx.is_some() || upload_flush_rx.is_some() {
+            app_state.artifact_flush.register(Arc::new(move |budget| {
+                let mut cdr_rx = cdr_flush_rx.clone();
+                let mut upload_rx = upload_flush_rx.clone();
+                Box::pin(async move {
+                    // Snapshot the current watch versions before polling so
+                    // any subsequent `0 -> 1 -> 0` burst that completes
+                    // between 250ms polls still flips `has_changed() == Ok(true)`
+                    // and resets the quiet window instead of being missed.
+                    if let Some(rx) = cdr_rx.as_mut() {
+                        let _ = rx.borrow_and_update();
+                    }
+                    if let Some(rx) = upload_rx.as_mut() {
+                        let _ = rx.borrow_and_update();
+                    }
+                    let observe_rx =
+                        |rx: &mut Option<tokio::sync::watch::Receiver<crate::callrecord::FlushState>>| {
+                            match rx.as_mut() {
+                                None => 0,
+                                Some(rx) => match rx.has_changed() {
+                                    Err(_) => 0,
+                                    Ok(true) => rx.borrow_and_update().observe().max(1),
+                                    Ok(false) => rx.borrow().observe(),
+                                },
+                            }
+                        };
+                    crate::shutdown::wait_quiet(
+                        || observe_rx(&mut cdr_rx) + observe_rx(&mut upload_rx),
+                        crate::shutdown::FLUSH_QUIET_PERIOD,
+                        budget,
+                    )
+                    .await;
+                })
+            }));
         }
 
         // Start RWI webhook handler if configured.
