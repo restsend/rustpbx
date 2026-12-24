@@ -2913,27 +2913,17 @@ pub(crate) async fn update_security_settings(
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RwiSettingsPayload {
-    enabled: Option<bool>,
     max_connections: Option<usize>,
     max_calls_per_connection: Option<usize>,
     orphan_hold_secs: Option<u32>,
     originate_rate_limit: Option<usize>,
     tokens: Option<Vec<RwiTokenPayload>>,
-    contexts: Option<Vec<RwiContextPayload>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 struct RwiTokenPayload {
     token: String,
     scopes: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct RwiContextPayload {
-    name: String,
-    no_answer_timeout_secs: Option<u32>,
-    no_answer_action: Option<String>,
-    no_answer_transfer_target: Option<String>,
 }
 
 pub(crate) async fn update_rwi_settings(
@@ -2960,11 +2950,6 @@ pub(crate) async fn update_rwi_settings(
 
     // Update [rwi] section
     let rwi_table = ensure_table_mut(&mut doc, "rwi");
-
-    if let Some(enabled) = payload.enabled {
-        rwi_table.insert("enabled", value(enabled));
-        modified = true;
-    }
 
     if let Some(max_connections) = payload.max_connections {
         rwi_table.insert("max_connections", value(max_connections as i64));
@@ -3001,24 +2986,6 @@ pub(crate) async fn update_rwi_settings(
             return json_error(StatusCode::BAD_REQUEST, "Invalid RWI tokens payload");
         };
         rwi_table["tokens"] = tokens_item;
-        modified = true;
-    }
-
-    // Update contexts
-    if let Some(contexts) = payload.contexts {
-        #[derive(Serialize)]
-        struct RwiContextsToml {
-            contexts: Vec<RwiContextPayload>,
-        }
-        let wrapper = RwiContextsToml { contexts };
-        let item = match serialize_to_item(&wrapper, "RWI contexts") {
-            Ok(item) => item,
-            Err(resp) => return resp,
-        };
-        let Some(contexts_item) = item.as_table().and_then(|t| t.get("contexts").cloned()) else {
-            return json_error(StatusCode::BAD_REQUEST, "Invalid RWI contexts payload");
-        };
-        rwi_table["contexts"] = contexts_item;
         modified = true;
     }
 

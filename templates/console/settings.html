@@ -1318,19 +1318,8 @@
                                     </div>
                                 </div>
 
-                                <!-- Media recording toggle -->
-                                <div class="flex items-center gap-3 border-t border-slate-200 pt-4">
-                                    <input type="checkbox" id="sf_media_recording" x-model="sipflowDraft.media_recording_enabled"
-                                        :disabled="sipflowProcessing"
-                                        class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500">
-                                    <div>
-                                        <label for="sf_media_recording" class="text-sm font-semibold text-slate-700">Enable media recording</label>
-                                        <p class="text-[11px] text-slate-400">Capture RTP audio alongside SIP signalling. Disable for signalling-only mode.</p>
-                                    </div>
-                                </div>
-
                                 <!-- S3 upload after recording -->
-                                <div class="space-y-3">
+                                <div class="space-y-3 border-t border-slate-200 pt-4">
                                     <div class="flex items-center gap-3">
                                         <input type="checkbox" id="sf_s3_upload" x-model="sipflowDraft.s3_upload_enabled"
                                             :disabled="sipflowProcessing"
@@ -2226,14 +2215,6 @@
 
                         <form @submit.prevent="saveRwiSettings()" class="mt-6 space-y-6">
                             <div class="space-y-4">
-                                <div class="flex items-center gap-3">
-                                    <input type="checkbox" id="rwi_enabled" x-model="rwiDraft.enabled"
-                                        class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500">
-                                    <label for="rwi_enabled" class="text-sm font-medium text-slate-700">
-                                        {{ "settings_page.rwi_enabled" | t }}
-                                    </label>
-                                </div>
-
                                 <div
                                     class="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
                                     <p>{{ "settings_page.rwi_endpoint_desc" | t }}</p>
@@ -2327,7 +2308,7 @@
                                                     "settings_page.rwi_scopes" | t }}</label>
                                                 <div class="mt-1 space-y-2">
                                                     <template
-                                                        x-for="scope in ['call.control', 'queue.control', 'supervisor.control', 'media.stream', 'record.control']"
+                                                        x-for="scope in ['call.control', 'queue.control', 'supervisor.control', 'media.control', 'record.control']"
                                                         :key="scope">
                                                         <label class="flex items-center gap-2 text-sm text-slate-700">
                                                             <input type="checkbox"
@@ -2356,89 +2337,6 @@
                             </template>
                             <div x-show="rwiDraft.tokens.length === 0" class="text-center py-4 text-sm text-slate-500">
                                 {{ "settings_page.rwi_no_tokens" | t }}
-                            </div>
-                        </div>
-
-                        <div class="mt-4 flex justify-end">
-                            <button type="button" @click="saveRwiSettings()"
-                                class="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-400 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
-                                :disabled="rwiProcessing">
-                                <span x-text="rwiProcessing ? tt('common.saving') : tt('common.save_changes')"></span>
-                            </button>
-                        </div>
-                    </div>
-
-                    <!-- Contexts Section -->
-                    <div class="rounded-xl bg-white p-6 shadow-sm ring-1 ring-black/5">
-                        <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-                            <div>
-                                <h2 class="text-base font-semibold text-slate-900">{{ "settings_page.rwi_contexts" | t
-                                    }}</h2>
-                                <p class="text-xs text-slate-500">{{ "settings_page.rwi_contexts_desc" | t }}</p>
-                            </div>
-                            <button type="button" @click="addRwiContext()"
-                                class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50">
-                                <svg class="h-3 w-3" viewBox="0 0 20 20" fill="none" stroke="currentColor"
-                                    stroke-width="2">
-                                    <path stroke-linecap="round" stroke-linejoin="round" d="M10 5v10M5 10h10" />
-                                </svg>
-                                {{ "common.add" | t }}
-                            </button>
-                        </div>
-
-                        <div class="mt-4 space-y-4">
-                            <template x-for="(ctx, index) in rwiDraft.contexts" :key="index">
-                                <div class="rounded-lg border border-slate-200 p-4">
-                                    <div class="flex items-start justify-between gap-4">
-                                        <div class="flex-1 space-y-3">
-                                            <div>
-                                                <label class="block text-xs font-medium text-slate-500">{{
-                                                    "settings_page.rwi_context_name" | t }}</label>
-                                                <input type="text" x-model="ctx.name"
-                                                    class="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
-                                                    placeholder="ivr_bot">
-                                            </div>
-                                            <div class="grid grid-cols-2 gap-3">
-                                                <div>
-                                                    <label class="block text-xs font-medium text-slate-500">{{
-                                                        "settings_page.rwi_no_answer_timeout" | t }}</label>
-                                                    <input type="number" x-model.number="ctx.no_answer_timeout_secs"
-                                                        class="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500">
-                                                </div>
-                                                <div>
-                                                    <label class="block text-xs font-medium text-slate-500">{{
-                                                        "settings_page.rwi_no_answer_action" | t }}</label>
-                                                    <select x-model="ctx.no_answer_action"
-                                                        class="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500">
-                                                        <option value="">--</option>
-                                                        <option value="hangup">hangup</option>
-                                                        <option value="transfer">transfer</option>
-                                                        <option value="play_tone">play_tone</option>
-                                                    </select>
-                                                </div>
-                                            </div>
-                                            <div x-show="ctx.no_answer_action === 'transfer'">
-                                                <label class="block text-xs font-medium text-slate-500">{{
-                                                    "settings_page.rwi_transfer_target" | t }}</label>
-                                                <input type="text" x-model="ctx.no_answer_transfer_target"
-                                                    class="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
-                                                    placeholder="sip:voicemail@local">
-                                            </div>
-                                        </div>
-                                        <button type="button" @click="removeRwiContext(index)"
-                                            class="mt-6 rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-rose-500">
-                                            <svg class="h-4 w-4" viewBox="0 0 20 20" fill="none" stroke="currentColor"
-                                                stroke-width="2">
-                                                <path stroke-linecap="round" stroke-linejoin="round"
-                                                    d="M6 6l8 8M14 6l-8 8" />
-                                            </svg>
-                                        </button>
-                                    </div>
-                                </div>
-                            </template>
-                            <div x-show="rwiDraft.contexts.length === 0"
-                                class="text-center py-4 text-sm text-slate-500">
-                                {{ "settings_page.rwi_no_contexts" | t }}
                             </div>
                         </div>
 
@@ -3470,14 +3368,12 @@
             recordingMode: 'sipflow',
             sipflowDraft: {
                 backend_type: 'none',
-                dir_root: '',
-                dir_subdirs: 'hourly',
                 local_root: '',
+                local_subdirs: 'daily',
                 local_flush_count: 1000,
                 local_flush_interval_secs: 5,
                 remote_nodes: [{ udp: '', http: '' }],
                 remote_timeout_secs: 10,
-                media_recording_enabled: true,
                 s3_upload_enabled: false,
                 s3_upload_media: true,
                 s3_upload_signaling: true,
@@ -3525,14 +3421,11 @@
             security: {},
             rwi: {},
             rwiDraft: {
-                enabled: false,
-                listen: '0.0.0.0:8088',
                 max_connections: 2000,
                 max_calls_per_connection: 200,
                 orphan_hold_secs: 30,
                 originate_rate_limit: 10,
                 tokens: [],
-                contexts: [],
             },
             rwiProcessing: false,
             clusterDraft: { peers: [] },
@@ -3699,9 +3592,8 @@
                 this.security.acl_rules = this.formatAclRules(this.acl.active_rules);
 
                 // Initialize RWI settings
-                this.rwi = data.rwi || { enabled: false, max_connections: 2000, max_calls_per_connection: 200, orphan_hold_secs: 30, originate_rate_limit: 10, tokens: [], contexts: [] };
+                this.rwi = data.rwi || { max_connections: 2000, max_calls_per_connection: 200, orphan_hold_secs: 30, originate_rate_limit: 10, tokens: [] };
                 this.rwiDraft = {
-                    enabled: this.rwi.enabled || false,
                     max_connections: this.rwi.max_connections || 2000,
                     max_calls_per_connection: this.rwi.max_calls_per_connection || 200,
                     orphan_hold_secs: this.rwi.orphan_hold_secs || 30,
@@ -3710,7 +3602,6 @@
                         token: t.token || '',
                         scopes: t.scopes || []
                     })),
-                    contexts: this.rwi.contexts || [],
                 };
 
                 const storageMeta = this.server.storage || {};
@@ -6136,8 +6027,6 @@
                     callrecord_s3_access_key: '',
                     callrecord_s3_secret_key: '',
                     callrecord_s3_root: crConfig?.root || '',
-                    callrecord_s3_with_media: !!crConfig?.with_media,
-                    callrecord_s3_keep_media_copy: !!crConfig?.keep_media_copy,
                     recording_enabled: !!recording?.enabled,
                     recording_auto_start: recording?.auto_start !== undefined ? !!recording.auto_start : true,
                     recording_force_file: !!recording?.force_file,
@@ -6394,8 +6283,6 @@
                         secret_key: s3SecretKey,
                         endpoint: this.normalizeOptionalString(this.storageDraft.callrecord_s3_endpoint),
                         root: this.normalizeOptionalString(this.storageDraft.callrecord_s3_root),
-                        with_media: !!this.storageDraft.callrecord_s3_with_media,
-                        keep_media_copy: !!this.storageDraft.callrecord_s3_keep_media_copy,
                     };
                 }
                 const body = {
@@ -6491,8 +6378,7 @@
                     // Remote backend
                     remote_nodes: remoteNodes,
                     remote_timeout_secs: backendType === 'remote' ? (config.timeout_secs || 10) : 10,
-                    // Media & S3 upload
-                    media_recording_enabled: config.media_recording_enabled !== false,
+                    // S3 upload
                     s3_upload_enabled: !!upload,
                     s3_upload_media: upload?.media !== false,
                     s3_upload_signaling: upload?.signaling !== false,
@@ -6811,24 +6697,11 @@
             removeRwiToken(index) {
                 this.rwiDraft.tokens.splice(index, 1);
             },
-            addRwiContext() {
-                this.rwiDraft.contexts.push({
-                    name: '',
-                    no_answer_timeout_secs: null,
-                    no_answer_action: '',
-                    no_answer_transfer_target: ''
-                });
-            },
-            removeRwiContext(index) {
-                this.rwiDraft.contexts.splice(index, 1);
-            },
             async saveRwiSettings() {
                 if (this.rwiProcessing) {
                     return;
                 }
                 const body = {
-                    enabled: this.rwiDraft.enabled,
-                    listen: this.rwiDraft.listen,
                     max_connections: this.rwiDraft.max_connections,
                     max_calls_per_connection: this.rwiDraft.max_calls_per_connection,
                     orphan_hold_secs: this.rwiDraft.orphan_hold_secs,
@@ -6836,12 +6709,6 @@
                     tokens: this.rwiDraft.tokens.filter(t => t.token.trim()).map(t => ({
                         token: t.token,
                         scopes: t.scopes || []
-                    })),
-                    contexts: this.rwiDraft.contexts.filter(c => c.name.trim()).map(c => ({
-                        name: c.name,
-                        no_answer_timeout_secs: c.no_answer_timeout_secs,
-                        no_answer_action: c.no_answer_action || null,
-                        no_answer_transfer_target: c.no_answer_transfer_target || null
                     })),
                 };
                 this.rwiProcessing = true;
