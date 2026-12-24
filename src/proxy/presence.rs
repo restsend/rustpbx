@@ -1430,14 +1430,23 @@ impl ProxyModule for PresenceModule {
                     tokio::select! {
                         _ = cancel_locator.cancelled() => break,
                         res = rx.recv() => {
-                            if let Ok(event) = res {
-                                let pruned = manager.handle_locator_event(event, &source).await;
-                                for id in pruned {
-                                    dialog_layer.remove_dialog(&id);
+                            match res {
+                                Ok(event) => {
+                                    let pruned = manager.handle_locator_event(event, &source).await;
+                                    for id in pruned {
+                                        dialog_layer.remove_dialog(&id);
+                                    }
                                 }
-                            } else {
-                                // channel closed; exit gracefully
-                                break;
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    tracing::warn!(
+                                        "presence locator listener lagged, missed {} locator events",
+                                        n
+                                    );
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    // channel closed; exit gracefully
+                                    break;
+                                }
                             }
                         }
                     }

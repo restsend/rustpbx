@@ -715,15 +715,21 @@ impl MediaBridge {
                 loop {
                     tokio::select! {
                         _ = crossing_cancel.cancelled() => break,
-                        ev = rx_a.recv() => if let Ok(ev) = ev {
-                            if ev.direction == PacketDirection::Ingress {
+                        ev = rx_a.recv() => match ev {
+                            Ok(ev) if ev.direction == PacketDirection::Ingress => {
                                 let _ = lb_x.send_dtmf(&ev.digit.to_string()).await;
                             }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
                         },
-                        ev = rx_b.recv() => if let Ok(ev) = ev {
-                            if ev.direction == PacketDirection::Ingress {
+                        ev = rx_b.recv() => match ev {
+                            Ok(ev) if ev.direction == PacketDirection::Ingress => {
                                 let _ = la_x.send_dtmf(&ev.digit.to_string()).await;
                             }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
                         },
                     }
                 }
