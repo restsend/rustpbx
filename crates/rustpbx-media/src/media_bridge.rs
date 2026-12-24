@@ -2701,7 +2701,18 @@ fn wire_rtcp_sender_forward(
                         ReceiverReport, RtcpPacket,
                     };
 
-                    let Ok(packet) = packet else { break };
+                    let packet = match packet {
+                        Ok(packet) => packet,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            debug!(
+                                skipped,
+                                kind = ?kind,
+                                "RTCP forwarder lagged behind broadcast channel; continuing"
+                            );
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     // The number space in an audio NACK belongs to the
                     // downstream sender. Resolve each number through the RTP
                     // rewrite history that produced it - a hole inside a

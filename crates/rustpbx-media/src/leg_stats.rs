@@ -353,7 +353,8 @@ pub fn spawn_rtcp_listener(
                         clock_rate,
                     );
                 }
-                Err(_) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => {}
             }
         }
