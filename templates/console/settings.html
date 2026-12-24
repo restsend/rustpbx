@@ -1768,21 +1768,15 @@
                 <div class="rounded-xl bg-white p-6 shadow-sm ring-1 ring-black/5">
                     <div>
                         <h3 class="text-sm font-semibold text-slate-800">Recorder storage paths</h3>
-                        <p class="text-xs text-slate-500">Manage local audio recorder output and media cache paths.</p>
+                        <p class="text-xs text-slate-500">Manage local audio recorder output path and format.</p>
                     </div>
                     <form class="mt-4 space-y-4" @submit.prevent="saveStorageSettings">
-                        <div>
-                            <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Recorder root path</label>
-                            <input type="text" x-model="storageDraft.recorder_path" :disabled="storageProcessing"
-                                class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
-                                placeholder="/tmp/recorder" />
-                        </div>
                         <div class="grid gap-4 md:grid-cols-2">
                             <div>
-                                <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Media cache path</label>
-                                <input type="text" x-model="storageDraft.media_cache_path" :disabled="storageProcessing"
+                                <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Recorder root path</label>
+                                <input type="text" x-model="storageDraft.recorder_path" :disabled="storageProcessing"
                                     class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
-                                    placeholder="/tmp/mediacache" />
+                                    placeholder="/tmp/recorder" />
                             </div>
                             <div>
                                 <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Recorder format</label>
@@ -2146,18 +2140,6 @@
                                         <input type="number" min="64" x-model.number="securityDraft.session_state_channel_capacity" :disabled="securityProcessing"
                                             class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
                                         <p class="mt-0.5 text-xs text-slate-400">SipSession state channel (per-session, default 256)</p>
-                                    </div>
-                                    <div>
-                                        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Media engine cmd channel</label>
-                                        <input type="number" min="128" x-model.number="securityDraft.media_cmd_channel_capacity" :disabled="securityProcessing"
-                                            class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
-                                        <p class="mt-0.5 text-xs text-slate-400">MediaEngine command channel (global, default 512)</p>
-                                    </div>
-                                    <div>
-                                        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Media engine event channel</label>
-                                        <input type="number" min="128" x-model.number="securityDraft.media_event_channel_capacity" :disabled="securityProcessing"
-                                            class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
-                                        <p class="mt-0.5 text-xs text-slate-400">MediaEngine event broadcast channel (global, default 1024)</p>
                                     </div>
                                 </div>
                             </div>
@@ -3449,7 +3431,6 @@
             storageDraft: {
                 recorder_path: '',
                 recorder_format: 'wav',
-                media_cache_path: '',
                 callrecord_mode: 'database',
                 callrecord_root: '',
                 recording_enabled: false,
@@ -3517,8 +3498,6 @@
                 emergency_trunk: '',
                 session_cmd_channel_capacity: 256,
                 session_state_channel_capacity: 256,
-                media_cmd_channel_capacity: 512,
-                media_event_channel_capacity: 1024,
             },
             securityProcessing: false,
             pendingReload: false,
@@ -6113,7 +6092,6 @@
                 const meta = this.server?.storage || {};
                 const recorderPath = meta?.recorder_path || '';
                 const recorderFormat = (meta?.recorder_format || 'wav').toString();
-                const mediaCache = meta?.media_cache_path || '';
 
                 const recording = meta?.recording || this.recordingPolicy || {};
                 const normalizeList = (list) => Array.isArray(list) ? list.join('\n') : '';
@@ -6149,7 +6127,6 @@
                 this.storageDraft = {
                     recorder_path: recorderPath,
                     recorder_format: recorderFormat || 'wav',
-                    media_cache_path: mediaCache,
                     callrecord_mode: crType,
                     callrecord_root: crConfig?.root || '',
                     callrecord_s3_vendor: crConfig?.vendor || 'aws',
@@ -6423,7 +6400,6 @@
                 }
                 const body = {
                     recorder_path: this.normalizeOptionalString(this.storageDraft.recorder_path),
-                    media_cache_path: this.normalizeOptionalString(this.storageDraft.media_cache_path),
                     recorder_format: recorderFormat,
                     recording_policy: recordingPayload,
                     callrecord: callrecordPayload,
@@ -6766,8 +6742,6 @@
                 this.securityDraft.emergency_trunk = emg.emergency_trunk || '';
                 this.securityDraft.session_cmd_channel_capacity = p.session_cmd_channel_capacity ?? 256;
                 this.securityDraft.session_state_channel_capacity = p.session_state_channel_capacity ?? 256;
-                this.securityDraft.media_cmd_channel_capacity = p.media_cmd_channel_capacity ?? 512;
-                this.securityDraft.media_event_channel_capacity = p.media_event_channel_capacity ?? 1024;
             },
             resetSecurityDraft() {
                 this.initSecurityDraft();
@@ -6785,8 +6759,6 @@
                     dos_scan_block_duration_secs: Number(this.securityDraft.dos_scan_block_duration_secs),
                     session_cmd_channel_capacity: Number(this.securityDraft.session_cmd_channel_capacity),
                     session_state_channel_capacity: Number(this.securityDraft.session_state_channel_capacity),
-                    media_cmd_channel_capacity: Number(this.securityDraft.media_cmd_channel_capacity),
-                    media_event_channel_capacity: Number(this.securityDraft.media_event_channel_capacity),
                     uri_max_length: Number(this.securityDraft.uri_max_length),
                     uri_reject_malformed: this.securityDraft.uri_reject_malformed,
                     emergency: {

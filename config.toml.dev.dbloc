@@ -136,7 +136,6 @@ ensure_user = true
 #session_timer = true
 #session_expires = 10
 # audio_codecs = ["pcma","pcmu","g722","dtmf"]
-codec_strategy = "quality"
 # ACL rules
 acl_rules = ["allow all", "deny all"]
 acl_files = ["config/acl/*.toml"]
