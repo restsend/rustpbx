@@ -113,6 +113,8 @@ pub struct DtmfEvent {
 pub(crate) struct TapStats {
     pub ingress_packets: u64,
     pub egress_packets: u64,
+    pub video_ingress_packets: u64,
+    pub video_egress_packets: u64,
     pub recording_queue_drops: u64,
     /// Video-queue drops (recorded while video capture is enabled).
     pub video_queue_drops: u64,
@@ -168,10 +170,12 @@ impl AudioPacketSamples {
 pub struct IngressTap {
     // ── stats (lock-free) ────────────────────────────────────────────────
     ingress_packets: AtomicU64,
+    video_ingress_packets: AtomicU64,
     unknown_pt_packets: AtomicU64,
     unknown_pt: AtomicU8,
     unknown_pt_ssrc: AtomicU64,
     egress_packets: AtomicU64,
+    video_egress_packets: AtomicU64,
     audio_packet_samples_enabled: AtomicBool,
     audio_packet_samples: Mutex<Option<AudioPacketSamples>>,
     /// Whether to keep populating `ingress_ssrc_pts` on the hot path. The map
@@ -262,10 +266,12 @@ impl IngressTap {
         };
         let tap = Arc::new(Self {
             ingress_packets: AtomicU64::new(0),
+            video_ingress_packets: AtomicU64::new(0),
             unknown_pt_packets: AtomicU64::new(0),
             unknown_pt: AtomicU8::new(0),
             unknown_pt_ssrc: AtomicU64::new(0),
             egress_packets: AtomicU64::new(0),
+            video_egress_packets: AtomicU64::new(0),
             audio_packet_samples_enabled: AtomicBool::new(false),
             audio_packet_samples: Mutex::new(None),
             track_ingress_ssrc_pts: AtomicBool::new(true),
@@ -403,6 +409,8 @@ impl IngressTap {
         TapStats {
             ingress_packets: self.ingress_packets.load(Ordering::Relaxed),
             egress_packets: self.egress_packets.load(Ordering::Relaxed),
+            video_ingress_packets: self.video_ingress_packets.load(Ordering::Relaxed),
+            video_egress_packets: self.video_egress_packets.load(Ordering::Relaxed),
             recording_queue_drops: self
                 .recorder_sender
                 .as_ref()
@@ -465,14 +473,26 @@ impl IngressTap {
         packet: &RtpPacket,
         peer_addr: std::net::SocketAddr,
     ) {
+        let pt = packet.header.payload_type;
+        // Count video (primary + RTX) separately only when the payload type
+        // does not collide with negotiated audio/DTMF — non-BUNDLE plain-RTP
+        // peers (e.g. Linphone) can reuse the same dynamic PT for audio and
+        // video on separate ports, and audio packets must never be subtracted
+        // out as video.
+        let is_video_only = (self.video_pt_mask.contains(pt)
+            || self.video_rtx_pt_mask.contains(pt))
+            && !self.audio_pt_mask.contains(pt)
+            && !self.dtmf_pt_mask.contains(pt);
         match direction {
             PacketDirection::Ingress => {
                 self.ingress_packets.fetch_add(1, Ordering::Relaxed);
+                if is_video_only {
+                    self.video_ingress_packets.fetch_add(1, Ordering::Relaxed);
+                }
                 // Carrier codec passthrough detector: an ingress payload type
                 // outside the negotiated audio/DTMF set cannot be decoded by
                 // the peer or the recorder (e.g. VOS3000 answering PCMU but
                 // passing G.729 through as a dynamic PT after connect).
-                let pt = packet.header.payload_type;
                 if !self.audio_pt_mask.contains(pt)
                     && !self.dtmf_pt_mask.contains(pt)
                     && !self.video_pt_mask.contains(pt)
@@ -506,6 +526,9 @@ impl IngressTap {
             }
             PacketDirection::Egress => {
                 self.egress_packets.fetch_add(1, Ordering::Relaxed);
+                if is_video_only {
+                    self.video_egress_packets.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
 
@@ -677,10 +700,27 @@ mod tests {
 
         let s = tap.stats();
         assert_eq!(s.ingress_packets, 4);
+        assert_eq!(s.video_ingress_packets, 2);
         assert_eq!(s.unknown_pt_packets, 1);
         assert_eq!(s.unknown_pt, 105);
         assert_eq!(s.unknown_pt_ssrc, 3003);
         assert_eq!(s.negotiated_pts, "96,97,110,111,126");
+    }
+
+    #[test]
+    fn video_packet_counters_ignore_non_bundle_pt_shared_with_audio() {
+        // Non-BUNDLE SIP peer reusing PT 96 for both Opus audio and H.264 video:
+        // shared PT must not be subtracted out as video-only.
+        let tap = IngressTap::new(8, vec![96], None);
+        tap.set_recording_profile(video_profile(96));
+        tap.on_ingress(&make_packet(96, 1, 960, 1001, vec![1u8; 80]), test_addr());
+        tap.on_egress(&make_packet(96, 1, 960, 1002, vec![1u8; 80]), test_addr());
+
+        let s = tap.stats();
+        assert_eq!(s.ingress_packets, 1);
+        assert_eq!(s.egress_packets, 1);
+        assert_eq!(s.video_ingress_packets, 0);
+        assert_eq!(s.video_egress_packets, 0);
     }
 
     /// The RTCP relay looks up the peer's real sender SSRC via the ingress

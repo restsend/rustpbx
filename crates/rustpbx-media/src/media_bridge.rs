@@ -635,9 +635,10 @@ impl MediaBridge {
             if let Some(old) = self.dtmf_crossing_cancel.take() {
                 old.cancel();
             }
-            // Video PLI/FIR forwarding needs the peer's real ingress SSRC even
-            // for RTP↔RTP. Audio-only RTP↔RTP can still skip this per-packet map.
-            let needs_ssrc_pt_tracking = video_match.is_some() || has_webrtc_leg;
+            // Video PLI/FIR forwarding and audio/video InboundRtp stats
+            // disambiguation need the peer's real ingress SSRC whenever either
+            // leg carries video or WebRTC. Audio-only RTP↔RTP skips this map.
+            let needs_ssrc_pt_tracking = !pa.video.is_empty() || !pb.video.is_empty() || has_webrtc_leg;
             la.ingress_tap()
                 .set_track_ingress_ssrc_pts(needs_ssrc_pt_tracking);
             lb.ingress_tap()
@@ -1336,6 +1337,7 @@ struct IngressQualityWindow {
 
 #[derive(Debug, Clone)]
 struct IngressSample {
+    kind: MediaKind,
     ssrc: u32,
     clock_rate: u32,
     received: u64,
@@ -1349,6 +1351,8 @@ struct LegSample {
     audio_packet_samples: Option<crate::ingress_tap::AudioPacketSamples>,
     ingress: u64,
     egress: u64,
+    video_ingress: u64,
+    video_egress: u64,
     transport_rx: u64,
     transport_tx: u64,
     jitter_us: u64,
@@ -1358,8 +1362,16 @@ struct LegSample {
     unknown_pt: u64,
     unknown_pt_val: u8,
     negotiated_pts: String,
-    ingress_quality: Option<IngressSample>,
+    ingress_streams: Vec<IngressSample>,
     ingress_recovery: Option<std::time::Instant>,
+}
+
+impl LegSample {
+    fn audio_ingress(&self) -> Option<&IngressSample> {
+        self.ingress_streams
+            .iter()
+            .find(|sample| sample.kind == MediaKind::Audio)
+    }
 }
 
 fn sample_leg_counters(leg: &crate::leg::LegInner) -> LegSample {
@@ -1377,10 +1389,12 @@ fn sample_leg_counters(leg: &crate::leg::LegInner) -> LegSample {
         .sum();
     LegSample {
         audio_packet_samples: tap.audio_packet_samples,
-        ingress_quality: None,
+        ingress_streams: Vec::new(),
         ingress_recovery: None,
         ingress: tap.ingress_packets,
         egress: tap.egress_packets,
+        video_ingress: tap.video_ingress_packets,
+        video_egress: tap.video_egress_packets,
         unknown_pt: tap.unknown_pt_packets,
         unknown_pt_val: tap.unknown_pt,
         negotiated_pts: tap.negotiated_pts.clone(),
@@ -1395,11 +1409,84 @@ fn sample_leg_counters(leg: &crate::leg::LegInner) -> LegSample {
     }
 }
 
+/// Collect all `InboundRtp` entries from `pc.get_stats()`, classifying the
+/// audio stream vs video stream(s) so each gets its own clock rate and
+/// `HashMap` iteration order in rustrtc cannot poison audio jitter with a
+/// 90 kHz video SSRC.
+fn collect_inbound_samples(
+    entries: &[rustrtc::stats::StatsEntry],
+    audio_clock_rate: u32,
+    video_clock_rate: u32,
+    audio_ssrc: Option<u32>,
+    is_video_ssrc: impl Fn(u32) -> bool,
+) -> Vec<IngressSample> {
+    struct RawInbound {
+        ssrc: u32,
+        received: u64,
+        lost: i64,
+        jitter: Option<f64>,
+    }
+
+    let raw: Vec<RawInbound> = entries
+        .iter()
+        .filter(|entry| entry.kind == rustrtc::stats::StatsKind::InboundRtp)
+        .filter_map(|entry| {
+            Some(RawInbound {
+                ssrc: entry.values.get("ssrc")?.as_u64()? as u32,
+                received: entry.values.get("packetsReceived")?.as_u64()?,
+                lost: entry.values.get("packetsLost")?.as_i64()?,
+                jitter: entry.values.get("jitter").and_then(|v| v.as_f64()),
+            })
+        })
+        .collect();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+
+    // Identify the single audio SSRC deterministically: prefer the exact SSRC
+    // seen on the audio PT; otherwise exclude known video-only SSRCs and pick
+    // the lowest remaining SSRC so HashMap rehash never causes stream resets.
+    let chosen_audio_ssrc = audio_ssrc
+        .filter(|target| raw.iter().any(|r| r.ssrc == *target))
+        .or_else(|| {
+            raw.iter()
+                .filter(|r| !is_video_ssrc(r.ssrc))
+                .map(|r| r.ssrc)
+                .min()
+        });
+
+    let video_clock = if video_clock_rate != 0 {
+        video_clock_rate
+    } else {
+        90_000
+    };
+    raw.into_iter()
+        .map(|r| {
+            let is_audio = chosen_audio_ssrc == Some(r.ssrc);
+            let (kind, clock_rate) = if is_audio {
+                (MediaKind::Audio, audio_clock_rate)
+            } else {
+                (MediaKind::Video, video_clock)
+            };
+            IngressSample {
+                kind,
+                ssrc: r.ssrc,
+                clock_rate,
+                received: r.received,
+                lost: r.lost,
+                jitter_ms: (r.received > 1 && clock_rate != 0)
+                    .then(|| r.jitter.map(|j| j * 1000.0 / clock_rate as f64))
+                    .flatten(),
+            }
+        })
+        .collect()
+}
+
 /// Inbound quality sampling: the PC stats round-trip is the only async part.
 /// Always run for the bridge sampler — the 5s health loss figure is derived
 /// from the sequence counters it yields, even when quality logging is off.
 async fn sample_leg(leg: &crate::leg::LegInner, _quality: bool) -> LegSample {
-    let mut ingress_quality = None;
+    let mut ingress_streams = Vec::new();
     {
         let has_audio_receiver = leg
             .pc()
@@ -1407,32 +1494,43 @@ async fn sample_leg(leg: &crate::leg::LegInner, _quality: bool) -> LegSample {
             .into_iter()
             .any(|transceiver| transceiver.kind() == MediaKind::Audio && transceiver.receiver().is_some());
         if has_audio_receiver
-            && let Some(codec) = leg.negotiated().and_then(|profile| profile.audio)
+            && let Some(profile) = leg.negotiated()
+            && let Some(codec) = profile.audio.as_ref()
         {
             if codec.clock_rate != 0 {
                 match leg.pc().get_stats().await {
                     Ok(report) => {
-                        ingress_quality = report
-                            .entries
+                        let video_clock_rate = profile
+                            .video
+                            .first()
+                            .map(|v| v.clock_rate)
+                            .unwrap_or(90_000);
+                        let video_pts: Vec<u8> = profile
+                            .video
                             .iter()
-                            // InboundRtp reports the remote sender SSRC: our
-                            // receiver's `ssrc()` is the local media SSRC and
-                            // never matches the inbound stream. There is
-                            // exactly one audio InboundRtp stream per leg.
-                            .find(|entry| entry.kind == rustrtc::stats::StatsKind::InboundRtp)
-                            .and_then(|entry| {
-                                let received = entry.values.get("packetsReceived")?.as_u64()?;
-                                Some(IngressSample {
-                                    ssrc: entry.values.get("ssrc")?.as_u64()? as u32,
-                                    clock_rate: codec.clock_rate,
-                                    received,
-                                    lost: entry.values.get("packetsLost")?.as_i64()?,
-                                    jitter_ms: (received > 1).then_some(
-                                        entry.values.get("jitter")?.as_f64()? * 1000.0
-                                            / codec.clock_rate as f64,
-                                    ),
-                                })
-                            });
+                            .flat_map(|v| {
+                                std::iter::once(v.payload_type).chain(v.rtx_payload_type)
+                            })
+                            .collect();
+                        let audio_pt_unique = !video_pts.contains(&codec.payload_type);
+                        let tap = leg.ingress_tap();
+                        let audio_ssrc = audio_pt_unique
+                            .then(|| tap.ingress_ssrc_for_pts(&[codec.payload_type]))
+                            .flatten();
+                        let video_only_pts: Vec<u8> = video_pts
+                            .into_iter()
+                            .filter(|pt| *pt != codec.payload_type && !profile.dtmf_pts().contains(pt))
+                            .collect();
+                        ingress_streams = collect_inbound_samples(
+                            &report.entries,
+                            codec.clock_rate,
+                            video_clock_rate,
+                            audio_ssrc,
+                            |ssrc| {
+                                !video_only_pts.is_empty()
+                                    && tap.has_ingress_ssrc_for_pts(ssrc, &video_only_pts)
+                            },
+                        );
                     }
                     Err(error) => {
                         warn!(leg_id = %leg.id(), %error, "failed to sample inbound media quality")
@@ -1442,7 +1540,7 @@ async fn sample_leg(leg: &crate::leg::LegInner, _quality: bool) -> LegSample {
         }
     }
     LegSample {
-        ingress_quality,
+        ingress_streams,
         ..sample_leg_counters(leg)
     }
 }
@@ -1452,6 +1550,8 @@ async fn sample_leg(leg: &crate::leg::LegInner, _quality: bool) -> LegSample {
 struct LegSampleDelta {
     ingress: u64,
     egress: u64,
+    video_ingress: u64,
+    video_egress: u64,
     transport_rx: u64,
     transport_tx: u64,
     /// Inbound packets the window should have carried (sequence-number span).
@@ -1464,25 +1564,64 @@ struct LegSampleDelta {
     unknown_pt: u64,
 }
 
-/// Inbound `(expected, lost)` for the window from the receiver's
-/// sequence-number counters. Both counters cover the same span, so the ratio
-/// is exact whatever the sampling cadence — unlike the remote Sender Report
-/// packet count, whose randomized interval never lines up with our window.
-/// A missing previous sample or a new SSRC starts a fresh stream: the
-/// cumulative counters are themselves the window. Late packets can lower the
-/// cumulative loss; that window reports none.
-fn ingress_loss_delta(cur: Option<&IngressSample>, prev: Option<&IngressSample>) -> (u64, u64) {
-    let Some(cur) = cur else {
-        return (0, 0);
-    };
-    let (received, lost) = match prev {
-        Some(prev) if prev.ssrc == cur.ssrc && cur.received >= prev.received => {
-            (cur.received - prev.received, cur.lost - prev.lost)
-        }
-        _ => (cur.received, cur.lost),
-    };
-    let lost = lost.max(0) as u64;
-    (received + lost, lost)
+impl LegSampleDelta {
+    fn audio_ingress(&self) -> u64 {
+        self.ingress.saturating_sub(self.video_ingress)
+    }
+
+    fn audio_egress(&self) -> u64 {
+        self.egress.saturating_sub(self.video_egress)
+    }
+}
+
+/// Compute internal relay drops for one 5s health window.
+///
+/// When both legs relayed video across the entire window, compare combined
+/// audio + video ingress vs peer egress so drops in either stream surface.
+/// When video was not relayed (asymmetric audio-only leg, codec mismatch, or a
+/// mid-window video toggle), compare audio-only packets so intentionally
+/// unrelayed video packets do not produce false `rx_idrop` spikes.
+fn relay_internal_drops(
+    da: &LegSampleDelta,
+    db: &LegSampleDelta,
+    relay_mode: bool,
+    video_relayed_full_window: bool,
+) -> u64 {
+    if !relay_mode {
+        return 0;
+    }
+    if video_relayed_full_window {
+        da.ingress.saturating_sub(db.egress) + db.ingress.saturating_sub(da.egress)
+    } else {
+        da.audio_ingress().saturating_sub(db.audio_egress())
+            + db.audio_ingress().saturating_sub(da.audio_egress())
+    }
+}
+
+/// Inbound `(expected, lost)` for the window summed across all `InboundRtp`
+/// streams on a leg (audio + video), matched by SSRC across consecutive ticks.
+/// Both counters cover the same sequence span, so the ratio is exact whatever
+/// the sampling cadence — unlike the remote Sender Report packet count, whose
+/// randomized interval never lines up with our window. A missing previous
+/// sample or a new SSRC starts a fresh stream: the cumulative counters are
+/// themselves the window. Late packets can lower the cumulative loss; that
+/// window reports none.
+fn ingress_loss_delta(cur: &[IngressSample], prev: &[IngressSample]) -> (u64, u64) {
+    let mut expected_total = 0u64;
+    let mut lost_total = 0u64;
+    for stream in cur {
+        let prev_stream = prev.iter().find(|p| p.ssrc == stream.ssrc);
+        let (received, lost) = match prev_stream {
+            Some(p) if stream.received >= p.received => {
+                (stream.received - p.received, stream.lost - p.lost)
+            }
+            _ => (stream.received, stream.lost),
+        };
+        let lost = lost.max(0) as u64;
+        expected_total += received + lost;
+        lost_total += lost;
+    }
+    (expected_total, lost_total)
 }
 
 /// True for the FIRST health tick of a bridge: `prev` is still `None`, so
@@ -1502,14 +1641,14 @@ fn leg_delta(cur: Option<&LegSample>, prev: Option<&LegSample>) -> LegSampleDelt
     let Some(cur) = cur else {
         return LegSampleDelta::default();
     };
-    let (rx_expected, rx_lost) = ingress_loss_delta(
-        cur.ingress_quality.as_ref(),
-        prev.and_then(|prev| prev.ingress_quality.as_ref()),
-    );
+    let prev_streams = prev.map(|p| p.ingress_streams.as_slice()).unwrap_or(&[]);
+    let (rx_expected, rx_lost) = ingress_loss_delta(&cur.ingress_streams, prev_streams);
     let prev = prev.cloned().unwrap_or_default();
     LegSampleDelta {
         ingress: cur.ingress.saturating_sub(prev.ingress),
         egress: cur.egress.saturating_sub(prev.egress),
+        video_ingress: cur.video_ingress.saturating_sub(prev.video_ingress),
+        video_egress: cur.video_egress.saturating_sub(prev.video_egress),
         transport_rx: cur.transport_rx.saturating_sub(prev.transport_rx),
         transport_tx: cur.transport_tx.saturating_sub(prev.transport_tx),
         rx_expected,
@@ -1603,7 +1742,7 @@ fn emit_quality_window(
                 counter_resets: summary.counter_resets,
                 egress_report: egress,
                 ingress_report: current
-                    .and_then(|sample| sample.ingress_quality.as_ref())
+                    .and_then(|sample| sample.audio_ingress())
                     .map(|sample| IngressQualityWindow {
                         ssrc: sample.ssrc,
                         clock_rate: sample.clock_rate,
@@ -1860,8 +1999,8 @@ impl QualitySampler {
                         .filter(|at| {
                             now.duration_since(*at) < Duration::from_millis(self.config.window_ms)
                         });
-                let ingress = current.and_then(|sample| sample.ingress_quality.as_ref());
-                let previous_ingress = previous.and_then(|sample| sample.ingress_quality.as_ref());
+                let ingress = current.and_then(|sample| sample.audio_ingress());
+                let previous_ingress = previous.and_then(|sample| sample.audio_ingress());
                 let same_stream = ingress.zip(previous_ingress).filter(|(current, previous)| {
                     current.ssrc == previous.ssrc
                         && current.clock_rate == previous.clock_rate
@@ -1958,7 +2097,7 @@ impl QualitySampler {
                 }
                 if let Some(sample) = if side == 0 { sa.as_mut() } else { sb.as_mut() } {
                     sample.ingress_recovery = recovery;
-                    if sample.ingress_quality.is_some() {
+                    if sample.audio_ingress().is_some() {
                         self.last_known[side] = Some(sample.clone());
                     }
                 }
@@ -1973,7 +2112,7 @@ impl QualitySampler {
         let samples = if finishing {
             [0, 1].map(|side| {
                 samples[side]
-                    .filter(|sample| sample.ingress_quality.is_some())
+                    .filter(|sample| sample.audio_ingress().is_some())
                     .or(self.last_known[side].as_ref())
                     .or(samples[side])
             })
@@ -2067,11 +2206,12 @@ impl LegQualitySampler {
         }
         let mut sample = sample_leg_counters(leg);
         // Retain already measured receiver metadata without counting it as a new RTCP/RTP report.
-        sample.ingress_quality = self
+        sample.ingress_streams = self
             .state
             .sample_a
             .as_ref()
-            .and_then(|previous| previous.ingress_quality.clone());
+            .map(|previous| previous.ingress_streams.clone())
+            .unwrap_or_default();
         let now = std::time::Instant::now();
         self.state
             .observe(now, Some(leg), None, Some(sample), None, false, true);
@@ -2105,6 +2245,7 @@ fn spawn_bridge_stats_task(
         let mut quality = QualitySampler::new(session_id.clone(), config.clone(), false);
         let mut prev_a: Option<LegSample> = None;
         let mut prev_b: Option<LegSample> = None;
+        let mut prev_video_relayed = false;
         // First/last inbound-RTP observations per side (for
         // first_rx_after_s / ms_since_last_rx in the health snapshot).
         let mut first_rx: (Option<std::time::Instant>, Option<std::time::Instant>) = (None, None);
@@ -2189,6 +2330,18 @@ fn spawn_bridge_stats_task(
                 (Some(a), Some(b)) => a.egress_is_relay() && b.egress_is_relay(),
                 _ => false,
             };
+            let video_relayed = match (la.as_ref(), lb.as_ref()) {
+                (Some(a), Some(b)) => match (a.negotiated(), b.negotiated()) {
+                    (Some(pa), Some(pb)) => {
+                        crate::negotiate::MediaNegotiator::find_common_video_codec(
+                            &pa.video, &pb.video,
+                        )
+                        .is_some()
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
 
             // ── rx bucket (system received) ──
             let rx_packets_d = da.transport_rx + db.transport_rx;
@@ -2197,13 +2350,8 @@ fn spawn_bridge_stats_task(
             // Internal drops: received on one leg but not emitted on the
             // peer leg (rustrtc mpsc/SPSC saturation, relay stall, ...).
             // Relay-only (see `relay_mode`).
-            let rx_idrop_d = if relay_mode {
-                let dir_ab_drop = da.ingress.saturating_sub(db.egress);
-                let dir_ba_drop = db.ingress.saturating_sub(da.egress);
-                dir_ab_drop + dir_ba_drop
-            } else {
-                0
-            };
+            let rx_idrop_d =
+                relay_internal_drops(&da, &db, relay_mode, video_relayed && prev_video_relayed);
 
             // ── tx bucket (system sent) ──
             let tx_packets_d = da.egress + db.egress;
@@ -2354,6 +2502,7 @@ fn spawn_bridge_stats_task(
 
             prev_a = sa;
             prev_b = sb;
+            prev_video_relayed = video_relayed;
         }
     });
 }
@@ -2825,33 +2974,140 @@ mod tests {
     use crate::negotiate::CodecInfo;
 
     fn ingress_sample(ssrc: u32, received: u64, lost: i64) -> IngressSample {
-        IngressSample { ssrc, clock_rate: 8000, received, lost, jitter_ms: None }
+        IngressSample { kind: MediaKind::Audio, ssrc, clock_rate: 8000, received, lost, jitter_ms: None }
     }
 
     /// The window loss comes from the receiver's own sequence counters, so a
     /// loss-free stream reports zero however the remote RTCP timing falls.
     #[test]
     fn ingress_loss_delta_uses_sequence_counters() {
-        let prev = ingress_sample(7, 1000, 0);
-        assert_eq!(ingress_loss_delta(Some(&ingress_sample(7, 1250, 0)), Some(&prev)), (250, 0));
-        assert_eq!(ingress_loss_delta(Some(&ingress_sample(7, 1245, 5)), Some(&prev)), (250, 5));
+        let prev = [ingress_sample(7, 1000, 0)];
+        assert_eq!(ingress_loss_delta(&[ingress_sample(7, 1250, 0)], &prev), (250, 0));
+        assert_eq!(ingress_loss_delta(&[ingress_sample(7, 1245, 5)], &prev), (250, 5));
     }
 
     #[test]
     fn ingress_loss_delta_fresh_stream_uses_cumulative_counters() {
         // First sample: the cumulative counters are the window.
-        assert_eq!(ingress_loss_delta(Some(&ingress_sample(7, 500, 2)), None), (502, 2));
+        assert_eq!(ingress_loss_delta(&[ingress_sample(7, 500, 2)], &[]), (502, 2));
         // New SSRC: the old stream's counters do not apply.
-        let prev = ingress_sample(7, 5000, 40);
-        assert_eq!(ingress_loss_delta(Some(&ingress_sample(9, 100, 1)), Some(&prev)), (101, 1));
-        assert_eq!(ingress_loss_delta(None, Some(&prev)), (0, 0));
+        let prev = [ingress_sample(7, 5000, 40)];
+        assert_eq!(ingress_loss_delta(&[ingress_sample(9, 100, 1)], &prev), (101, 1));
+        assert_eq!(ingress_loss_delta(&[], &prev), (0, 0));
     }
 
     /// Late packets lower the cumulative loss; that window reports none.
     #[test]
     fn ingress_loss_delta_late_recovery_reports_no_loss() {
-        let prev = ingress_sample(7, 1000, 10);
-        assert_eq!(ingress_loss_delta(Some(&ingress_sample(7, 1250, 4)), Some(&prev)), (250, 0));
+        let prev = [ingress_sample(7, 1000, 10)];
+        assert_eq!(ingress_loss_delta(&[ingress_sample(7, 1250, 4)], &prev), (250, 0));
+    }
+
+    #[test]
+    fn collect_inbound_samples_classifies_audio_and_video_regardless_of_order() {
+        use rustrtc::stats::{StatsEntry, StatsId, StatsKind};
+        let video = StatsEntry::new(StatsId::new("inbound-rtp-2002"), StatsKind::InboundRtp)
+            .with_value("ssrc", serde_json::json!(2002u32))
+            .with_value("packetsReceived", serde_json::json!(400u64))
+            .with_value("jitter", serde_json::json!(900u32)) // 10ms at 90kHz (would be 112.5ms at 8kHz!)
+            .with_value("packetsLost", serde_json::json!(50i64));
+        let audio = StatsEntry::new(StatsId::new("inbound-rtp-1001"), StatsKind::InboundRtp)
+            .with_value("ssrc", serde_json::json!(1001u32))
+            .with_value("packetsReceived", serde_json::json!(250u64))
+            .with_value("jitter", serde_json::json!(16u32)) // 2ms at 8kHz
+            .with_value("packetsLost", serde_json::json!(0i64));
+
+        // Video listed FIRST (simulating arbitrary HashMap iteration order):
+        // audio gets 8 kHz jitter, video gets 90 kHz jitter.
+        let streams = collect_inbound_samples(
+            &[video.clone(), audio.clone()],
+            8000,
+            90_000,
+            Some(1001),
+            |ssrc| ssrc == 2002,
+        );
+        let picked_audio = streams.iter().find(|s| s.kind == MediaKind::Audio).expect("audio");
+        let picked_video = streams.iter().find(|s| s.kind == MediaKind::Video).expect("video");
+        assert_eq!(picked_audio.ssrc, 1001);
+        assert_eq!(picked_audio.clock_rate, 8000);
+        assert_eq!(picked_audio.jitter_ms, Some(2.0));
+        assert_eq!(picked_video.ssrc, 2002);
+        assert_eq!(picked_video.clock_rate, 90_000);
+        assert_eq!(picked_video.jitter_ms, Some(10.0));
+
+        // Even without explicit audio_ssrc, excluding known video SSRC picks audio.
+        let streams_fallback = collect_inbound_samples(
+            &[video.clone(), audio],
+            8000,
+            90_000,
+            None,
+            |ssrc| ssrc == 2002,
+        );
+        assert_eq!(
+            streams_fallback.iter().find(|s| s.kind == MediaKind::Audio).map(|s| s.ssrc),
+            Some(1001),
+        );
+
+        // If only a video SSRC exists so far, it is classified as Video, never Audio.
+        let video_only = collect_inbound_samples(&[video], 8000, 90_000, None, |ssrc| ssrc == 2002);
+        assert!(video_only.iter().all(|s| s.kind == MediaKind::Video));
+    }
+
+    #[test]
+    fn ingress_loss_delta_sums_audio_and_video_streams() {
+        let prev = vec![
+            IngressSample { kind: MediaKind::Audio, ssrc: 1001, clock_rate: 8000, received: 250, lost: 0, jitter_ms: None },
+            IngressSample { kind: MediaKind::Video, ssrc: 2002, clock_rate: 90_000, received: 300, lost: 10, jitter_ms: None },
+        ];
+        // Reversed order on next tick; audio clean, video lost 3 more packets.
+        let cur = vec![
+            IngressSample { kind: MediaKind::Video, ssrc: 2002, clock_rate: 90_000, received: 600, lost: 13, jitter_ms: None },
+            IngressSample { kind: MediaKind::Audio, ssrc: 1001, clock_rate: 8000, received: 500, lost: 0, jitter_ms: None },
+        ];
+        assert_eq!(ingress_loss_delta(&cur, &prev), (250 + 303, 3));
+    }
+
+    #[test]
+    fn relay_internal_drops_handles_asymmetric_video_and_real_drops() {
+        // Leg A (SIP) turned video OFF (audio-only 250 pkts); Leg B (WebRTC)
+        // still sends 250 audio + 1130 video = 1380 ingress.
+        let da = LegSampleDelta {
+            ingress: 250,
+            egress: 250,
+            video_ingress: 0,
+            video_egress: 0,
+            ..Default::default()
+        };
+        let db = LegSampleDelta {
+            ingress: 1380,
+            egress: 250,
+            video_ingress: 1130,
+            video_egress: 0,
+            ..Default::default()
+        };
+        // Video not relayed → unrelayed video is ignored, no false rx_idrop.
+        assert_eq!(relay_internal_drops(&da, &db, true, false), 0);
+
+        // Real audio drop while video is OFF must still be reported.
+        let da_audio_drop = LegSampleDelta { egress: 230, ..da.clone() };
+        assert_eq!(relay_internal_drops(&da_audio_drop, &db, true, false), 20);
+
+        // When video IS relayed across the full window, video drops ARE reported.
+        let da_vid_relayed = LegSampleDelta {
+            ingress: 500,
+            egress: 1300,
+            video_ingress: 250,
+            video_egress: 1050,
+            ..Default::default()
+        };
+        let db_vid_relayed = LegSampleDelta {
+            ingress: 1380,
+            egress: 500,
+            video_ingress: 1130,
+            video_egress: 250,
+            ..Default::default()
+        };
+        assert_eq!(relay_internal_drops(&da_vid_relayed, &db_vid_relayed, true, true), 80);
     }
 
     /// Leak regression for the spawned monitors (they are no longer visible
@@ -2941,6 +3197,8 @@ mod tests {
             audio_packet_samples: None,
             ingress: 3787,
             egress: 7607,
+            video_ingress: 0,
+            video_egress: 0,
             transport_rx: 3787,
             transport_tx: 7607,
             jitter_us: 0,
@@ -2950,7 +3208,7 @@ mod tests {
             unknown_pt: 0,
             unknown_pt_val: 0,
             negotiated_pts: String::new(),
-            ingress_quality: None,
+            ingress_streams: Vec::new(),
             ingress_recovery: None,
         };
         assert!(is_baseline_health_tick(None, Some(&sample)));
@@ -3358,7 +3616,7 @@ mod tests {
                         let values = leg.pc().get_stats().await.unwrap().entries.into_iter().find(|entry|
                             entry.kind == rustrtc::stats::StatsKind::InboundRtp
                             && entry.values["ssrc"].as_u64() == Some(receiver.ssrc() as u64)).unwrap().values;
-                        assert!(sample_leg(&leg, true).await.ingress_quality.is_some(), "live RTC stats must reach the quality sampler: {values:?}");
+                        assert!(sample_leg(&leg, true).await.audio_ingress().is_some(), "live RTC stats must reach the quality sampler: {values:?}");
                         let clock_rate = leg.negotiated().unwrap().audio.unwrap().clock_rate;
                         expected.lock().unwrap().insert(leg.id().to_string(),
                             (clock_rate, values["jitter"].as_f64().unwrap() * 1000.0 / clock_rate as f64));
