@@ -220,6 +220,10 @@ impl SipSession {
                         ).await;
                     }
                 }
+            } else if let Some(party) =
+                Self::replaced_consult_answered_party(&self.server, replaces).await
+            {
+                refer_to = Self::retarget_refer_to_user(&refer_to, &party.endpoint_user);
             }
             return self
                 .handle_refer_replaces(&dialog_id, replaces, &refer_to)
