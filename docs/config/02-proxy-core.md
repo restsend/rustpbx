@@ -492,7 +492,7 @@ numbers = ["110", "119", "120", "122", "911", "999"]
 emergency_trunk = "sip:emergency@sbc.example.com"
 ```
 
-- A call matches only if the whole dialled number is in `numbers`. `0112` or an
+- A call matches only if the whole dialled number is in `numbers`. `0110` or an
   extension such as `6120` does not match.
 - `numbers` applies before extensions: an extension whose number is in the list
   can no longer be dialled.

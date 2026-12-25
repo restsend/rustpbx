@@ -64,7 +64,7 @@ impl DialplanInspector for EmergencyInspector {
 
         // Whole number only: "030 23125112" or extension 6120 merely contain an
         // emergency number and must keep their normal route.
-        if cfg.numbers.contains(&callee) {
+        if !callee.is_empty() && cfg.numbers.contains(&callee) {
             info!(
                 "Emergency call detected: callee={}, routing to trunk {}",
                 callee, cfg.emergency_trunk
@@ -222,11 +222,7 @@ mod tests {
     async fn redirected_to(cfg: Option<EmergencyConfig>, callee: &str) -> Option<String> {
         let inspector = EmergencyInspector::new(cfg);
         let req = emg_request(callee);
-        let dp = Dialplan::new(
-            "s".into(),
-            req.clone(),
-            crate::call::DialDirection::Outbound,
-        );
+        let dp = Dialplan::new("s".into(), req.clone(), DialDirection::Outbound);
         let verdict = inspector
             .inspect_dialplan(dp, &Default::default(), &req)
             .await;
@@ -305,9 +301,10 @@ mod tests {
                 "{callee:?}"
             );
         }
-        // A stray empty entry used to match every call.
+        // A stray empty entry used to match every call, and must not match an empty callee either.
         let cfg = make_cfg(true, &[""], "sip:emg@pbx.com");
-        assert_eq!(redirected_to(cfg, "1001").await, None);
+        assert_eq!(redirected_to(cfg.clone(), "1001").await, None);
+        assert_eq!(redirected_to(cfg, "").await, None);
     }
 
     #[tokio::test]
