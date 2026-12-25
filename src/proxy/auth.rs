@@ -399,6 +399,8 @@ impl ProxyModule for AuthModule {
         if tx.original.method != rsipstack::sip::Method::Invite
             && tx.original.method != rsipstack::sip::Method::Register
             && !presence_result
+            && !super::text_rooms::requires_authentication(&tx.original)
+            && !super::message_webhook::requires_authentication(&self.server, &tx.original).await
         {
             return Ok(ProxyAction::Continue);
         }
