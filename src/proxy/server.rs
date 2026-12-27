@@ -2465,6 +2465,28 @@ impl SipServerInner {
         if let Some(ref policy) = new_proxy.recording {
             crate::callrecord::recording_upload::RecordingUploadRuntime::validate_policy(policy)?;
         }
+        let security = config.security.clone().unwrap_or_default();
+        crate::security::BanStore::validate_security_config(&security).map_err(|e| anyhow!("{e}"))?;
+
+        let security_changed = if let Some(bans) = self.bans.as_ref() {
+            let old_cfg = bans.config_snapshot();
+            let old_hook = bans.webhook_url_snapshot();
+            let old_sig = format!("{:?}|{:?}", old_cfg, old_hook);
+            let mail = config.mail.as_ref().and_then(|mail_config| {
+                crate::mail::transport_from_config(Some(mail_config))
+                    .map(|transport| (transport, mail_config.to.clone()))
+            });
+            bans.apply_config(&security, mail)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let new_sig = format!(
+                "{:?}|{:?}",
+                security.bans, security.alerts.webhook_url
+            );
+            old_sig != new_sig
+        } else {
+            false
+        };
 
         let old_proxy = self.proxy_config.load();
         let new_arc = Arc::new(new_proxy.clone());
@@ -2553,6 +2575,9 @@ impl SipServerInner {
             || old.dos_scan_block_duration_secs != new_proxy.dos_scan_block_duration_secs
         {
             parts.push("dos".to_string());
+        }
+        if security_changed {
+            parts.push("security".to_string());
         }
         if old.session_timer != new_proxy.session_timer
             || old.session_timer_always != new_proxy.session_timer_always

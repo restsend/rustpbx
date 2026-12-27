@@ -1317,6 +1317,15 @@ pub struct SecurityConfig {
     pub alerts: AlertsConfig,
 }
 
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            bans: BanConfig::default(),
+            alerts: AlertsConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BanConfig {
     #[serde(default = "default_true")]
@@ -1329,6 +1338,15 @@ pub struct BanConfig {
     pub ban_durations_secs: Vec<u64>,
     #[serde(default)]
     pub protected_cidrs: Vec<String>,
+    /// An unauthenticated 401/407 challenge whose Call-ID never completes a
+    /// successful authenticated retry within this window counts as one auth
+    /// failure. `0` disables unauthenticated-challenge accounting.
+    #[serde(default = "default_challenge_settle_secs")]
+    pub challenge_settle_secs: u64,
+    /// Periodic DB reconcile interval for cluster-wide ban state. `0` disables
+    /// the background reconcile task.
+    #[serde(default = "default_reconcile_interval_secs")]
+    pub reconcile_interval_secs: u64,
 }
 
 impl Default for BanConfig {
@@ -1339,6 +1357,8 @@ impl Default for BanConfig {
             window_secs: default_ban_window_secs(),
             ban_durations_secs: default_ban_durations(),
             protected_cidrs: Vec::new(),
+            challenge_settle_secs: default_challenge_settle_secs(),
+            reconcile_interval_secs: default_reconcile_interval_secs(),
         }
     }
 }
@@ -1353,6 +1373,14 @@ fn default_ban_window_secs() -> u64 {
 
 fn default_ban_durations() -> Vec<u64> {
     vec![3600, 86400, 604800]
+}
+
+fn default_challenge_settle_secs() -> u64 {
+    15
+}
+
+fn default_reconcile_interval_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]

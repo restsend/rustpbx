@@ -432,6 +432,8 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
     let mut console_meta = JsonValue::Null;
 
     let mut proxy_stats_value = JsonValue::Null;
+    let mut security_value = serde_json::to_value(crate::config::SecurityConfig::default())
+        .unwrap_or(JsonValue::Null);
 
     if let Some(app_state) = state.app_state() {
         let config_arc = app_state.config().clone();
@@ -454,6 +456,10 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
         }
 
         let config = loaded_config.as_ref().unwrap_or(config_arc.as_ref());
+        security_value = serde_json::to_value(
+            config.security.clone().unwrap_or_default(),
+        )
+        .unwrap_or(JsonValue::Null);
 
         let uptime_duration = now - app_state.uptime;
         let uptime_seconds = uptime_duration.num_seconds().max(0);
@@ -719,6 +725,7 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
 
     data.insert("platform".to_string(), platform);
     data.insert("proxy".to_string(), proxy);
+    data.insert("security".to_string(), security_value);
     data.insert("config".to_string(), config_meta);
     data.insert("acl".to_string(), acl);
     data.insert("stats".to_string(), stats);
@@ -1858,6 +1865,16 @@ pub(crate) struct SecuritySettingsPayload {
     // Channel capacities
     session_cmd_channel_capacity: Option<usize>,
     session_state_channel_capacity: Option<usize>,
+    // Security bans / challenge flood
+    bans_enabled: Option<bool>,
+    ban_max_failures: Option<u32>,
+    ban_window_secs: Option<u64>,
+    ban_durations_secs: Option<String>,
+    protected_cidrs: Option<String>,
+    challenge_settle_secs: Option<u64>,
+    reconcile_interval_secs: Option<u64>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    alerts_webhook_url: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2863,11 +2880,111 @@ pub(crate) async fn update_security_settings(
         }
     }
 
+    let has_security_update = payload.bans_enabled.is_some()
+        || payload.ban_max_failures.is_some()
+        || payload.ban_window_secs.is_some()
+        || payload.ban_durations_secs.is_some()
+        || payload.protected_cidrs.is_some()
+        || payload.challenge_settle_secs.is_some()
+        || payload.reconcile_interval_secs.is_some()
+        || payload.alerts_webhook_url.is_some();
+    if has_security_update {
+        let sec_table = ensure_table_mut(&mut doc, "security");
+        if sec_table
+            .get("bans")
+            .map(|item| !item.is_table())
+            .unwrap_or(true)
+        {
+            sec_table.insert("bans", Item::Table(Table::new()));
+        }
+        if sec_table
+            .get("alerts")
+            .map(|item| !item.is_table())
+            .unwrap_or(true)
+        {
+            sec_table.insert("alerts", Item::Table(Table::new()));
+        }
+        let bans_table = sec_table
+            .get_mut("bans")
+            .and_then(Item::as_table_mut)
+            .expect("bans table");
+        if let Some(enabled) = payload.bans_enabled {
+            bans_table["enabled"] = value(enabled);
+            modified = true;
+        }
+        if let Some(max_failures) = payload.ban_max_failures {
+            bans_table["max_failures"] = value(max_failures as i64);
+            modified = true;
+        }
+        if let Some(window_secs) = payload.ban_window_secs {
+            bans_table["window_secs"] = value(window_secs as i64);
+            modified = true;
+        }
+        if let Some(durations_raw) = payload.ban_durations_secs.as_ref() {
+            let mut durations = Vec::new();
+            for part in durations_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match part.parse::<u64>() {
+                    Ok(v) => durations.push(v),
+                    Err(_) => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            format!("Invalid ban duration: {part}"),
+                        );
+                    }
+                }
+            }
+            let mut array = Array::new();
+            for d in durations {
+                array.push(d as i64);
+            }
+            bans_table["ban_durations_secs"] = Item::Value(Value::Array(array));
+            modified = true;
+        }
+        if let Some(cidrs_raw) = payload.protected_cidrs.as_ref() {
+            let cidrs: Vec<String> = cidrs_raw
+                .split(|c| c == ',' || c == '\n')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            set_string_array(bans_table, "protected_cidrs", cidrs);
+            modified = true;
+        }
+        if let Some(settle) = payload.challenge_settle_secs {
+            bans_table["challenge_settle_secs"] = value(settle as i64);
+            modified = true;
+        }
+        if let Some(reconcile) = payload.reconcile_interval_secs {
+            bans_table["reconcile_interval_secs"] = value(reconcile as i64);
+            modified = true;
+        }
+        if let Some(webhook_opt) = payload.alerts_webhook_url.as_ref() {
+            let alerts_table = sec_table
+                .get_mut("alerts")
+                .and_then(Item::as_table_mut)
+                .expect("alerts table");
+            match webhook_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(url) => {
+                    alerts_table["webhook_url"] = value(url);
+                }
+                None => {
+                    alerts_table.remove("webhook_url");
+                }
+            }
+            modified = true;
+        }
+    }
+
     let doc_text = doc.to_string();
     let config = match parse_config_from_str(&doc_text) {
         Ok(cfg) => cfg,
         Err(resp) => return resp,
     };
+    if let Err(e) =
+        crate::security::BanStore::validate_security_config(&config.security.clone().unwrap_or_default())
+    {
+        return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
 
     if modified && let Err(resp) = persist_document(&config_path, doc_text) {
         return resp;
@@ -2900,12 +3017,32 @@ pub(crate) async fn update_security_settings(
         state.mark_pending_reload(ReloadTarget::Platform);
     }
 
+    let mut synced = false;
+    let mut peers: Vec<crate::handler::ami::PeerReloadResult> = Vec::new();
+    #[cfg(feature = "commerce")]
+    if reload_applied
+        && has_security_update
+        && let Some(app_state) = state.app_state()
+    {
+        let payload = crate::handler::ami::PingReloadPayload {
+            trunks: false,
+            routes: false,
+            addons: Vec::new(),
+            sections: vec!["security".to_string()],
+        };
+        peers = crate::handler::ami::fanout_reload_to_peers(&app_state, &payload).await;
+        synced = true;
+    }
+
     Json(json!({
         "status": "ok",
         "requires_restart": !reload_applied,
         "message": reload_message,
+        "synced": synced,
+        "peers": peers,
         "security": {
             "acl_rules": acl_rules,
+            "bans_enabled": config.security.clone().unwrap_or_default().bans.enabled,
         }
     }))
     .into_response()
@@ -5692,4 +5829,131 @@ endpoint = "https://v2-isc.example.com"
             Some("agent")
         );
     }
+    #[tokio::test]
+    async fn security_ban_settings_are_default_on_hot_applied_and_validated() {
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let config = crate::config::Config {
+            database_url: "sqlite::memory:".into(),
+            ..Default::default()
+        };
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(config)
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let store = app
+            .sip_server()
+            .inner
+            .bans
+            .clone()
+            .expect("ban store must be enabled without [security]");
+        assert!(store.is_enabled());
+        assert_eq!(store.config_snapshot().max_failures, 5);
+        let state = setup_state().await;
+        state.set_app_state(Some(Arc::downgrade(&app)));
+
+        let payload: SecuritySettingsPayload = serde_json::from_value(json!({
+            "bans_enabled": true,
+            "ban_max_failures": 2,
+            "ban_window_secs": 120,
+            "ban_durations_secs": "60, 120",
+            "protected_cidrs": "10.0.0.0/8\n192.168.0.0/16",
+            "challenge_settle_secs": 3,
+            "reconcile_interval_secs": 0,
+            "alerts_webhook_url": "https://hooks.example.com/security"
+        }))
+        .unwrap();
+        let response = update_security_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(payload),
+        )
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "security save failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let saved = crate::config::Config::load(path.to_str().unwrap()).unwrap();
+        let sec = saved.security.expect("security section written");
+        assert_eq!(sec.bans.max_failures, 2);
+        assert_eq!(sec.bans.window_secs, 120);
+        assert_eq!(sec.bans.ban_durations_secs, vec![60, 120]);
+        assert_eq!(sec.bans.challenge_settle_secs, 3);
+        assert_eq!(sec.bans.reconcile_interval_secs, 0);
+        assert_eq!(
+            sec.bans.protected_cidrs,
+            vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()]
+        );
+        assert_eq!(
+            sec.alerts.webhook_url.as_deref(),
+            Some("https://hooks.example.com/security")
+        );
+        assert_eq!(store.config_snapshot().max_failures, 2);
+        assert_eq!(store.config_snapshot().challenge_settle_secs, 3);
+        assert_eq!(
+            store.webhook_url_snapshot().as_deref(),
+            Some("https://hooks.example.com/security")
+        );
+
+        // Hot disable immediately stops enforcement (existing ban rows kept).
+        let target: std::net::IpAddr = "203.0.113.77".parse().unwrap();
+        store.record_auth_failure(target, "u", "INVITE").await;
+        store.record_auth_failure(target, "u", "INVITE").await;
+        assert!(store.is_banned(&target));
+        let disable_payload: SecuritySettingsPayload =
+            serde_json::from_value(json!({"bans_enabled": false})).unwrap();
+        let response = update_security_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(disable_payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!store.is_enabled());
+        assert!(!store.is_banned(&target));
+        let saved = crate::config::Config::load(path.to_str().unwrap()).unwrap();
+        assert!(!saved.security.unwrap().bans.enabled);
+
+        // Invalid settings are rejected without touching disk or live state.
+        let invalid_payload: SecuritySettingsPayload =
+            serde_json::from_value(json!({"ban_max_failures": 0})).unwrap();
+        let response = update_security_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(invalid_payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let saved = crate::config::Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(saved.security.unwrap().bans.max_failures, 2);
+        assert_eq!(store.config_snapshot().max_failures, 2);
+
+        // Clearing the webhook leaves it unset on disk and live.
+        let clear_payload: SecuritySettingsPayload =
+            serde_json::from_value(json!({"alerts_webhook_url": null})).unwrap();
+        let response = update_security_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(clear_payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(store.webhook_url_snapshot().is_none());
+        let saved = crate::config::Config::load(path.to_str().unwrap()).unwrap();
+        assert!(saved.security.unwrap().alerts.webhook_url.is_none());
+    }
+
 }

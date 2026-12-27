@@ -2079,6 +2079,59 @@
                             <hr class="border-slate-200">
 
                             <div>
+                                <h3 class="text-sm font-semibold text-slate-800 mb-3">Authentication Bans & Challenge Flood Protection</h3>
+                                <div class="grid gap-3 sm:grid-cols-2">
+                                    <label class="flex items-center gap-2 text-sm text-slate-700">
+                                        <input type="checkbox" x-model="securityDraft.bans_enabled" :disabled="securityProcessing"
+                                            class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500">
+                                        <span>Enable auth-failure bans (hot-reload, cluster sync)</span>
+                                    </label>
+                                    <div>
+                                        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Failures before ban</label>
+                                        <input type="number" min="1" x-model.number="securityDraft.ban_max_failures" :disabled="securityProcessing"
+                                            class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Failure window (seconds)</label>
+                                        <input type="number" min="1" x-model.number="securityDraft.ban_window_secs" :disabled="securityProcessing"
+                                            class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Ban durations (seconds, escalating)</label>
+                                        <input type="text" x-model="securityDraft.ban_durations_secs" :disabled="securityProcessing"
+                                            class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
+                                            placeholder="3600, 86400, 604800">
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Unanswered challenge settle (seconds)</label>
+                                        <input type="number" min="0" x-model.number="securityDraft.challenge_settle_secs" :disabled="securityProcessing"
+                                            class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
+                                        <p class="mt-1 text-xs text-slate-400">0 disables counting unauthenticated 401/407 challenges as failures</p>
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Cluster reconcile interval (seconds)</label>
+                                        <input type="number" min="0" x-model.number="securityDraft.reconcile_interval_secs" :disabled="securityProcessing"
+                                            class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
+                                        <p class="mt-1 text-xs text-slate-400">0 disables the periodic DB reconcile task</p>
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Alert webhook URL</label>
+                                        <input type="text" x-model="securityDraft.alerts_webhook_url" :disabled="securityProcessing"
+                                            class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
+                                            placeholder="https://hooks.example.com/security">
+                                    </div>
+                                    <div class="sm:col-span-2">
+                                        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-400">Protected CIDRs (never banned, one per line)</label>
+                                        <textarea rows="3" x-model="securityDraft.protected_cidrs" :disabled="securityProcessing"
+                                            class="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
+                                            placeholder="10.0.0.0/8"></textarea>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <hr class="border-slate-200">
+
+                            <div>
                                 <h3 class="text-sm font-semibold text-slate-800 mb-3">DoS Protection</h3>
                                 <div class="grid gap-3 sm:grid-cols-2">
                                     <label class="flex items-center gap-2 text-sm text-slate-700">
@@ -3394,6 +3447,14 @@
                 emergency_trunk: '',
                 session_cmd_channel_capacity: 256,
                 session_state_channel_capacity: 256,
+                bans_enabled: true,
+                ban_max_failures: 5,
+                ban_window_secs: 600,
+                ban_durations_secs: '3600, 86400, 604800',
+                protected_cidrs: '',
+                challenge_settle_secs: 15,
+                reconcile_interval_secs: 30,
+                alerts_webhook_url: '',
             },
             securityProcessing: false,
             pendingReload: false,
@@ -3547,6 +3608,7 @@
                 }
                 this.amiEndpoint = options?.amiEndpoint || data.ami_endpoint || (data.proxy?.ami_path) || '/ami/v1';
                 this.platform = data.platform || {};
+                this.security = data.security || {};
                 this.proxyConfig = data.proxy || {};
                 if (!Array.isArray(this.proxyConfig.realms)) {
                     if (typeof this.proxyConfig.realms === 'string' && this.proxyConfig.realms.length) {
@@ -6628,6 +6690,20 @@
                 this.securityDraft.emergency_trunk = emg.emergency_trunk || '';
                 this.securityDraft.session_cmd_channel_capacity = p.session_cmd_channel_capacity ?? 256;
                 this.securityDraft.session_state_channel_capacity = p.session_state_channel_capacity ?? 256;
+                const sec = this.security || {};
+                const bans = sec.bans || {};
+                this.securityDraft.bans_enabled = bans.enabled ?? true;
+                this.securityDraft.ban_max_failures = bans.max_failures ?? 5;
+                this.securityDraft.ban_window_secs = bans.window_secs ?? 600;
+                this.securityDraft.ban_durations_secs = Array.isArray(bans.ban_durations_secs)
+                    ? bans.ban_durations_secs.join(', ')
+                    : (bans.ban_durations_secs ?? '3600, 86400, 604800');
+                this.securityDraft.protected_cidrs = Array.isArray(bans.protected_cidrs)
+                    ? bans.protected_cidrs.join('\n')
+                    : (bans.protected_cidrs ?? '');
+                this.securityDraft.challenge_settle_secs = bans.challenge_settle_secs ?? 15;
+                this.securityDraft.reconcile_interval_secs = bans.reconcile_interval_secs ?? 30;
+                this.securityDraft.alerts_webhook_url = sec.alerts?.webhook_url ?? '';
             },
             resetSecurityDraft() {
                 this.initSecurityDraft();
@@ -6652,6 +6728,14 @@
                         numbers: (this.securityDraft.emergency_numbers || '').split(',').map(s => s.trim()).filter(Boolean),
                         emergency_trunk: this.securityDraft.emergency_trunk || '',
                     },
+                    bans_enabled: this.securityDraft.bans_enabled,
+                    ban_max_failures: Number(this.securityDraft.ban_max_failures),
+                    ban_window_secs: Number(this.securityDraft.ban_window_secs),
+                    ban_durations_secs: this.securityDraft.ban_durations_secs,
+                    protected_cidrs: this.securityDraft.protected_cidrs,
+                    challenge_settle_secs: Number(this.securityDraft.challenge_settle_secs),
+                    reconcile_interval_secs: Number(this.securityDraft.reconcile_interval_secs),
+                    alerts_webhook_url: this.securityDraft.alerts_webhook_url,
                 };
                 this.securityProcessing = true;
                 try {

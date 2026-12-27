@@ -22,6 +22,7 @@
 
 use crate::app::AppState;
 use serde_json::json;
+use std::sync::Arc;
 
 /// How a section's changes take effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,7 @@ impl ReloadRegistry {
             Box::new(TrunksReload),
             Box::new(RoutesReload),
             Box::new(AclReload),
+            Box::new(SecurityReload),
         ];
         #[cfg(feature = "console")]
         handlers.push(Box::new(ConsoleAclReload));
@@ -292,6 +294,59 @@ impl ReloadHandler for ConsoleAclReload {
     }
 }
 
+
+struct SecurityReload;
+
+#[async_trait::async_trait]
+impl ReloadHandler for SecurityReload {
+    fn section(&self) -> ReloadSection {
+        ReloadSection {
+            id: "security",
+            display_name: "Security (auth-failure bans, challenge flood, alerts)",
+            class: ReloadClass::Hot,
+        }
+    }
+
+    async fn reload(&self, app: &AppState) -> Result<serde_json::Value, String> {
+        let some_path = app.config_path.clone();
+        let Some(path) = some_path else {
+            return Err("no configuration file path configured".to_string());
+        };
+        let config = crate::config::Config::load_async(&path)
+            .await
+            .map_err(|e| format!("Failed to load configuration: {e}"))?;
+        let security = config.security.clone().unwrap_or_default();
+        let mail = config.mail.as_ref().and_then(|mail_config| {
+            crate::mail::transport_from_config(Some(mail_config))
+                .map(|transport| (transport, mail_config.to.clone()))
+        });
+        let Some(bans) = app.sip_server().inner.bans.clone() else {
+            return Err("security ban store is not available".to_string());
+        };
+        bans.apply_config(&security, mail)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        Ok(ban_store_details(&bans).await)
+    }
+}
+
+async fn ban_store_details(
+    bans: &Arc<crate::security::BanStore>,
+) -> serde_json::Value {
+    let summary = bans.summary().await;
+    json!({
+        "enabled": summary.enabled,
+        "max_failures": summary.max_failures,
+        "window_secs": summary.window_secs,
+        "ban_durations_secs": summary.ban_durations_secs,
+        "challenge_settle_secs": summary.challenge_settle_secs,
+        "reconcile_interval_secs": summary.reconcile_interval_secs,
+        "protected_cidrs": summary.protected_cidrs,
+        "webhook_configured": summary.webhook_configured,
+        "active_bans": summary.active_bans,
+    })
+}
+
 struct RecordingReload;
 
 #[async_trait::async_trait]
@@ -458,6 +513,7 @@ mod tests {
         assert!(ids.contains(&"trunks"));
         assert!(ids.contains(&"routes"));
         assert!(ids.contains(&"acl"));
+        assert!(ids.contains(&"security"));
         assert!(ids.contains(&"recording"));
         assert!(ids.contains(&"platform"));
         for section in &sections {
@@ -481,18 +537,22 @@ mod tests {
                 "trunks".into(),
                 "routes".into(),
                 "acl".into(),
+                "security".into(),
                 "recording".into(),
                 "platform".into(),
                 "bogus".into(),
             ],
         )
         .await;
-        assert_eq!(results.len(), 6);
-        for result in &results[..5] {
+        assert_eq!(results.len(), 7);
+        for result in &results[..6] {
             assert!(result.is_ok(), "{} failed: {:?}", result.id, result.outcome);
         }
-        assert!(!results[5].is_ok());
-        assert_eq!(results[5].outcome.as_ref().unwrap_err(), "unknown reload section");
+        assert!(!results[6].is_ok());
+        assert_eq!(results[6].outcome.as_ref().unwrap_err(), "unknown reload section");
+        let security = &results[3];
+        assert_eq!(security.class, "hot");
+        assert_eq!(security.outcome.as_ref().unwrap()["enabled"], true);
 
         // Per-section detail shapes stay stable for the compat endpoints.
         let trunks = &results[0];

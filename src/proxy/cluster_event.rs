@@ -32,6 +32,8 @@ pub mod event_etags {
     /// Session user-data replication (business context rides every node so a
     /// call that migrates still enriches its events).
     pub const USER_DATA: &str = "user_data";
+    /// Security ban / release replication (console console-wide ban state).
+    pub const SECURITY_BAN: &str = "security_ban";
 }
 
 // ── Event source ────────────────────────────────────────────────────────────

@@ -144,6 +144,10 @@ pub fn ami_router(app_state: AppState) -> Router<AppState> {
             &format!("/cluster/event/{}", event_etags::USER_DATA),
             post(cluster_event_user_data),
         )
+        .route(
+            &format!("/cluster/event/{}", event_etags::SECURITY_BAN),
+            post(cluster_event_security_ban),
+        )
         // Owner-routed session user-data ops: a peer that does not host the
         // session forwards `PUT/GET /calls/active/{id}/userdata` here.
         .route("/cluster/set_userdata", post(cluster_set_userdata))
@@ -3056,6 +3060,17 @@ async fn cluster_event_user_data(
             0,
         ));
         hub.on_remote_user_data(msg, source).await;
+    }
+    StatusCode::OK.into_response()
+}
+
+async fn cluster_event_security_ban(
+    State(state): State<AppState>,
+    _client: ClientAddr,
+    Json(msg): Json<crate::security::SecurityEvent>,
+) -> Response {
+    if let Some(bans) = state.sip_server().inner.bans.clone() {
+        bans.apply_cluster_event(msg).await;
     }
     StatusCode::OK.into_response()
 }

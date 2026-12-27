@@ -1,14 +1,118 @@
 {% extends "console/layout.html" %}
 {% block title %}{{ "security_bans.title" | t }} · {{site_name|default('RustPBX')}}{% endblock %}
 {% block content %}
-<div class="p-6">
-    <div class="mx-auto max-w-5xl space-y-6">
-        <header class="space-y-1">
-            <h1 class="text-xl font-semibold text-slate-900">{{ "security_bans.title" | t }}</h1>
-            <p class="text-sm text-slate-500">{{ "security_bans.description" | t }}</p>
+<div class="p-6" id="security-bans-root" data-base-path="{{ base_path | safe }}">
+    <div class="mx-auto max-w-6xl space-y-6">
+        <header class="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+            <div class="space-y-1">
+                <h1 class="text-xl font-semibold text-slate-900">{{ "security_bans.title" | t }}</h1>
+                <p class="text-sm text-slate-500">{{ "security_bans.description" | t }}</p>
+            </div>
+            <div class="flex items-center gap-2 text-xs">
+                <span id="sb-live-badge" class="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 font-medium text-slate-600">
+                    <span class="h-1.5 w-1.5 rounded-full bg-slate-400"></span>
+                    <span id="sb-live-status">{{ "security_bans.connecting" | t }}</span>
+                </span>
+                <button type="button" id="sb-refresh-btn"
+                    class="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50">
+                    {{ "security_bans.refresh" | t }}
+                </button>
+            </div>
         </header>
 
-        <div class="overflow-hidden rounded-lg border border-slate-200 bg-white">
+        {% if summary %}
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div class="rounded-xl border border-slate-200 bg-white p-4">
+                <div class="text-xs font-medium uppercase tracking-wide text-slate-400">{{ "security_bans.protection" | t }}</div>
+                <div class="mt-1 flex items-center gap-2">
+                    <span id="sb-enabled-dot" class="h-2 w-2 rounded-full {{ 'bg-emerald-500' if summary.enabled else 'bg-rose-500' }}"></span>
+                    <span id="sb-enabled" class="text-sm font-semibold {{ 'text-emerald-700' if summary.enabled else 'text-rose-700' }}">{{ ("security_bans.enabled" if summary.enabled else "security_bans.disabled") | t }}</span>
+                </div>
+                <div class="mt-1 text-xs text-slate-500" id="sb-node">{{ "security_bans.node" | t }}: {{ summary.node_id }}</div>
+            </div>
+            <div class="rounded-xl border border-slate-200 bg-white p-4">
+                <div class="text-xs font-medium uppercase tracking-wide text-slate-400">{{ "security_bans.active_bans" | t }}</div>
+                <div id="sb-active-bans" class="mt-1 text-2xl font-semibold text-slate-900">{{ summary.active_bans }}</div>
+                <div class="mt-1 text-xs text-slate-500">
+                    {{ "security_bans.total_bans" | t }}: <span id="sb-total-bans">{{ summary.total_bans }}</span>
+                    · {{ "security_bans.released_bans" | t }}: <span id="sb-released-bans">{{ summary.released_bans }}</span>
+                </div>
+            </div>
+            <div class="rounded-xl border border-slate-200 bg-white p-4">
+                <div class="text-xs font-medium uppercase tracking-wide text-slate-400">{{ "security_bans.blocked_requests" | t }}</div>
+                <div id="sb-blocked-requests" class="mt-1 text-2xl font-semibold text-slate-900">{{ summary.stats.banned_requests_aborted_total }}</div>
+                <div class="mt-1 text-xs text-slate-500">
+                    {{ "security_bans.auth_failures" | t }}: <span id="sb-auth-failures">{{ summary.stats.auth_failures_total }}</span>
+                    · {{ "security_bans.bans_applied" | t }}: <span id="sb-bans-applied">{{ summary.stats.bans_applied_total }}</span>
+                </div>
+            </div>
+            <div class="rounded-xl border border-slate-200 bg-white p-4">
+                <div class="text-xs font-medium uppercase tracking-wide text-slate-400">{{ "security_bans.challenges" | t }}</div>
+                <div id="sb-challenges" class="mt-1 text-2xl font-semibold text-slate-900">{{ summary.stats.challenges_issued_total }}</div>
+                <div class="mt-1 text-xs text-slate-500">
+                    {{ "security_bans.unmatched_challenges" | t }}: <span id="sb-unmatched">{{ summary.stats.challenge_failures_total }}</span>
+                    · <span id="sb-challenge-rate">{{ summary.stats.challenge_rate_per_min }}</span>/{{ "security_bans.per_minute" | t }}
+                    · {{ "security_bans.pending" | t }}: <span id="sb-pending">{{ summary.stats.pending_challenges }}</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="grid gap-4 lg:grid-cols-2">
+            <div class="rounded-xl border border-slate-200 bg-white p-4">
+                <h2 class="text-sm font-semibold text-slate-800">{{ "security_bans.config_title" | t }}</h2>
+                <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+                    <dt class="text-slate-400">{{ "security_bans.max_failures" | t }}</dt><dd id="sb-cfg-max-failures" class="font-mono text-slate-700">{{ summary.max_failures }}</dd>
+                    <dt class="text-slate-400">{{ "security_bans.window_secs" | t }}</dt><dd id="sb-cfg-window-secs" class="font-mono text-slate-700">{{ summary.window_secs }}s</dd>
+                    <dt class="text-slate-400">{{ "security_bans.challenge_settle" | t }}</dt><dd id="sb-cfg-challenge-settle" class="font-mono text-slate-700">{{ summary.challenge_settle_secs }}s</dd>
+                    <dt class="text-slate-400">{{ "security_bans.reconcile_interval" | t }}</dt><dd id="sb-cfg-reconcile" class="font-mono text-slate-700">{{ summary.reconcile_interval_secs }}s</dd>
+                    <dt class="text-slate-400">{{ "security_bans.protected_cidrs" | t }}</dt><dd id="sb-cfg-protected-cidrs" class="font-mono text-slate-700">{{ summary.protected_cidrs | join(', ') if summary.protected_cidrs else '-' }}</dd>
+                    <dt class="text-slate-400">{{ "security_bans.webhook" | t }}</dt><dd id="sb-cfg-webhook" class="font-mono text-slate-700">{{ ("security_bans.configured" if summary.webhook_configured else "security_bans.not_configured") | t }}</dd>
+                </dl>
+            </div>
+            <div class="rounded-xl border border-slate-200 bg-white p-4">
+                <h2 class="text-sm font-semibold text-slate-800">{{ "security_bans.top_offenders" | t }}</h2>
+                <div id="sb-top-offenders" class="mt-3 space-y-1.5 text-xs">
+                    {% for ban in summary.top_offenders %}
+                    <div class="flex items-center justify-between gap-2 rounded-md bg-slate-50 px-2.5 py-1.5">
+                        <span class="font-mono text-slate-800">{{ ban.ip }}</span>
+                        <span class="text-slate-500">{{ ban.last_username | default('-') }} · {{ ban.last_method | default('-') }}</span>
+                        <span class="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-700">×{{ ban.offense_count }}</span>
+                    </div>
+                    {% else %}
+                    <div class="text-slate-400">{{ "security_bans.empty" | t }}</div>
+                    {% endfor %}
+                </div>
+                <h3 class="mt-4 text-xs font-semibold uppercase tracking-wide text-slate-400">{{ "security_bans.ladder" | t }}</h3>
+                <div id="sb-ladder" class="mt-2 flex flex-wrap gap-2 text-xs">
+                    {% for bucket in summary.ladder %}
+                    <span class="rounded-md bg-slate-100 px-2.5 py-1 text-slate-600">{{ bucket.label }}×: <span class="font-semibold text-slate-800">{{ bucket.count }}</span></span>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+        {% endif %}
+
+        <div id="sb-new-banner" class="hidden rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-800"></div>
+
+        <div class="rounded-xl border border-slate-200 bg-white p-4">
+            <div class="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+                <form id="sb-manual-form" method="post" action="{{ base_path }}/security/bans/release-ip" class="js-release-ip flex flex-wrap items-end gap-2">
+                    <div>
+                        <label for="sb-manual-ip" class="block text-xs font-medium uppercase tracking-wide text-slate-400">{{ "security_bans.manual_release" | t }}</label>
+                        <input id="sb-manual-ip" name="ip" type="text" required
+                            placeholder="{{ 'security_bans.manual_release_placeholder' | t }}"
+                            class="mt-1 w-52 rounded-md border border-slate-200 px-3 py-1.5 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
+                    </div>
+                    <button type="submit" class="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700">{{ "security_bans.release" | t }}</button>
+                </form>
+                <form id="sb-release-all-form" method="post" action="{{ base_path }}/security/bans/release-all"
+                    class="js-release-all">
+                    <button type="submit" class="rounded-md border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100">{{ "security_bans.release_all" | t }}</button>
+                </form>
+            </div>
+        </div>
+
+        <div class="overflow-hidden rounded-xl border border-slate-200 bg-white">
             <table class="min-w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
                     <tr>
@@ -16,20 +120,23 @@
                         <th class="px-4 py-3">{{ "security_bans.reason" | t }}</th>
                         <th class="px-4 py-3">{{ "security_bans.offense_count" | t }}</th>
                         <th class="px-4 py-3">{{ "security_bans.last_username" | t }}</th>
+                        <th class="px-4 py-3">{{ "security_bans.last_method" | t }}</th>
                         <th class="px-4 py-3">{{ "security_bans.banned_until" | t }}</th>
                         <th class="px-4 py-3 text-right">{{ "security_bans.actions" | t }}</th>
                     </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="sb-bans-body" class="divide-y divide-slate-100">
                     {% for ban in bans %}
-                    <tr>
+                    <tr data-ip="{{ ban.ip }}">
                         <td class="px-4 py-3 font-mono text-slate-900">{{ ban.ip }}</td>
                         <td class="px-4 py-3 text-slate-600">{{ ban.reason }}</td>
                         <td class="px-4 py-3 text-slate-600">{{ ban.offense_count }}</td>
                         <td class="px-4 py-3 text-slate-600">{{ ban.last_username | default('-') }}</td>
+                        <td class="px-4 py-3 text-slate-600">{{ ban.last_method | default('-') }}</td>
                         <td class="px-4 py-3 text-slate-600">{{ ban.banned_until }}</td>
                         <td class="px-4 py-3 text-right">
-                            <form method="post" action="{{ base_path }}/security/bans/{{ ban.ip }}/release">
+                            <form method="post" action="{{ base_path }}/security/bans/{{ ban.ip }}/release"
+                                class="js-release-ban" data-action="{{ base_path }}/security/bans/{{ ban.ip }}/release">
                                 <button type="submit"
                                     class="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700">
                                     {{ "security_bans.release" | t }}
@@ -38,15 +145,336 @@
                         </td>
                     </tr>
                     {% else %}
-                    <tr>
-                        <td colspan="6" class="px-4 py-8 text-center text-slate-400">
-                            {{ "security_bans.empty" | t }}
-                        </td>
-                    </tr>
+                    <tr data-empty="1"><td colspan="7" class="px-4 py-8 text-center text-slate-400">{{ "security_bans.empty" | t }}</td></tr>
                     {% endfor %}
                 </tbody>
             </table>
         </div>
+
+        <div class="rounded-xl border border-slate-200 bg-white p-4">
+            <h2 class="text-sm font-semibold text-slate-800">{{ "security_bans.recent_events" | t }}</h2>
+            <div id="sb-events" class="mt-3 space-y-1.5 text-xs">
+                {% for ev in recent_events %}
+                <div class="flex flex-wrap items-center gap-2 rounded-md bg-slate-50 px-2.5 py-1.5">
+                    <span class="rounded-full px-2 py-0.5 font-medium {{ 'bg-rose-100 text-rose-700' if ev.action == 'ban' else 'bg-emerald-100 text-emerald-700' }}">{{ ev.action }}</span>
+                    <span class="font-mono text-slate-800">{{ ev.ip | default('-') }}</span>
+                    <span class="text-slate-500">{{ ev.last_username | default('-') }} {{ ev.last_method | default('') }} {{ ('actor=' ~ ev.actor) if ev.actor else '' }}</span>
+                    <span class="ml-auto text-slate-400">{{ ev.at }}</span>
+                </div>
+                {% else %}
+                <div class="text-slate-400">{{ "security_bans.no_events" | t }}</div>
+                {% endfor %}
+            </div>
+        </div>
     </div>
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+    const root = document.getElementById('security-bans-root');
+    if (!root) return;
+    const base = root.dataset.basePath || window.__consoleBasePath || '';
+    const t = window.t || function (k) { return k; };
+    const knownIps = new Set();
+    let initialised = false;
+    let newCount = 0;
+    let pollTimer = null;
+
+    function el(id) { return document.getElementById(id); }
+
+    function formatTime(ts) {
+        if (!ts) return '-';
+        try { return new Date(ts * 1000).toLocaleString(); } catch (e) { return String(ts); }
+    }
+
+    function setText(id, value) {
+        const node = el(id);
+        if (node) node.textContent = value === undefined || value === null ? '-' : String(value);
+    }
+
+    function setLive(isLive) {
+        const badge = el('sb-live-badge');
+        const status = el('sb-live-status');
+        if (status) status.textContent = t(isLive ? 'security_bans.live' : 'security_bans.polling');
+        if (badge) {
+            badge.classList.toggle('bg-emerald-50', isLive);
+            badge.classList.toggle('text-emerald-700', isLive);
+            badge.classList.toggle('bg-slate-100', !isLive);
+            badge.classList.toggle('text-slate-600', !isLive);
+        }
+    }
+
+    function applyStats(stats) {
+        if (!stats) return;
+        setText('sb-blocked-requests', stats.banned_requests_aborted_total);
+        setText('sb-auth-failures', stats.auth_failures_total);
+        setText('sb-bans-applied', stats.bans_applied_total);
+        setText('sb-challenges', stats.challenges_issued_total);
+        setText('sb-unmatched', stats.challenge_failures_total);
+        setText('sb-challenge-rate', stats.challenge_rate_per_min);
+        setText('sb-pending', stats.pending_challenges);
+    }
+
+    function renderBans(bans) {
+        const body = el('sb-bans-body');
+        if (!body) return;
+        body.innerHTML = '';
+        if (!bans.length) {
+            const tr = document.createElement('tr');
+            tr.dataset.empty = '1';
+            const td = document.createElement('td');
+            td.colSpan = 7;
+            td.className = 'px-4 py-8 text-center text-slate-400';
+            td.textContent = t('security_bans.empty');
+            tr.appendChild(td);
+            body.appendChild(tr);
+            return;
+        }
+        bans.forEach(function (ban) {
+            const tr = document.createElement('tr');
+            tr.dataset.ip = ban.ip;
+            if (initialised && !knownIps.has(ban.ip)) {
+                tr.className = 'bg-amber-50';
+                newCount += 1;
+            }
+
+            function cell(text, cls) {
+                const td = document.createElement('td');
+                td.className = cls;
+                td.textContent = text === undefined || text === null || text === '' ? '-' : String(text);
+                tr.appendChild(td);
+            }
+            cell(ban.ip, 'px-4 py-3 font-mono text-slate-900');
+            cell(ban.reason, 'px-4 py-3 text-slate-600');
+            cell(ban.offense_count, 'px-4 py-3 text-slate-600');
+            cell(ban.last_username, 'px-4 py-3 text-slate-600');
+            cell(ban.last_method, 'px-4 py-3 text-slate-600');
+            cell(ban.banned_until, 'px-4 py-3 text-slate-600');
+
+            const actions = document.createElement('td');
+            actions.className = 'px-4 py-3 text-right';
+            const form = document.createElement('form');
+            form.method = 'post';
+            form.action = base + '/security/bans/' + encodeURIComponent(ban.ip) + '/release';
+            form.className = 'js-release-ban';
+            form.dataset.action = form.action;
+            const btn = document.createElement('button');
+            btn.type = 'submit';
+            btn.className = 'rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700';
+            btn.textContent = t('security_bans.release');
+            form.appendChild(btn);
+            actions.appendChild(form);
+            tr.appendChild(actions);
+            body.appendChild(tr);
+        });
+        knownIps.clear();
+        bans.forEach(function (ban) { knownIps.add(ban.ip); });
+    }
+
+    function renderTopOffenders(list) {
+        const host = el('sb-top-offenders');
+        if (!host) return;
+        host.innerHTML = '';
+        if (!list || !list.length) {
+            const empty = document.createElement('div');
+            empty.className = 'text-slate-400';
+            empty.textContent = t('security_bans.empty');
+            host.appendChild(empty);
+            return;
+        }
+        list.forEach(function (ban) {
+            const row = document.createElement('div');
+            row.className = 'flex items-center justify-between gap-2 rounded-md bg-slate-50 px-2.5 py-1.5';
+            const ip = document.createElement('span');
+            ip.className = 'font-mono text-slate-800';
+            ip.textContent = ban.ip;
+            const detail = document.createElement('span');
+            detail.className = 'text-slate-500';
+            detail.textContent = (ban.last_username || '-') + ' · ' + (ban.last_method || '-');
+            const count = document.createElement('span');
+            count.className = 'rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-700';
+            count.textContent = '×' + ban.offense_count;
+            row.appendChild(ip);
+            row.appendChild(detail);
+            row.appendChild(count);
+            host.appendChild(row);
+        });
+    }
+
+    function renderEvents(events) {
+        const host = el('sb-events');
+        if (!host) return;
+        host.innerHTML = '';
+        if (!events || !events.length) {
+            const empty = document.createElement('div');
+            empty.className = 'text-slate-400';
+            empty.textContent = t('security_bans.no_events');
+            host.appendChild(empty);
+            return;
+        }
+        events.forEach(function (ev) {
+            const row = document.createElement('div');
+            row.className = 'flex flex-wrap items-center gap-2 rounded-md bg-slate-50 px-2.5 py-1.5';
+            const kind = document.createElement('span');
+            kind.className = 'rounded-full px-2 py-0.5 font-medium ' + (ev.action === 'ban' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700');
+            kind.textContent = t('security_bans.event_' + ev.action) || ev.action;
+            const ip = document.createElement('span');
+            ip.className = 'font-mono text-slate-800';
+            ip.textContent = ev.ip || '-';
+            const detail = document.createElement('span');
+            detail.className = 'text-slate-500';
+            detail.textContent = [ev.last_username, ev.last_method, ev.actor].filter(Boolean).join(' ');
+            const time = document.createElement('span');
+            time.className = 'ml-auto text-slate-400';
+            time.textContent = formatTime(ev.at);
+            row.appendChild(kind);
+            row.appendChild(ip);
+            row.appendChild(detail);
+            row.appendChild(time);
+            host.appendChild(row);
+        });
+    }
+
+    function applyPayload(payload) {
+        if (!payload) return;
+        const summary = payload.summary;
+        if (summary) {
+            const enabledEl = el('sb-enabled');
+            if (enabledEl) {
+                enabledEl.textContent = t(summary.enabled ? 'security_bans.enabled' : 'security_bans.disabled');
+                enabledEl.className = 'text-sm font-semibold ' + (summary.enabled ? 'text-emerald-700' : 'text-rose-700');
+            }
+            const enabledDot = el('sb-enabled-dot');
+            if (enabledDot) enabledDot.className = 'h-2 w-2 rounded-full ' + (summary.enabled ? 'bg-emerald-500' : 'bg-rose-500');
+            setText('sb-node', t('security_bans.node') + ': ' + summary.node_id);
+            setText('sb-active-bans', summary.active_bans);
+            setText('sb-total-bans', summary.total_bans);
+            setText('sb-released-bans', summary.released_bans);
+            applyStats(summary.stats);
+            setText('sb-cfg-max-failures', summary.max_failures);
+            setText('sb-cfg-window-secs', summary.window_secs + 's');
+            setText('sb-cfg-challenge-settle', summary.challenge_settle_secs + 's');
+            setText('sb-cfg-reconcile', summary.reconcile_interval_secs + 's');
+            setText('sb-cfg-protected-cidrs', (summary.protected_cidrs || []).join(', ') || '-');
+            renderTopOffenders(summary.top_offenders);
+            const ladder = el('sb-ladder');
+            if (ladder) {
+                ladder.innerHTML = '';
+                (summary.ladder || []).forEach(function (bucket) {
+                    const span = document.createElement('span');
+                    span.className = 'rounded-md bg-slate-100 px-2.5 py-1 text-slate-600';
+                    span.textContent = bucket.label + '×: ' + bucket.count;
+                    ladder.appendChild(span);
+                });
+            }
+        }
+        renderBans(payload.bans || []);
+        renderEvents(payload.recent_events || []);
+        initialised = true;
+        if (newCount > 0) {
+            const banner = el('sb-new-banner');
+            if (banner) {
+                banner.classList.remove('hidden');
+                banner.textContent = t('security_bans.new_bans').replace('{count}', String(newCount));
+            }
+        }
+    }
+
+    async function refresh() {
+        try {
+            const resp = await fetch(base + '/security/bans/data', { credentials: 'include', headers: { Accept: 'application/json' } });
+            if (!resp.ok) return;
+            applyPayload(await resp.json());
+        } catch (e) { /* retry via poll/SSE */ }
+    }
+
+    function startPolling() {
+        if (pollTimer) return;
+        pollTimer = setInterval(refresh, 5000);
+    }
+    function stopPolling() {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+
+    function csrfToken() {
+        const match = document.cookie.match(/(?:^|; )csrf_token=([^;]+)/);
+        return match ? decodeURIComponent(match[1]) : '';
+    }
+
+    async function postAction(url, formBody) {
+        const headers = { 'X-CSRF-Token': csrfToken(), Accept: 'application/json' };
+        const opts = { method: 'POST', credentials: 'include', headers };
+        if (formBody) {
+            headers['Content-Type'] = 'application/x-www-form-urlencoded';
+            opts.body = formBody.toString();
+        }
+        try {
+            const resp = await fetch(url, opts);
+            if (!resp.ok) {
+                let message = t('security_bans.action_failed');
+                try { const data = await resp.json(); if (data && data.message) message = data.message; } catch (e) {}
+                window.alert(message);
+                return;
+            }
+            await refresh();
+        } catch (err) {
+            window.alert(t('security_bans.action_failed'));
+        }
+    }
+
+    document.addEventListener('submit', function (e) {
+        const form = e.target;
+        if (!(form instanceof HTMLFormElement)) return;
+        if (form.classList.contains('js-release-ip')) {
+            e.preventDefault();
+            const input = form.querySelector('input[name="ip"]');
+            if (!input || !input.value.trim()) return;
+            const body = new URLSearchParams();
+            body.append('ip', input.value.trim());
+            postAction(base + '/security/bans/release-ip', body).then(function () { input.value = ''; });
+        } else if (form.classList.contains('js-release-all')) {
+            e.preventDefault();
+            if (window.confirm(t('security_bans.release_all_confirm'))) {
+                postAction(base + '/security/bans/release-all');
+            }
+        } else if (form.classList.contains('js-release-ban')) {
+            e.preventDefault();
+            postAction(form.dataset.action || form.action);
+        }
+    });
+
+    const refreshBtn = el('sb-refresh-btn');
+    if (refreshBtn) refreshBtn.addEventListener('click', refresh);
+
+    // Track the rows rendered on first paint so new bans can be highlighted.
+    document.querySelectorAll('#sb-bans-body tr[data-ip]').forEach(function (tr) {
+        knownIps.add(tr.dataset.ip);
+    });
+
+    if (window.EventSource) {
+        try {
+            const es = new EventSource(base + '/security/bans/stream', { withCredentials: true });
+            es.addEventListener('snapshot', function (e) { stopPolling(); setLive(true); try { applyPayload(JSON.parse(e.data)); } catch (err) {} });
+            es.addEventListener('update', function (e) { try { applyPayload(JSON.parse(e.data)); } catch (err) {} });
+            es.addEventListener('stats', function (e) {
+                try { const d = JSON.parse(e.data); applyStats(d.stats); } catch (err) {}
+            });
+            es.onopen = function () { stopPolling(); setLive(true); };
+            es.onerror = function () { setLive(false); startPolling(); };
+        } catch (err) {
+            setLive(false);
+            startPolling();
+        }
+    } else {
+        setLive(false);
+        startPolling();
+    }
+
+    // Refresh once after the page script attaches listeners so live events
+    // arriving between server render and EventSource subscribe are not lost.
+    refresh();
+})();
+</script>
 {% endblock %}

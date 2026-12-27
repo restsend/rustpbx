@@ -730,30 +730,29 @@ impl AppStateBuilder {
                 let proxy_config = Arc::new(proxy_config);
                 let call_record_hooks = addon_registry.get_call_record_hooks(&config, &db_conn);
 
-                let bans = match config.security.as_ref() {
-                    Some(security) => {
-                        let mail = config.mail.as_ref().and_then(|mail_config| {
-                            crate::mail::transport_from_config(Some(mail_config))
-                                .map(|transport| (transport, mail_config.to.clone()))
-                        });
-                        match crate::security::BanStore::load(
-                            db_conn.clone(),
-                            security.bans.clone(),
-                            security.alerts.webhook_url.clone(),
-                            mail,
-                        )
-                        .await
-                        {
-                            Ok(store) => Some(
-                                store.with_branding(addon_registry.branding_provider()),
-                            ),
-                            Err(e) => {
-                                tracing::error!("failed to load ban store: {e}");
-                                None
-                            }
-                        }
+                // Security bans are enabled by default even when the config
+                // file has no [security] section; `[security.bans] enabled =
+                // false` opts out at runtime.
+                let security = config.security.clone().unwrap_or_default();
+                let mail = config.mail.as_ref().and_then(|mail_config| {
+                    crate::mail::transport_from_config(Some(mail_config))
+                        .map(|transport| (transport, mail_config.to.clone()))
+                });
+                let bans = match crate::security::BanStore::load(
+                    db_conn.clone(),
+                    security.bans.clone(),
+                    security.alerts.webhook_url.clone(),
+                    mail,
+                )
+                .await
+                {
+                    Ok(store) => {
+                        Some(store.with_branding(addon_registry.branding_provider()))
                     }
-                    None => None,
+                    Err(e) => {
+                        tracing::error!("failed to load ban store: {e}");
+                        None
+                    }
                 };
 
                 // Derive cluster peer SocketAddrs from Config.cluster peers
@@ -1226,15 +1225,22 @@ impl AppStateBuilder {
                     .presence_manager
                     .set_cluster_sync(sync.clone());
                 if let Some(ref hub) = app_state.sip_server().inner.cluster_event_hub {
-                    hub.set_cluster_sync(sync);
+                    hub.set_cluster_sync(sync.clone());
                     // Session user data is node-local state (#11): it is never
                     // replicated to peers. The receive side of the old
                     // `user_data` broadcast stays as a no-op for one release so
                     // a mixed-version cluster does not 404 during a rolling
                     // upgrade; nothing on this node sends it any more.
                 }
+                if let Some(ref bans) = app_state.sip_server().inner.bans {
+                    bans.set_cluster_sync(sync);
+                }
                 info!(peer_count = %peer_count, "Cluster AMI sync initialized");
             }
+        }
+
+        if let Some(ref bans) = app_state.sip_server().inner.bans {
+            bans.clone().start_reconcile_task(token.child_token());
         }
 
         // Commerce: verify licenses for all commercial addons at startup and

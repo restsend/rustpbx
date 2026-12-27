@@ -231,6 +231,18 @@ impl AuthModule {
             .and_then(|conn| conn.get_remote_addr().cloned())
     }
 
+    fn source_ip(&self, tx: &Transaction) -> Option<IpAddr> {
+        self.get_source_addr(tx)
+            .and_then(|a| crate::security::ip_from_source(&a.to_string()))
+    }
+
+    fn extract_call_id(&self, tx: &Transaction) -> Option<String> {
+        tx.original
+            .call_id_header()
+            .ok()
+            .map(|h| h.value().to_string())
+    }
+
     /// Extract cache key (call_id, from_tag) from a transaction.
     /// Uses from_tag because it is stable throughout the dialog lifetime,
     /// unlike to_tag which is absent in the initial INVITE.
@@ -336,10 +348,11 @@ impl ProxyModule for AuthModule {
             .unwrap_or_else(|| "unknown".to_string());
 
         if let Some(bans) = self.server.bans.as_ref()
-            && let Some(source_addr) = self.get_source_addr(tx)
-            && let Some(ip) = crate::security::ip_from_source(&source_addr.to_string())
-            && bans.is_banned(&ip)
+            && let Some(ip) = self.source_ip(tx)
+            && bans.enforce_ip(ip).await
         {
+            bans.record_banned_abort();
+            cookie.mark_as_spam(crate::call::cookie::SpamResult::Spam);
             warn!(
                 %ip,
                 %source,
@@ -410,6 +423,13 @@ impl ProxyModule for AuthModule {
                     cookie.set_user(user);
                     cookie.insert_extension(AuthenticatedSipUser);
 
+                    if let Some(bans) = self.server.bans.as_ref()
+                        && let (Some(ip), Some(call_id)) =
+                            (self.source_ip(tx), self.extract_call_id(tx))
+                    {
+                        bans.cancel_challenge(&ip, &call_id);
+                    }
+
                     // Cache the authenticated dialog for in-dialog requests
                     if let (Some(ref cache), Some(source_addr)) =
                         (self.dialog_auth_cache.as_ref(), self.get_source_addr(tx))
@@ -456,9 +476,17 @@ impl ProxyModule for AuthModule {
 
         match self.authenticate_request_with_outcome(tx).await {
             Ok((authenticated, outcome, attempt_username)) => {
+                let no_credentials = outcome.is_none();
                 if let Some(user) = authenticated {
                     cookie.set_user(user);
                     cookie.insert_extension(AuthenticatedSipUser);
+
+                    if let Some(bans) = self.server.bans.as_ref()
+                        && let (Some(ip), Some(call_id)) =
+                            (self.source_ip(tx), self.extract_call_id(tx))
+                    {
+                        bans.cancel_challenge(&ip, &call_id);
+                    }
 
                     // Cache the authenticated dialog for in-dialog requests
                     if let (Some(ref cache), Some(source_addr)) =
@@ -473,10 +501,11 @@ impl ProxyModule for AuthModule {
                 }
                 if let (Some(bans), Some(outcome)) = (self.server.bans.as_ref(), outcome)
                     && outcome.is_failure()
-                    && let Some(ip) = self
-                        .get_source_addr(tx)
-                        .and_then(|a| crate::security::ip_from_source(&a.to_string()))
+                    && let Some(ip) = self.source_ip(tx)
                 {
+                    if let Some(call_id) = self.extract_call_id(tx) {
+                        bans.cancel_challenge(&ip, &call_id);
+                    }
                     bans.record_auth_failure(
                         ip,
                         &attempt_username,
@@ -637,6 +666,13 @@ impl ProxyModule for AuthModule {
                         )
                     };
 
+                if no_credentials
+                    && let Some(bans) = self.server.bans.as_ref()
+                    && let (Some(ip), Some(call_id)) =
+                        (self.source_ip(tx), self.extract_call_id(tx))
+                {
+                    bans.record_challenge(ip, &call_id);
+                }
                 info!(
                     from = from_uri.to_string(),
                     realm = realm,

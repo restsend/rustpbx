@@ -936,15 +936,20 @@ subdirs = "daily"  # "none" | "daily" | "hourly"
 # to = ["ops@example.com"]         # default recipients
 # timeout_secs = 10
 
-# ── Security: auth-failure bans and alerts ────────────────────────────────────
+# ── Security: auth-failure bans, challenge-flood protection and alerts ───────
+# Enabled by default even when this section is absent (hot-reloadable via
+# `POST /ami/v1/reload {"sections":["security"]}` and the console settings page).
 #
-# [security]
 # [security.bans]
-# enabled = true
+# enabled = true                   # false disables counting AND enforcement
 # max_failures = 5                 # failures within window_secs triggers a ban
-# window_secs = 300
-# ban_durations_secs = [300, 900, 3600]   # escalating ban ladder
-# protected_cidrs = ["10.0.0.0/8"]        # never banned
+# window_secs = 600
+# ban_durations_secs = [3600, 86400, 604800]   # escalating ban ladder
+# protected_cidrs = ["10.0.0.0/8"]             # never banned (hot update unblocks)
+# challenge_settle_secs = 15       # unauthenticated 401/407 with no matching
+#                                  # successful retry within this window counts
+#                                  # as one failure; 0 disables this accounting
+# reconcile_interval_secs = 30     # cluster ban-state DB reconcile (0 = off)
 #
 # [security.alerts]
 # webhook_url = "https://hooks.example.com/xyz"   # ban/alert notifications
