@@ -27,6 +27,7 @@ TEST_SLEEP_BASELINE=(
   "src/addons/cc/tests/helpers/e2e_test_server.rs"
   "src/addons/cc/tests/helpers/test_ua.rs"
   "tests/ivr_e2e/test_inband_dtmf_e2e.rs"
+  "tests/ivr_e2e/test_ivr_bridge_is_not_a_transfer_e2e.rs"
   "tests/proxy_flow/test_amd_e2e.rs"
   "src/call/app/ivr_test.rs"
   "src/call/app/queue_test.rs"
