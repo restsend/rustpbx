@@ -85,7 +85,8 @@
 ### Core CDR
 | 端点 | 说明 |
 |---|---|
-| `GET /console/api/call-records/export` | 与列表页同过滤参数（camelCase query），游标分批拉取，上限 50,000 行，RFC4180 CSV |
+| `POST /console/api/call-records`（列表） | filters 无 `dateFrom` 时读最近 7 天（只给 `dateTo` 时为其前 7 天，带 `q` 时 30 天），响应 `default_date_from` 给出实际应用的起始日期；控制台页面的“全部历史”预设发显式 `dateFrom`；分页总数取同条件汇总的 `total`，不另发 COUNT。`callerExact` / `calleeExact` 为整号精确匹配。合同：`list_without_a_start_date_reads_the_default_window`、`list_window_follows_the_end_date_and_an_explicit_start_date_wins`、`default_started_at_bound_follows_the_request_shape`、`list_page_and_summary_share_one_count`、`number_filters_match_exactly_*` |
+| `GET /console/api/call-records/export` | 与列表页同过滤参数（camelCase query，含 `callerExact` / `calleeExact`），不受列表默认时间窗口影响（`default_started_at_bound_follows_the_request_shape`），游标分批拉取，上限 50,000 行，RFC4180 CSV |
 
 ## 4. 时间桶与时区
 `crate::report::bucket_index_expr(backend, col, bucket_secs, tz_offset)` 三方言生成：

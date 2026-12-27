@@ -100,8 +100,16 @@ pub(crate) struct QueryCallRecordFilters {
     tags: Option<Vec<String>>,
     #[serde(default)]
     caller: Option<String>,
+    /// `true`: `caller` is the whole number (an indexed equality); the
+    /// default matches numbers that contain it.
+    #[serde(default)]
+    caller_exact: Option<bool>,
     #[serde(default)]
     callee: Option<String>,
+    /// `true`: `callee` is the whole number (an indexed equality); the
+    /// default matches numbers that contain it.
+    #[serde(default)]
+    callee_exact: Option<bool>,
     /// `false` (default): only primary CDRs — one row per logical call.
     /// `true`: include every child leg (queue dispatch, REFER transfer).
     #[serde(default)]
@@ -257,7 +265,9 @@ pub(crate) async fn export_call_records_csv(
     let cdr_date = filters.date_from.as_deref();
     let cdb = state.cdr_db(cdr_date).await;
     let candidates = query_candidates(&state, &Some(filters.clone())).await;
-    let condition = build_condition(&Some(filters), &candidates, cdb.get_database_backend());
+    // The export keeps the whole history: a window the caller did not ask
+    // for would make it a silently truncated export.
+    let condition = build_condition(&Some(filters), &candidates, cdb.get_database_backend(), None);
 
     let mut csv = String::from(
         "call_id,session_id,direction,status,started_at,ended_at,duration_secs,from_number,to_number,agent_name,queue,department_id,sip_trunk_id,hangup_reason,sip_status_code,recording_url\n",
@@ -1812,14 +1822,30 @@ async fn query_call_records(
     AuthRequired(_): AuthRequired,
     Json(payload): Json<forms::ListQuery<QueryCallRecordFilters>>,
 ) -> Response {
-    let filters = payload.filters.clone();
+    // A request without a filters object is an empty one, so that the
+    // default window below applies to it as well (GET without parameters).
+    let filters = payload
+        .filters
+        .clone()
+        .or_else(|| Some(QueryCallRecordFilters::default()));
     // Determine CDR date from filter date_from (fallback to today).
     let cdr_date = filters.as_ref().and_then(|f| f.date_from.as_deref());
     let cdb = state.cdr_db(cdr_date).await;
 
     let rdb = state.db();
     let candidates = query_candidates(&state, &filters).await;
-    let condition = build_condition(&filters, &candidates, cdb.get_database_backend());
+    let condition = build_condition(
+        &filters,
+        &candidates,
+        cdb.get_database_backend(),
+        Some(LIST_WINDOW_DAYS),
+    );
+    // Said to the client whenever the window above was not requested, so a
+    // caller that meant the whole history can see which start date to send.
+    let default_date_from = filters
+        .as_ref()
+        .and_then(|f| default_started_at_bound(f, Some(LIST_WINDOW_DAYS)))
+        .map(|from| from.format("%Y-%m-%d").to_string());
 
     let mut selector = CallRecordEntity::find().filter(condition.clone());
 
@@ -1840,19 +1866,18 @@ async fn query_call_records(
     }
     selector = selector.order_by(CallRecordColumn::Id, Order::Desc);
 
-    let paginator = selector.paginate(&cdb, payload.normalize().1);
-    let pagination = match forms::paginate(paginator, &payload).await {
-        Ok(pagination) => pagination,
-        Err(err) => {
-            warn!("failed to paginate call records: {}", err);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "message": err.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
+    let (summary, pagination) =
+        match summary_and_page(&cdb, selector, condition, &payload).await {
+            Ok(page) => page,
+            Err(err) => {
+                warn!("failed to load the call record page and summary: {}", err);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "message": err.to_string() })),
+                )
+                    .into_response();
+            }
+        };
     // One batched decipher + mask for the whole page before any rendering
     // (per-row payload builders then see plaintext and skip the cipher).
     let mut pagination = pagination;
@@ -1910,18 +1935,6 @@ async fn query_call_records(
         }
     }
 
-    let summary = match build_summary(&cdb, condition).await {
-        Ok(summary) => summary,
-        Err(err) => {
-            warn!("failed to build call record summary: {}", err);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "message": err.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
     Json(json!({
         "page": pagination.current_page,
         "per_page": pagination.per_page,
@@ -1929,8 +1942,29 @@ async fn query_call_records(
         "total_items": pagination.total_items,
         "items": items,
         "summary": summary,
+        "default_date_from": default_date_from,
     }))
     .into_response()
+}
+
+/// One page of the list together with its summary. The summary's `total` is
+/// the page total, so a request reads its rows once for both; the list used
+/// to count, fetch the page and then aggregate the same condition.
+async fn summary_and_page(
+    cdb: &DatabaseConnection,
+    selector: sea_orm::Select<CallRecordEntity>,
+    condition: Condition,
+    payload: &forms::ListQuery<QueryCallRecordFilters>,
+) -> Result<(Value, forms::Pagination<CallRecordModel>), DbErr> {
+    let summary = build_summary(cdb, condition).await?;
+    let total_items = summary.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let pagination = forms::paginate_with_total(
+        selector.paginate(cdb, payload.normalize().1),
+        payload,
+        total_items,
+    )
+    .await?;
+    Ok((summary, pagination))
 }
 
 #[derive(Deserialize)]
@@ -2307,10 +2341,60 @@ fn exact_cipher_match(
     ))
 }
 
+/// Days a list request reads when it names no start date and carries no
+/// search term. The console page opens on the same range.
+const LIST_WINDOW_DAYS: i64 = 7;
+
+/// Days a `q` search reads when it names no start date.
+const SEARCH_WINDOW_DAYS: i64 = 30;
+
+/// Lower bound a request without a usable `date_from` gets on `started_at`,
+/// or `None` when it names one. The window ends at `date_to` (end of that
+/// day) or at now, so a request that only names an end date still reads the
+/// days before it. A `q` search always reads the search window. Otherwise
+/// `default_days` decides: the list passes its window, the CSV export passes
+/// `None` and keeps the whole history (a silently truncated export would be
+/// data loss). An unbounded list read the whole table twice per request
+/// (2026-12-24 PRD slow log: COUNT and summary at 9.4s and 12.9s over
+/// 414k rows).
+fn default_started_at_bound(
+    filters: &QueryCallRecordFilters,
+    default_days: Option<i64>,
+) -> Option<DateTime<Utc>> {
+    if parse_date(filters.date_from.as_ref(), false).is_some() {
+        return None;
+    }
+    let days = if filters.q.is_some() {
+        SEARCH_WINDOW_DAYS
+    } else {
+        default_days?
+    };
+    Some(
+        parse_date(filters.date_to.as_ref(), true).unwrap_or_else(Utc::now)
+            - chrono::Duration::days(days),
+    )
+}
+
+/// How a caller or callee filter compares the number column. The default
+/// ("contains") is a leading-wildcard `LIKE`, which no index can serve and
+/// which therefore scans the whole time range: the 2026-12-24 PRD slow log
+/// has it at 5.0s for a page that returned nothing. An exact request is an
+/// equality on the number indexes (`idx_rustpbx_call_records_from_number`,
+/// `idx_rustpbx_call_records_to_number` and their `(started_at, number)`
+/// pairs).
+fn number_match(column: CallRecordColumn, number: &str, exact: bool) -> sea_orm::sea_query::SimpleExpr {
+    if exact {
+        column.eq(number)
+    } else {
+        column.like(format!("%{number}%"))
+    }
+}
+
 fn build_condition(
     filters: &Option<QueryCallRecordFilters>,
     candidates: &QueryCandidates,
     backend: sea_orm::DbBackend,
+    default_days: Option<i64>,
 ) -> Condition {
     use sea_orm::sea_query::{Expr, ExprTrait};
     let mut condition = Condition::all();
@@ -2371,9 +2455,12 @@ fn build_condition(
         if let Some(caller_raw) = filters.caller.as_ref() {
             let caller_trimmed = caller_raw.trim();
             if !caller_trimmed.is_empty() {
-                let pattern = format!("%{}%", caller_trimmed);
                 let mut caller_condition = Condition::any();
-                caller_condition = caller_condition.add(CallRecordColumn::FromNumber.like(pattern));
+                caller_condition = caller_condition.add(number_match(
+                    CallRecordColumn::FromNumber,
+                    caller_trimmed,
+                    filters.caller_exact.unwrap_or(false),
+                ));
                 if !candidates.caller.is_empty() {
                     caller_condition = caller_condition.add(exact_cipher_match(
                         CallRecordColumn::FromNumber,
@@ -2388,9 +2475,12 @@ fn build_condition(
         if let Some(callee_raw) = filters.callee.as_ref() {
             let callee_trimmed = callee_raw.trim();
             if !callee_trimmed.is_empty() {
-                let pattern = format!("%{}%", callee_trimmed);
                 let mut callee_condition = Condition::any();
-                callee_condition = callee_condition.add(CallRecordColumn::ToNumber.like(pattern));
+                callee_condition = callee_condition.add(number_match(
+                    CallRecordColumn::ToNumber,
+                    callee_trimmed,
+                    filters.callee_exact.unwrap_or(false),
+                ));
                 if !candidates.callee.is_empty() {
                     callee_condition = callee_condition.add(exact_cipher_match(
                         CallRecordColumn::ToNumber,
@@ -2405,12 +2495,11 @@ fn build_condition(
         let date_from = parse_date(filters.date_from.as_ref(), false);
         let date_to = parse_date(filters.date_to.as_ref(), true);
 
-        if let Some(from) = date_from {
+        // The requested start date, or else the window that
+        // `default_started_at_bound` describes for a request naming none.
+        let from = date_from.or_else(|| default_started_at_bound(filters, default_days));
+        if let Some(from) = from {
             condition = condition.add(CallRecordColumn::StartedAt.gte(from));
-        } else if filters.q.is_some() {
-            // Default to 30 days if searching without date range to prevent full table scan
-            let thirty_days_ago = Utc::now() - chrono::Duration::days(30);
-            condition = condition.add(CallRecordColumn::StartedAt.gte(thirty_days_ago));
         }
 
         if let Some(to) = date_to {
@@ -3890,6 +3979,23 @@ pub(crate) mod tests {
         // between the write and the read-back.
         config.proxy.generated_dir =
             dir.path().join("config").to_string_lossy().into_owned();
+        // Same storage as "no [callrecord] section" (the main database),
+        // with the overflow archive switched off. Without a section the app
+        // falls back to the default archive directory, a shared one: the
+        // replay worker scans it as soon as the app starts, ingests every
+        // file older than a minute into this app's database and deletes it,
+        // so a file left there by another test turned up in this fixture's
+        // call records.
+        config.callrecord = Some(crate::config::CallRecordConfig {
+            storage: crate::config::CallRecordStorageConfig::Database {
+                database_url: None,
+                table_name: "rustpbx_call_records".to_string(),
+                skip_create_table: false,
+                rotate: crate::config::RotationMode::None,
+            },
+            fallback_dir: Some(String::new()),
+            ..Default::default()
+        });
         let app = crate::app::AppStateBuilder::new()
             .with_config(config)
             .with_skip_sip_bind()
@@ -4098,6 +4204,9 @@ pub(crate) mod tests {
                 Json(forms::ListQuery::<QueryCallRecordFilters> {
                     filters: Some(QueryCallRecordFilters {
                         all_legs: Some(true),
+                        // The list reads the last seven days when no start
+                        // date is named; these records are dated 2026-10-05.
+                        date_from: Some("2000-01-01".into()),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -5501,6 +5610,7 @@ pub(crate) mod tests {
             &filters,
             &QueryCandidates::default(),
             sea_orm::DbBackend::Sqlite,
+            None,
         );
         let mut stmt = sea_orm::sea_query::SelectStatement::new();
         stmt.from(CallRecordEntity).cond_where(condition);
@@ -6737,6 +6847,449 @@ mod cipher_view_tests {
         assert_eq!(cipher.calls().1, 1, "one decode batch for the whole page");
     }
 
+    /// A list fixture with four CDRs: primary ones started 50 days, 40 days
+    /// and an hour ago, and a child leg of another call an hour ago (hidden
+    /// unless `all_legs` is set). Returns the state, the 40-day row's start
+    /// date and the fixture directory, which must outlive the state: the
+    /// pool opens connections by path while the test runs.
+    async fn list_window_state() -> (Arc<ConsoleState>, NaiveDate, tempfile::TempDir) {
+        let cipher = FakeCipher::new("e1.cdr.");
+        let (app, dir) = cipher_app(cdr_handles(cipher)).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        let db = state.db().clone();
+        let old_start = Utc::now() - chrono::Duration::days(40);
+        let recent = Utc::now() - chrono::Duration::hours(1);
+        for (call_id, started_at, session_id) in [
+            ("win-old", old_start, None),
+            ("win-older", old_start - chrono::Duration::days(10), None),
+            ("win-recent", recent, None),
+            ("win-child", recent, Some("another-root".into())),
+        ] {
+            call_record::ActiveModel {
+                call_id: Set(call_id.to_string()),
+                session_id: Set(session_id),
+                direction: Set("inbound".into()),
+                status: Set("completed".into()),
+                started_at: Set(started_at),
+                duration_secs: Set(5),
+                from_number: Set(Some("+12345678901".into())),
+                to_number: Set(Some("+0987654321".into())),
+                created_at: Set(started_at),
+                updated_at: Set(started_at),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        (state, old_start.date_naive(), dir)
+    }
+
+    /// Calls the list handler the way the console page does and reduces the
+    /// answer to the listed call ids.
+    async fn list_window_request(
+        state: Arc<ConsoleState>,
+        filters: Option<QueryCallRecordFilters>,
+        page: u32,
+        per_page: u32,
+    ) -> (StatusCode, Value) {
+        let response = query_call_records(
+            State(state),
+            AuthRequired(superuser()),
+            Json(forms::ListQuery::<QueryCallRecordFilters> {
+                filters,
+                page,
+                per_page,
+                // The page never asks for fewer than five rows per page; the
+                // page-by-page check below walks one row at a time.
+                per_page_min: 1,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<String> = body["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("list response without items: {body}"))
+            .iter()
+            .map(|item| item["call_id"].as_str().unwrap().to_string())
+            .collect();
+        (status, json!({ "ids": ids, "body": body }))
+    }
+
+    async fn list_first_page(
+        state: Arc<ConsoleState>,
+        filters: Option<QueryCallRecordFilters>,
+    ) -> (StatusCode, Value) {
+        list_window_request(state, filters, 1, 20).await
+    }
+
+    /// A list that names no start date used to read the whole table (the
+    /// unbounded COUNT and summary of the 2026-12-24 PRD slow log). It reads
+    /// the list window instead, with or without a filters object, and says
+    /// which start date it applied.
+    #[tokio::test]
+    async fn list_without_a_start_date_reads_the_default_window() {
+        for filters in [
+            None,
+            Some(QueryCallRecordFilters::default()),
+            // A start date that does not parse counts as absent.
+            Some(QueryCallRecordFilters {
+                date_from: Some("yesterday".into()),
+                ..Default::default()
+            }),
+        ] {
+            let (state, _old_day, _dir) = list_window_state().await;
+            let (status, listed) = list_first_page(state, filters.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{filters:?}");
+            assert_eq!(listed["ids"], json!(["win-recent"]), "{filters:?}");
+            assert_eq!(listed["body"]["total_items"], 1, "{filters:?}");
+            assert_eq!(listed["body"]["summary"]["total"], 1, "{filters:?}");
+            let from = listed["body"]["default_date_from"]
+                .as_str()
+                .unwrap_or_else(|| panic!("the applied window is reported: {filters:?}"));
+            // The handler and this line sample `now` apart; a day of slack
+            // keeps a midnight between them from failing the test.
+            let expected = Utc::now() - chrono::Duration::days(LIST_WINDOW_DAYS);
+            let applied = NaiveDate::parse_from_str(from, "%Y-%m-%d").unwrap();
+            assert!(
+                (applied - expected.date_naive()).num_days().abs() <= 1,
+                "applied window start {applied}, expected around {expected}; filters {filters:?}"
+            );
+        }
+    }
+
+    /// The window ends at an `end date` when the request names one, a search
+    /// keeps its own wider window, and an explicit start date reads on from
+    /// there (the whole history when it is early enough).
+    #[tokio::test]
+    async fn list_window_follows_the_end_date_and_an_explicit_start_date_wins() {
+        // Only an end date, the 40-day row's day: the seven days before it
+        // (the 50-day row is outside that window).
+        let (state, old_day, _dir) = list_window_state().await;
+        let (status, listed) = list_first_page(
+            state,
+            Some(QueryCallRecordFilters {
+                date_to: Some(old_day.to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["ids"], json!(["win-old"]));
+        assert_eq!(
+            listed["body"]["default_date_from"],
+            json!((old_day - chrono::Duration::days(LIST_WINDOW_DAYS)).to_string())
+        );
+
+        // A search for the number both rows carry reads the search window.
+        let (state, _old_day, _dir) = list_window_state().await;
+        let (status, listed) = list_first_page(
+            state,
+            Some(QueryCallRecordFilters {
+                q: Some("+0987654321".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["ids"], json!(["win-recent"]));
+        let from = listed["body"]["default_date_from"].as_str().unwrap();
+        let applied = NaiveDate::parse_from_str(from, "%Y-%m-%d").unwrap();
+        let expected = Utc::now() - chrono::Duration::days(SEARCH_WINDOW_DAYS);
+        assert!(
+            (applied - expected.date_naive()).num_days().abs() <= 1,
+            "search window start {applied}, expected around {expected}"
+        );
+
+        // An explicit start date: every primary row, and no default to
+        // report.
+        let (state, _old_day, _dir) = list_window_state().await;
+        let dated = Some(QueryCallRecordFilters {
+            date_from: Some("2000-01-01".into()),
+            ..Default::default()
+        });
+        let (status, listed) = list_first_page(state.clone(), dated.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["ids"], json!(["win-recent", "win-old", "win-older"]));
+        assert_eq!(listed["body"]["default_date_from"], Value::Null);
+
+        // Page by page, one row per page: the same total and page count on
+        // every page (both come from the summary's COUNT), newest first, and
+        // a page past the end is clamped to the last one.
+        let all = ["win-recent", "win-old", "win-older"];
+        for (page, expected_id, expected_page) in
+            [(1, all[0], 1), (2, all[1], 2), (3, all[2], 3), (5, all[2], 3)]
+        {
+            let (status, listed) = list_window_request(state.clone(), dated.clone(), page, 1).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(listed["ids"], json!([expected_id]), "page {page}");
+            assert_eq!(listed["body"]["page"], expected_page, "page {page}");
+            assert_eq!(listed["body"]["total_items"], 3, "page {page}");
+            assert_eq!(listed["body"]["total_pages"], 3, "page {page}");
+            assert_eq!(listed["body"]["summary"]["total"], 3, "page {page}");
+        }
+    }
+
+    /// Over the handler: "contains" lists both numbers that carry the
+    /// filter, an exact request only the whole number.
+    #[tokio::test]
+    async fn number_filters_match_exactly_over_the_list() {
+        let cipher = FakeCipher::new("e1.cdr.");
+        let (app, _dir) = cipher_app(cdr_handles(cipher)).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        for (call_id, to_number) in [("num-short", "+0987654321"), ("num-long", "+09876543210")] {
+            call_record::ActiveModel {
+                call_id: Set(call_id.to_string()),
+                direction: Set("inbound".into()),
+                status: Set("completed".into()),
+                started_at: Set(Utc::now()),
+                duration_secs: Set(5),
+                from_number: Set(Some("+12345678901".into())),
+                to_number: Set(Some(to_number.into())),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(state.db())
+            .await
+            .unwrap();
+        }
+
+        // Both numbers carry the filter, newest first (the two rows are
+        // inserted a moment apart).
+        let sorted = |listed: &Value| {
+            let mut ids: Vec<String> = serde_json::from_value(listed["ids"].clone()).unwrap();
+            ids.sort();
+            ids
+        };
+        let (status, listed) = list_first_page(
+            state.clone(),
+            Some(QueryCallRecordFilters {
+                callee: Some("+0987654321".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sorted(&listed), vec!["num-long", "num-short"]);
+
+        let (status, listed) = list_first_page(
+            state,
+            Some(QueryCallRecordFilters {
+                callee: Some("+0987654321".into()),
+                callee_exact: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sorted(&listed), vec!["num-short"]);
+        assert_eq!(listed["body"]["summary"]["total"], 1);
+    }
+
+    /// Every request shape against the window rule, including the one caller
+    /// that must stay unbounded (the CSV export).
+    #[test]
+    fn default_started_at_bound_follows_the_request_shape() {
+        let empty = QueryCallRecordFilters::default();
+        let now = Utc::now();
+        let near = |bound: Option<DateTime<Utc>>, days: i64, end: DateTime<Utc>| {
+            let bound = bound.expect("a window applies");
+            let expected = end - chrono::Duration::days(days);
+            assert!(
+                (bound - expected).num_seconds().abs() <= 5,
+                "{bound} is not {expected}"
+            );
+        };
+
+        // List: its window. Export: nothing.
+        near(
+            default_started_at_bound(&empty, Some(LIST_WINDOW_DAYS)),
+            LIST_WINDOW_DAYS,
+            now,
+        );
+        assert_eq!(default_started_at_bound(&empty, None), None);
+
+        // A search keeps the search window whatever the caller passes.
+        let search = QueryCallRecordFilters {
+            q: Some("123".into()),
+            ..Default::default()
+        };
+        near(
+            default_started_at_bound(&search, Some(LIST_WINDOW_DAYS)),
+            SEARCH_WINDOW_DAYS,
+            now,
+        );
+        near(
+            default_started_at_bound(&search, None),
+            SEARCH_WINDOW_DAYS,
+            now,
+        );
+
+        // The window ends at `date_to` (end of that day).
+        let end_only = QueryCallRecordFilters {
+            date_to: Some("2026-11-20".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            default_started_at_bound(&end_only, Some(LIST_WINDOW_DAYS)),
+            Some("2026-11-13T23:59:59Z".parse().unwrap())
+        );
+        let search_to_end = QueryCallRecordFilters {
+            q: Some("123".into()),
+            date_to: Some("2026-11-20".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            default_started_at_bound(&search_to_end, Some(LIST_WINDOW_DAYS)),
+            Some("2026-10-21T23:59:59Z".parse().unwrap())
+        );
+
+        // An explicit start date is the bound; there is no default to add.
+        let dated = QueryCallRecordFilters {
+            date_from: Some("2026-01-02".into()),
+            ..Default::default()
+        };
+        assert_eq!(default_started_at_bound(&dated, Some(LIST_WINDOW_DAYS)), None);
+
+        // The list condition carries the window, the export condition does not.
+        let sql = |default_days| {
+            use sea_orm::sea_query::SqliteQueryBuilder;
+            let condition = build_condition(
+                &Some(empty.clone()),
+                &QueryCandidates::default(),
+                sea_orm::DbBackend::Sqlite,
+                default_days,
+            );
+            let mut stmt = sea_orm::sea_query::SelectStatement::new();
+            stmt.from(CallRecordEntity).cond_where(condition);
+            stmt.to_string(SqliteQueryBuilder)
+        };
+        assert!(
+            sql(Some(LIST_WINDOW_DAYS)).contains("started_at"),
+            "{}",
+            sql(Some(LIST_WINDOW_DAYS))
+        );
+        assert!(!sql(None).contains("started_at"), "{}", sql(None));
+    }
+
+    /// The caller and callee filters match "contains" by default and compare
+    /// the whole number when asked to; the encrypted candidates take part
+    /// either way.
+    #[test]
+    fn number_filters_match_exactly_on_request() {
+        let sql = |caller_exact, callee_exact, candidates: &QueryCandidates| {
+            use sea_orm::sea_query::SqliteQueryBuilder;
+            let filters = QueryCallRecordFilters {
+                caller: Some("13812348000".into()),
+                callee: Some("0987654321".into()),
+                caller_exact,
+                callee_exact,
+                ..Default::default()
+            };
+            let condition = build_condition(
+                &Some(filters),
+                candidates,
+                sea_orm::DbBackend::Sqlite,
+                None,
+            );
+            let mut stmt = sea_orm::sea_query::SelectStatement::new();
+            stmt.from(CallRecordEntity).cond_where(condition);
+            stmt.to_string(SqliteQueryBuilder)
+        };
+
+        let contains = sql(None, None, &QueryCandidates::default());
+        assert!(contains.contains("LIKE '%13812348000%'"), "{contains}");
+        assert!(contains.contains("LIKE '%0987654321%'"), "{contains}");
+        assert!(!contains.contains("= '13812348000'"), "{contains}");
+
+        let exact = sql(Some(true), Some(true), &QueryCandidates::default());
+        assert!(exact.contains("= '13812348000'"), "{exact}");
+        assert!(exact.contains("= '0987654321'"), "{exact}");
+        assert!(!exact.contains("LIKE"), "{exact}");
+
+        // One side exact, the other still "contains".
+        let mixed = sql(Some(true), Some(false), &QueryCandidates::default());
+        assert!(mixed.contains("= '13812348000'"), "{mixed}");
+        assert!(mixed.contains("LIKE '%0987654321%'"), "{mixed}");
+
+        let candidates = QueryCandidates {
+            callee: vec!["e1.cdr.0987654321".into()],
+            ..Default::default()
+        };
+        let exact_with_cipher = sql(None, Some(true), &candidates);
+        assert!(exact_with_cipher.contains("= '0987654321'"), "{exact_with_cipher}");
+        assert!(
+            exact_with_cipher.contains("e1.cdr.0987654321"),
+            "the encrypted form of the number still matches: {exact_with_cipher}"
+        );
+    }
+
+    /// The page total is the summary's COUNT: one aggregate and one page
+    /// fetch, no COUNT of its own.
+    #[tokio::test]
+    async fn list_page_and_summary_share_one_count() {
+        let summary_row: std::collections::BTreeMap<String, sea_orm::Value> = [
+            ("total", 12i64),
+            ("answered", 3),
+            ("missed", 1),
+            ("failed", 0),
+            ("inbound", 12),
+            ("outbound", 0),
+            ("transcribed", 0),
+            ("total_secs", 600),
+            ("unique_dids", 4),
+        ]
+        .into_iter()
+        .map(|(column, value)| (column.to_string(), sea_orm::Value::BigInt(Some(value))))
+        .chain([("avg_secs".to_string(), sea_orm::Value::Double(Some(50.0)))])
+        .collect();
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
+            .append_query_results([vec![summary_row]])
+            .append_query_results([Vec::<CallRecordModel>::new()])
+            .into_connection();
+        let log_db = db.clone();
+        let query = forms::ListQuery::<QueryCallRecordFilters> {
+            per_page: 5,
+            ..Default::default()
+        };
+
+        let (summary, page) = summary_and_page(&db, CallRecordEntity::find(), Condition::all(), &query)
+            .await
+            .unwrap();
+
+        let log = log_db.into_transaction_log();
+        assert_eq!(log.len(), 2, "the summary aggregate and the page: {log:?}");
+        let aggregate = log[0].statements()[0].sql.clone();
+        assert!(
+            aggregate.contains("COUNT(") && aggregate.contains("SUM("),
+            "the summary aggregate runs first: {aggregate}"
+        );
+        let page_sql = log[1].statements()[0].sql.clone();
+        assert!(page_sql.contains("LIMIT"), "then the page fetch: {page_sql}");
+        assert_eq!((page.total_items, page.total_pages), (12, 3));
+        assert_eq!(summary["total"], 12);
+    }
+
     /// Review BUG-6: the raw SIP flow carries plaintext numbers, so the
     /// download demands the same dedicated permission as reveal-phone.
     #[tokio::test]
@@ -6780,7 +7333,7 @@ mod cipher_view_tests {
         let sqlite_sql = |candidates: &QueryCandidates| {
             use sea_orm::sea_query::SqliteQueryBuilder;
             let condition =
-                build_condition(&Some(filters.clone()), candidates, sea_orm::DbBackend::Sqlite);
+                build_condition(&Some(filters.clone()), candidates, sea_orm::DbBackend::Sqlite, None);
             let mut stmt = sea_orm::sea_query::SelectStatement::new();
             stmt.from(CallRecordEntity).cond_where(condition);
             stmt.to_string(SqliteQueryBuilder)
@@ -6806,7 +7359,7 @@ mod cipher_view_tests {
 
         let mysql_sql = {
             use sea_orm::sea_query::MysqlQueryBuilder;
-            let condition = build_condition(&Some(filters), &candidates, sea_orm::DbBackend::MySql);
+            let condition = build_condition(&Some(filters), &candidates, sea_orm::DbBackend::MySql, None);
             let mut stmt = sea_orm::sea_query::SelectStatement::new();
             stmt.from(CallRecordEntity).cond_where(condition);
             stmt.to_string(MysqlQueryBuilder)

@@ -168,8 +168,23 @@ where
     S::Item: Send,
     F: Default,
 {
-    let (page, per_page) = query.normalize();
     let total_items = paginator.num_items().await?;
+    paginate_with_total(paginator, query, total_items).await
+}
+
+/// [`paginate`] for a caller that already holds the total under the same
+/// filter (a summary that counted the rows), so the COUNT is not repeated.
+pub async fn paginate_with_total<S, F>(
+    paginator: Paginator<'_, DatabaseConnection, S>,
+    query: &ListQuery<F>,
+    total_items: u64,
+) -> Result<Pagination<S::Item>, DbErr>
+where
+    S: SelectorTrait + Send,
+    S::Item: Send,
+    F: Default,
+{
+    let (page, per_page) = query.normalize();
     let total_pages_u64 = if total_items == 0 {
         1
     } else {

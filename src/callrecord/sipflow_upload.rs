@@ -247,19 +247,50 @@ pub async fn stash_sipflow_jsonl(
     signaling_fragment_keys(record);
     let fragment = record.extensions.get::<SignalingFragmentId>()
         .expect("signaling fragment was initialized").0.clone();
+    // Resolved before the metadata borrow below: reading it afterwards would
+    // alias `record` while the rollback path mutates `details.metadata`.
+    let stored_call_id = record.database_writeback_id().map(str::to_string);
     let metadata = record.details.metadata.get_or_insert_with(Default::default);
     let already_stored = metadata.get("sipflow_jsonl").and_then(serde_json::Value::as_str) == Some(url)
         && metadata.get("sipflow_fragments").and_then(|map| map.get(&fragment))
             .and_then(serde_json::Value::as_str) == Some(url);
+    let previous_jsonl = metadata.get("sipflow_jsonl").cloned();
+    let previous_fragment = metadata.get("sipflow_fragments")
+        .and_then(|map| map.get(&fragment)).cloned();
     metadata.insert("sipflow_jsonl".into(), serde_json::Value::String(url.into()));
-    let fragments = metadata.entry("sipflow_fragments".into())
+    if let Some(fragments) = metadata.entry("sipflow_fragments".into())
         .or_insert_with(|| serde_json::json!({})).as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Invalid signaling fragment index"))?;
-    fragments.insert(fragment.clone(), serde_json::Value::String(url.into()));
-    if !already_stored && let Some(db) = db
-        && let Some(stored_call_id) = record.database_writeback_id()
     {
-        crate::models::call_record::update_sipflow_fragment(db, stored_call_id, &fragment, url).await?;
+        fragments.insert(fragment.clone(), serde_json::Value::String(url.into()));
+    } else {
+        anyhow::bail!("Invalid signaling fragment index");
+    }
+    if !already_stored && let Some(db) = db
+        && let Some(stored_call_id) = stored_call_id.as_deref()
+    {
+        if let Err(error) = crate::models::call_record::update_sipflow_fragment(db, stored_call_id, &fragment, url).await {
+            // The stored row is the source of truth for what was published.
+            // Roll the in-memory claim back so a later re-stash of the same
+            // fragment still performs the writeback instead of seeing a stale
+            // already_stored match — 2026-12-24 PRD: the two missing fragments
+            // deadlocked on this writeback after their upload had succeeded.
+            match previous_jsonl {
+                Some(value) => { metadata.insert("sipflow_jsonl".into(), value); }
+                None => { metadata.remove("sipflow_jsonl"); }
+            }
+            if let Some(fragments) = metadata.get_mut("sipflow_fragments")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                match previous_fragment {
+                    Some(value) => { fragments.insert(fragment.clone(), value); }
+                    None => { fragments.remove(&fragment); }
+                }
+                if fragments.is_empty() {
+                    metadata.remove("sipflow_fragments");
+                }
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -1312,6 +1343,80 @@ response_success = {{ path = "code", equals = 0 }}
     #[tokio::test]
     async fn remote_archive_index_failure_preserves_later_records() {
         archive_index_failure_batch(true).await;
+    }
+
+    /// 2026-12-24 PRD: the two missing-fragment samples deadlocked (1213) on
+    /// the metadata writeback AFTER a successful upload; stash had already
+    /// stamped the in-memory metadata, so any later re-stash of the same
+    /// fragment saw `already_stored` and silently skipped the writeback. A
+    /// failed writeback must roll the in-memory claim back — the stored row is
+    /// the source of truth for what was published — and a later stash of the
+    /// same URL must actually perform the writeback.
+    #[tokio::test]
+    async fn failed_fragment_writeback_rolls_back_the_memory_claim() {
+        const FRAGMENT_URL: &str = "https://archive.example.com/flow.jsonl";
+        let db = crate::models::create_db("sqlite::memory:", None).await.unwrap();
+        let (url, _captured) = spawn_json_capture_server(FRAGMENT_URL).await;
+        let upload: SipFlowUploadConfig = toml::from_str(&format!(
+            "type = \"http\"\nurl = \"{url}\"\nsignaling = true\nmedia = false\nresponse_url_path = \"data.url\"\n"
+        ))
+        .unwrap();
+        let runtime =
+            Arc::new(SipFlowUploadRuntime::for_config(Some(local_sipflow_config(Some(upload)))));
+        let hook: Box<dyn CallRecordHook> = Box::new(
+            SipFlowUploadHook::new(
+                Arc::new(SingleFlowBackend),
+                Arc::new(std::sync::OnceLock::new()),
+                runtime,
+                Some(db.clone()),
+            )
+            .unwrap(),
+        );
+        let mut records = [make_record()];
+        records[0].call_id = "stash-revert".into();
+        crate::callrecord::database::persist_call_records(&db, &records).await.unwrap();
+        use sea_orm::ConnectionTrait as _;
+        db.execute_unprepared(
+            "CREATE TRIGGER reject_fragment_index BEFORE UPDATE OF metadata ON rustpbx_call_records \
+             WHEN OLD.call_id = 'stash-revert' BEGIN SELECT RAISE(FAIL, 'index write rejected'); END",
+        )
+        .await
+        .unwrap();
+
+        assert!(hook.on_record_completed(&mut records).await.is_err());
+        let metadata = records[0]
+            .details
+            .metadata
+            .as_ref()
+            .expect("stash stamps in-memory metadata");
+        let claimed = metadata.get("sipflow_jsonl").and_then(serde_json::Value::as_str)
+            == Some(FRAGMENT_URL);
+        assert!(
+            !claimed,
+            "a failed writeback must not leave the in-memory index claiming the fragment \
+             (already_stored would skip every later re-stash)"
+        );
+
+        db.execute_unprepared("DROP TRIGGER reject_fragment_index").await.unwrap();
+        stash_sipflow_jsonl(&mut records[0], FRAGMENT_URL, Some(&db))
+            .await
+            .expect("re-stash after a failed writeback must succeed");
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let row = crate::models::call_record::Entity::find()
+            .filter(crate::models::call_record::Column::CallId.eq("stash-revert"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let row_metadata = row.metadata.unwrap();
+        let fragments = row_metadata["sipflow_fragments"]
+            .as_object()
+            .expect("fragment index written on re-stash");
+        assert_eq!(
+            fragments.len(),
+            1,
+            "the re-stash must perform the writeback the first pass lost"
+        );
     }
 
     /// The upload config is late-bound: swapping the slot between calls (the

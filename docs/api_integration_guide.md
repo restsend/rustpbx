@@ -313,6 +313,13 @@ Full protocol, config and examples: [Live Transcript SSE API](live_transcript_ap
 | **Recording** | `{api_prefix}/call-records/{id}/recording` | `GET` | Stream audio file |
 | **SIP Flow** | `{api_prefix}/call-records/{id}/sip-flow` | `GET` | Get PCAP-like ladder diagram JSON |
 
+**Call record list: time range and number matching**: a `call-records` list request without `dateFrom` reads the
+last 7 days (the 7 days before `dateTo` when only `dateTo` is given; 30 days for a `q` search), and the response's
+`default_date_from` names the start date that was applied. Send `dateFrom` explicitly for older records.
+`caller` / `callee` match numbers that contain the value by default; `callerExact=true` / `calleeExact=true` compare
+the whole number (served by the number indexes, meant for complete numbers). The CSV export is not affected by the
+default time range.
+
 ### 2.3 AMI (Admin Interface)
 Low-level system operations. Protected by IP whitelist (`[ami].allows` in config).
 

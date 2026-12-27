@@ -317,6 +317,11 @@ REST 端点挂载在控制台的 `api_prefix` 下（默认为 `/api`，通过 `[
 | **录音** | `{api_prefix}/call-records/{id}/recording` | `GET` | 流式获取音频文件 |
 | **SIP Flow** | `{api_prefix}/call-records/{id}/sip-flow` | `GET` | 获取类似 PCAP 的梯形时序图 JSON |
 
+**话单列表的时间范围与号码匹配**：`call-records` 列表请求不带 `dateFrom` 时只读最近 7 天（只给 `dateTo` 时读它之前的 7 天；
+带 `q` 搜索时为 30 天），响应的 `default_date_from` 给出实际应用的起始日期。需要更早的记录请显式传 `dateFrom`。
+`caller` / `callee` 默认按“包含”匹配；传 `callerExact=true` / `calleeExact=true` 则按整号精确匹配（使用号码索引，适合完整号码）。
+CSV 导出不受默认时间范围影响。
+
 ### 2.3 AMI（管理接口）
 
 底层系统操作，通过 IP 白名单保护（配置中的 `[ami].allows`）。

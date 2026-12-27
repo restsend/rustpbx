@@ -4457,3 +4457,472 @@ fn test_call_record_row_from_record_extracts_media_quality() {
     assert_eq!(outbound_row.media_jitter_ms, Some(2.0));
     assert_eq!(outbound_row.media_rtt_ms, Some(15.0));
 }
+
+// ── compose_call_record_metadata: the retry loop must actually run ──────────
+// 2026-12-24 PRD: two fragment uploads hit MySQL 1213 right after a successful
+// upload and the metadata writeback was never retried — the transaction body
+// sat in a plain block whose `?`s escaped the function, so the lock-error
+// match below it was dead code. A backend lock error (SQLite busy here, the
+// same is_metadata_lock_error class as MySQL 1205/1213) must drive the full
+// retry schedule instead of escaping on the first attempt.
+#[tokio::test]
+async fn compose_metadata_retry_runs_on_backend_lock_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("compose-retry.db");
+    let url = format!("sqlite://{}", path.display());
+    let setup = rustpbx_models::create_db(&url, None).await.unwrap();
+    let mut record = make_record();
+    record.call_id = "compose-retry-call".to_string();
+    crate::callrecord::database::persist_call_records(&setup, std::slice::from_ref(&record))
+        .await
+        .unwrap();
+    let _ = setup.close().await;
+
+    // Single-connection pool with busy_timeout=0: a contended UPDATE fails
+    // immediately instead of queuing behind the blocker connection.
+    use sea_orm::ConnectionTrait as _;
+    let pool = rustpbx_models::DatabasePoolConfig { max_connections: 1, ..Default::default() };
+    let db = rustpbx_models::connect_db(&url, Some(&pool)).await.unwrap();
+    db.execute_unprepared("PRAGMA busy_timeout=0").await.unwrap();
+
+    // Hold the WAL write lock on a separate connection for the whole call:
+    // every UPDATE attempt must hit a lock error.
+    use sea_orm::sqlx::Connection as _;
+    let blocker_options = sea_orm::sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .busy_timeout(Duration::from_secs(2));
+    let mut blocker = sea_orm::sqlx::sqlite::SqliteConnection::connect_with(&blocker_options)
+        .await
+        .unwrap();
+    sea_orm::sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let compose = move |mut metadata: serde_json::Value| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let counter = counter.clone();
+        let boxed: std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<serde_json::Value>> + Send>,
+        > = Box::pin(async move {
+            if let Some(map) = metadata.as_object_mut() {
+                map.insert("probe".to_string(), serde_json::Value::String("x".into()));
+            }
+            Ok(metadata)
+        });
+        boxed
+    };
+
+    let started = Instant::now();
+    let outcome = rustpbx_models::call_record::compose_call_record_metadata(
+        &db,
+        "compose-retry-call",
+        compose,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    drop(blocker);
+
+    // Pre-fix the busy UPDATE escapes on attempt 1 (attempts == 1, no backoff
+    // sleeps); the retry schedule spends 5+10+20ms across four attempts.
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        4,
+        "a backend lock error must drive the full retry schedule"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(30),
+        "retry backoff must actually sleep, took {elapsed:?}"
+    );
+    assert!(
+        outcome.is_err(),
+        "the blocker holds the lock throughout: exhaustion is expected"
+    );
+    // No partial write from the failed attempts.
+    use rustpbx_models::call_record::Column as CallRecordColumn;
+    let stored = CallRecordEntity::find()
+        .filter(CallRecordColumn::CallId.eq("compose-retry-call"))
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored
+            .metadata
+            .as_ref()
+            .map(|meta| meta.get("probe").is_none())
+            .unwrap_or(true),
+        "failed attempts must not leak a partial compose into the row"
+    );
+    let _ = db.close().await;
+}
+
+// ── Real-MySQL reproduction of the 2026-12-24 PRD fragment-loss incident ────
+//
+// Field story: two fragment uploads succeeded, then their metadata writeback
+// hit a MySQL lock error and the fragments were lost — the writeback had no
+// working retry (the plain-block `?`s) and the in-memory metadata kept
+// claiming the fragment, so any later re-stash silently skipped the writeback.
+//
+// Reproduced against a real MySQL (RUSTPBX_TEST_MYSQL_URL, per-run dedicated
+// database — never touches a shared schema): a second connection holds the
+// row's FOR UPDATE lock so the writeback's lock read waits out the session
+// lock timeout (1205 — the same is_metadata_lock_error class as the field
+// 1213). A literal 1213 on THIS path is not constructible: compose's lock
+// footprint is a single-row equality FOR UPDATE plus a PK update with no
+// secondary-index churn, so it holds one lock and requests nothing else — a
+// transaction that never waits after acquiring cannot join a waits-for cycle.
+// The 1205 injection drives the same error class through the same code path.
+mod mysql_repro {
+    use super::*;
+    use crate::callrecord::sipflow_upload::stash_sipflow_jsonl;
+    use sea_orm::{ConnectionTrait, Database};
+    use std::str::FromStr as _;
+
+    const ENV_MYSQL_URL: &str = "RUSTPBX_TEST_MYSQL_URL";
+
+    struct MySqlFixture {
+        url: String,
+        base: String,
+        name: String,
+    }
+
+    impl MySqlFixture {
+        async fn cleanup(self) {
+            if let Ok(admin) = Database::connect(&self.base).await {
+                let _ = admin
+                    .execute_unprepared(&format!("DROP DATABASE IF EXISTS `{}`", self.name))
+                    .await;
+            }
+        }
+
+        /// Fresh single-connection pool: session-scoped settings (lock wait
+        /// timeout) apply to the only connection compose will ever use.
+        async fn single_pool(&self) -> DatabaseConnection {
+            let pool =
+                rustpbx_models::DatabasePoolConfig { max_connections: 1, ..Default::default() };
+            rustpbx_models::connect_db(&self.url, Some(&pool)).await.unwrap()
+        }
+
+        async fn any_pool(&self) -> DatabaseConnection {
+            rustpbx_models::connect_db(&self.url, None).await.unwrap()
+        }
+    }
+
+    async fn mysql_fixture(tag: &str) -> MySqlFixture {
+        let base = std::env::var(ENV_MYSQL_URL)
+            .expect(
+                "RUSTPBX_TEST_MYSQL_URL must point at an isolated MySQL server (base URL without a database)",
+            )
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let name = format!(
+            "rustpbx_cdctest_{}_{}",
+            tag,
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        );
+        let admin = Database::connect(&base)
+            .await
+            .expect("RUSTPBX_TEST_MYSQL_URL: cannot connect (is the server up?)");
+        admin
+            .execute_unprepared(&format!("CREATE DATABASE `{name}`"))
+            .await
+            .expect("create per-run test database");
+        drop(admin);
+        let url = format!("{base}/{name}");
+        let setup =
+            rustpbx_models::create_db(&url, None).await.expect("core migrations on the per-run database");
+        setup.close().await.unwrap();
+        MySqlFixture { url, base, name }
+    }
+
+    /// Hold the row's lock from a second connection and call compose: the
+    /// lock read waits out the session timeout (1205) on every attempt, the
+    /// retry schedule runs to exhaustion (4 attempts, 5/10/20ms sleeps), and
+    /// the error propagates. Pre-fix the first 1205 escaped the function
+    /// (attempts == 1) and the writeback was never retried.
+    #[ignore = "requires RUSTPBX_TEST_MYSQL_URL pointing at an isolated MySQL server"]
+    #[tokio::test]
+    async fn mysql_compose_retry_exhausts_under_a_held_row_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let fixture = mysql_fixture("compose1205").await;
+        {
+            let setup = rustpbx_models::create_db(&fixture.url, None).await.unwrap();
+            let mut record = make_record();
+            record.call_id = "repro-compose-1205".to_string();
+            crate::callrecord::database::persist_call_records(
+                &setup,
+                std::slice::from_ref(&record),
+            )
+            .await
+            .unwrap();
+            setup.close().await.unwrap();
+        }
+        let db = fixture.single_pool().await;
+        db.execute_unprepared("SET SESSION innodb_lock_wait_timeout=1").await.unwrap();
+
+        use sea_orm::sqlx::Connection as _;
+        let blocker_options = sea_orm::sqlx::mysql::MySqlConnectOptions::from_str(&fixture.url)
+            .unwrap()
+            .ssl_mode(sea_orm::sqlx::mysql::MySqlSslMode::Disabled);
+        let mut blocker =
+            sea_orm::sqlx::mysql::MySqlConnection::connect_with(&blocker_options).await.unwrap();
+        let mut holder = blocker.begin().await.unwrap();
+        let _locked =
+            sea_orm::sqlx::query("SELECT id FROM rustpbx_call_records WHERE call_id = ? FOR UPDATE")
+                .bind("repro-compose-1205")
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let compose = move |mut metadata: serde_json::Value| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let counter = counter.clone();
+            let boxed: std::pin::Pin<
+                Box<dyn std::future::Future<Output = anyhow::Result<serde_json::Value>> + Send>,
+            > = Box::pin(async move {
+                if let Some(map) = metadata.as_object_mut() {
+                    map.insert("probe".to_string(), serde_json::Value::String("x".into()));
+                }
+                Ok(metadata)
+            });
+            boxed
+        };
+
+        let started = Instant::now();
+        let outcome = rustpbx_models::call_record::compose_call_record_metadata(
+            &db,
+            "repro-compose-1205",
+            compose,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        drop(holder);
+        drop(blocker);
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            0,
+            "the lock read itself hits the 1205 on every attempt, so the compose \
+             callback must never run (no partial compose ever executes)"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(3900),
+            "each of the 4 attempts must wait out the 1s lock timeout — pre-fix \
+             the first 1205 escaped after one wait, took {elapsed:?}"
+        );
+        assert!(
+            outcome.is_err(),
+            "the blocker holds the lock throughout: exhaustion is expected"
+        );
+        // No partial write from the failed attempts.
+        use rustpbx_models::call_record::Column as CallRecordColumn;
+        let stored = CallRecordEntity::find()
+            .filter(CallRecordColumn::CallId.eq("repro-compose-1205"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored
+                .metadata
+                .as_ref()
+                .map(|meta| meta.get("probe").is_none())
+                .unwrap_or(true),
+            "failed attempts must not leak a partial compose into the row"
+        );
+        db.close().await.unwrap();
+        fixture.cleanup().await;
+    }
+
+    /// The documented incident lifecycle on real MySQL: the upload succeeded,
+    /// the writeback was blocked by a held row lock (each of the 4 attempts
+    /// waits out the session timeout before the schedule exhausts), and the
+    /// pre-fix code left the in-memory index claiming the fragment while the
+    /// row never received it. The fix retracts the claim and a later re-stash
+    /// performs the writeback.
+    #[ignore = "requires RUSTPBX_TEST_MYSQL_URL pointing at an isolated MySQL server"]
+    #[tokio::test]
+    async fn mysql_failed_fragment_writeback_rolls_back_and_recovers() {
+        use std::time::{Duration, Instant};
+
+        let fixture = mysql_fixture("stash1205").await;
+        {
+            let setup = rustpbx_models::create_db(&fixture.url, None).await.unwrap();
+            let mut record = make_record();
+            record.call_id = "repro-stash-1205".to_string();
+            crate::callrecord::database::persist_call_records(
+                &setup,
+                std::slice::from_ref(&record),
+            )
+            .await
+            .unwrap();
+            setup.close().await.unwrap();
+        }
+        let db = fixture.single_pool().await;
+        db.execute_unprepared("SET SESSION innodb_lock_wait_timeout=1").await.unwrap();
+
+        use sea_orm::sqlx::Connection as _;
+        let blocker_options = sea_orm::sqlx::mysql::MySqlConnectOptions::from_str(&fixture.url)
+            .unwrap()
+            .ssl_mode(sea_orm::sqlx::mysql::MySqlSslMode::Disabled);
+        let mut blocker =
+            sea_orm::sqlx::mysql::MySqlConnection::connect_with(&blocker_options).await.unwrap();
+        let mut holder = blocker.begin().await.unwrap();
+        let _locked =
+            sea_orm::sqlx::query("SELECT id FROM rustpbx_call_records WHERE call_id = ? FOR UPDATE")
+                .bind("repro-stash-1205")
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+
+        const FRAGMENT_URL: &str = "https://archive.example.com/repro.jsonl";
+        let mut record = make_record();
+        record.call_id = "repro-stash-1205".to_string();
+        let started = Instant::now();
+        let result = stash_sipflow_jsonl(&mut record, FRAGMENT_URL, Some(&db)).await;
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_err(),
+            "the writeback must fail while the row lock is held"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(3500),
+            "the retry schedule must run all four attempts (~4 x 1s lock timeout), took {elapsed:?}"
+        );
+        // The fix: the failed writeback must not leave the in-memory claim.
+        let metadata = record
+            .details
+            .metadata
+            .as_ref()
+            .expect("stash stamps in-memory metadata");
+        let claimed = metadata.get("sipflow_jsonl").and_then(serde_json::Value::as_str)
+            == Some(FRAGMENT_URL);
+        assert!(
+            !claimed,
+            "a failed writeback must not leave the in-memory index claiming the fragment \
+             (already_stored would skip every later re-stash)"
+        );
+        // The documented loss state: the row does not carry the fragment.
+        use rustpbx_models::call_record::Column as CallRecordColumn;
+        let row = CallRecordEntity::find()
+            .filter(CallRecordColumn::CallId.eq("repro-stash-1205"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored_fragments = row
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("sipflow_fragments"))
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            stored_fragments.is_empty(),
+            "the blocked writeback must not have reached the row"
+        );
+
+        // Recovery: after the blocker releases, a re-stash of the SAME
+        // fragment must perform the writeback (already_stored was retracted).
+        drop(holder);
+        drop(blocker);
+        stash_sipflow_jsonl(&mut record, FRAGMENT_URL, Some(&db))
+            .await
+            .expect("re-stash after lock release must succeed");
+        let row = CallRecordEntity::find()
+            .filter(CallRecordColumn::CallId.eq("repro-stash-1205"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let row_metadata = row.metadata.expect("metadata written on re-stash");
+        let fragments = row_metadata["sipflow_fragments"]
+            .as_object()
+            .expect("fragment index on re-stash");
+        assert_eq!(
+            fragments.len(),
+            1,
+            "the re-stash must perform the writeback the blocked pass lost"
+        );
+        assert!(
+            fragments.values().any(|value| value.as_str() == Some(FRAGMENT_URL)),
+            "the recovered fragment must map to the stashed URL"
+        );
+        db.close().await.unwrap();
+        fixture.cleanup().await;
+    }
+
+    /// §5.1 acceptance: two nodes writing DIFFERENT fragments of the SAME
+    /// call concurrently — the row-locked compose serializes them and both
+    /// fragments must land (no lost update on the metadata merge).
+    #[ignore = "requires RUSTPBX_TEST_MYSQL_URL pointing at an isolated MySQL server"]
+    #[tokio::test]
+    async fn mysql_concurrent_fragment_writebacks_serialize_and_both_land() {
+        let fixture = mysql_fixture("concurrent").await;
+        {
+            let setup = rustpbx_models::create_db(&fixture.url, None).await.unwrap();
+            let mut record = make_record();
+            record.call_id = "repro-concurrent".to_string();
+            crate::callrecord::database::persist_call_records(
+                &setup,
+                std::slice::from_ref(&record),
+            )
+            .await
+            .unwrap();
+            setup.close().await.unwrap();
+        }
+        let pool_a = fixture.any_pool().await;
+        let pool_b = fixture.any_pool().await;
+        let mut record_a = make_record();
+        record_a.call_id = "repro-concurrent".to_string();
+        let mut record_b = make_record();
+        record_b.call_id = "repro-concurrent".to_string();
+        const URL_A: &str = "https://archive.example.com/node-a.jsonl";
+        const URL_B: &str = "https://archive.example.com/node-b.jsonl";
+        let (result_a, result_b) = tokio::join!(
+            stash_sipflow_jsonl(&mut record_a, URL_A, Some(&pool_a)),
+            stash_sipflow_jsonl(&mut record_b, URL_B, Some(&pool_b)),
+        );
+        result_a.expect("node A writeback must succeed");
+        result_b.expect("node B writeback must succeed");
+
+        use rustpbx_models::call_record::Column as CallRecordColumn;
+        let row = CallRecordEntity::find()
+            .filter(CallRecordColumn::CallId.eq("repro-concurrent"))
+            .one(&pool_a)
+            .await
+            .unwrap()
+            .unwrap();
+        let row_metadata = row.metadata.expect("metadata written by both nodes");
+        let fragments = row_metadata["sipflow_fragments"]
+            .as_object()
+            .expect("fragment index written");
+        assert_eq!(
+            fragments.len(),
+            2,
+            "both nodes' fragments must survive the concurrent writeback"
+        );
+        assert!(
+            fragments.values().any(|value| value.as_str() == Some(URL_A)),
+            "node A's fragment URL must survive"
+        );
+        assert!(
+            fragments.values().any(|value| value.as_str() == Some(URL_B)),
+            "node B's fragment URL must survive"
+        );
+        pool_a.close().await.unwrap();
+        pool_b.close().await.unwrap();
+        fixture.cleanup().await;
+    }
+}

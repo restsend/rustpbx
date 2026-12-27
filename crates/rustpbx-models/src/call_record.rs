@@ -142,9 +142,16 @@ where
     // the field cipher); the row lock is held across that await, which is
     // bounded by the cipher timeout and scoped to one post-call row.
     let backend = db.get_database_backend();
+    let started = std::time::Instant::now();
     let mut backoff_ms = [5u64, 10, 20].into_iter();
+    let mut attempt = 0usize;
     loop {
-        let outcome = {
+        attempt += 1;
+        // The body must be an async block: a plain block would let the `?`s
+        // escape this function, and the lock-error match below would be dead
+        // code — 2026-12-24 PRD: two fragment uploads deadlocked right after a
+        // successful upload and were never retried.
+        let outcome = async {
             let tx = db.begin().await?;
             let query = Entity::find().filter(Column::CallId.eq(call_id));
             let row = if backend == DbBackend::Sqlite {
@@ -165,21 +172,65 @@ where
                 _ => serde_json::Value::Object(Default::default()),
             };
             let metadata = compose(metadata).await?;
+            let expected = metadata.clone();
             let mut active: ActiveModel = row.into();
             active.metadata = Set(Some(metadata));
             active.updated_at = Set(chrono::Utc::now());
             // The row is lock-held and was just read; the update cannot miss.
             active.update_without_returning(&tx).await?;
-            tx.commit().await?;
-            anyhow::Ok(())
-        };
+            match tx.commit().await {
+                Ok(()) => anyhow::Ok(()),
+                Err(commit_error) => {
+                    // A commit error can still mean the transaction landed.
+                    // Read the row back without a lock and accept only our
+                    // exact composed value; otherwise report the failure so
+                    // the caller retries (the compose is idempotent).
+                    let landed = Entity::find()
+                        .filter(Column::CallId.eq(call_id))
+                        .one(db)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|row| row.metadata == Some(expected));
+                    if landed {
+                        anyhow::Ok(())
+                    } else {
+                        Err(commit_error.into())
+                    }
+                }
+            }
+        }
+        .await;
         match outcome {
             Ok(()) => return Ok(()),
             Err(error) if is_metadata_lock_error(error.downcast_ref::<DbErr>()) => {
                 let Some(delay) = backoff_ms.next() else {
+                    tracing::warn!(
+                        call_id,
+                        attempt,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %error,
+                        "call-record metadata writeback failed after lock retries"
+                    );
                     return Err(error);
                 };
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                // Small jitter so concurrent victims do not retry on the
+                // same tick.
+                let spread = std::cmp::max(delay / 2, 1);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| u64::from(elapsed.subsec_nanos()))
+                    .unwrap_or(0);
+                let delay_ms = delay + nanos % spread;
+                tracing::warn!(
+                    call_id,
+                    attempt,
+                    delay_ms,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error = %error,
+                    "retrying call-record metadata writeback after lock contention"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
             Err(error) => return Err(error),
         }
@@ -201,10 +252,26 @@ where
     .await
 }
 
-/// Lock-contention errors worth retrying: MySQL lock wait (1205) and
-/// deadlock (1213), PostgreSQL serialization (40001) / deadlock (40P01),
-/// SQLite busy / locked (primary codes 5 / 6).
-fn is_metadata_lock_error(error: Option<&DbErr>) -> bool {
+/// Lock-contention errors worth retrying: MySQL 1213 (deadlock) / 1205 (lock
+/// wait timeout), PostgreSQL serialization (40001) / deadlock (40P01),
+/// SQLite busy / locked (primary codes 5 / 6). Shared by the call-record
+/// writeback and the CC agent status transaction (both span several tables
+/// whose secondary-index entries interleave across rows).
+pub fn is_metadata_lock_error(error: Option<&DbErr>) -> bool {
+    is_lock_error_with(error, |number| matches!(number, 1213 | 1205))
+}
+
+/// Deadlock only (MySQL 1213; the PostgreSQL and SQLite classes are the
+/// same as [`is_metadata_lock_error`], they have no separate timeout code).
+/// A deadlock rolls the whole transaction back instantly, so a fresh attempt
+/// costs nothing but the backoff. A MySQL lock wait timeout (1205) is left
+/// out on purpose: every attempt would wait `innodb_lock_wait_timeout` again
+/// while the caller keeps its own locks.
+pub fn is_deadlock_error(error: Option<&DbErr>) -> bool {
+    is_lock_error_with(error, |number| number == 1213)
+}
+
+fn is_lock_error_with(error: Option<&DbErr>, mysql_retryable: impl Fn(u16) -> bool) -> bool {
     use sea_orm::RuntimeErr;
     let sqlx_error = match error {
         Some(sea_orm::DbErr::Conn(RuntimeErr::SqlxError(error)))
@@ -217,7 +284,7 @@ fn is_metadata_lock_error(error: Option<&DbErr>) -> bool {
         .is_some_and(|database| {
             if let Some(mysql) = database.try_downcast_ref::<sea_orm::sqlx::mysql::MySqlDatabaseError>()
             {
-                return matches!(mysql.number(), 1213 | 1205);
+                return mysql_retryable(mysql.number());
             }
             database.code().is_some_and(|code| match code.as_ref() {
                 "40P01" | "40001" => true,
