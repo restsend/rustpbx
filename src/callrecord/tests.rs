@@ -2866,6 +2866,106 @@ async fn test_save_gives_up_after_the_last_retry() {
     );
 }
 
+fn fake_exec_deadlock() -> sea_orm::DbErr {
+    sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(Arc::new(
+        sqlx::Error::Database(Box::new(FakeDatabaseError {
+            code: "1213",
+            message: "Deadlock found when trying to get lock; try restarting transaction"
+                .to_string(),
+        })),
+    )))
+}
+
+/// The transfer-target row write calls `persist_call_records_waiting_with_cipher`
+/// directly; the deadlock retry must live below that entry point, not only in
+/// `persist_call_records_with_cipher`.
+#[tokio::test]
+async fn test_waiting_persist_retries_a_deadlock_for_direct_callers() {
+    use sea_orm::{DbBackend, MockDatabase, MockExecResult};
+
+    let db = MockDatabase::new(DbBackend::MySql)
+        .append_exec_errors([fake_exec_deadlock()])
+        .append_exec_results([MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
+        .into_connection();
+    let log_db = db.clone();
+    let record = make_record();
+    database::persist_call_records_waiting_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        std::time::Duration::ZERO,
+        &rustpbx_crypto::IdentityCipher,
+    )
+    .await
+    .expect("a deadlocked insert must be retried");
+    assert_eq!(
+        log_db.into_transaction_log().len(),
+        2,
+        "the failed insert plus one retry"
+    );
+
+    // Bounded: the first try plus the three backoff steps, then the error surfaces.
+    let db = MockDatabase::new(DbBackend::MySql)
+        .append_exec_errors([
+            fake_exec_deadlock(),
+            fake_exec_deadlock(),
+            fake_exec_deadlock(),
+            fake_exec_deadlock(),
+        ])
+        .into_connection();
+    let log_db = db.clone();
+    let error = database::persist_call_records_waiting_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        std::time::Duration::ZERO,
+        &rustpbx_crypto::IdentityCipher,
+    )
+    .await
+    .expect_err("a persistent deadlock must surface");
+    assert!(error.to_string().contains("Deadlock"));
+    assert_eq!(
+        log_db.into_transaction_log().len(),
+        4,
+        "bounded attempts: first try plus three retries"
+    );
+}
+
+/// Concurrent nodes upserting the same batch must lock the unique `call_id`
+/// index in the same order, regardless of input order.
+#[tokio::test]
+async fn test_batch_upsert_locks_rows_in_call_id_order() {
+    use sea_orm::{DbBackend, MockDatabase, MockExecResult};
+
+    let db = MockDatabase::new(DbBackend::MySql)
+        .append_exec_results([MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 2,
+        }])
+        .into_connection();
+    let log_db = db.clone();
+    let mut later = make_record();
+    later.call_id = "b-record".to_string();
+    let mut earlier = make_record();
+    earlier.call_id = "a-record".to_string();
+    database::persist_call_records_waiting_with_cipher(
+        &db,
+        &[later, earlier],
+        std::time::Duration::ZERO,
+        &rustpbx_crypto::IdentityCipher,
+    )
+    .await
+    .unwrap();
+    let log = format!("{:?}", log_db.into_transaction_log());
+    let a_pos = log.find("a-record").expect("a-record inserted");
+    let b_pos = log.find("b-record").expect("b-record inserted");
+    assert!(
+        a_pos < b_pos,
+        "upsert values must be ordered by call_id: {log}"
+    );
+}
+
 #[tokio::test]
 async fn test_save_does_not_retry_other_errors() {
     use std::sync::atomic::Ordering;

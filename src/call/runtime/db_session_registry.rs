@@ -51,6 +51,23 @@ const SWEEP_MAX_BATCHES: usize = 200;
 /// retrying the same chunk is always safe.
 const SWEEP_DEADLOCK_RETRIES: u32 = 3;
 
+/// Bounded retries for a `claim` insert rolled back as a deadlock victim.
+/// Parallel legs of one logical call can insert the same root call_id at the
+/// same instant; three or more of them deadlock on the unique-key duplicate
+/// check, and the victim's statement is rolled back and safe to repeat.
+const CLAIM_DEADLOCK_RETRIES: u32 = 2;
+
+/// Tiny deterministic jitter so concurrent nodes retry at different moments
+/// instead of lock-stepping.
+fn deadlock_retry_delay(attempt: u32) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let delay = 25u64 * (1 << std::cmp::Ord::min(attempt, 4)) + u64::from(nanos % 20);
+    Duration::from_millis(delay)
+}
+
 #[cfg(test)]
 tokio::task_local! {
     static BEFORE_SWEEP_DELETE: std::cell::RefCell<Option<futures::future::BoxFuture<'static, ()>>>;
@@ -204,15 +221,7 @@ impl DbSessionRegistry {
                     Ok(_) => break,
                     Err(error) if attempt < SWEEP_DEADLOCK_RETRIES && is_deadlock(&error) => {
                         attempt += 1;
-                        // Tiny deterministic jitter so concurrent nodes retry
-                        // at different moments instead of lock-stepping.
-                        let nanos = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.subsec_nanos())
-                            .unwrap_or(0);
-                        let delay =
-                            25u64 * (1 << std::cmp::Ord::min(attempt, 4)) + u64::from(nanos % 20);
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        tokio::time::sleep(deadlock_retry_delay(attempt)).await;
                     }
                     Err(error) => return Err(error),
                 }
@@ -332,15 +341,27 @@ impl SessionRegistry for DbSessionRegistry {
     }
 
     async fn claim(&self, info: &SessionInfo) -> Result<bool, RegistryError> {
-        match Entity::insert(session_model(info))
-            .exec_without_returning(&self.db)
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(error) if matches!(error.sql_err(), Some(sea_orm::SqlErr::UniqueConstraintViolation(_))) => {
-                Ok(false)
+        let mut attempt = 0u32;
+        loop {
+            match Entity::insert(session_model(info))
+                .exec_without_returning(&self.db)
+                .await
+            {
+                Ok(_) => return Ok(true),
+                Err(error)
+                    if matches!(
+                        error.sql_err(),
+                        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) if attempt < CLAIM_DEADLOCK_RETRIES && is_deadlock(&error) => {
+                    attempt += 1;
+                    tokio::time::sleep(deadlock_retry_delay(attempt)).await;
+                }
+                Err(error) => return Err(RegistryError::Unavailable(error.to_string())),
             }
-            Err(error) => Err(RegistryError::Unavailable(error.to_string())),
         }
     }
 
@@ -615,6 +636,96 @@ mod tests {
                     if message.contains("registry storage unavailable")));
             }
         }
+    }
+
+    fn deadlock_db_error() -> sea_orm::DbErr {
+        sea_orm::DbErr::Custom(
+            "1213 (40001): Deadlock found when trying to get lock; try restarting transaction"
+                .into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn claim_retries_a_deadlock_victim() {
+        use sea_orm::{DbBackend, MockDatabase, MockExecResult};
+
+        let db = MockDatabase::new(DbBackend::MySql)
+            .append_exec_errors([deadlock_db_error()])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let registry = DbSessionRegistry::new(
+            db,
+            Duration::from_secs(3600),
+            Duration::from_secs(crate::call::runtime::DEFAULT_SESSION_MAX_AGE_SECS),
+        );
+        registry.sweeper_cancel.cancel();
+        assert!(
+            registry
+                .claim(&info("trunk-root", "node-a"))
+                .await
+                .expect("the deadlocked insert must be retried"),
+            "the retry must report the claim as won"
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_gives_up_after_bounded_deadlock_retries_and_keeps_other_errors_immediate() {
+        use sea_orm::{DbBackend, DbErr, MockDatabase, MockExecResult};
+
+        // Bounded retries: first try + CLAIM_DEADLOCK_RETRIES, then the error
+        // surfaces instead of looping.
+        let db = MockDatabase::new(DbBackend::MySql)
+            .append_exec_errors([
+                deadlock_db_error(),
+                deadlock_db_error(),
+                deadlock_db_error(),
+            ])
+            .into_connection();
+        let registry = DbSessionRegistry::new(
+            db,
+            Duration::from_secs(3600),
+            Duration::from_secs(crate::call::runtime::DEFAULT_SESSION_MAX_AGE_SECS),
+        );
+        registry.sweeper_cancel.cancel();
+        let error = registry
+            .claim(&info("trunk-root", "node-a"))
+            .await
+            .expect_err("a persistent deadlock must surface");
+        assert!(
+            matches!(&error, RegistryError::Unavailable(message) if message.contains("Deadlock")),
+            "unexpected error: {error:?}"
+        );
+
+        // A non-deadlock failure is reported immediately — no retry, so the
+        // appended success result is never consumed.
+        let db = MockDatabase::new(DbBackend::MySql)
+            .append_exec_errors([DbErr::Custom("registry storage unavailable".into())])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let log_db = db.clone();
+        let registry = DbSessionRegistry::new(
+            db,
+            Duration::from_secs(3600),
+            Duration::from_secs(crate::call::runtime::DEFAULT_SESSION_MAX_AGE_SECS),
+        );
+        registry.sweeper_cancel.cancel();
+        let error = registry
+            .claim(&info("trunk-root", "node-a"))
+            .await
+            .expect_err("a non-deadlock error must not be retried");
+        assert!(matches!(error, RegistryError::Unavailable(message)
+            if message.contains("registry storage unavailable")));
+        assert_eq!(
+            log_db.into_transaction_log().len(),
+            1,
+            "only the failed insert — no retry statement"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

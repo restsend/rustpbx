@@ -1043,7 +1043,13 @@ impl Locator for DbLocator {
             return Ok(None);
         }
 
+        // Delete only the exact rows the lookup observed, by primary key:
+        // there is no index on `(destination, transport)`, so a predicate
+        // DELETE scans the whole table and keeps next-key/gap locks under
+        // REPEATABLE READ (deadlock surface with concurrent registrations).
+        let candidate_ids: Vec<i64> = removed_locations.iter().map(|model| model.id).collect();
         Entity::delete_many()
+            .filter(Column::Id.is_in(candidate_ids))
             .filter(Column::Destination.eq(&host))
             .filter(Column::Transport.eq(&transport))
             .filter(Column::LastModified.lt(cutoff))
@@ -1083,7 +1089,10 @@ impl Locator for DbLocator {
             return Ok(None);
         }
 
+        // Primary-key snapshot delete (same shape as `unregister_with_address`).
+        let candidate_ids: Vec<i64> = removed_locations.iter().map(|model| model.id).collect();
         Entity::delete_many()
+            .filter(Column::Id.is_in(candidate_ids))
             .filter(Column::Destination.eq(&host))
             .filter(Column::Transport.eq(&transport))
             .exec(&self.db)

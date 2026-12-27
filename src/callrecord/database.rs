@@ -243,9 +243,17 @@ fn is_mysql_deadlock(error: &anyhow::Error) -> bool {
     else {
         return false;
     };
-    error.as_database_error()
-        .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-        .is_some_and(|error| error.number() == 1213)
+    let Some(database) = error.as_database_error() else {
+        return false;
+    };
+    if let Some(mysql) = database.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+        return mysql.number() == 1213;
+    }
+    // Driver-agnostic fallback: MySQL's 1213 error number or a deadlock
+    // SQLSTATE as reported through `DatabaseError::code`.
+    database
+        .code()
+        .is_some_and(|code| matches!(code.as_ref(), "1213" | "40P01" | "40001"))
 }
 
 async fn persist_owned_episodes(
@@ -661,21 +669,7 @@ pub async fn persist_call_records_with_cipher(
     records: &[CallRecord],
     cipher: &dyn FieldCipher,
 ) -> anyhow::Result<()> {
-    // InnoDB rolls back the deadlocked statement. Rebuild the batch on each retry.
-    let mut backoff_ms = [5, 10, 20].into_iter();
-    loop {
-        let result =
-            persist_call_records_waiting_with_cipher(db, records, OWNER_ROW_WAIT_BUDGET, cipher)
-                .await;
-        if let Err(error) = &result
-            && is_mysql_deadlock(error)
-            && let Some(delay) = backoff_ms.next()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-            continue;
-        }
-        return result;
-    }
+    persist_call_records_waiting_with_cipher(db, records, OWNER_ROW_WAIT_BUDGET, cipher).await
 }
 
 /// [`persist_call_records_with_cipher`] with an explicit wait for the rows
@@ -696,8 +690,21 @@ pub(crate) async fn persist_call_records_waiting_with_cipher(
     owner_wait: Duration,
     cipher: &dyn FieldCipher,
 ) -> anyhow::Result<()> {
-    persist_records(db, records, owner_wait, false, cipher).await?;
-    Ok(())
+    // InnoDB rolls back the deadlocked statement. Rebuild the batch on each
+    // retry. Lives here (not only in the public wrapper) so direct callers —
+    // e.g. the transfer-target row write — get the same protection.
+    let mut backoff_ms = [5, 10, 20].into_iter();
+    loop {
+        let result = persist_records(db, records, owner_wait, false, cipher).await;
+        if let Err(error) = &result
+            && is_mysql_deadlock(error)
+            && let Some(delay) = backoff_ms.next()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            continue;
+        }
+        return result.map(|_| ());
+    }
 }
 
 async fn persist_records(
@@ -747,7 +754,7 @@ async fn persist_records(
 
 async fn upsert_call_record_models(
     db: &impl ConnectionTrait,
-    active_models: Vec<rustpbx_models::call_record::ActiveModel>,
+    mut active_models: Vec<rustpbx_models::call_record::ActiveModel>,
 ) -> anyhow::Result<()> {
     use rustpbx_models::call_record::{Column, Entity};
     use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func};
@@ -755,6 +762,10 @@ async fn upsert_call_record_models(
     if active_models.is_empty() {
         return Ok(());
     }
+    // Deterministic lock order across nodes: concurrent batches carrying the
+    // same call ids must upsert their unique-key rows in the same order, or
+    // two nodes can deadlock on the `call_id` index.
+    active_models.sort_by(|a, b| a.call_id.as_ref().cmp(b.call_id.as_ref()));
     let batch_size = active_models.len();
     let incoming = |column| -> Expr {
         if db.get_database_backend() == DbBackend::MySql {
