@@ -364,6 +364,10 @@ pub struct ClusterEventHub {
     handlers: RwLock<Vec<Arc<dyn ClusterEventHandler>>>,
     /// Cluster AMI sync for non-presence events (locator, agent_status, queue).
     cluster_sync: parking_lot::RwLock<Option<crate::proxy::cluster_sync::ClusterSync>>,
+    /// `[cluster].relay_locator_presence_events` wiring (see `config.rs`).
+    /// Defaults to true so a hub built without the explicit wiring keeps the
+    /// legacy relay; production sets it from the config in `app.rs`.
+    relay_locator_presence_events: std::sync::atomic::AtomicBool,
     /// Optional dialog layer used to free subscription dialogs when a remote
     /// Offline/Unregistered event prunes presence/MWI watchers on this node.
     dialog_layer: parking_lot::RwLock<Option<Arc<DialogLayer>>>,
@@ -384,6 +388,7 @@ impl ClusterEventHub {
             presence_manager,
             handlers: RwLock::new(Vec::new()),
             cluster_sync: parking_lot::RwLock::new(None),
+            relay_locator_presence_events: std::sync::atomic::AtomicBool::new(true),
             dialog_layer: parking_lot::RwLock::new(None),
             cancel,
             task_handle: Mutex::new(None),
@@ -392,6 +397,14 @@ impl ClusterEventHub {
 
     pub fn set_cluster_sync(&self, sync: crate::proxy::cluster_sync::ClusterSync) {
         *self.cluster_sync.write() = Some(sync);
+    }
+
+    /// Wire the `[cluster].relay_locator_presence_events` decision. When
+    /// false, locator events stay local — no fan-out to peers. The
+    /// AGENT_STATUS / USER_DATA / QUEUE relays are untouched.
+    pub fn set_relay_locator_presence_events(&self, relay: bool) {
+        self.relay_locator_presence_events
+            .store(relay, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Attach the SIP dialog layer so remote unregister/offline can free
@@ -591,6 +604,12 @@ impl ClusterEventHub {
     // ── send to peers ────────────────────────────────────────────────────
 
     async fn send_locator_to_peers(&self, event: &LocatorEvent) {
+        if !self
+            .relay_locator_presence_events
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
         let msg = ClusterLocatorMessage::from(event);
         if let Some(ref sync) = *self.cluster_sync.read() {
             sync.broadcast(event_etags::LOCATOR, msg.aor(), &msg);
@@ -1978,6 +1997,188 @@ mod tests {
         let received = rx.recv().await.expect("handler must deliver the event");
         assert_eq!(received.session_id, "sess-u1");
         assert_eq!(received.data.unwrap()["ticket"], "T-9");
+    }
+
+    /// `[cluster].relay_locator_presence_events = false` keeps locator events
+    /// off the peer wire while local handlers still see every event. The
+    /// mirror test below pins the legacy flag-on behavior.
+    #[tokio::test]
+    async fn locator_relay_disabled_keeps_events_off_peers_but_local_handlers_fire() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        // Spy peer counting locator posts on the AMI route.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClusterLocatorMessage>();
+        async fn spy(
+            State(tx): State<tokio::sync::mpsc::UnboundedSender<ClusterLocatorMessage>>,
+            Json(msg): Json<ClusterLocatorMessage>,
+        ) -> axum::http::StatusCode {
+            let _ = tx.send(msg);
+            axum::http::StatusCode::OK
+        }
+        let route_path = format!("/cluster/event/{}", event_etags::LOCATOR);
+        let app: Router = Router::new().route(&route_path, post(spy)).with_state(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let (locator_tx, _) = tokio::sync::broadcast::channel(4);
+        let hub = Arc::new(ClusterEventHub::new(
+            locator_tx.clone(),
+            Arc::new(PresenceManager::new(None)),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        hub.set_relay_locator_presence_events(false);
+        hub.set_cluster_sync(crate::proxy::cluster_sync::ClusterSync::new(
+            reqwest::Client::new(),
+            vec![crate::proxy::cluster_sync::AmiPeer {
+                addr: "127.0.0.1".to_string(),
+                ami_port: port,
+                ami_path: String::new(),
+                sip_addr: "127.0.0.1".to_string(),
+            }],
+        ));
+        let counter = Arc::new(CountingHandler::new());
+        hub.register_handler(counter.clone());
+        hub.clone().start().await;
+
+        let (_, event) = make_test_location("1001");
+        locator_tx.send(event).unwrap();
+
+        // Local handlers must still see the event.
+        let mut seen_local = false;
+        for _ in 0..40 {
+            if *counter.locator_count.lock().unwrap() >= 1 {
+                seen_local = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            seen_local,
+            "disabling the relay must not gate the local handler fan-out"
+        );
+
+        // The peer must stay silent: no locator POST within the window.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "relay_locator_presence_events = false must not deliver locator events to peers"
+        );
+    }
+
+    /// Mirror of the test above with the legacy flag on: the gate is the only
+    /// thing the flag controls, and flag on restores today's behavior.
+    #[tokio::test]
+    async fn locator_relay_enabled_still_reaches_peers() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClusterLocatorMessage>();
+        async fn spy(
+            State(tx): State<tokio::sync::mpsc::UnboundedSender<ClusterLocatorMessage>>,
+            Json(msg): Json<ClusterLocatorMessage>,
+        ) -> axum::http::StatusCode {
+            let _ = tx.send(msg);
+            axum::http::StatusCode::OK
+        }
+        let route_path = format!("/cluster/event/{}", event_etags::LOCATOR);
+        let app: Router = Router::new().route(&route_path, post(spy)).with_state(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let (locator_tx, _) = tokio::sync::broadcast::channel(4);
+        let hub = Arc::new(ClusterEventHub::new(
+            locator_tx.clone(),
+            Arc::new(PresenceManager::new(None)),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        hub.set_relay_locator_presence_events(true);
+        hub.set_cluster_sync(crate::proxy::cluster_sync::ClusterSync::new(
+            reqwest::Client::new(),
+            vec![crate::proxy::cluster_sync::AmiPeer {
+                addr: "127.0.0.1".to_string(),
+                ami_port: port,
+                ami_path: String::new(),
+                sip_addr: "127.0.0.1".to_string(),
+            }],
+        ));
+        hub.clone().start().await;
+
+        let (_, event) = make_test_location("1001");
+        locator_tx.send(event).unwrap();
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(delivered, Ok(Some(_))),
+            "flag on must restore the legacy locator relay to peers"
+        );
+    }
+
+    /// The locator/presence gate must not over-block: AGENT_STATUS (the
+    /// channel peers converge CC agent state from) still relays with the
+    /// locator relay disabled.
+    #[tokio::test]
+    async fn agent_status_relay_survives_locator_relay_disabled() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClusterAgentStatusMessage>();
+        async fn spy(
+            State(tx): State<tokio::sync::mpsc::UnboundedSender<ClusterAgentStatusMessage>>,
+            Json(msg): Json<ClusterAgentStatusMessage>,
+        ) -> axum::http::StatusCode {
+            let _ = tx.send(msg);
+            axum::http::StatusCode::OK
+        }
+        let route_path = format!("/cluster/event/{}", event_etags::AGENT_STATUS);
+        let app: Router = Router::new().route(&route_path, post(spy)).with_state(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let hub = make_test_hub();
+        hub.set_relay_locator_presence_events(false);
+        hub.set_cluster_sync(crate::proxy::cluster_sync::ClusterSync::new(
+            reqwest::Client::new(),
+            vec![crate::proxy::cluster_sync::AmiPeer {
+                addr: "127.0.0.1".to_string(),
+                ami_port: port,
+                ami_path: String::new(),
+                sip_addr: "127.0.0.1".to_string(),
+            }],
+        ));
+
+        let msg = ClusterAgentStatusMessage {
+            database_id: 1,
+            agent_id: "agent-001".to_string(),
+            status: "idle".to_string(),
+            skills: serde_json::json!(["support"]),
+            skill_levels: serde_json::json!({"support": 5}),
+            max_concurrency: 2,
+            current_calls: 0,
+            priority: 10,
+            instance_id: "node-a".to_string(),
+            revision: 1,
+            status_since_ms: 42,
+        };
+        hub.send_agent_status_to_peers(&msg).await;
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(delivered, Ok(Some(_))),
+            "AGENT_STATUS must still relay while the locator relay is disabled"
+        );
     }
 
     /// End-to-end: node A's hub broadcasts a user-data update over

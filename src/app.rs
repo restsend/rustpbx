@@ -1041,13 +1041,28 @@ impl AppStateBuilder {
             if !ami_peers.is_empty() {
                 let peer_count = ami_peers.len();
                 let sync = ClusterSync::new(app_state.http_client.clone(), ami_peers);
+                // `[cluster].relay_locator_presence_events` (default false)
+                // gates only the locator/presence fan-out; AGENT_STATUS and
+                // USER_DATA relays stay on, and peers converge CC agent
+                // state via AGENT_STATUS plus the shared locator table.
+                let relay_locator_presence = config
+                    .cluster
+                    .as_ref()
+                    .map(|c| c.relay_locator_presence_events)
+                    .unwrap_or(false);
                 app_state
                     .sip_server()
                     .inner
                     .presence_manager
                     .set_cluster_sync(sync.clone());
+                app_state
+                    .sip_server()
+                    .inner
+                    .presence_manager
+                    .set_relay_presence_events(relay_locator_presence);
                 if let Some(ref hub) = app_state.sip_server().inner.cluster_event_hub {
                     hub.set_cluster_sync(sync);
+                    hub.set_relay_locator_presence_events(relay_locator_presence);
                     // Replicate session user data across nodes so a call that
                     // migrates still enriches its events with the business
                     // context set on the original node.

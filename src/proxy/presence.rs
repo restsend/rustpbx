@@ -371,6 +371,10 @@ pub struct PresenceManager {
     /// Channel used by the voicemail layer to request MWI NOTIFY delivery.
     mwi_tx: Arc<RwLock<Option<tokio::sync::mpsc::Sender<MwiTrigger>>>>,
     cluster_sync: std::sync::Arc<parking_lot::RwLock<Option<std::sync::Arc<ClusterSync>>>>,
+    /// `[cluster].relay_locator_presence_events` wiring (see `config.rs`).
+    /// Defaults to true so a manager built without the explicit wiring keeps
+    /// the legacy relay; production sets it from the config in `app.rs`.
+    relay_presence_events: std::sync::Arc<parking_lot::RwLock<bool>>,
     /// Presence NOTIFYs acknowledged with a successful SIP response and the
     /// last `(identity, status)` they carried.
     notifies_sent: Arc<std::sync::atomic::AtomicU64>,
@@ -394,6 +398,7 @@ impl PresenceManager {
             notify_tx: Arc::new(RwLock::new(None)),
             mwi_tx: Arc::new(RwLock::new(None)),
             cluster_sync: std::sync::Arc::new(parking_lot::RwLock::new(None)),
+            relay_presence_events: std::sync::Arc::new(parking_lot::RwLock::new(true)),
             notifies_sent: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_notified: Arc::new(RwLock::new(None)),
             business_status_provider: Arc::new(RwLock::new(None)),
@@ -439,6 +444,12 @@ impl PresenceManager {
 
     pub fn set_cluster_sync(&self, sync: ClusterSync) {
         *self.cluster_sync.write() = Some(std::sync::Arc::new(sync));
+    }
+
+    /// Wire the `[cluster].relay_locator_presence_events` decision. When
+    /// false, local presence updates stay local — no fan-out to peers.
+    pub fn set_relay_presence_events(&self, relay: bool) {
+        *self.relay_presence_events.write() = relay;
     }
 
     /// Get the cluster sync for direct access in tests.
@@ -634,9 +645,12 @@ impl PresenceManager {
                 }
             }
             // Cluster sync first (parallel fire-and-forget) — no partial borrow issues
-            let msg = crate::proxy::cluster_event::ClusterPresenceMessage::from((identity, &state));
-            if let Some(ref sync) = *self.cluster_sync.read() {
-                sync.broadcast(event_etags::PRESENCE, identity, &msg);
+            if *self.relay_presence_events.read() {
+                let msg =
+                    crate::proxy::cluster_event::ClusterPresenceMessage::from((identity, &state));
+                if let Some(ref sync) = *self.cluster_sync.read() {
+                    sync.broadcast(event_etags::PRESENCE, identity, &msg);
+                }
             }
 
             // Persist to DB
@@ -2905,6 +2919,64 @@ mod tests {
             last_updated: 0,
             ..Default::default()
         }
+    }
+
+    /// `[cluster].relay_locator_presence_events = false` keeps local presence
+    /// updates off the peer wire; the flag-on leg pins the legacy relay.
+    #[tokio::test]
+    async fn presence_relay_disabled_skips_the_cluster_broadcast() {
+        use crate::proxy::cluster_event::ClusterPresenceMessage;
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClusterPresenceMessage>();
+        async fn spy(
+            State(tx): State<tokio::sync::mpsc::UnboundedSender<ClusterPresenceMessage>>,
+            Json(msg): Json<ClusterPresenceMessage>,
+        ) -> axum::http::StatusCode {
+            let _ = tx.send(msg);
+            axum::http::StatusCode::OK
+        }
+        let route_path = format!("/cluster/event/{}", event_etags::PRESENCE);
+        let app: Router = Router::new().route(&route_path, post(spy)).with_state(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let manager = Arc::new(PresenceManager::new(None));
+        manager.set_cluster_sync(ClusterSync::new(
+            reqwest::Client::new(),
+            vec![crate::proxy::cluster_sync::AmiPeer {
+                addr: "127.0.0.1".to_string(),
+                ami_port: port,
+                ami_path: String::new(),
+                sip_addr: "127.0.0.1".to_string(),
+            }],
+        ));
+        manager.set_relay_presence_events(false);
+
+        manager
+            .update_state("1001", make_state(PresenceStatus::Busy), &EventSource::Local)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "relay_locator_presence_events = false must not deliver presence updates to peers"
+        );
+
+        // Flag on restores the legacy relay.
+        manager.set_relay_presence_events(true);
+        manager
+            .update_state("1001", make_state(PresenceStatus::Idle), &EventSource::Local)
+            .await;
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(delivered, Ok(Some(_))),
+            "flag on must restore the legacy presence relay to peers"
+        );
     }
 
     #[test]

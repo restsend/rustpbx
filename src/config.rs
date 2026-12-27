@@ -870,6 +870,17 @@ pub struct ClusterConfig {
     /// swept even while the node keeps heartbeating. Default 43200s (12h).
     #[serde(default = "default_session_max_age")]
     pub session_max_age_secs: u64,
+    /// Relay SIP locator/presence events to cluster peers. Default false:
+    /// locator/presence fan-out stays local. Peers converge without it —
+    /// CC agent state rides the AGENT_STATUS broadcast plus the periodic
+    /// reconcile scan, SIP call routing reads the shared locator table, and
+    /// each peer's SIP presence mirror for CC agents is kept fresh by the
+    /// AGENT_STATUS projection. The accepted gap while this stays false is
+    /// the SIP presence mirror of NON-CC identities on peers (cross-node
+    /// BLF-style subscribers): such watchers need a separate mechanism.
+    /// Set true only to restore the legacy per-event relay (rollback path).
+    #[serde(default)]
+    pub relay_locator_presence_events: bool,
 }
 
 impl Default for ClusterConfig {
@@ -880,6 +891,7 @@ impl Default for ClusterConfig {
             session_registry_ttl_secs: default_session_registry_ttl(),
             session_registry_heartbeat_secs: default_session_registry_heartbeat(),
             session_max_age_secs: default_session_max_age(),
+            relay_locator_presence_events: false,
         }
     }
 }
