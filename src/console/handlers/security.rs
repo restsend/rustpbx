@@ -68,6 +68,9 @@ async fn bans_page(
     headers: HeaderMap,
     AuthRequired(user): AuthRequired,
 ) -> Response {
+    if let Err(resp) = state.require_permission(&user, "system", "read").await {
+        return resp;
+    }
     let current_user = state.build_current_user_ctx(&user).await;
     let payload = match ban_store(&state) {
         Some(store) => payload_for(&store).await,
@@ -90,8 +93,11 @@ async fn bans_page(
 
 async fn bans_data(
     State(state): State<Arc<ConsoleState>>,
-    AuthRequired(_user): AuthRequired,
+    AuthRequired(user): AuthRequired,
 ) -> Response {
+    if let Err(resp) = state.require_permission(&user, "system", "read").await {
+        return resp;
+    }
     let Some(store) = ban_store(&state) else {
         return axum::Json(json!({
             "bans": [],
@@ -105,8 +111,11 @@ async fn bans_data(
 
 async fn bans_stream(
     State(state): State<Arc<ConsoleState>>,
-    AuthRequired(_user): AuthRequired,
+    AuthRequired(user): AuthRequired,
 ) -> Response {
+    if let Err(resp) = state.require_permission(&user, "system", "read").await {
+        return resp;
+    }
     let Some(store) = ban_store(&state) else {
         let stream = futures::stream::once(async {
             Ok::<_, Infallible>(
@@ -179,6 +188,9 @@ async fn release_ban(
     Path(ip): Path<String>,
     AuthRequired(user): AuthRequired,
 ) -> Response {
+    if let Err(resp) = state.require_permission(&user, "system", "write").await {
+        return resp;
+    }
     let actor = user.username.clone();
     let mut released = false;
     if let Some(store) = ban_store(&state) {
@@ -208,6 +220,9 @@ async fn release_ip(
     AuthRequired(user): AuthRequired,
     Form(form): Form<ReleaseIpForm>,
 ) -> Response {
+    if let Err(resp) = state.require_permission(&user, "system", "write").await {
+        return resp;
+    }
     let ip = form.ip.trim().to_string();
     let actor = user.username.clone();
     let mut released = false;
@@ -241,6 +256,9 @@ async fn release_all_bans(
     State(state): State<Arc<ConsoleState>>,
     AuthRequired(user): AuthRequired,
 ) -> Response {
+    if let Err(resp) = state.require_permission(&user, "system", "write").await {
+        return resp;
+    }
     let actor = user.username.clone();
     let mut released = 0u64;
     if let Some(store) = ban_store(&state) {
@@ -266,7 +284,7 @@ async fn release_all_bans(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::handlers::test_helpers::{setup_state, superuser};
+    use crate::console::handlers::test_helpers::{setup_state, superuser, unprivileged_user};
     use crate::config::Config;
     use axum::http::StatusCode;
 
@@ -401,6 +419,53 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(content_type.starts_with("text/event-stream"), "got {content_type}");
+    }
+
+    #[tokio::test]
+    async fn security_bans_endpoints_enforce_system_permissions() {
+        let (_app, state, store) = app_with_default_security().await;
+        ban_ip(&store, "203.0.113.55").await;
+        let target: std::net::IpAddr = "203.0.113.55".parse().unwrap();
+
+        let r_page = bans_page(
+            State(state.clone()),
+            HeaderMap::new(),
+            AuthRequired(unprivileged_user()),
+        )
+        .await;
+        assert_eq!(r_page.status(), StatusCode::FORBIDDEN);
+
+        let r_data = bans_data(State(state.clone()), AuthRequired(unprivileged_user())).await;
+        assert_eq!(r_data.status(), StatusCode::FORBIDDEN);
+
+        let r_stream = bans_stream(State(state.clone()), AuthRequired(unprivileged_user())).await;
+        assert_eq!(r_stream.status(), StatusCode::FORBIDDEN);
+
+        let r_ban = release_ban(
+            State(state.clone()),
+            Path("203.0.113.55".into()),
+            AuthRequired(unprivileged_user()),
+        )
+        .await;
+        assert_eq!(r_ban.status(), StatusCode::FORBIDDEN);
+
+        let r_ip = release_ip(
+            State(state.clone()),
+            AuthRequired(unprivileged_user()),
+            Form(ReleaseIpForm {
+                ip: "203.0.113.55".into(),
+            }),
+        )
+        .await;
+        assert_eq!(r_ip.status(), StatusCode::FORBIDDEN);
+
+        let r_all = release_all_bans(State(state.clone()), AuthRequired(unprivileged_user())).await;
+        assert_eq!(r_all.status(), StatusCode::FORBIDDEN);
+
+        assert!(
+            store.is_banned(&target),
+            "forbidden requests must not release active bans"
+        );
     }
 
     #[test]
