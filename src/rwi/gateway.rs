@@ -421,9 +421,13 @@ impl RwiGateway {
             );
             return;
         };
+        if let Some(old_key) = meta.dispatch_data_key.replace(leg_key.to_string())
+            && old_key != leg_key
+        {
+            self.user_data.remove(&old_key);
+        }
         self.user_data
             .insert(leg_key.to_string(), SessionUserData::new(data));
-        meta.dispatch_data_key = Some(leg_key.to_string());
         self.meta_store.insert(session_id.clone(), meta);
     }
 
@@ -898,15 +902,14 @@ impl RwiGateway {
         data: serde_json::Map<String, serde_json::Value>,
         notify: bool,
     ) -> Result<(), SetUserDataError> {
-        let meta = self.meta_store.get_sync(session_id);
-        if meta.is_none() {
+        let Some(mut meta) = self.meta_store.get_sync(session_id) else {
             return Err(SetUserDataError::SessionNotFound);
-        }
+        };
         // An adopted leg hosts the root's id on a foreign node: a write
         // addressed to the root here would store the LEG's view under the
         // root's key and replicate it over the home node's object. The root
         // is writable on its home node only (review row 3).
-        if meta.is_some_and(|meta| meta.is_adopted_root_key(session_id)) {
+        if meta.is_adopted_root_key(session_id) {
             metrics::counter!("rwi_user_data_root_write_refused_total").increment(1);
             warn!(
                 session_id = %session_id,
@@ -920,6 +923,15 @@ impl RwiGateway {
             .unwrap_or(usize::MAX);
         if size > MAX_USER_DATA_BYTES {
             return Err(SetUserDataError::TooLarge { size });
+        }
+        // A split child leg (e.g. a consult leg whose own session_id != root)
+        // may have had a carried dispatch snapshot installed under a private
+        // leg key. Once the caller explicitly writes to this leg's own
+        // session_id, clear the snapshot key so `resolve_user_data` reads the
+        // new object instead of the stale dispatch snapshot.
+        if let Some(old_key) = meta.dispatch_data_key.take() {
+            self.user_data.remove(&old_key);
+            self.meta_store.insert(session_id.clone(), meta);
         }
         self.user_data
             .insert(session_id.clone(), SessionUserData::new(data.clone()));
@@ -2530,6 +2542,55 @@ mod tests {
             gw.get_user_data(&"root-1".into())["main_only"],
             "m1",
             "without a snapshot the leg falls back to the root's replica"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_split_child_leg_set_user_data_overrides_dispatch_snapshot() {
+        let mut gw = RwiGateway::new();
+        let _rx = setup_owned_call(&mut gw, "consult-1");
+        gw.meta_store.insert(
+            "consult-1".to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("root-1".to_string()),
+                child_leg_role: Some("consult".to_string()),
+                ..Default::default()
+            },
+        );
+        gw.install_dispatch_snapshot(
+            &"consult-1".to_string(),
+            "leg-priv-1",
+            serde_json::json!({"stage": "initial"}),
+        );
+        assert_eq!(gw.get_user_data(&"consult-1".into())["stage"], "initial");
+
+        // Re-installing replaces and removes the previous private key.
+        gw.install_dispatch_snapshot(
+            &"consult-1".to_string(),
+            "leg-priv-2",
+            serde_json::json!({"stage": "second"}),
+        );
+        assert!(!gw.user_data.contains_key("leg-priv-1"));
+        assert_eq!(gw.get_user_data(&"consult-1".into())["stage"], "second");
+
+        // Explicit write on the split child leg's own session_id must win
+        // over the installed dispatch snapshot and remove the old snapshot key.
+        gw.set_user_data(
+            &"consult-1".to_string(),
+            serde_json::json!({"stage": "updated"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(gw.get_user_data(&"consult-1".into())["stage"], "updated");
+        assert!(!gw.user_data.contains_key("leg-priv-2"));
+        assert!(
+            gw.meta_store
+                .get_sync("consult-1")
+                .unwrap()
+                .dispatch_data_key
+                .is_none()
         );
     }
 
