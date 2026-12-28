@@ -1014,43 +1014,16 @@ impl Default for SecurityEvent {
     }
 }
 
-fn parse_cidr(cidr: &str) -> Option<(IpAddr, u8)> {
-    let (net, bits) = match cidr.split_once('/') {
-        Some((net, bits)) => (net, bits.parse::<u8>().ok()?),
-        None => (cidr, 32),
-    };
-    let ip = net.parse::<IpAddr>().ok()?;
-    let max_bits = match ip {
-        IpAddr::V4(_) => 32,
-        IpAddr::V6(_) => 128,
-    };
-    if bits > max_bits {
-        return None;
-    }
-    Some((ip, bits))
+fn parse_cidr(cidr: &str) -> Option<ipnet::IpNet> {
+    let trimmed = cidr.trim();
+    trimmed
+        .parse::<ipnet::IpNet>()
+        .ok()
+        .or_else(|| trimmed.parse::<IpAddr>().ok().map(ipnet::IpNet::from))
 }
 
 fn cidr_contains(cidr: &str, ip: &IpAddr) -> bool {
-    let Some((net_ip, bits)) = parse_cidr(cidr) else {
-        return false;
-    };
-    match (net_ip, ip) {
-        (IpAddr::V4(net), IpAddr::V4(peer)) => {
-            if bits == 0 {
-                return true;
-            }
-            let mask = u32::MAX << (32 - bits as u32);
-            (u32::from(net) & mask) == (u32::from(*peer) & mask)
-        }
-        (IpAddr::V6(net), IpAddr::V6(peer)) => {
-            if bits == 0 {
-                return true;
-            }
-            let mask = u128::MAX << (128 - bits as u32);
-            (u128::from(net) & mask) == (u128::from(*peer) & mask)
-        }
-        _ => false,
-    }
+    parse_cidr(cidr).is_some_and(|net| net.contains(ip))
 }
 
 pub fn ip_from_source(source: &str) -> Option<IpAddr> {
@@ -1172,6 +1145,22 @@ mod tests {
         assert!(!store2.is_banned(&target));
         db2.close().await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_cidr_treats_bare_ipv6_as_host_prefix_128() {
+        let host: IpAddr = "2001:db8::1".parse().unwrap();
+        let sibling: IpAddr = "2001:db8::2".parse().unwrap();
+        assert_eq!(parse_cidr("2001:db8::1").unwrap().prefix_len(), 128);
+        assert!(cidr_contains("2001:db8::1", &host));
+        assert!(
+            !cidr_contains("2001:db8::1", &sibling),
+            "bare IPv6 must not widen to /32 and match siblings"
+        );
+        assert!(cidr_contains("2001:db8::/32", &sibling));
+        assert_eq!(parse_cidr("10.0.0.1").unwrap().prefix_len(), 32);
+        assert!(parse_cidr("2001:db8::/129").is_none());
+        assert!(parse_cidr("10.0.0.1/33").is_none());
     }
 
     #[tokio::test]
