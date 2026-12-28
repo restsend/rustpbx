@@ -1070,14 +1070,16 @@ pub(crate) async fn insert_call_record_if_absent(
     cipher: &dyn FieldCipher,
 ) -> anyhow::Result<bool> {
     use rustpbx_models::call_record::{Column, Entity};
-    use sea_orm::sea_query::OnConflict;
     let enciphered = encipher_cdr_fields(std::slice::from_ref(record), cipher).await?;
     let model = build_active_model(record, None, &enciphered[0]);
-    let inserted = Entity::insert(model)
-        .on_conflict(OnConflict::column(Column::CallId).do_nothing().to_owned())
+    match Entity::insert(model)
+        .on_conflict_do_nothing_on([Column::CallId])
         .exec_without_returning(db)
-        .await?;
-    Ok(inserted > 0)
+        .await?
+    {
+        sea_orm::TryInsertResult::Inserted(inserted) => Ok(inserted > 0),
+        sea_orm::TryInsertResult::Conflicted | sea_orm::TryInsertResult::Empty => Ok(false),
+    }
 }
 
 /// Wait until the rows of `records` exist — the nodes that minted their call

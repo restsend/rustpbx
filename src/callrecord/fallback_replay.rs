@@ -501,4 +501,52 @@ mod tests {
     async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
         crate::callrecord::tests::count_rows(db, table).await
     }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTPBX_REPLAY_TEST_DATABASE_URL"]
+    async fn insert_call_record_if_absent_works_on_external_db() {
+        let url = std::env::var("RUSTPBX_REPLAY_TEST_DATABASE_URL").unwrap();
+        let db = sea_orm::Database::connect(&url).await.unwrap();
+        crate::callrecord::create_call_record_table(&db, "rustpbx_call_records")
+            .await
+            .unwrap();
+
+        let mut fresh = sample_record("replay-ext-1");
+        fresh.details.recording_url = Some("/fresh/recording.wav".to_string());
+        let first = crate::callrecord::database::insert_call_record_if_absent(
+            &db,
+            &fresh,
+            &IdentityCipher,
+        )
+        .await
+        .expect("first insert_call_record_if_absent failed");
+        assert!(first, "first insert should report inserted=true");
+
+        // Second insert with stale snapshot (no recording_url) must succeed
+        // and must NOT overwrite the existing row.
+        let stale = sample_record("replay-ext-1");
+        let second = crate::callrecord::database::insert_call_record_if_absent(
+            &db,
+            &stale,
+            &IdentityCipher,
+        )
+        .await
+        .expect("second insert_call_record_if_absent failed");
+        if db.get_database_backend() != sea_orm::DatabaseBackend::MySql {
+            assert!(!second, "duplicate insert should report inserted=false");
+        }
+
+        assert_eq!(count_rows(&db, "rustpbx_call_records").await, 1);
+        let row = CallRecordEntity::find()
+            .filter(CallRecordColumn::CallId.eq("replay-ext-1"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.recording_url.as_deref(),
+            Some("/fresh/recording.wav"),
+            "duplicate replay must not clobber existing row"
+        );
+    }
 }
