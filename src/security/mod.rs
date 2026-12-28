@@ -365,6 +365,9 @@ impl BanStore {
         *self.mail.write() = mail;
         self.banned.store(Arc::new(new_map));
         self.retain_unprotected_state(&security.bans);
+        if security.bans.challenge_settle_secs == 0 {
+            self.pending_challenges.clear();
+        }
         Ok(())
     }
 
@@ -464,6 +467,10 @@ impl BanStore {
             }
         }
 
+        if cfg.challenge_settle_secs == 0 {
+            return;
+        }
+
         if self.pending_challenges.len() > PENDING_MAP_SOFT_CAP {
             self.prune_stale_pending_map(&cfg, now);
         }
@@ -499,6 +506,9 @@ impl BanStore {
     }
 
     pub fn cancel_challenge(&self, ip: &IpAddr, call_id: &str) {
+        if self.pending_challenges.is_empty() {
+            return;
+        }
         if let Some(mut entry) = self.pending_challenges.get_mut(ip) {
             entry.retain(|p| p.call_id != call_id);
             let empty = entry.is_empty();
@@ -1377,6 +1387,7 @@ mod tests {
         let store = BanStore::with_clock(db, c, None, now);
         let target = ip("203.0.113.10");
         store.record_challenge(target, "cid");
+        assert_eq!(store.pending_challenges.len(), 0);
         clock.advance(600);
         assert!(!store.enforce_ip(target).await);
         assert!(!store.is_banned(&target));
