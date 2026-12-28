@@ -714,6 +714,117 @@ mod tests {
         assert_eq!(agent.current_calls, 0, "no capacity leak");
     }
 
+    /// Production early-abandon shape (2026-12-28): the seat is pre-reserved,
+    /// the queue app starts, and the caller's BYE tears the session command
+    /// channel down while `on_enter` is still running — the hold-music Play
+    /// fails with "command channel closed". The event loop must still flush
+    /// `on_exit` exactly once: the abandoned `queue_left` terminal reaches the
+    /// RWI stream and the phantom reservation goes back to Idle (previously
+    /// both were lost — no `queue_left` / `skill_group_call_abandoned` for CCF,
+    /// agent stranded in Ringing until the 120s stale sweep).
+    #[cfg(feature = "contact-center")]
+    #[tokio::test]
+    async fn session_death_during_enter_still_emits_abandoned_terminal() {
+        use crate::addons::cc::agent::AgentStatus;
+        use crate::addons::cc::agent_registry_adapter::CcAgentRegistryAdapter;
+        use crate::call::app::{AppEventLoop, CallController};
+        use crate::proxy::proxy_call::sip_session::SipSessionHandle;
+        use crate::rwi::{RwiGateway, RwiGatewayRef};
+        use tokio_util::sync::CancellationToken;
+
+        let cc = crate::addons::cc::CcAddonState::new();
+        cc.agent_registry
+            .register("agent1".into(), vec![], 1)
+            .await
+            .unwrap();
+        cc.agent_registry
+            .update_status("agent1", AgentStatus::Idle)
+            .await
+            .unwrap();
+        // Seat pre-reserved before the queue app starts (the assign precedes
+        // the queue application in the production timeline).
+        cc.agent_registry
+            .update_status(
+                "agent1",
+                AgentStatus::Ringing {
+                    call_id: "test-session".into(),
+                    since: Instant::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let registry = Arc::new(CcAgentRegistryAdapter::new(
+            cc.agent_registry.clone(),
+            cc.acd_engine.clone(),
+            "pbx.invalid",
+        ));
+
+        let gateway: RwiGatewayRef = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+        let mut tap = gateway.read().subscribe_events();
+
+        let mut ctx = queue_test_context("");
+        ctx.rwi_gateway = Some(gateway.clone());
+
+        let mut config = build_simple_queue_config();
+        // Production timing: the call was already answered upstream, so the
+        // app dies starting hold music — not at the answer command.
+        config.accept_immediately = false;
+        config.skill_group = Some("sg-test".into());
+        let queue = QueueApp::new(config.to_plan(), config)
+            .with_agent_registry(registry)
+            .with_call_id("test-session".into());
+
+        // Assemble the stack exactly like MockCallStack, but drop the session
+        // command receiver: the caller's BYE removed the session, so every
+        // session command fails with "command channel closed".
+        let (cmd_tx, _cmd_rx_gone) = tokio::sync::mpsc::channel(256);
+        drop(_cmd_rx_gone);
+        let handle = SipSessionHandle::new_for_test("test-session", cmd_tx);
+        let (_event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (controller, timer_rx) = CallController::new(handle, event_rx);
+        let cancel = CancellationToken::new();
+        let event_loop =
+            AppEventLoop::new(Box::new(queue), controller, ctx, cancel.child_token(), timer_rx);
+        let join = crate::utils::spawn(event_loop.run());
+
+        let err = join
+            .await
+            .expect("event loop task panicked")
+            .expect_err("the channel-closed error must stay authoritative");
+        assert!(
+            err.to_string().contains("command channel closed"),
+            "original error must propagate, got: {err}"
+        );
+
+        // on_exit flushed: the phantom reservation is released straight to Idle.
+        let agent = cc.agent_registry.get_agent("agent1").await.unwrap();
+        assert!(
+            matches!(agent.status, AgentStatus::Idle),
+            "reservation must be released when on_enter dies mid-flight, got {}",
+            agent.status
+        );
+
+        // The RWI stream must carry the joined → abandoned-left pair IN ORDER
+        // (driving the app directly, on_enter emits queue_joined itself;
+        // production emits it earlier via start_queue_app — the pairing and
+        // ordering contract is the same).
+        let joined = tokio::time::timeout(Duration::from_secs(2), tap.recv())
+            .await
+            .expect("queue_joined must arrive on the gateway tap")
+            .expect("tap stays open");
+        assert_eq!(joined.event.event_type, "queue_joined");
+        let entry = tokio::time::timeout(Duration::from_secs(2), tap.recv())
+            .await
+            .expect("queue_left terminal must arrive on the gateway tap")
+            .expect("tap stays open");
+        assert_eq!(entry.call_id, "test-session");
+        assert_eq!(entry.event.event_type, "queue_left");
+        assert_eq!(
+            entry.event.payload.get("reason").and_then(|v| v.as_str()),
+            Some("abandoned")
+        );
+    }
+
     // ── 8. Queue with agent busy event - retry next agent ──
 
     #[tokio::test]

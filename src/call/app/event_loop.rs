@@ -20,6 +20,9 @@ pub struct AppEventLoop {
     /// Receives timer IDs fired by `CallController::set_timeout`.
     fired_timer_rx: mpsc::UnboundedReceiver<String>,
     exit_reason: Option<ExitReason>,
+    /// Set immediately before an `on_exit` is issued, so the error-exit flush
+    /// in [`Self::run`] never issues it twice.
+    exited: bool,
 }
 
 impl AppEventLoop {
@@ -51,6 +54,7 @@ impl AppEventLoop {
             cancel_reason: Arc::new(Mutex::new(ExitReason::Cancelled)),
             fired_timer_rx,
             exit_reason: None,
+            exited: false,
         }
     }
 
@@ -60,7 +64,60 @@ impl AppEventLoop {
     }
 
     /// Run the application until it exits or the call ends.
+    ///
+    /// `on_exit` runs exactly once on EVERY exit, error exits included: a
+    /// dead session channel under a caller-hangup race can fail `on_enter`
+    /// or any mid-loop command, and apps flush their terminal state in
+    /// `on_exit` (the queue emits the abandoned `queue_left` terminal and
+    /// releases phantom agent reservations there — without this flush the
+    /// terminal never reaches consumers and agents stay reserved until the
+    /// stale sweep). The ORIGINAL error stays authoritative; an `on_exit`
+    /// failure is logged, never masks it.
     pub async fn run(mut self) -> anyhow::Result<()> {
+        let result = self.run_inner().await;
+        if let Err(e) = &result {
+            if self.exited {
+                // The app installed at error time already had on_exit issued
+                // (its own issue failed, or the error came after exit):
+                // nothing owed, the caller logs the error.
+                tracing::debug!(
+                    session_id = %self.context.call_info.session_id,
+                    error = %e,
+                    "app loop failed after on_exit was already issued; no terminal flush owed"
+                );
+            } else {
+                // Logged BEFORE the flush so the intent is on record even if
+                // the flush itself fails or hangs. The decision to flush is
+                // structural (on_exit never ran), never error-kind based.
+                tracing::warn!(
+                    session_id = %self.context.call_info.session_id,
+                    error = %e,
+                    "app loop failed; issuing on_exit terminal flush"
+                );
+                if let Err(exit_err) = self.app.on_exit(ExitReason::Error(e.to_string())).await {
+                    tracing::warn!(
+                        session_id = %self.context.call_info.session_id,
+                        exit_error = %exit_err,
+                        "on_exit failed after app loop error; original error preserved"
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    /// The single sanctioned `on_exit` issue point: marks `exited` so the
+    /// error-exit flush in [`Self::run`] never re-issues it. Every loop exit
+    /// arm (and `exit_cancelled`) must go through here — an exit path that
+    /// calls `self.app.on_exit` directly would skip the flag and let the
+    /// flush double-run. `exited` tracks the CURRENTLY INSTALLED app; the
+    /// Chain arm re-arms it for the successor.
+    async fn issue_exit(&mut self, reason: ExitReason) -> anyhow::Result<()> {
+        self.exited = true;
+        self.app.on_exit(reason).await
+    }
+
+    async fn run_inner(&mut self) -> anyhow::Result<()> {
         // Initial entry point
         let mut action = match Self::await_or_cancel(
             &self.cancel_token,
@@ -94,25 +151,30 @@ impl AppEventLoop {
                     // writes the IvrExecResult (collected digits) there.
                     // Skipping it left those results unwritten and the
                     // ivr.exec hook fell back to an empty default payload.
-                    self.app
-                        .on_exit(self.exit_reason.take().unwrap_or(ExitReason::Normal))
-                        .await?;
+                    let reason = self.exit_reason.take().unwrap_or(ExitReason::Normal);
+                    self.issue_exit(reason).await?;
                     break;
                 }
                 AppAction::Hangup { reason, code } => {
                     // Send hangup command
                     self.controller.hangup(reason.clone(), code).await?;
-                    self.app.on_exit(ExitReason::Hangup).await?;
+                    self.issue_exit(ExitReason::Hangup).await?;
                     break;
                 }
                 AppAction::Transfer(target) => {
                     self.controller.transfer(target).await?;
-                    self.app.on_exit(ExitReason::Transferred).await?;
+                    self.issue_exit(ExitReason::Transferred).await?;
                     break;
                 }
                 AppAction::Chain(next_app) => {
                     // Exit current app
-                    self.app.on_exit(ExitReason::Chained).await?;
+                    self.issue_exit(ExitReason::Chained).await?;
+                    // Re-arm the flush for the SUCCESSOR: `exited` tracks the
+                    // currently installed app, so the predecessor's mark must
+                    // not suppress the successor's owed flush when its
+                    // `on_enter` fails mid-flight (e.g. after it already
+                    // emitted its own join event).
+                    self.exited = false;
                     // Switch to new app
                     self.app = next_app;
                     // Re-enter with new app
@@ -133,7 +195,7 @@ impl AppEventLoop {
 
     async fn exit_cancelled(&mut self) -> anyhow::Result<()> {
         let reason = self.cancel_reason.lock().clone();
-        self.app.on_exit(reason).await
+        self.issue_exit(reason).await
     }
 
     async fn handle_next_event(&mut self) -> anyhow::Result<AppAction> {
@@ -301,5 +363,190 @@ mod tests {
         stack.join().await.expect("event loop should exit cleanly");
 
         assert_eq!(exits.lock().unwrap().as_slice(), ["remote_hangup(None)"]);
+    }
+
+    struct ErrorOnEnterApp {
+        exits: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CallApp for ErrorOnEnterApp {
+        fn app_type(&self) -> CallAppType {
+            CallAppType::Custom
+        }
+
+        fn name(&self) -> &str {
+            "error-on-enter"
+        }
+
+        async fn on_enter(
+            &mut self,
+            _controller: &mut CallController,
+            _context: &ApplicationContext,
+        ) -> anyhow::Result<AppAction> {
+            Err(anyhow::anyhow!("command channel closed"))
+        }
+
+        async fn on_exit(&mut self, reason: ExitReason) -> anyhow::Result<()> {
+            self.exits.lock().unwrap().push(reason.to_string());
+            Ok(())
+        }
+    }
+
+    /// `on_enter` failing (production 2026-12-28: the caller's BYE tore the
+    /// session command channel down mid-initialization, so the hold-music
+    /// Play failed with "command channel closed") must still flush `on_exit`
+    /// exactly once — apps emit their terminal state there — and the ORIGINAL
+    /// error must stay authoritative for the caller.
+    #[tokio::test]
+    async fn on_enter_error_still_flushes_on_exit_once() {
+        let exits = Arc::new(Mutex::new(Vec::new()));
+        let stack = MockCallStack::run(
+            Box::new(ErrorOnEnterApp {
+                exits: exits.clone(),
+            }),
+            "caller",
+            "callee",
+        );
+
+        let err = stack
+            .join()
+            .await
+            .expect_err("on_enter error must propagate");
+        assert!(
+            err.to_string().contains("command channel closed"),
+            "original error must propagate, got: {err}"
+        );
+        assert_eq!(
+            exits.lock().unwrap().as_slice(),
+            ["error: command channel closed"]
+        );
+    }
+
+    /// Chain: the successor installed by `AppAction::Chain` owes its own
+    /// terminal flush — the predecessor's `exited` mark must not suppress it
+    /// when the successor's `on_enter` fails mid-flight (a chain successor
+    /// DOES run `on_enter`; "never entered" is not the invariant, "the
+    /// installed app already had on_exit issued" is).
+    struct ChainToErrorApp {
+        exits: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CallApp for ChainToErrorApp {
+        fn app_type(&self) -> CallAppType {
+            CallAppType::Custom
+        }
+
+        fn name(&self) -> &str {
+            "chain-to-error"
+        }
+
+        async fn on_enter(
+            &mut self,
+            _controller: &mut CallController,
+            _context: &ApplicationContext,
+        ) -> anyhow::Result<AppAction> {
+            Ok(AppAction::Chain(Box::new(ErrorOnEnterApp {
+                exits: self.exits.clone(),
+            })))
+        }
+
+        async fn on_exit(&mut self, reason: ExitReason) -> anyhow::Result<()> {
+            self.exits.lock().unwrap().push(reason.to_string());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_successor_enter_error_still_flushes_the_successor_once() {
+        let exits = Arc::new(Mutex::new(Vec::new()));
+        let stack = MockCallStack::run(
+            Box::new(ChainToErrorApp {
+                exits: exits.clone(),
+            }),
+            "caller",
+            "callee",
+        );
+
+        let err = stack
+            .join()
+            .await
+            .expect_err("successor on_enter error must propagate");
+        assert!(
+            err.to_string().contains("command channel closed"),
+            "original error must propagate, got: {err}"
+        );
+        // Predecessor flushed as Chained, THEN the successor's own error flush.
+        assert_eq!(
+            exits.lock().unwrap().as_slice(),
+            ["chained", "error: command channel closed"]
+        );
+    }
+
+    struct ErrorOnDtmfApp {
+        exits: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CallApp for ErrorOnDtmfApp {
+        fn app_type(&self) -> CallAppType {
+            CallAppType::Custom
+        }
+
+        fn name(&self) -> &str {
+            "error-on-dtmf"
+        }
+
+        async fn on_enter(
+            &mut self,
+            _controller: &mut CallController,
+            _context: &ApplicationContext,
+        ) -> anyhow::Result<AppAction> {
+            Ok(AppAction::Continue)
+        }
+
+        async fn on_dtmf(
+            &mut self,
+            _digit: String,
+            _controller: &mut CallController,
+            _context: &ApplicationContext,
+        ) -> anyhow::Result<AppAction> {
+            Err(anyhow::anyhow!("dtmf handler failed"))
+        }
+
+        async fn on_exit(&mut self, reason: ExitReason) -> anyhow::Result<()> {
+            self.exits.lock().unwrap().push(reason.to_string());
+            Ok(())
+        }
+    }
+
+    /// Same contract for a handler error mid-loop: the app was already
+    /// entered, so its `on_exit` must still run exactly once before the
+    /// error propagates.
+    #[tokio::test]
+    async fn handler_error_still_flushes_on_exit_once() {
+        let exits = Arc::new(Mutex::new(Vec::new()));
+        let stack = MockCallStack::run(
+            Box::new(ErrorOnDtmfApp {
+                exits: exits.clone(),
+            }),
+            "caller",
+            "callee",
+        );
+        stack.dtmf("1");
+
+        let err = stack
+            .join()
+            .await
+            .expect_err("handler error must propagate");
+        assert!(
+            err.to_string().contains("dtmf handler failed"),
+            "original error must propagate, got: {err}"
+        );
+        assert_eq!(
+            exits.lock().unwrap().as_slice(),
+            ["error: dtmf handler failed"]
+        );
     }
 }
