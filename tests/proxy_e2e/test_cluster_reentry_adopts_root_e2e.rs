@@ -507,7 +507,24 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     );
     alice2.hangup(&fourth).await?;
     wait_for_owner_removal(owners, &fourth_id).await?;
-    wait_for_owner_removal(owners, &agent_id).await?;
+    if agent_id == ROOT {
+        // An adopted root-key leg does not own `cluster_sessions[ROOT]`: wait
+        // for Node B's local leg handle to tear down, and verify `first` on
+        // Node A still owns `ROOT` until `alice1` hangs up.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry_b.get_handle_by_dialog(&agent_dialog.call_id).is_some() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            owners.lookup_owner_checked(ROOT).await?.as_deref(),
+            Some(root_owner.as_str()),
+            "tearing down an adopted agent leg must not erase the still-live root's owner row"
+        );
+    } else {
+        wait_for_owner_removal(owners, &agent_id).await?;
+    }
 
     alice1.hangup(&first).await?;
     wait_for_owner_removal(owners, ROOT).await?;
