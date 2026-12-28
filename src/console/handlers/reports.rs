@@ -650,18 +650,22 @@ mod scheduler_toggle_tests {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
         let db_path = dir.path().join("console.db");
+        let database_url = format!("sqlite://{}?mode=rwc", db_path.display());
         if with_config_path {
+            // Let toml_edit quote the URL: a Windows temp path holds
+            // backslashes (`C:\Users`) that a hand-written basic string
+            // would turn into invalid escapes.
+            let quoted_url = toml_edit::Value::from(database_url.as_str());
             std::fs::write(
                 &config_path,
                 format!(
-                    "database_url = \"sqlite://{}?mode=rwc\"\n\n[proxy]\naddr = \"127.0.0.1\"\n\n[reporting]\nenabled = false\n",
-                    db_path.display()
+                    "database_url = {quoted_url}\n\n[proxy]\naddr = \"127.0.0.1\"\n\n[reporting]\nenabled = false\n"
                 ),
             )
             .unwrap();
         }
         let mut config = crate::config::Config::default();
-        config.database_url = format!("sqlite://{}?mode=rwc", db_path.display());
+        config.database_url = database_url;
         let mut builder = crate::app::AppStateBuilder::new()
             .with_config(config)
             .with_skip_sip_bind();
