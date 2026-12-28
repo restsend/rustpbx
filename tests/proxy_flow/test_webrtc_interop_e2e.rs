@@ -450,6 +450,34 @@ fn patterned_pcmu_payloads(count: usize, base: u8) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Count sent payloads that a recorded channel carries as 160 contiguous
+/// byte-identical bytes, at ANY offset. The recorder anchors each leg's
+/// first packet at its wall-clock capture position, so payload boundaries
+/// sit on that leg's own timeline rather than on a 160-byte grid from the
+/// start of the file. Payloads from `patterned_pcmu_payloads` are
+/// constant-valued, so a run of one value spanning a full payload is an
+/// exact payload match; the recorder's 0xFF silence fill never counts.
+fn count_payload_runs(channel: &[u8], sent: &[Vec<u8>]) -> usize {
+    let mut full_runs = std::collections::HashSet::new();
+    let mut start = 0usize;
+    for i in 1..=channel.len() {
+        if i == channel.len() || channel[i] != channel[start] {
+            if i - start >= 160 {
+                full_runs.insert(channel[start]);
+            }
+            start = i;
+        }
+    }
+    sent.iter()
+        .filter(|payload| {
+            payload.len() == 160
+                && payload[0] != 0xFF
+                && payload.iter().all(|&byte| byte == payload[0])
+                && full_runs.contains(&payload[0])
+        })
+        .count()
+}
+
 /// Count received PT-matching packets whose payload is byte-identical to one
 /// of the sent payloads; returns (total_matching, distinct_matched).
 fn count_payload_matches(received: &[RtpPacket], pt: u8, sent: &[Vec<u8>]) -> (usize, usize) {
@@ -735,17 +763,9 @@ async fn test_webrtc_pcmu_rtp_fastpath_recording_both_legs_audio_impl() -> Resul
     assert_eq!(sample_rate, 8000);
 
     // Leg A = caller ingress = the browser's audio.
-    let alice_set: std::collections::HashSet<&Vec<u8>> = alice_payloads.iter().collect();
-    let leg_a_matched = leg_a
-        .chunks(160)
-        .filter(|c| alice_set.contains(&c.to_vec()))
-        .count();
+    let leg_a_matched = count_payload_runs(&leg_a, &alice_payloads);
     // Leg B = caller egress = the plain leg's audio relayed to the browser.
-    let bob_set: std::collections::HashSet<&Vec<u8>> = bob_payloads.iter().collect();
-    let leg_b_matched = leg_b
-        .chunks(160)
-        .filter(|c| bob_set.contains(&c.to_vec()))
-        .count();
+    let leg_b_matched = count_payload_runs(&leg_b, &bob_payloads);
 
     let leg_a_silent = leg_a.iter().filter(|&&b| b == 0xFF).count();
     println!(

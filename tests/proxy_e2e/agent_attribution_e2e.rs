@@ -539,11 +539,14 @@ async fn outbound_seat_hangup_reports_agent_in_webhook_and_cdr() {
     server.stop();
 }
 
-/// Agent→agent (both registered, internal direction): `call_created` stays
-/// unattributed — the direction guard leaves A2A attribution to the CC
-/// hook's callee-side logic at ringing/connect.
+/// Agent→agent (both registered, internal direction): `call_created`
+/// attributes the CALLING agent on her own leg. The originating-seat seed
+/// also covers internal dials whose destination is a registered agent, so
+/// the caller dialog's event stream is attributed from its first event. The
+/// callee is never pre-attributed here — the CC hook attributes the callee
+/// at ringing/connect.
 #[tokio::test]
-async fn internal_agent_to_agent_call_created_stays_unattributed() {
+async fn internal_agent_to_agent_call_created_attributes_the_calling_agent() {
     let _ = tracing_subscriber::fmt::try_init();
 
     let hook = AttributionHook::new();
@@ -567,15 +570,17 @@ async fn internal_agent_to_agent_call_created_stays_unattributed() {
         .await
         .expect("webhook must receive call_created for the internal call");
     let event = &created["event"];
-    assert_ne!(
+    assert_eq!(event["direction"].as_str(), Some("internal"), "{created}");
+    assert_eq!(event["leg_id"].as_str(), Some("caller"), "{created}");
+    assert_eq!(
+        event["leg_role"].as_str(),
+        Some("agent"),
+        "the caller leg IS the calling agent's dialog: {created}"
+    );
+    assert_eq!(
         event["agent_id"].as_str(),
         Some("alice"),
-        "internal call must not attribute the caller agent on call_created: {created}"
-    );
-    assert_ne!(
-        event["agent_id"].as_str(),
-        Some("bob"),
-        "internal call_created must not pre-attribute the callee either: {created}"
+        "call_created must attribute the calling agent on an agent-to-agent dial: {created}"
     );
 }
 

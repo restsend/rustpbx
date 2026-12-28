@@ -850,53 +850,63 @@ async fn e2e_blind_transfer_target_on_break_is_refused_not_rung() -> Result<()> 
 }
 
 // -------------------------------------------------------------------------
-// Caller self-dispatch is ALLOWED (the no-self-dispatch guard was removed
-// 2026-11-26): a registered idle agent dialing the queue from their own
-// device CAN be dispatched back to themselves. The transfer-back flow
-// depends on it — when a call is transferred out and then single-step
-// transferred back into the agent's own skill group, the caller ANI is
-// still the agent's extension, and the queue must ring them. The old guard
-// (production 2026-11-15: 1003 dialed *81support and heard its own ring)
-// made that scenario queue forever with zero candidates. With bob as the
-// ONLY member, the old guard would leave the queue with no dispatchable
-// agent at all — this test is red on the guard, green on its removal.
+// Caller self-dispatch is NOT allowed (the guard was restored 2026-11-30):
+// a registered idle agent dialling the queue from their own device is never
+// originated as an agent of that queue — the caller would otherwise hear
+// their own ring (production 2026-11-15). The transfer-back flow keeps its
+// own path: a call transferred back into the transferrer's skill group
+// bypasses the guard (tests/queue_e2e/test_inbound_self_queue_retransfer_e2e.rs).
+// With bob as the ONLY member the queue has no dispatchable agent at all:
+// the call waits and bob stays Idle.
 // -------------------------------------------------------------------------
 #[tokio::test]
 #[cfg(feature = "addon-cc")]
-async fn e2e_queue_dispatch_can_hand_the_call_back_to_the_caller_agent() -> Result<()> {
+async fn e2e_queue_never_dispatches_the_caller_to_their_own_device() -> Result<()> {
     let _ = tracing_subscriber::fmt().try_init();
-    // bob is the sole registered agent AND the queue caller: dispatch must
-    // reach the caller's own device.
+    // bob is the sole registered agent AND the queue caller: the queue must
+    // not originate bob's own device.
     let harness = start_harness(&["bob"]).await.unwrap();
     let sdp = create_test_sdp("127.0.0.1", 12546, false);
 
     let bob = harness.server.create_ua("bob").await.unwrap();
-    // The dispatch INVITE lands on bob's own UA (second dialog next to the
-    // caller leg) — auto-answer it so the dispatch completes.
-    let _bob_pump = spawn_auto_answer_pump(bob.clone());
-    sleep(Duration::from_millis(300)).await;
-
     let caller_dialog = bob
         .make_call(QUEUE_NUMBER, Some(sdp.clone()))
         .await
         .unwrap();
-    wait_status(
-        &harness.cc_registry,
-        "bob",
-        Duration::from_secs(8),
-        "the caller agent must be dispatched to their own device (self-dispatch allowed)",
-        |s| matches!(s, AgentStatus::Busy { .. }),
-    )
-    .await;
+
+    // Long enough for a mis-dispatched INVITE to reach bob's UA and for the
+    // status machine to leave Idle. A dispatch carries its own Call-ID; the
+    // harness UA also reports events on bob's own caller dialog (same
+    // Call-ID as `caller_dialog`), which are not a dispatch.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut dispatches = 0usize;
+    while Instant::now() < deadline {
+        for event in bob.process_dialog_events().await? {
+            if let TestUaEvent::IncomingCall(id, _) = &event
+                && id.call_id != caller_dialog.call_id
+            {
+                dispatches += 1;
+            }
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        dispatches, 0,
+        "the caller's own device must never be originated"
+    );
+    let status = harness.cc_registry.get_agent("bob").await.map(|a| a.status);
+    assert!(
+        matches!(status, Some(AgentStatus::Idle)),
+        "bob must stay Idle while his own call waits in the queue: {status:?}"
+    );
 
     bob.hangup(&caller_dialog).await.unwrap();
-    wait_status(
-        &harness.cc_registry,
-        "bob",
-        Duration::from_secs(8),
-        "bob must enter his own Wrapup after the hangup",
-        |s| matches!(s, AgentStatus::Wrapup { .. }),
-    )
-    .await;
+    // Nothing was delivered, so there is no wrapup to enter.
+    sleep(Duration::from_millis(500)).await;
+    let status = harness.cc_registry.get_agent("bob").await.map(|a| a.status);
+    assert!(
+        matches!(status, Some(AgentStatus::Idle)),
+        "bob must still be Idle after abandoning his own queued call: {status:?}"
+    );
     Ok(())
 }

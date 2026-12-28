@@ -252,6 +252,23 @@ async fn wait_for_owner_removal(
     Ok(())
 }
 
+/// Pump `ua` — a real UA acknowledges the BYE — until `registry` drops the
+/// session that owns `dialog_call_id`.
+async fn wait_for_dialog_release(
+    ua: &TestUa,
+    registry: &rustpbx::proxy::active_call_registry::ActiveProxyCallRegistry,
+    dialog_call_id: &str,
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.get_handle_by_dialog(dialog_call_id).is_some() {
+            let _ = ua.process_dialog_events().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_cluster_reentry_adopts_root_same_node_and_cross_node_e2e() -> Result<()> {
     assert_trunk_round_trip(false).await
@@ -471,15 +488,31 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
         Some(ROOT),
         "the agent INVITE after IVR and cross-node queue dispatch must carry the root"
     );
-    let agent_id = registry_b
+    // The cross-node dispatched agent leg ADOPTS the logical root: its
+    // session id is the root id (every agent-leg callback rides the root)
+    // and it registers no ownership row of its own — the root's home node
+    // keeps that row until the root itself ends.
+    let agent_session = registry_b
         .get_handle_by_dialog(&agent_dialog.call_id)
-        .expect("the registration node owns a separate agent dialog")
-        .session_id()
-        .to_string();
-    assert_ne!(agent_id, fourth_id);
+        .expect("the registration node owns the agent dialog");
+    assert_eq!(
+        agent_session.session_id(),
+        ROOT,
+        "the dispatched agent leg must adopt the logical root"
+    );
+    assert_eq!(
+        owners.lookup_owner_checked(ROOT).await?.as_deref(),
+        Some(root_owner.as_str()),
+        "an adopted agent leg must not take over the root's ownership"
+    );
     alice2.hangup(&fourth).await?;
     wait_for_owner_removal(owners, &fourth_id).await?;
-    wait_for_owner_removal(owners, &agent_id).await?;
+    wait_for_dialog_release(&delta_b, &registry_b, &agent_dialog.call_id).await?;
+    assert_eq!(
+        owners.lookup_owner_checked(ROOT).await?.as_deref(),
+        Some(root_owner.as_str()),
+        "releasing the adopted agent leg must not erase the live root's row"
+    );
 
     alice1.hangup(&first).await?;
     wait_for_owner_removal(owners, ROOT).await?;
@@ -491,7 +524,9 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
     alice3.hangup(&third).await?;
     wait_for_owner_removal(owners, &third_id).await?;
 
-    let mut recorded = std::collections::BTreeSet::new();
+    // Five completed records: the four control sessions plus the dispatched
+    // agent leg, whose record rides the adopted root id (callee delta_b).
+    let mut by_call_id: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for _ in 0..5 {
         let cdr = tokio::time::timeout(Duration::from_secs(5), cdrs.recv())
             .await?
@@ -519,13 +554,42 @@ action = {{ type = "transfer", target = "queue:{QUEUE}" }}
             recording_file.metadata()?.len() >= 44,
             "expected finalized WAV"
         );
-        recorded.insert(cdr.call_id);
+        let callee = cdr
+            .callee
+            .split('@')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches("sip:")
+            .to_string();
+        by_call_id.entry(cdr.call_id.clone()).or_default().push(callee);
     }
+    // Records of one call id arrive in any order.
+    for callees in by_call_id.values_mut() {
+        callees.sort_unstable();
+    }
+    // The reporter stamps a record's callee with the last routed target
+    // when there is one, so the fourth call's record carries either the
+    // dialled IVR number or the agent the queue routed it to.
+    let fourth_callees = by_call_id.get(&fourth_id).cloned().unwrap_or_default();
+    assert!(
+        matches!(fourth_callees.as_slice(), [callee] if callee == IVR_NUMBER || callee == "delta_b"),
+        "the fourth call must leave exactly one record with its dialled or routed callee: {fourth_callees:?}"
+    );
+    let mut expected: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    expected.entry(second_id).or_default().push("charlie_a".to_string());
+    expected.entry(third_id).or_default().push("bob_b".to_string());
+    expected.entry(fourth_id).or_default().push(fourth_callees[0].clone());
+    expected
+        .entry(ROOT.to_string())
+        .or_default()
+        .push("bob_a".to_string());
+    expected
+        .entry(ROOT.to_string())
+        .or_default()
+        .push("delta_b".to_string());
     assert_eq!(
-        recorded,
-        [ROOT.to_string(), second_id, third_id, fourth_id, agent_id]
-            .into_iter()
-            .collect()
+        by_call_id, expected,
+        "the root id must carry exactly the root call and the agent leg that adopted it"
     );
 
     // R starts a call without a G correlation header, transfers it to G, and
