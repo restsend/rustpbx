@@ -727,7 +727,22 @@ fn get_call_userdata_local(state: &Arc<ConsoleState>, session_id: &str) -> Respo
             .into_response();
     };
 
-    let data = gateway.read().get_user_data(&session_id.to_string());
+    let gw = gateway.read();
+    if gw
+        .meta_store
+        .get_sync(session_id)
+        .is_some_and(|meta| meta.is_adopted_root_key(session_id))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "message": "The call id addresses an adopted leg's root: read the root's user data on its owning node"
+            })),
+        )
+            .into_response();
+    }
+
+    let data = gw.get_user_data(&session_id.to_string());
     Json(json!({ "data": serde_json::Value::Object(data) })).into_response()
 }
 
@@ -938,6 +953,10 @@ mod tests {
             !matches!(route, UserdataRoute::Local),
             "an adopted leg must not answer root-keyed userdata ops locally"
         );
+        // Even if routing falls back to local (e.g. UnknownCall / no peers),
+        // the read terminal refuses to leak the adopted leg's snapshot.
+        let local_resp = get_call_userdata_local(&state, ROOT);
+        assert_eq!(local_resp.status(), StatusCode::CONFLICT);
         app.token().cancel();
     }
 

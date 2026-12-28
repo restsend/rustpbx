@@ -3134,13 +3134,20 @@ pub fn apply_userdata_get_local(
     gateway: &RwiGatewayRef,
     session_id: &str,
 ) -> (StatusCode, serde_json::Value) {
-    if !gateway.read().meta_store.contains_key(&session_id.to_string()) {
+    let gw = gateway.read();
+    let Some(meta) = gw.meta_store.get_sync(session_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "message": "Call not found" }),
+        );
+    };
+    if meta.is_adopted_root_key(session_id) {
         return (
             StatusCode::NOT_FOUND,
             serde_json::json!({ "message": "Call not found" }),
         );
     }
-    let data = gateway.read().get_user_data(&session_id.to_string());
+    let data = gw.get_user_data(&session_id.to_string());
     (
         StatusCode::OK,
         serde_json::json!({ "data": serde_json::Value::Object(data) }),
@@ -4451,6 +4458,24 @@ mod cluster_userdata_tests {
         // The session ended and its meta is gone: not found again.
         gateway.write().meta_store.remove("hosted-1");
         let (status, _) = apply_userdata_get_local(&gateway, "hosted-1");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Adopted root-key leg on a peer node must not answer 200 on peer
+        // fan-out (the root's userdata lives on the home node).
+        gateway.write().meta_store.insert(
+            "adopted-1".to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("adopted-1".to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+        gateway.write().install_dispatch_snapshot(
+            &"adopted-1".to_string(),
+            "priv-1",
+            serde_json::json!({"agent_side": true}),
+        );
+        let (status, _) = apply_userdata_get_local(&gateway, "adopted-1");
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
