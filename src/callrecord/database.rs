@@ -375,21 +375,14 @@ pub(super) async fn persist_call_record_batch_with_cipher(
 }
 
 fn is_foreign_key_violation(error: &anyhow::Error) -> bool {
-    use sea_orm::{DbErr, RuntimeErr::SqlxError};
-
-    let Some(DbErr::Exec(SqlxError(error)) | DbErr::Query(SqlxError(error))) =
-        error.downcast_ref::<DbErr>()
-    else {
-        return false;
-    };
     error
-        .as_database_error()
-        .map(|e| {
-            // SQLite: FOREIGN KEY constraint failed; MySQL: a foreign key
-            // constraint fails (insert child row / delete parent row).
-            e.code().as_deref() == Some("787") || e.code().as_deref() == Some("1452")
+        .downcast_ref::<sea_orm::DbErr>()
+        .is_some_and(|db_err| {
+            matches!(
+                db_err.sql_err(),
+                Some(sea_orm::SqlErr::ForeignKeyConstraintViolation(_))
+            )
         })
-        .unwrap_or(false)
 }
 
 fn has_any_fk_id(records: &[CallRecord]) -> bool {
@@ -1070,15 +1063,35 @@ pub(crate) async fn insert_call_record_if_absent(
     cipher: &dyn FieldCipher,
 ) -> anyhow::Result<bool> {
     use rustpbx_models::call_record::{Column, Entity};
-    let enciphered = encipher_cdr_fields(std::slice::from_ref(record), cipher).await?;
+    let records = std::slice::from_ref(record);
+    let enciphered = encipher_cdr_fields(records, cipher).await?;
     let model = build_active_model(record, None, &enciphered[0]);
-    match Entity::insert(model)
-        .on_conflict_do_nothing_on([Column::CallId])
-        .exec_without_returning(db)
-        .await?
-    {
-        sea_orm::TryInsertResult::Inserted(inserted) => Ok(inserted > 0),
-        sea_orm::TryInsertResult::Conflicted | sea_orm::TryInsertResult::Empty => Ok(false),
+    let exec = |model| async {
+        match Entity::insert(model)
+            .on_conflict_do_nothing_on([Column::CallId])
+            .exec_without_returning(db)
+            .await
+        {
+            Ok(sea_orm::TryInsertResult::Inserted(inserted)) => Ok(inserted > 0),
+            Ok(sea_orm::TryInsertResult::Conflicted | sea_orm::TryInsertResult::Empty) => {
+                Ok(false)
+            }
+            Err(e) => Err(anyhow::Error::from(e)),
+        }
+    };
+    match exec(model).await {
+        Ok(inserted) => Ok(inserted),
+        Err(e) if is_foreign_key_violation(&e) && has_any_fk_id(records) => {
+            tracing::warn!(
+                call_id = %record.call_id,
+                error = %e,
+                "fallback replay hit FK violation; validating FK referents and retrying"
+            );
+            let valid_fks = ValidatedFkIds::resolve(db, records).await;
+            let retry_model = build_active_model(record, Some(&valid_fks), &enciphered[0]);
+            exec(retry_model).await
+        }
+        Err(e) => Err(e),
     }
 }
 
