@@ -512,6 +512,11 @@ pub trait OwnerRoutedOp {
     fn method(&self) -> reqwest::Method {
         reqwest::Method::POST
     }
+    /// Whether this operation is read-only and safe to probe remaining peers
+    /// after a single-cast transport failure.
+    fn is_read_only(&self) -> bool {
+        self.method() == reqwest::Method::GET
+    }
     /// Wire body for the terminal endpoint.
     fn body(&self, session_id: &str) -> serde_json::Value;
 }
@@ -529,6 +534,10 @@ impl OwnerRoutedOp for UserdataOp {
             UserdataOp::Set(_) => "cluster/set_userdata".to_string(),
             UserdataOp::Get => "cluster/get_userdata".to_string(),
         }
+    }
+
+    fn is_read_only(&self) -> bool {
+        matches!(self, UserdataOp::Get)
     }
 
     fn body(&self, session_id: &str) -> serde_json::Value {
@@ -794,7 +803,7 @@ pub async fn routed_op_on_owner(
             //    out; a probe cannot help them anymore).
             let cast_happened = cast_peer.is_some();
             let probing = if cast_happened {
-                method == reqwest::Method::GET
+                op.is_read_only()
             } else {
                 true
             };
@@ -2567,5 +2576,38 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(count(&hits), 0);
+    }
+
+    /// `UserdataOp::Get` uses POST on the wire, but is a read-only op —
+    /// when the named owner is unreachable, it must probe remaining peers.
+    #[tokio::test]
+    async fn userdata_get_probes_remaining_peer_after_owner_transport_failure() {
+        let dead_owner = ClusterPeer {
+            addr: "127.0.0.1".to_string(),
+            sip_port: 1,
+            ami_port: 1,
+        };
+        let (backup_peer, _rx, backup_hits) = spawn_peer(axum::http::StatusCode::OK).await;
+        let registry = MockRegistry::new(MockPlan::RowInfo(
+            crate::call::runtime::SessionInfo::new("call-get-probe", "127.0.0.1:1"),
+        ));
+
+        let outcome = routed_op_on_owner(
+            &registry,
+            &[dead_owner, backup_peer],
+            Some("this-node:5060"),
+            "",
+            &reqwest::Client::new(),
+            "call-get-probe",
+            &UserdataOp::Get,
+            CLUSTER_FORWARD_TIMEOUT,
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, OwnerOpOutcome::Applied(axum::http::StatusCode::OK, _)),
+            "UserdataOp::Get must probe remaining peers after owner failure, got {outcome:?}"
+        );
+        assert_eq!(count(&backup_hits), 1);
     }
 }
