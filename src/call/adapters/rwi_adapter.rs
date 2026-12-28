@@ -298,11 +298,13 @@ pub fn rwi_to_call_command(
         RwiCommandPayload::SupervisorWhisper {
             supervisor_call_id,
             target_call_id,
-            agent_leg: _,
+            agent_leg,
         } => Ok(CallCommand::SupervisorWhisper {
             supervisor_leg: LegId::new(supervisor_call_id.clone()),
             target_leg: LegId::new(target_call_id),
             supervisor_session_id: Some(supervisor_call_id),
+            agent_leg: (!agent_leg.is_empty()).then_some(agent_leg),
+            reply: None,
         }),
 
         RwiCommandPayload::SupervisorBarge {
@@ -313,6 +315,7 @@ pub fn rwi_to_call_command(
             supervisor_leg: LegId::new(supervisor_call_id.clone()),
             target_leg: LegId::new(target_call_id),
             supervisor_session_id: Some(supervisor_call_id),
+            reply: None,
         }),
 
         RwiCommandPayload::SupervisorTakeover {

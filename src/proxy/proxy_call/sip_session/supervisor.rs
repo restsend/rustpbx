@@ -27,26 +27,56 @@ impl SipSession {
         supervisor_leg: LegId,
         target_leg: LegId,
         supervisor_session_id: Option<String>,
+        agent_leg: Option<String>,
     ) -> Result<()> {
-        if mode == SupervisorMode::Listen
-            && let Some(ref sup_session_id) = supervisor_session_id
+        if let Some(ref sup_session_id) = supervisor_session_id
             && sup_session_id != &self.id.0
         {
-            return self
-                .handle_cross_session_supervisor_listen(sup_session_id, target_leg)
-                .await;
+            return match mode {
+                SupervisorMode::Listen => {
+                    self.handle_cross_session_supervisor_listen(sup_session_id, target_leg)
+                        .await
+                }
+                // Whisper mirrors listen cross-session: the supervisor leg
+                // lives in another session, so the target session bridges its
+                // own legs and asks the supervisor session to join.
+                SupervisorMode::Whisper => {
+                    self.handle_cross_session_supervisor_whisper(
+                        sup_session_id,
+                        target_leg,
+                        agent_leg,
+                    )
+                    .await
+                }
+            };
         }
 
         self.require_leg(&supervisor_leg)?;
         let resolved_target_leg = if mode == SupervisorMode::Listen {
             self.resolve_supervisor_target(&target_leg, false)?
         } else {
-            self.require_leg(&target_leg)?;
-            target_leg
+            // Whisper: the agent leg. An explicit `agent_leg` wins when the
+            // target session actually has that leg; otherwise the command's
+            // target leg is the agent.
+            match agent_leg.as_deref() {
+                Some(name @ ("caller" | "callee"))
+                    if self.legs.contains_key(&LegId::new(name)) =>
+                {
+                    LegId::new(name)
+                }
+                _ => {
+                    self.require_leg(&target_leg)?;
+                    target_leg
+                }
+            }
         };
         let kind = mode.as_str();
-        self.start_supervisor_bridge_pair(kind, &supervisor_leg, &resolved_target_leg)
-            .await?;
+        self.start_supervisor_bridge_pair(
+            kind,
+            &supervisor_leg,
+            &resolved_target_leg,
+        )
+        .await?;
         info!(session_id = %self.id,
             supervisor = %supervisor_leg,
             target = %resolved_target_leg,
@@ -94,7 +124,7 @@ impl SipSession {
         let conf_id = format!("supervisor-{}-{}", self.id.0, kind);
         self.ensure_conference(&conf_id, Some(3)).await?;
 
-        if kind == "listen" {
+        if kind == "listen" || kind == "whisper" {
             // Mirror barge: bridge every active media leg so unbridging the
             // P2P MediaBridge does not orphan the peer leg.
             let mut leg_ids: Vec<LegId> = self
@@ -118,6 +148,38 @@ impl SipSession {
                 )
                 .await?;
             }
+            let conf_id_obj = crate::call::runtime::ConferenceId::from(conf_id.as_str());
+            let sup_participant = self.participant_leg(supervisor_leg);
+            if kind == "listen" {
+                self.server
+                    .conference_server
+                    .manager_raw()
+                    .mute_participant(&conf_id_obj, &sup_participant)
+                    .await?;
+            } else {
+                // Whisper: the supervisor is audible to the agent target only
+                // — every other bridged leg keeps hearing the mix but is
+                // isolated from the supervisor's uplink. The supervisor stays
+                // unmuted (a prior listen's mute must lift, and switching
+                // rooms re-registers the participant anyway).
+                let manager = self.server.conference_server.manager_raw();
+                manager
+                    .unmute_participant(&conf_id_obj, &sup_participant)
+                    .await?;
+                for leg_id in &leg_ids {
+                    if leg_id == target_leg {
+                        continue;
+                    }
+                    manager
+                        .set_route_gain(
+                            &conf_id_obj,
+                            &sup_participant,
+                            &self.participant_leg(leg_id),
+                            0.0,
+                        )
+                        .await?;
+                }
+            }
         } else {
             self.try_start_and_store_bridge(
                 &conf_id,
@@ -132,16 +194,6 @@ impl SipSession {
             "supervisor conference media bridge",
         )
         .await?;
-        if kind == "listen" {
-            let conf_id_obj = crate::call::runtime::ConferenceId::from(conf_id.as_str());
-            let sup_participant = self.participant_leg(supervisor_leg);
-            self.server
-                .conference_server
-                .manager_raw()
-                .mute_participant(&conf_id_obj, &sup_participant)
-                .await?;
-        }
-
         self.update_leg_state(supervisor_leg, LegState::Connected);
         Ok(())
     }
@@ -150,8 +202,16 @@ impl SipSession {
         &mut self,
         supervisor_leg: LegId,
         target_leg: LegId,
-        _supervisor_session_id: Option<String>,
+        supervisor_session_id: Option<String>,
     ) -> Result<()> {
+        if let Some(ref sup_session_id) = supervisor_session_id
+            && sup_session_id != &self.id.0
+        {
+            return self
+                .handle_cross_session_supervisor_barge(sup_session_id, target_leg)
+                .await;
+        }
+
         self.require_leg(&supervisor_leg)?;
         self.require_leg(&target_leg)?;
 
@@ -165,6 +225,17 @@ impl SipSession {
                 .await?;
         }
 
+        // A prior listen muted the supervisor's uplink — barge is a fully
+        // audible join, so lift it (the participant was re-registered in this
+        // room already, unmute is a no-op otherwise).
+        let conf_id_obj = crate::call::runtime::ConferenceId::from(conf_id.as_str());
+        let sup_participant = self.participant_leg(&supervisor_leg);
+        self.server
+            .conference_server
+            .manager_raw()
+            .unmute_participant(&conf_id_obj, &sup_participant)
+            .await?;
+
         self.update_leg_state(&supervisor_leg, LegState::Connected);
         info!(session_id = %self.id,
             supervisor = %supervisor_leg,
@@ -172,6 +243,42 @@ impl SipSession {
             "Supervisor barge mode activated via conference bridge"
         );
         Ok(())
+    }
+
+    /// Bridge every active media leg of this (target) session into a
+    /// supervisor conference room and return the participant legs that were
+    /// bridged. Shared by the cross-session listen/whisper/barge flows:
+    /// bridging only one leg unbridges the session's P2P MediaBridge,
+    /// orphaning the other leg (breaking call audio) and starving the mixer
+    /// of that leg's uplink.
+    async fn bridge_legs_for_cross_session_supervisor(
+        &mut self,
+        conf_id: &str,
+        fallback_leg: &LegId,
+    ) -> Result<Vec<LegId>> {
+        // Room for every target-session leg plus the supervisor joiner: a
+        // consult/transfer target session can hold three live legs, and a
+        // three-participant cap would fail the supervisor's join at the
+        // room.
+        self.ensure_conference(conf_id, Some(4)).await?;
+        let mut leg_ids: Vec<LegId> = self
+            .legs
+            .iter()
+            .filter(|(id, leg)| leg.state != LegState::Ended && self.media_leg(id).is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if leg_ids.is_empty() {
+            leg_ids.push(fallback_leg.clone());
+        }
+        for leg_id in &leg_ids {
+            self.try_start_and_store_bridge(
+                conf_id,
+                leg_id,
+                "supervisor conference media bridge",
+            )
+            .await?;
+        }
+        Ok(leg_ids)
     }
 
     pub(super) async fn handle_cross_session_supervisor_listen(
@@ -187,35 +294,15 @@ impl SipSession {
             self.resolve_supervisor_target(&target_leg, target_is_session_id)?;
 
         let conf_id = format!("supervisor-{}-{}", self.id.0, supervisor_session_id);
-        self.ensure_conference(&conf_id, Some(3)).await?;
-
-        // Mirror barge: bridge EVERY active media leg of the target session
-        // into the supervisor mixer. Bridging only one leg unbridges the
-        // session's P2P MediaBridge, orphaning the other leg (breaking call
-        // audio) and starving the mixer of that leg's uplink.
-        let mut leg_ids: Vec<LegId> = self
-            .legs
-            .iter()
-            .filter(|(id, leg)| leg.state != LegState::Ended && self.media_leg(id).is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
-        if leg_ids.is_empty() {
-            leg_ids.push(resolved_target_leg);
-        }
-        for leg_id in &leg_ids {
-            self.try_start_and_store_bridge(
-                &conf_id,
-                leg_id,
-                "supervisor conference media bridge",
-            )
+        self.bridge_legs_for_cross_session_supervisor(&conf_id, &resolved_target_leg)
             .await?;
-        }
 
         self.forward_command(
             supervisor_session_id,
             CallCommand::JoinMixer {
                 mixer_id: conf_id.clone(),
                 muted: true,
+                hide_from: None,
             },
             "notify supervisor session",
         )?;
@@ -224,6 +311,98 @@ impl SipSession {
             supervisor_session = %supervisor_session_id,
             conf_id = %conf_id,
             "Cross-session supervisor listen activated via conference"
+        );
+        Ok(())
+    }
+
+    /// Cross-session whisper: the supervisor session joins the target
+    /// session's conference unmuted, isolated from every leg except the
+    /// agent leg (`agent_leg`, resolved callee-first like listen when
+    /// absent). The agent hears the supervisor; the customer does not; the
+    /// supervisor hears both.
+    pub(super) async fn handle_cross_session_supervisor_whisper(
+        &mut self,
+        supervisor_session_id: &str,
+        target_leg: LegId,
+        agent_leg: Option<String>,
+    ) -> Result<()> {
+        let target_is_session_id = target_leg.0 == self.id.0;
+        let resolved_target_leg =
+            self.resolve_supervisor_target(&target_leg, target_is_session_id)?;
+        let agent_leg = match agent_leg.as_deref() {
+            Some(name @ ("caller" | "callee"))
+                if self.legs.contains_key(&LegId::new(name)) =>
+            {
+                LegId::new(name)
+            }
+            _ => resolved_target_leg,
+        };
+
+        let conf_id = format!("supervisor-{}-{}", self.id.0, supervisor_session_id);
+        let bridged_legs = self
+            .bridge_legs_for_cross_session_supervisor(&conf_id, &agent_leg)
+            .await?;
+
+        // Every bridged leg except the agent must not hear the supervisor's
+        // uplink; the supervisor itself hears the whole mix.
+        let hide_from: Vec<LegId> = bridged_legs
+            .iter()
+            .filter(|id| **id != agent_leg)
+            .map(|id| self.participant_leg(id))
+            .collect();
+
+        self.forward_command(
+            supervisor_session_id,
+            CallCommand::JoinMixer {
+                mixer_id: conf_id.clone(),
+                muted: false,
+                hide_from: (!hide_from.is_empty()).then_some(hide_from),
+            },
+            "notify supervisor session",
+        )?;
+
+        info!(session_id = %self.id,
+            supervisor_session = %supervisor_session_id,
+            conf_id = %conf_id,
+            agent = %agent_leg,
+            "Cross-session supervisor whisper activated via conference"
+        );
+        Ok(())
+    }
+
+    /// Cross-session barge: the supervisor session joins the target session's
+    /// conference fully audible — three-party conference where the supervisor
+    /// lifts the listen mute and any whisper isolation.
+    pub(super) async fn handle_cross_session_supervisor_barge(
+        &mut self,
+        supervisor_session_id: &str,
+        target_leg: LegId,
+    ) -> Result<()> {
+        let target_is_session_id = target_leg.0 == self.id.0;
+        let resolved_target_leg =
+            self.resolve_supervisor_target(&target_leg, target_is_session_id)?;
+
+        let conf_id = format!("supervisor-{}-{}", self.id.0, supervisor_session_id);
+        self.bridge_legs_for_cross_session_supervisor(&conf_id, &resolved_target_leg)
+            .await?;
+
+        // `hide_from: None` clears any prior whisper isolation, and
+        // `muted: false` unmutes a prior listen join — the result is a
+        // three-way conversation.
+        self.forward_command(
+            supervisor_session_id,
+            CallCommand::JoinMixer {
+                mixer_id: conf_id.clone(),
+                muted: false,
+                hide_from: None,
+            },
+            "notify supervisor session",
+        )?;
+
+        info!(session_id = %self.id,
+            supervisor_session = %supervisor_session_id,
+            conf_id = %conf_id,
+            "Cross-session supervisor barge activated via conference"
         );
         Ok(())
     }

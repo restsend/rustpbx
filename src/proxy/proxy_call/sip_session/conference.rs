@@ -194,7 +194,12 @@ impl SipSession {
         }
     }
 
-    pub(super) async fn handle_join_mixer(&mut self, mixer_id: String, muted: bool) -> Result<()> {
+    pub(super) async fn handle_join_mixer(
+        &mut self,
+        mixer_id: String,
+        muted: bool,
+        hide_from: Option<Vec<LegId>>,
+    ) -> Result<()> {
         info!(session_id = %self.id, %mixer_id, muted, "Joining mixer/conference");
 
         let conf_id_obj = crate::call::runtime::ConferenceId::from(mixer_id.as_str());
@@ -224,12 +229,34 @@ impl SipSession {
             "supervisor conference media bridge",
         )
         .await?;
+        // Apply the uplink state unconditionally: `muted: false` must also
+        // lift a prior listen mute (listen → barge upgrade reuses the room).
+        let manager = self.server.conference_server.manager_raw();
         if muted {
-            self.server
-                .conference_server
-                .manager_raw()
+            manager
                 .mute_participant(&conf_id_obj, &participant_leg)
                 .await?;
+        } else {
+            manager
+                .unmute_participant(&conf_id_obj, &participant_leg)
+                .await?;
+        }
+        // Whisper isolation vs. fully-audible join: `hide_from` blocks this
+        // participant's uplink toward the listed legs; `None` restores the
+        // default all-audible mix (barge clearing a prior whisper).
+        match hide_from {
+            Some(listeners) => {
+                for listener in listeners {
+                    manager
+                        .set_route_gain(&conf_id_obj, &participant_leg, &listener, 0.0)
+                        .await?;
+                }
+            }
+            None => {
+                manager
+                    .clear_route_gains_from(&conf_id_obj, &participant_leg)
+                    .await?;
+            }
         }
         Ok(())
     }

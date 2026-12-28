@@ -15250,24 +15250,40 @@ impl SipSession {
                 supervisor_leg,
                 target_leg,
                 supervisor_session_id,
-            } => Self::ok_or_failure(
-                self.handle_supervisor_monitor(
-                    SupervisorMode::Whisper,
-                    supervisor_leg,
-                    target_leg,
-                    supervisor_session_id,
-                )
-                .await,
-            ),
+                agent_leg,
+                reply,
+            } => {
+                let result = Self::ok_or_failure(
+                    self.handle_supervisor_monitor(
+                        SupervisorMode::Whisper,
+                        supervisor_leg,
+                        target_leg,
+                        supervisor_session_id,
+                        agent_leg,
+                    )
+                    .await,
+                );
+                if let Some(reply) = reply {
+                    let _ = reply.send(result.clone());
+                }
+                result
+            }
 
             CallCommand::SupervisorBarge {
                 supervisor_leg,
                 target_leg,
                 supervisor_session_id,
-            } => Self::ok_or_failure(
-                self.handle_supervisor_barge(supervisor_leg, target_leg, supervisor_session_id)
-                    .await,
-            ),
+                reply,
+            } => {
+                let result = Self::ok_or_failure(
+                    self.handle_supervisor_barge(supervisor_leg, target_leg, supervisor_session_id)
+                        .await,
+                );
+                if let Some(reply) = reply {
+                    let _ = reply.send(result.clone());
+                }
+                result
+            }
 
             CallCommand::SupervisorTakeover {
                 supervisor_leg,
@@ -15328,9 +15344,13 @@ impl SipSession {
                 CommandResult::success()
             }
 
-            CallCommand::JoinMixer { mixer_id, muted } => {
-                Self::ok_or_failure(self.handle_join_mixer(mixer_id, muted).await)
-            }
+            CallCommand::JoinMixer {
+                mixer_id,
+                muted,
+                hide_from,
+            } => Self::ok_or_failure(
+                self.handle_join_mixer(mixer_id, muted, hide_from).await,
+            ),
 
             CallCommand::JoinMixerLeg { mixer_id, leg_id } => {
                 Self::ok_or_failure(self.handle_join_mixer_leg(mixer_id, leg_id).await)

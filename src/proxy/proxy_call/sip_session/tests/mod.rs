@@ -11944,6 +11944,7 @@ async fn consult_media_preserves_peers_body() {
                     consult.clone(),
                     LegId::from("callee"),
                     None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -11976,6 +11977,96 @@ async fn consult_media_preserves_peers_body() {
                 );
             }
             session.handle_leave_mixer().await.unwrap();
+
+            // Cross-session whisper + barge: a stub supervisor session in the
+            // registry stands in for the independent supervisor call. The
+            // whisper join must be unmuted with every non-agent leg hidden;
+            // the barge join must restore the fully-audible mix (and lift a
+            // listen mute when upgrading from listen).
+            let (sup_handle, mut sup_rx) =
+                SipSession::with_handle(crate::call::runtime::SessionId::from("sup-x"));
+            server.active_call_registry.upsert(
+                ActiveProxyCallEntry {
+                    session_id: "sup-x".into(),
+                    caller: None,
+                    callee: None,
+                    direction: "outbound".into(),
+                    started_at: chrono::Utc::now(),
+                    answered_at: Some(chrono::Utc::now()),
+                    status: ActiveProxyCallStatus::Talking,
+                },
+                sup_handle,
+            );
+            session
+                .handle_supervisor_monitor(
+                    SupervisorMode::Whisper,
+                    LegId::from("sup-x"),
+                    LegId::from("callee"),
+                    Some("sup-x".to_string()),
+                    Some("caller".to_string()),
+                )
+                .await
+                .unwrap();
+            // Every live leg of the target session is bridged into the shared
+            // supervisor room (peer-leg orphaning regression).
+            for name in ["caller", "callee", "consult-transfer-media"] {
+                let room = server
+                    .conference_server
+                    .get_conference_id_for_leg(&session.participant_leg(&LegId::from(name)))
+                    .await
+                    .unwrap();
+                assert_eq!(room.0, "supervisor-consult-media-sup-x");
+            }
+            let join = tokio::time::timeout(Duration::from_secs(2), sup_rx.recv())
+                .await
+                .expect("whisper join forwarded to the supervisor session")
+                .expect("supervisor session alive");
+            match join {
+                CallCommand::JoinMixer {
+                    mixer_id,
+                    muted,
+                    hide_from,
+                } => {
+                    assert_eq!(mixer_id, "supervisor-consult-media-sup-x");
+                    assert!(!muted, "whisper join must be audible to the agent");
+                    let hidden =
+                        hide_from.expect("whisper must hide the supervisor from non-agent legs");
+                    assert!(hidden.contains(&session.participant_leg(&LegId::from("callee"))));
+                    assert!(
+                        !hidden.contains(&session.participant_leg(&LegId::from("caller"))),
+                        "the agent leg (caller) must keep hearing the supervisor"
+                    );
+                }
+                other => panic!("expected JoinMixer for whisper, got {other:?}"),
+            }
+
+            session
+                .handle_supervisor_barge(
+                    LegId::from("sup-x"),
+                    LegId::from("callee"),
+                    Some("sup-x".to_string()),
+                )
+                .await
+                .unwrap();
+            let join = tokio::time::timeout(Duration::from_secs(2), sup_rx.recv())
+                .await
+                .expect("barge join forwarded to the supervisor session")
+                .expect("supervisor session alive");
+            match join {
+                CallCommand::JoinMixer {
+                    mixer_id,
+                    muted,
+                    hide_from,
+                } => {
+                    assert_eq!(mixer_id, "supervisor-consult-media-sup-x");
+                    assert!(!muted, "barge lifts the listen mute");
+                    assert!(
+                        hide_from.is_none(),
+                        "barge must clear the whisper isolation"
+                    );
+                }
+                other => panic!("expected JoinMixer for barge, got {other:?}"),
+            }
             continue;
         }
         if matches!(scenario, "private_hangup" | "cancel_answered") {

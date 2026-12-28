@@ -683,6 +683,42 @@ impl ConferenceManager {
         Ok(())
     }
 
+    /// Isolate one participant's uplink from one listener: `gain = 0.0`
+    /// drops only the `src → dst` route (the `supervisor.whisper` whisper —
+    /// the supervisor is heard by the agent leg, not the customer leg).
+    /// Non-fatal on unknown routes: the mixer only holds live participants.
+    pub async fn set_route_gain(
+        &self,
+        conf_id: &ConferenceId,
+        src: &LegId,
+        dst: &LegId,
+        gain: f32,
+    ) -> Result<()> {
+        let mixer = {
+            let state = self
+                .conferences
+                .get(conf_id)
+                .ok_or_else(|| anyhow!("Conference {} not found", conf_id.0))?;
+            state.mixer.clone()
+        };
+        mixer.set_route_gain(src, dst, gain).await;
+        Ok(())
+    }
+
+    /// Restore a participant's uplink toward every listener (`supervisor.barge`
+    /// clearing a prior whisper isolation).
+    pub async fn clear_route_gains_from(&self, conf_id: &ConferenceId, src: &LegId) -> Result<()> {
+        let mixer = {
+            let state = self
+                .conferences
+                .get(conf_id)
+                .ok_or_else(|| anyhow!("Conference {} not found", conf_id.0))?;
+            state.mixer.clone()
+        };
+        mixer.clear_route_gains_from(src).await;
+        Ok(())
+    }
+
     /// Get conference ID for a leg
     pub async fn get_conference_id_for_leg(&self, leg_id: &LegId) -> Option<ConferenceId> {
         self.leg_to_conference.get(leg_id).map(|v| v.clone())

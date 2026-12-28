@@ -563,6 +563,16 @@ pub enum CallCommand {
         target_leg: LegId,
         /// Optional supervisor session ID when monitoring from a different session
         supervisor_session_id: Option<String>,
+        /// Which leg of the target session hears the supervisor ("caller" /
+        /// "callee"). `None` resolves like listen (callee, then caller).
+        /// Cross-session only: every other leg is isolated from the
+        /// supervisor's uplink, so this leg is the only one that hears it.
+        agent_leg: Option<String>,
+        /// Execution receipt for the dispatching control plane (RWI). The
+        /// session sends the real `CommandResult` once the mode change has
+        /// been applied; `None` degrades to fire-and-forget.
+        #[serde(skip)]
+        reply: Option<oneshot::Sender<crate::call::runtime::CommandResult>>,
     },
 
     /// Supervisor barge mode (join conversation)
@@ -573,6 +583,11 @@ pub enum CallCommand {
         target_leg: LegId,
         /// Optional supervisor session ID when monitoring from a different session
         supervisor_session_id: Option<String>,
+        /// Execution receipt for the dispatching control plane (RWI). The
+        /// session sends the real `CommandResult` once the mode change has
+        /// been applied; `None` degrades to fire-and-forget.
+        #[serde(skip)]
+        reply: Option<oneshot::Sender<crate::call::runtime::CommandResult>>,
     },
 
     /// Supervisor takeover mode (replace agent)
@@ -697,8 +712,15 @@ pub enum CallCommand {
         mixer_id: String,
         /// When true (e.g. `supervisor.listen`), mute this participant's uplink
         /// in the mixer immediately after joining so it hears the mix without
-        /// being heard.
+        /// being heard. When false the participant is explicitly unmuted, so
+        /// re-joining with `muted: false` upgrades a muted listen join into
+        /// an audible barge join.
         muted: bool,
+        /// Participant legs (already registered in the mixer) that must NOT
+        /// hear this participant's uplink — the `supervisor.whisper`
+        /// isolation. `None` restores the fully-audible mix (barge) by
+        /// clearing any prior per-route isolation for this participant.
+        hide_from: Option<Vec<LegId>>,
     },
 
     /// Join a specific leg of this session into a conference mixer.
