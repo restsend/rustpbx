@@ -15290,10 +15290,17 @@ impl SipSession {
                 supervisor_leg,
                 target_leg,
                 supervisor_session_id,
-            } => Self::ok_or_failure(
-                self.handle_supervisor_takeover(supervisor_leg, target_leg, supervisor_session_id)
-                    .await,
-            ),
+                reply,
+            } => {
+                let result = Self::ok_or_failure(
+                    self.handle_supervisor_takeover(supervisor_leg, target_leg, supervisor_session_id)
+                        .await,
+                );
+                if let Some(reply) = reply {
+                    let _ = reply.send(result.clone());
+                }
+                result
+            }
 
             CallCommand::SupervisorStop { supervisor_leg } => {
                 Self::ok_or_failure(self.handle_supervisor_stop(supervisor_leg).await)

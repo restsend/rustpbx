@@ -87,30 +87,60 @@ impl SipSession {
 
     /// Resolve a supervisor target leg, optionally skipping the exact match
     /// (used by cross-session listen where the target_leg may be a session id).
-    /// Falls back to "callee" then "caller".
+    ///
+    /// Only legs carrying a live dialog qualify: the dial-tracking placeholder
+    /// "callee" entry created for outbound dials has none (the actual B-leg is
+    /// UUID-named until a parallel-fork winner is renamed), and supervisor
+    /// actions hang off the dialog — listen/whisper only need the name for
+    /// routing, but takeover BYEs through it. Preference order: the exact
+    /// match, the named "callee" leg, any other UUID-named leg with a dialog
+    /// (the dial-out B-leg, deterministic order), the named "caller" leg.
     pub(super) fn resolve_supervisor_target(
         &self,
         target_leg: &LegId,
         skip_exact: bool,
     ) -> Result<LegId> {
-        if !skip_exact && self.legs.contains_key(target_leg) {
+        let live = |leg: &LegId| self.legs.get_dialog(leg).is_some();
+        if !skip_exact && self.legs.contains_key(target_leg) && live(target_leg) {
             return Ok(target_leg.clone());
         }
-        if self.legs.contains_key(&LegId::new("callee")) {
+        let named = |name: &str| {
+            let leg = LegId::new(name);
+            live(&leg).then_some(leg)
+        };
+        if let Some(leg) = named("callee") {
             warn!(session_id = %self.id,
                 requested_leg = %target_leg,
                 "Supervisor target leg not found, falling back to callee"
             );
-            Ok(LegId::new("callee"))
-        } else if self.legs.contains_key(&LegId::new("caller")) {
+            return Ok(leg);
+        }
+        let mut others: Vec<LegId> = self
+            .legs
+            .iter()
+            .filter(|(id, _)| {
+                let name = id.as_str();
+                name != "caller" && name != "callee" && live(id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        others.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(leg) = others.into_iter().next() {
+            warn!(session_id = %self.id,
+                requested_leg = %target_leg,
+                resolved_leg = %leg,
+                "Supervisor target leg not found, falling back to the live dial-out leg"
+            );
+            return Ok(leg);
+        }
+        if let Some(leg) = named("caller") {
             warn!(session_id = %self.id,
                 requested_leg = %target_leg,
                 "Supervisor target leg not found, falling back to caller"
             );
-            Ok(LegId::new("caller"))
-        } else {
-            Err(anyhow!("Target leg not found: {}", target_leg))
+            return Ok(leg);
         }
+        Err(anyhow!("Target leg not found: {}", target_leg))
     }
 
     /// Common body for listen/whisper: ensure conference, bridge legs,
@@ -417,8 +447,10 @@ impl SipSession {
         // media works even when the supervisor arrived via a cross-session listen.
         if let Some(ref sup_session) = supervisor_session_id {
             // The RWI command passes the target *session id* as the target
-            // leg — resolve it to the real agent leg ("callee" then "caller"
-            // fallback), mirroring the cross-session listen path.
+            // leg — resolve it to the real agent leg (dialog-carrying legs
+            // only: the dial-out B-leg is UUID-named, so the placeholder
+            // "callee" entry must never win), mirroring the cross-session
+            // listen path.
             let target_is_session_id = target_leg.0 == self.id.0;
             let agent_leg = self.resolve_supervisor_target(&target_leg, target_is_session_id)?;
             let customer_leg = if agent_leg == LegId::new("caller") {
@@ -426,6 +458,18 @@ impl SipSession {
             } else {
                 LegId::new("caller")
             };
+
+            // Fail fast before any side effect (room setup, supervisor join):
+            // the agent leg MUST carry a dialog to BYE. The resolution above
+            // only picks dialog-carrying legs, so this normally passes — but
+            // a pure check here keeps failure side-effect-free, while the
+            // actual queueing happens as the final (irreversible) step.
+            if self.legs.get_dialog(&agent_leg).is_none() {
+                return Err(anyhow!(
+                    "supervisor takeover: agent leg {} has no dialog to hang up",
+                    agent_leg.0
+                ));
+            }
 
             let conf_id = format!("supervisor-{}-takeover", self.id.0);
             self.ensure_conference(&conf_id, Some(3)).await?;
@@ -460,20 +504,37 @@ impl SipSession {
                     );
                 }
             }
+            // Kick the agent leg (the irreversible step, last): queue the SIP
+            // BYE so the agent softphone actually clears — merely flipping
+            // the leg state leaves the remote party up. The takeover flag
+            // keeps the B-leg-disconnect cascade from hanging up the
+            // customer. A race-lost queue here must still fail the takeover
+            // loudly, never silently skip the kick.
+            if !self.queue_leg_bye(&agent_leg) {
+                return Err(anyhow!(
+                    "supervisor takeover: agent leg {} has no dialog to hang up",
+                    agent_leg.0
+                ));
+            }
             self.conference_bridge.conf_id = Some(conf_id);
-            // Kick the agent leg: mark it ended and queue the SIP BYE so the
-            // agent softphone actually clears (merely flipping the leg state
-            // leaves the remote party up). The takeover flag keeps the
-            // B-leg-disconnect cascade from hanging up the customer.
             self.meta.supervisor_takeover_active = true;
             self.update_leg_state(&agent_leg, LegState::Ended);
-            self.queue_leg_bye(&agent_leg);
             info!(session_id = %self.id, supervisor_session = %sup_session, agent = %agent_leg, customer = %customer_leg, "Supervisor takeover (cross-session) activated");
             return Ok(());
         }
 
         self.require_leg(&supervisor_leg)?;
         self.require_leg(&target_leg)?;
+
+        // Same fail-fast guard as the cross-session branch: `require_leg`
+        // only proves existence, not dialog liveness — and this pure check
+        // keeps failure side-effect-free before any room/bridge setup.
+        if self.legs.get_dialog(&target_leg).is_none() {
+            return Err(anyhow!(
+                "supervisor takeover: agent leg {} has no dialog to hang up",
+                target_leg.0
+            ));
+        }
 
         let other_leg = if target_leg == LegId::new("caller") {
             LegId::new("callee")
@@ -489,9 +550,16 @@ impl SipSession {
         }
         self.bridge = BridgeConfig::bridge(supervisor_leg.clone(), other_leg.clone());
 
+        // The kick is the irreversible step and runs last (see the
+        // cross-session branch); a race-lost queue must fail loudly.
+        if !self.queue_leg_bye(&target_leg) {
+            return Err(anyhow!(
+                "supervisor takeover: agent leg {} has no dialog to hang up",
+                target_leg.0
+            ));
+        }
         self.update_leg_state(&target_leg, LegState::Ended);
         self.meta.supervisor_takeover_active = true;
-        self.queue_leg_bye(&target_leg);
         self.update_leg_state(&supervisor_leg, LegState::Connected);
 
         info!(session_id = %self.id,

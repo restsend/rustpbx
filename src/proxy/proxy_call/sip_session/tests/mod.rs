@@ -21058,3 +21058,123 @@ async fn initiate_sip_leg_strips_register_headers_from_registered_location() {
         "non-blocked headers (Call-Info) must still be preserved"
     );
 }
+
+/// Cross-session takeover on a normal (non-fork) dial: the B-leg is
+/// UUID-named and the dial-tracking "callee" entry carries no dialog, so the
+/// agent resolution must kick the real B-leg — not silently skip the BYE on
+/// the placeholder while reporting a successful takeover (the regression
+/// that left the agent in the call).
+#[tokio::test]
+async fn cross_session_takeover_kicks_the_uuid_named_agent_leg() {
+    use crate::call::{DialDirection, Dialplan};
+    use crate::media::leg::{LegConfig, LegInner};
+    use crate::proxy::tests::common::{create_test_request, create_test_server_with_config};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+
+    let (server, _) = create_test_server_with_config(Default::default()).await;
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "alice",
+        None,
+        "rustpbx.com",
+        None,
+    );
+    let dialplan = Dialplan::new("takeover-uuid".into(), request, DialDirection::Inbound);
+    let (mut session, _handle, _commands) =
+        build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+    let session_id = session.id.0.clone();
+
+    // Normal dial-out topology: a caller leg (customer — needs live media so
+    // the takeover room bridge can start), a UUID-named B-leg (agent, dialog
+    // only), and the dialog-less dial-tracking "callee" placeholder entry.
+    let caller_dialog = session.caller_dialog.as_ref().unwrap().clone();
+    let caller = LegId::from("caller");
+    let mut caller_leg = crate::call::domain::Leg::new(caller.clone());
+    caller_leg.state = LegState::Connected;
+    session.legs.add_leg(
+        caller.clone(),
+        caller_leg,
+        Some(rsipstack::dialog::dialog::Dialog::Invite(caller_dialog.clone())),
+    );
+    let mut local = LegInner::new("caller", &LegConfig::rtp_pcmu(), None).unwrap();
+    let mut remote = LegInner::new("remote-caller", &LegConfig::rtp_pcmu(), None).unwrap();
+    let offer = local.create_offer().await.unwrap();
+    session.media.answer = Some(offer.clone());
+    let answer = remote.answer(&offer).await.unwrap();
+    local
+        .apply_remote_sdp(&answer, rustrtc::SdpType::Answer)
+        .await
+        .unwrap();
+    session.legs.set_answer(caller.clone(), answer);
+    local.accept();
+    remote.accept();
+    session.legs.set_media_leg(&caller, local);
+
+    let b_leg = LegId::from("leg-uuid-1009");
+    let mut agent_leg = crate::call::domain::Leg::new(b_leg.clone());
+    agent_leg.state = LegState::Connected;
+    session.legs.add_leg(
+        b_leg.clone(),
+        agent_leg,
+        Some(rsipstack::dialog::dialog::Dialog::Invite(caller_dialog.clone())),
+    );
+    let callee = LegId::from("callee");
+    session.legs.insert(callee.clone(), Leg::new(callee.clone()));
+
+    // Stub supervisor session standing in for the independent supervisor call.
+    let (sup_handle, mut sup_rx) =
+        SipSession::with_handle(crate::call::runtime::SessionId::from("sup-x"));
+    server.active_call_registry.upsert(
+        ActiveProxyCallEntry {
+            session_id: "sup-x".into(),
+            caller: None,
+            callee: None,
+            direction: "outbound".into(),
+            started_at: chrono::Utc::now(),
+            answered_at: Some(chrono::Utc::now()),
+            status: ActiveProxyCallStatus::Talking,
+        },
+        sup_handle,
+    );
+
+    session
+        .handle_supervisor_takeover(
+            LegId::from("sup-x"),
+            LegId::from(session_id.clone()),
+            Some("sup-x".to_string()),
+        )
+        .await
+        .expect("cross-session takeover must succeed with a dialog-carrying agent");
+
+    // The kick must land on the UUID-named B-leg: it is marked ended and its
+    // BYE is queued; the dialog-less "callee" placeholder stays untouched.
+    assert_eq!(
+        session.legs.get(&b_leg).unwrap().state,
+        LegState::Ended,
+        "the UUID-named B-leg must be kicked"
+    );
+    assert_ne!(
+        session.legs.get(&callee).unwrap().state,
+        LegState::Ended,
+        "the dialog-less callee placeholder must stay untouched"
+    );
+    let kicked_dialog_id = session.legs.get_dialog(&b_leg).unwrap().id();
+    assert!(
+        session.pending_hangup.contains(&kicked_dialog_id),
+        "the agent BYE must be queued for the main loop drain"
+    );
+
+    // The supervisor stub is asked to join the takeover room on its caller leg.
+    let join = tokio::time::timeout(Duration::from_secs(2), sup_rx.recv())
+        .await
+        .expect("supervisor join forwarded")
+        .expect("supervisor session alive");
+    match join {
+        CallCommand::JoinMixerLeg { mixer_id, leg_id } => {
+            assert_eq!(mixer_id, format!("supervisor-{session_id}-takeover"));
+            assert_eq!(leg_id, LegId::from("caller"));
+        }
+        other => panic!("expected JoinMixerLeg, got {other:?}"),
+    }
+    remote.stop();
+}

@@ -325,6 +325,7 @@ pub fn rwi_to_call_command(
             supervisor_leg: LegId::new("callee"),
             target_leg: LegId::new("callee"),
             supervisor_session_id: Some(supervisor_call_id),
+            reply: None,
         }),
 
         RwiCommandPayload::SupervisorStop {

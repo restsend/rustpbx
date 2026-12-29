@@ -3886,10 +3886,11 @@ impl RwiCommandProcessor {
     /// mode command to the target session and fan the "started" event out to
     /// the supervisor, target, and (optionally) agent-owner sessions.
     ///
-    /// Barge/whisper carry an execution receipt, so a failure inside the
-    /// target session surfaces as a failed command response instead of a
+    /// Barge/whisper/takeover carry an execution receipt, so a failure inside
+    /// the target session surfaces as a failed command response instead of a
     /// "started" event with no media change (the old fire-and-forget behavior
-    /// reported success while the session-level leg lookup was still failing).
+    /// reported success while the session-level leg lookup was still failing,
+    /// or — for takeover — while the agent kick had been silently skipped).
     async fn start_supervisor_mode<E>(
         &self,
         action: &str,
@@ -3912,11 +3913,13 @@ impl RwiCommandProcessor {
         );
 
         let handle = self.get_handle(target_call_id).await?;
-        // Only barge/whisper have a receipt slot; listen/takeover keep their
-        // verified fire-and-forget semantics.
+        // Barge/whisper/takeover have a receipt slot; listen keeps its
+        // verified fire-and-forget semantics (it only bridges legs, has no
+        // kick step, and its media-level e2e covers the success path).
         let receipt = match &mut command {
             CallCommand::SupervisorBarge { reply, .. }
-            | CallCommand::SupervisorWhisper { reply, .. } => {
+            | CallCommand::SupervisorWhisper { reply, .. }
+            | CallCommand::SupervisorTakeover { reply, .. } => {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 *reply = Some(tx);
                 Some(rx)
@@ -4085,6 +4088,7 @@ impl RwiCommandProcessor {
                 supervisor_leg: LegId::new(supervisor_call_id),
                 target_leg: LegId::new(target_call_id),
                 supervisor_session_id: Some(supervisor_call_id.to_string()),
+                reply: None,
             },
             crate::rwi::SupervisorTakeoverStarted {
                 supervisor_call_id: supervisor_call_id.to_string(),

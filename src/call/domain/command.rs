@@ -598,6 +598,12 @@ pub enum CallCommand {
         target_leg: LegId,
         /// Optional supervisor session ID when monitoring from a different session
         supervisor_session_id: Option<String>,
+        /// Execution receipt for the dispatching control plane (RWI). The
+        /// session sends the real `CommandResult` once the takeover (agent
+        /// kick included) has been applied; `None` degrades to
+        /// fire-and-forget.
+        #[serde(skip)]
+        reply: Option<oneshot::Sender<crate::call::runtime::CommandResult>>,
     },
 
     /// Stop supervisor mode

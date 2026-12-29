@@ -157,11 +157,13 @@ fn create_test_call_with_conference_manager(
                         file_path: None,
                     }));
                 }
-                // Barge/whisper carry an execution receipt; a live session
-                // replies after applying the mode change. The mock replies
-                // success immediately so the RWI flow completes in tests.
+                // Barge/whisper/takeover carry an execution receipt; a live
+                // session replies after applying the mode change. The mock
+                // replies success immediately so the RWI flow completes in
+                // tests.
                 CallCommand::SupervisorBarge { reply, .. }
-                | CallCommand::SupervisorWhisper { reply, .. } => {
+                | CallCommand::SupervisorWhisper { reply, .. }
+                | CallCommand::SupervisorTakeover { reply, .. } => {
                     let _ = reply
                         .send(rustpbx::call::runtime::CommandResult::success());
                 }
@@ -2743,6 +2745,92 @@ async fn test_supervisor_whisper_session_failure_surfaces() {
         CommandError::CommandFailed(message) => {
             assert!(
                 message.contains("Leg not found"),
+                "failure message must carry the session error, got: {message}"
+            );
+        }
+        other => panic!("expected CommandFailed, got: {other}"),
+    }
+}
+
+/// Takeover reports success when the target session applies the takeover
+/// (the mock session replies success on the execution receipt).
+#[tokio::test]
+async fn test_supervisor_takeover_success() {
+    let registry = Arc::new(ActiveProxyCallRegistry::new());
+    let _handle1 = create_test_call(
+        &registry,
+        "supervisor-1",
+        "1001",
+        "2000",
+        DialDirection::Inbound,
+    );
+    let _handle2 = create_test_call(&registry, "call-1", "1002", "2001", DialDirection::Inbound);
+    let (processor, _cm) = create_test_processor_with_registry(registry);
+
+    let result = processor
+        .process_command(RwiCommandPayload::SupervisorTakeover {
+            supervisor_call_id: "supervisor-1".into(),
+            target_call_id: "call-1".into(),
+        })
+        .await;
+
+    assert!(result.is_ok(), "takeover with a success receipt must be Ok, got: {result:?}");
+}
+
+/// A takeover failure inside the target session (agent leg without a dialog,
+/// bridge setup error, ...) must surface as a failed command response —
+/// never as a "started" event while the agent stays in the call.
+#[tokio::test]
+async fn test_supervisor_takeover_session_failure_surfaces() {
+    use rustpbx::call::domain::CallCommand;
+
+    let registry = Arc::new(ActiveProxyCallRegistry::new());
+    let _handle1 = create_test_call(
+        &registry,
+        "supervisor-1",
+        "1001",
+        "2000",
+        DialDirection::Inbound,
+    );
+    // Target session whose mock driver fails the takeover receipt, mirroring
+    // a session-level agent kick failure (no dialog to hang up).
+    let (target_handle, mut target_rx) =
+        rustpbx::proxy::proxy_call::sip_session::SipSession::with_handle(
+            rustpbx::call::runtime::SessionId::from("call-1"),
+        );
+    rustpbx::utils::spawn(async move {
+        while let Some(cmd) = target_rx.recv().await {
+            if let CallCommand::SupervisorTakeover { reply, .. } = cmd {
+                let _ = reply.send(rustpbx::call::runtime::CommandResult::failure(
+                    "supervisor takeover: agent leg callee has no dialog to hang up",
+                ));
+            }
+        }
+    });
+    let entry = rustpbx::proxy::active_call_registry::ActiveProxyCallEntry {
+        session_id: "call-1".to_string(),
+        caller: Some("1002".to_string()),
+        callee: Some("2001".to_string()),
+        direction: "inbound".to_string(),
+        started_at: chrono::Utc::now(),
+        answered_at: None,
+        status: rustpbx::proxy::active_call_registry::ActiveProxyCallStatus::Ringing,
+    };
+    registry.upsert(entry, target_handle);
+    let (processor, _cm) = create_test_processor_with_registry(registry);
+
+    let result = processor
+        .process_command(RwiCommandPayload::SupervisorTakeover {
+            supervisor_call_id: "supervisor-1".into(),
+            target_call_id: "call-1".into(),
+        })
+        .await;
+
+    let err = result.expect_err("session-level failure must surface");
+    match err {
+        CommandError::CommandFailed(message) => {
+            assert!(
+                message.contains("no dialog to hang up"),
                 "failure message must carry the session error, got: {message}"
             );
         }

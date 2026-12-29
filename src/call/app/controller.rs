@@ -935,6 +935,7 @@ impl CallController {
             supervisor_leg: LegId::from(supervisor_leg.into()),
             target_leg: LegId::from(target_leg.into()),
             supervisor_session_id: None,
+            reply: None,
         })?;
         Ok(())
     }
