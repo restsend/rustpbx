@@ -18,6 +18,7 @@
 //!           └─ HoldMusic ◄───┘ (while waiting)
 //! ```
 
+use dashmap::DashMap;
 use super::agent_registry::{
     AgentRegistry, AgentRingPolicy, AssignFailReason, AssignFailedAlert, PresenceState,
     RoutingStrategy,
@@ -465,6 +466,54 @@ impl PendingAgentOffer {
         }
     }
 }
+/// Session-variable key under which a queue entry records its terminal
+/// (`abandoned` / `connected`) once its `queue_left` has been emitted. The
+/// session reads it on a caller hangup to decide whether an entry that lost
+/// its app (bare-error exit) still owes the abandoned terminal.
+pub const QUEUE_TERMINAL_VAR: &str = "queue_terminal";
+
+/// Complete a queue entry whose app died with a bare error before emitting
+/// a terminal, now that the caller has hung up: the entry is an abandonment.
+/// The [`QUEUE_TERMINAL_VAR`] marker is claimed atomically — `true` when
+/// THIS call emitted the abandoned pair, `false` when the entry already
+/// closed (its app emitted a terminal) or never opened. Both terminals carry
+/// `hungup_at`, the caller's BYE instant (vendor review 2026-12-28, Q2 third
+/// shape: "command error first, caller hangup confirmed later").
+pub(crate) async fn complete_open_entry_on_caller_hangup(
+    session_vars: &DashMap<String, String>,
+    gateway: Option<&crate::rwi::RwiGatewayRef>,
+    registry: Option<&Arc<dyn AgentRegistry>>,
+    call_id: &str,
+    queue_id: &str,
+    skill_groups: &[String],
+    waited_secs: u64,
+    hungup_at: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    // Atomic claim: the swap returns the previous marker; only an entry that
+    // is still `open` is completed here. The marker is left CLOSED (never
+    // removed) so the app's own exit — in any order — sees a closed entry.
+    let previous = session_vars.insert(QUEUE_TERMINAL_VAR.to_string(), "abandoned".to_string());
+    if previous.as_deref() != Some("open") {
+        return false;
+    }
+    if let Some(gateway) = gateway {
+        gateway.read().broadcast_at(
+            &crate::rwi::event::QueueLeft {
+                call_id: call_id.to_string(),
+                queue_id: queue_id.to_string(),
+                reason: Some("abandoned".to_string()),
+                skill_groups: (!skill_groups.is_empty()).then(|| skill_groups.to_vec()),
+            },
+            hungup_at,
+        );
+    }
+    if let Some(registry) = registry {
+        registry
+            .notify_call_abandoned_at(call_id, queue_id, waited_secs, skill_groups, Some(hungup_at))
+            .await;
+    }
+    true
+}
 
 pub struct QueueApp {
     /// The queue plan configuration.
@@ -534,6 +583,18 @@ pub struct QueueApp {
     /// webhook events). Captured in `on_enter` so that `on_exit` (which has no
     /// context) can still emit abandon events.
     rwi_gateway: Option<crate::rwi::RwiGatewayRef>,
+    /// Session-level variable bag shared with the session. The entry's
+    /// terminal is recorded under [`QUEUE_TERMINAL_VAR`] so the session can
+    /// tell an entry that still owes a terminal (the app died with a bare
+    /// error before emitting one) from one that already closed.
+    session_vars: Option<Arc<DashMap<String, String>>>,
+    /// Business time of the lifecycle cause that ended this entry (the
+    /// caller's BYE instant for an abandonment), handed over by the event
+    /// loop through `on_exit_at`. Terminal events are stamped with it so
+    /// they report WHEN the hangup happened, not when the cleanup emitted
+    /// them (vendor review 2026-12-28: a late-stamped abandonment lost the
+    /// downstream routing-point terminal).
+    terminal_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Transfer prompt already started for this queue entry (no replays on
     /// agent retries / escalation re-dials).
     transfer_prompt_played: bool,
@@ -639,6 +700,8 @@ impl QueueApp {
             current_group: None,
             stage_started_at: None,
             rwi_gateway: None,
+            session_vars: None,
+            terminal_at: None,
             transfer_prompt_played: false,
             transfer_prompt_enabled: true,
             comfort_prompt_enabled: true,
@@ -673,6 +736,25 @@ impl QueueApp {
     /// Set the call ID for tracking.
     pub fn with_call_id(mut self, call_id: String) -> Self {
         self.call_id = call_id;
+        self
+    }
+
+    /// Hand the RWI gateway over at construction, BEFORE the event loop
+    /// task starts. `on_enter` also captures it from the application context,
+    /// but a caller hangup that cancels the loop before `on_enter` reaches
+    /// that line would otherwise leave `on_exit` without a gateway and the
+    /// abandoned `queue_left` terminal would never be emitted (vendor review
+    /// 2026-12-28, Q2: CCF queue 59 blocks without it). Mirrors the IVR
+    /// app's `with_rwi_gateway` in the builtin app factory.
+    pub fn with_rwi_gateway(mut self, gateway: Option<crate::rwi::RwiGatewayRef>) -> Self {
+        self.rwi_gateway = gateway;
+        self
+    }
+
+    /// Share the session's variable bag so the entry's terminal can be
+    /// recorded for the session (see [`QUEUE_TERMINAL_VAR`]).
+    pub fn with_session_vars(mut self, vars: Arc<DashMap<String, String>>) -> Self {
+        self.session_vars = Some(vars);
         self
     }
 
@@ -739,6 +821,80 @@ impl QueueApp {
         }
     }
 
+    /// `emit_rwi` with the entry's business time when it has one: the wire
+    /// `timestamp` reports the hangup instant, not the emission instant.
+    fn emit_rwi_at<E: crate::rwi::RwiEventSpec>(
+        &self,
+        event: &E,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        if let Some(ref gw) = self.rwi_gateway {
+            let gw = gw.read();
+            match at {
+                Some(at) => gw.broadcast_at(event, at),
+                None => gw.broadcast(event),
+            }
+        }
+    }
+
+    /// A `queue_left` that pairs the join WITHOUT closing the entry: used
+    /// when the app dies for a reason that is not the caller's (a bare
+    /// error) — the entry stays owed, so the session-side completion can
+    /// still report the abandonment once the caller actually hangs up.
+    fn emit_queue_left_pairing(&self, queue_id: String, reason: &str) {
+        let groups = self.all_skill_groups();
+        self.emit_rwi_at(
+            &crate::rwi::event::QueueLeft {
+                call_id: self.call_id.clone(),
+                queue_id,
+                reason: Some(reason.to_string()),
+                skill_groups: if groups.is_empty() {
+                    None
+                } else {
+                    Some(groups)
+                },
+            },
+            self.terminal_at,
+        );
+    }
+
+    /// Emit the entry's TERMINAL `queue_left` (abandoned / connected) and
+    /// record it for the session. Overflow stage changes are not terminals
+    /// and keep plain `emit_rwi`.
+    ///
+    /// Returns whether THIS call emitted. The entry marker is swapped
+    /// atomically: an entry the session-side completion already closed
+    /// (`abandoned`) is not announced twice, whatever order the two emitters
+    /// run in; an absent marker (no session bookkeeping) or `open` emits.
+    fn emit_queue_left_terminal(&self, queue_id: String, reason: &str) -> bool {
+        if let Some(vars) = &self.session_vars {
+            let previous = vars.insert(QUEUE_TERMINAL_VAR.to_string(), reason.to_string());
+            if previous.as_deref().is_some_and(|value| value != "open") {
+                debug!(
+                    call_id = %self.call_id,
+                    previous = ?previous,
+                    "Queue: entry already closed by another emitter; terminal not repeated"
+                );
+                return false;
+            }
+        }
+        let groups = self.all_skill_groups();
+        self.emit_rwi_at(
+            &crate::rwi::event::QueueLeft {
+                call_id: self.call_id.clone(),
+                queue_id,
+                reason: Some(reason.to_string()),
+                skill_groups: if groups.is_empty() {
+                    None
+                } else {
+                    Some(groups)
+                },
+            },
+            self.terminal_at,
+        );
+        true
+    }
+
     /// Notify the agent dispatcher that a queued call was abandoned before any
     /// agent answered. Only meaningful for skill-group-routed queues; the CC
     /// addon translates this into `skill_group_call_abandoned`. The event
@@ -751,7 +907,13 @@ impl QueueApp {
         if let Some(ref registry) = self.agent_registry {
             let groups = self.all_skill_groups();
             let _ = registry
-                .notify_call_abandoned(&self.call_id, self.skill_queue_id(), wait_secs, &groups)
+                .notify_call_abandoned_at(
+                    &self.call_id,
+                    self.skill_queue_id(),
+                    wait_secs,
+                    &groups,
+                    self.terminal_at,
+                )
                 .await;
         }
     }
@@ -1164,6 +1326,38 @@ impl QueueApp {
     ///
     /// `exclude` skips the agent that actually connected (its real lifecycle
     /// is owned by the call-session hooks).
+    /// Sweep every agent the registry holds reserved for THIS call into the
+    /// attempted set, so `release_phantom_agents` covers them. Runs from
+    /// `on_enter` (adopting the ACD's pre-app reservation) and again from
+    /// `on_exit` — a cancel that wins before `on_enter` got there must still
+    /// release the seat (idempotent: `record_attempted_agent` dedupes).
+    async fn adopt_pre_app_reservations(&mut self) {
+        let Some(registry) = self.agent_registry.clone() else {
+            return;
+        };
+        for agent_id in registry.agents_ringing_for_call(&self.call_id).await {
+            // The ACD reserved the caller before this app started (the
+            // caller device can itself be a registered agent — production
+            // 2026-11-15: 1003 dialed *81support and was handed back to
+            // itself). The reservation is released instead of adopted so
+            // the excluded caller never gets rung. Transfer-in entries
+            // keep the guard off.
+            if self.caller_agent_id.as_deref() == Some(agent_id.as_str()) {
+                registry
+                    .release_unanswered_reservation(&agent_id, &self.call_id)
+                    .await;
+                info!(call_id = %self.call_id, agent_id = %agent_id,
+                    "Queue: excluded caller from pre-app reservation");
+                continue;
+            }
+            info!(
+                agent = %agent_id,
+                "Queue: adopting pre-app reservation into attempted set"
+            );
+            self.record_attempted_agent(agent_id);
+        }
+    }
+
     async fn release_phantom_agents(&mut self, exclude: Option<&str>) {
         if self.attempted_agents.is_empty() {
             return;
@@ -2160,23 +2354,12 @@ impl QueueApp {
             "{abandon_log}"
         );
 
-        // Notify the skill-group dispatcher that the call was abandoned.
-        self.notify_abandoned(wait_secs).await;
-
-        // Emit RWI queue lifecycle event: the call abandoned the queue.
-        // skill_groups carries every group the call was queued in (primary +
-        // overflow stages) — consumers get the full picture in ONE event.
-        let groups = self.all_skill_groups();
-        self.emit_rwi(&crate::rwi::event::QueueLeft {
-            call_id: self.call_id.clone(),
-            queue_id: queue_id.clone(),
-            reason: Some("abandoned".to_string()),
-            skill_groups: if groups.is_empty() {
-                None
-            } else {
-                Some(groups)
-            },
-        });
+        // Emit the terminal `queue_left{abandoned}`, then notify the
+        // skill-group dispatcher — only when THIS call emitted (the
+        // session-side completion may already have done both).
+        if self.emit_queue_left_terminal(queue_id.clone(), "abandoned") {
+            self.notify_abandoned(wait_secs).await;
+        }
 
         let prompts = self.prompts();
         let prompt_path = match reason {
@@ -3028,7 +3211,15 @@ impl CallApp for QueueApp {
 
         // Capture the RWI gateway so that `on_exit` (which has no context) can
         // still emit abandon events later in the lifecycle.
-        self.rwi_gateway = ctx.rwi_gateway.clone();
+        // Fill from the context only when the constructor did not hand one
+        // over: an unconditional overwrite would clobber the construction-
+        // time gateway whenever the context carries none.
+        if self.rwi_gateway.is_none() {
+            self.rwi_gateway = ctx.rwi_gateway.clone();
+        }
+        if self.session_vars.is_none() {
+            self.session_vars = Some(ctx.session_vars.clone());
+        }
 
         // Arm the escalation timer when a timeline is configured. The first
         // check is scheduled shortly before the earliest untriggered
@@ -3078,32 +3269,9 @@ impl CallApp for QueueApp {
         // the primary agent (Ringing{our call_id}) before this app started.
         // Until the first dial records it in `attempted_agents`, an early
         // caller abandon would find the release sweep empty and strand the
-        // agent in Ringing until the DB stale sweep. Record every agent
-        // reserved for this call NOW so `release_phantom_agents` (on_exit /
-        // connect) always covers them.
-        if let Some(registry) = self.agent_registry.clone() {
-            for agent_id in registry.agents_ringing_for_call(&self.call_id).await {
-                // The ACD reserved the caller before this app started (the
-                // caller device can itself be a registered agent — production
-                // 2026-11-15: 1003 dialed *81support and was handed back to
-                // itself). The reservation is released instead of adopted so
-                // the excluded caller never gets rung. Transfer-in entries
-                // keep the guard off.
-                if self.caller_agent_id.as_deref() == Some(agent_id.as_str()) {
-                    registry
-                        .release_unanswered_reservation(&agent_id, &self.call_id)
-                        .await;
-                    info!(call_id = %self.call_id, agent_id = %agent_id,
-                        "Queue: excluded caller from pre-app reservation");
-                    continue;
-                }
-                info!(
-                    agent = %agent_id,
-                    "Queue: adopting pre-app reservation into attempted set"
-                );
-                self.record_attempted_agent(agent_id);
-            }
-        }
+        // agent in Ringing until the DB stale sweep. `on_exit` re-runs the
+        // sweep for the cancel-before-`on_enter` shape.
+        self.adopt_pre_app_reservations().await;
 
         // Check if we have agents configured
         let agents = self.get_agents();
@@ -3610,19 +3778,7 @@ impl CallApp for QueueApp {
                             leg_role: None,
                             leg_id: Some(agent_leg.clone()),
                         });
-                        self.emit_rwi(&crate::rwi::event::QueueLeft {
-                            call_id: self.call_id.clone(),
-                            queue_id: queue_id.clone(),
-                            reason: Some("connected".to_string()),
-                            skill_groups: {
-                                let groups = self.all_skill_groups();
-                                if groups.is_empty() {
-                                    None
-                                } else {
-                                    Some(groups)
-                                }
-                            },
-                        });
+                        self.emit_queue_left_terminal(queue_id.clone(), "connected");
 
                         // CC adapter analytics: agent answered →
                         // `skill_group_agent_connected` +
@@ -4135,8 +4291,40 @@ impl CallApp for QueueApp {
         }
     }
 
+    async fn on_exit_at(
+        &mut self,
+        reason: super::ExitReason,
+        occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<()> {
+        self.terminal_at = occurred_at;
+        self.on_exit(reason).await
+    }
+
     async fn on_exit(&mut self, reason: super::ExitReason) -> anyhow::Result<()> {
         info!(?reason, "Queue: exiting queue application");
+
+        // A transfer prompt with `connected_agent: Some(_)` means the agent
+        // already answered; `None` means the caller left while the agent was
+        // ringing.
+        let was_connected = matches!(
+            self.state,
+            QueueState::Connected { .. } | QueueState::PlayingServicePrompt { .. }
+        ) || matches!(
+            self.state,
+            QueueState::PlayingTransferPrompt {
+                connected_agent: Some(_)
+            }
+        );
+
+        // A cancel that won before `on_enter` adopted the ACD's pre-app
+        // reservation leaves the attempted set empty: sweep the registry by
+        // call ownership so the release below covers the seat (vendor review
+        // 2026-12-28, Q2: seat stayed Ringing at queue exit). NEVER for a
+        // connected call — the answering agent's reservation belongs to the
+        // connected hook and must survive this exit.
+        if !was_connected {
+            self.adopt_pre_app_reservations().await;
+        }
 
         // Release any phantom agent states still bound to this call (e.g. an
         // agent that rejected with 486 and never connected while the call was
@@ -4149,41 +4337,50 @@ impl CallApp for QueueApp {
             self.release_phantom_agents(None).await;
         }
 
-        // Update statistics if call was not connected (abandoned). A transfer
-        // prompt with `connected_agent: Some(_)` means the agent already
-        // answered; `None` means the caller left while the agent was ringing.
-        let was_connected = matches!(
-            self.state,
-            QueueState::Connected { .. } | QueueState::PlayingServicePrompt { .. }
-        ) || matches!(
-            self.state,
-            QueueState::PlayingTransferPrompt {
-                connected_agent: Some(_)
-            }
-        );
+        // Resource cleanup above is unconditional; BUSINESS abandonment is
+        // not. A bare `Error` means the loop died on a command failure with
+        // no caller hangup recorded (full/closed session channel, system
+        // fault) — the caller may still be on the line, so no abandoned
+        // terminal and no counter increment. A caller hangup that raced the
+        // error arrives as the recorded `RemoteHangup` and is handled below
+        // (vendor review 2026-12-28, Q1: a full command channel was counted
+        // as a caller abandon 3/3).
+        if matches!(reason, super::ExitReason::Error(_)) {
+            // Pair the join without closing the entry: the app is gone and
+            // nobody will dispatch this caller, so the entry ends for the
+            // queue's consumers — but it is NOT an abandonment. The marker
+            // stays `open`, so a later caller hangup still completes it as
+            // one (vendor Q2, third shape).
+            self.emit_queue_left_pairing(self.config.name.clone(), "error");
+            self.state = QueueState::Done;
+            return Ok(());
+        }
+
+        // A SYSTEM cancel with no recorded caller hangup — node shutdown,
+        // session drop, a server-side stop to re-route the call — is not an
+        // abandonment either (operator decision 2026-12-28): the join is
+        // paired with `queue_left{reason:"cancelled"}`, no dispatcher
+        // notification, no counter. A cancel that follows a recorded hangup
+        // arrives as the recorded `RemoteHangup`, not here. The terminal
+        // closes the entry (the call is leaving the queue for good).
+        if matches!(reason, super::ExitReason::Cancelled) {
+            self.emit_queue_left_terminal(self.config.name.clone(), "cancelled");
+            self.state = QueueState::Done;
+            return Ok(());
+        }
+
+        // Update statistics if call was not connected (abandoned).
         if !was_connected && !self.abandoned_recorded {
             self.abandoned_recorded = true;
             let queue_id = self.config.name.clone();
-            // Notify the skill-group dispatcher that the call was abandoned
-            // (e.g. caller hung up while waiting).
+            // Terminal `queue_left{abandoned}` + the dispatcher notification:
+            // the caller abandoned (hung up while waiting). Only when THIS
+            // call emitted the terminal — the session-side completion may
+            // already have done both (atomic entry marker, any order).
             let wait_secs = self.enqueued_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            self.notify_abandoned(wait_secs).await;
-
-            // Emit RWI queue lifecycle event: the caller abandoned (e.g. hung
-            // up while waiting). The gateway was captured in `on_enter`.
-            // Guarded so that already-connected calls don't emit a duplicate
-            // abandon (they emit QueueLeft{reason:"connected"} instead).
-            let groups = self.all_skill_groups();
-            self.emit_rwi(&crate::rwi::event::QueueLeft {
-                call_id: self.call_id.clone(),
-                queue_id,
-                reason: Some("abandoned".to_string()),
-                skill_groups: if groups.is_empty() {
-                    None
-                } else {
-                    Some(groups)
-                },
-            });
+            if self.emit_queue_left_terminal(queue_id, "abandoned") {
+                self.notify_abandoned(wait_secs).await;
+            }
         }
 
         self.state = QueueState::Done;
@@ -4232,6 +4429,275 @@ mod dispatch_exclusion_tests {
         .without_self_dispatch_guard();
         transferred_in.no_answer_agents = vec!["1001".into()];
         assert_eq!(transferred_in.dispatch_exclusions(), vec!["1001".to_string()]);
+    }
+}
+
+/// The abandoned terminal is a per-entry latch: however many times the exit
+/// cleanup runs (vendor acceptance 2026-12-28: "repeated exit cleanup → no
+/// duplicate notification or count"), `queue_left{abandoned}` is emitted
+/// once. Drives `on_exit` directly — the property is QueueApp's own latch;
+/// the loop's issue-once guarantee is pinned in `event_loop.rs`.
+#[cfg(test)]
+mod exit_terminal_latch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn on_exit_twice_emits_the_abandoned_terminal_once() {
+        let gateway: crate::rwi::RwiGatewayRef = std::sync::Arc::new(parking_lot::RwLock::new(
+            crate::rwi::RwiGateway::new(),
+        ));
+        let mut tap = gateway.read().subscribe_events();
+        let mut app = QueueApp::new(
+            QueuePlan::default(),
+            QueueConfig {
+                name: "sg_latch".into(),
+                skill_group: Some("sg_latch".into()),
+                ..Default::default()
+            },
+        )
+        .with_call_id("call-latch".into());
+        app.rwi_gateway = Some(gateway.clone());
+
+        app.on_exit(crate::call::app::ExitReason::RemoteHangup(None))
+            .await
+            .unwrap();
+        app.on_exit(crate::call::app::ExitReason::RemoteHangup(None))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        while let Ok(entry) = tap.try_recv() {
+            seen.push((
+                entry.event.event_type.to_string(),
+                entry
+                    .event
+                    .payload
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            ));
+        }
+        assert_eq!(
+            seen,
+            [("queue_left".to_string(), Some("abandoned".to_string()))]
+        );
+    }
+}
+
+/// Session-side completion of an entry whose app died with a bare error
+/// before emitting a terminal (vendor 2026-12-28, Q2 third shape: "command
+/// error first, caller hangup confirmed later"). The `queue_terminal`
+/// marker is claimed atomically, so the abandoned pair is emitted exactly
+/// once and an entry its app already closed is never touched.
+#[cfg(test)]
+mod complete_open_entry_tests {
+    use super::*;
+    use crate::call::app::agent_registry::AgentRegistry as _;
+
+    fn open_entry() -> Arc<DashMap<String, String>> {
+        let vars = Arc::new(DashMap::new());
+        vars.insert(QUEUE_TERMINAL_VAR.to_string(), "open".to_string());
+        vars
+    }
+
+    /// Needs the CC adapter (skill-group event translation): feature-gated.
+    #[cfg(feature = "contact-center")]
+    #[tokio::test]
+    async fn open_entry_completes_once_with_the_hangup_time() {
+        use crate::addons::cc::agent_registry_adapter::SkillGroupEvent;
+
+        let cc = crate::addons::cc::CcAddonState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SkillGroupEvent>();
+        let registry: Arc<dyn AgentRegistry> = Arc::new(
+            crate::addons::cc::agent_registry_adapter::CcAgentRegistryAdapter::new(
+                cc.agent_registry.clone(),
+                cc.acd_engine.clone(),
+                "pbx.invalid",
+            )
+            .with_skill_group_event_tx(tx),
+        );
+        let gateway: crate::rwi::RwiGatewayRef =
+            Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+        let mut tap = gateway.read().subscribe_events();
+        let vars = open_entry();
+        let hungup_at = chrono::Utc::now() - chrono::Duration::seconds(2);
+
+        assert!(
+            complete_open_entry_on_caller_hangup(
+                &vars,
+                Some(&gateway),
+                Some(&registry),
+                "call-1",
+                "sg-1",
+                &["sg-1".to_string()],
+                7,
+                hungup_at,
+            )
+            .await,
+            "an open entry completes on the caller's hangup"
+        );
+        // A second trigger (retry, duplicate BYE) finds the entry closed.
+        assert!(
+            !complete_open_entry_on_caller_hangup(
+                &vars,
+                Some(&gateway),
+                Some(&registry),
+                "call-1",
+                "sg-1",
+                &["sg-1".to_string()],
+                7,
+                hungup_at,
+            )
+            .await,
+            "exactly once"
+        );
+
+        let mut seen = Vec::new();
+        while let Ok(entry) = tap.try_recv() {
+            seen.push((
+                entry.event.event_type.to_string(),
+                entry
+                    .event
+                    .payload
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                entry.cached_at,
+            ));
+        }
+        assert_eq!(seen.len(), 1, "exactly one queue_left: {seen:?}");
+        assert_eq!(seen[0].0, "queue_left");
+        assert_eq!(seen[0].1.as_deref(), Some("abandoned"));
+        assert_eq!(
+            seen[0].2.timestamp_millis(),
+            hungup_at.timestamp_millis(),
+            "the terminal carries the hangup's business time"
+        );
+        let abandoned: Vec<_> = {
+            let mut out = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let SkillGroupEvent::CallAbandoned {
+                    call_id, occurred_at, ..
+                } = event
+                {
+                    out.push((call_id, occurred_at));
+                }
+            }
+            out
+        };
+        assert_eq!(abandoned.len(), 1, "exactly one skill_group_call_abandoned");
+        assert_eq!(
+            abandoned[0].1.map(|t| t.timestamp_millis()),
+            Some(hungup_at.timestamp_millis())
+        );
+    }
+
+    /// Exactly once across BOTH emitters, in either order: after the
+    /// session-side completion claimed the entry, the app's own exit — e.g.
+    /// a later `cancel_sync` from the session's drop surfacing as
+    /// `Cancelled` — must not emit a second terminal (e2e 2026-12-28: a
+    /// `try_read` false negative on `is_running` routed a live app past
+    /// `stop_app`, the completion fired, and the app's exit fired again).
+    #[cfg(feature = "contact-center")]
+    #[tokio::test]
+    async fn the_apps_own_exit_does_not_emit_after_the_session_completed_the_entry() {
+        use crate::addons::cc::agent_registry_adapter::SkillGroupEvent;
+
+        let cc = crate::addons::cc::CcAddonState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SkillGroupEvent>();
+        let registry: Arc<dyn AgentRegistry> = Arc::new(
+            crate::addons::cc::agent_registry_adapter::CcAgentRegistryAdapter::new(
+                cc.agent_registry.clone(),
+                cc.acd_engine.clone(),
+                "pbx.invalid",
+            )
+            .with_skill_group_event_tx(tx),
+        );
+        let gateway: crate::rwi::RwiGatewayRef =
+            Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+        let mut tap = gateway.read().subscribe_events();
+        let vars = open_entry();
+
+        assert!(complete_open_entry_on_caller_hangup(
+            &vars,
+            Some(&gateway),
+            Some(&registry),
+            "call-1",
+            "sg-1",
+            &["sg-1".to_string()],
+            3,
+            chrono::Utc::now(),
+        )
+        .await);
+
+        // The app's exit arrives afterwards (any reason): nothing more.
+        let mut app = QueueApp::new(
+            QueuePlan::default(),
+            QueueConfig {
+                name: "sg-1".into(),
+                skill_group: Some("sg-1".into()),
+                ..Default::default()
+            },
+        )
+        .with_call_id("call-1".into())
+        .with_rwi_gateway(Some(gateway.clone()))
+        .with_session_vars(vars.clone());
+        app.on_exit(crate::call::app::ExitReason::Cancelled)
+            .await
+            .unwrap();
+
+        let mut left = 0;
+        while let Ok(entry) = tap.try_recv() {
+            if entry.event.event_type == "queue_left" {
+                left += 1;
+            }
+        }
+        assert_eq!(left, 1, "exactly one queue_left across both emitters");
+        let mut abandoned = 0;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, SkillGroupEvent::CallAbandoned { .. }) {
+                abandoned += 1;
+            }
+        }
+        assert_eq!(abandoned, 1, "exactly one skill_group_call_abandoned");
+    }
+
+    /// An entry its app already closed (any terminal) is left alone; an
+    /// entry that never opened is not invented.
+    #[tokio::test]
+    async fn closed_or_absent_entries_are_left_alone() {
+        let gateway: crate::rwi::RwiGatewayRef =
+            Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+        let mut tap = gateway.read().subscribe_events();
+
+        let closed = open_entry();
+        closed.insert(QUEUE_TERMINAL_VAR.to_string(), "connected".to_string());
+        assert!(!complete_open_entry_on_caller_hangup(
+            &closed,
+            Some(&gateway),
+            None,
+            "call-1",
+            "sg-1",
+            &[],
+            0,
+            chrono::Utc::now(),
+        )
+        .await);
+
+        let absent = Arc::new(DashMap::new());
+        assert!(!complete_open_entry_on_caller_hangup(
+            &absent,
+            Some(&gateway),
+            None,
+            "call-1",
+            "sg-1",
+            &[],
+            0,
+            chrono::Utc::now(),
+        )
+        .await);
+
+        assert!(tap.try_recv().is_err(), "nothing was emitted");
     }
 }
 

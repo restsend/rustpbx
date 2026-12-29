@@ -1,6 +1,6 @@
 use super::app_context::ApplicationContext;
 use super::controller::ControllerEvent;
-use super::{AppAction, AppEvent, CallApp, CallController, ExitReason};
+use super::{AppAction, AppEvent, CallApp, CallController, ExitCause, ExitReason};
 use parking_lot::Mutex;
 use std::future::Future;
 use std::sync::Arc;
@@ -15,8 +15,13 @@ pub struct AppEventLoop {
     controller: CallController,
     context: ApplicationContext,
     cancel_token: CancellationToken,
-    /// Cause supplied by the runtime before cancelling this invocation.
-    cancel_reason: Arc<Mutex<ExitReason>>,
+    /// Lifecycle cause the runtime recorded before cancelling this invocation
+    /// (`stop_app_with_exit_reason[_at]`): reason plus business time, `None`
+    /// while nothing was recorded. The error-exit flush in [`Self::run`] hands
+    /// the recorded cause to `on_exit_at` — a caller hangup racing a command
+    /// error keeps its `RemoteHangup(ByCaller)` (and WHEN it happened)
+    /// instead of degrading to a bare `Error`.
+    cancel_reason: Arc<Mutex<Option<ExitCause>>>,
     /// Receives timer IDs fired by `CallController::set_timeout`.
     fired_timer_rx: mpsc::UnboundedReceiver<String>,
     exit_reason: Option<ExitReason>,
@@ -51,14 +56,14 @@ impl AppEventLoop {
             controller,
             context,
             cancel_token,
-            cancel_reason: Arc::new(Mutex::new(ExitReason::Cancelled)),
+            cancel_reason: Arc::new(Mutex::new(None)),
             fired_timer_rx,
             exit_reason: None,
             exited: false,
         }
     }
 
-    pub(crate) fn with_cancel_reason(mut self, reason: Arc<Mutex<ExitReason>>) -> Self {
+    pub(crate) fn with_cancel_reason(mut self, reason: Arc<Mutex<Option<ExitCause>>>) -> Self {
         self.cancel_reason = reason;
         self
     }
@@ -71,8 +76,12 @@ impl AppEventLoop {
     /// `on_exit` (the queue emits the abandoned `queue_left` terminal and
     /// releases phantom agent reservations there — without this flush the
     /// terminal never reaches consumers and agents stay reserved until the
-    /// stale sweep). The ORIGINAL error stays authoritative; an `on_exit`
-    /// failure is logged, never masks it.
+    /// stale sweep). The flush reason is the cause the runtime RECORDED
+    /// (`stop_app_with_exit_reason`) when there is one — a caller hangup
+    /// racing the command error keeps `RemoteHangup(ByCaller)`, so apps can
+    /// tell a real abandonment from a bare system error — and `Error(err)`
+    /// only when nothing was recorded. The ORIGINAL error stays
+    /// authoritative; an `on_exit` failure is logged, never masks it.
     pub async fn run(mut self) -> anyhow::Result<()> {
         let result = self.run_inner().await;
         if let Err(e) = &result {
@@ -86,15 +95,24 @@ impl AppEventLoop {
                     "app loop failed after on_exit was already issued; no terminal flush owed"
                 );
             } else {
+                let recorded = self.cancel_reason.lock().clone();
+                let cause = recorded.clone().unwrap_or_else(|| {
+                    ExitCause {
+                        reason: ExitReason::Error(e.to_string()),
+                        occurred_at: None,
+                    }
+                });
                 // Logged BEFORE the flush so the intent is on record even if
                 // the flush itself fails or hangs. The decision to flush is
                 // structural (on_exit never ran), never error-kind based.
                 tracing::warn!(
                     session_id = %self.context.call_info.session_id,
                     error = %e,
+                    exit_reason = %cause.reason,
+                    occurred_at = ?cause.occurred_at,
                     "app loop failed; issuing on_exit terminal flush"
                 );
-                if let Err(exit_err) = self.app.on_exit(ExitReason::Error(e.to_string())).await {
+                if let Err(exit_err) = self.app.on_exit_at(cause.reason, cause.occurred_at).await {
                     tracing::warn!(
                         session_id = %self.context.call_info.session_id,
                         exit_error = %exit_err,
@@ -112,9 +130,11 @@ impl AppEventLoop {
     /// calls `self.app.on_exit` directly would skip the flag and let the
     /// flush double-run. `exited` tracks the CURRENTLY INSTALLED app; the
     /// Chain arm re-arms it for the successor.
-    async fn issue_exit(&mut self, reason: ExitReason) -> anyhow::Result<()> {
+    async fn issue_exit(&mut self, cause: ExitCause) -> anyhow::Result<()> {
         self.exited = true;
-        self.app.on_exit(reason).await
+        self.app
+            .on_exit_at(cause.reason, cause.occurred_at)
+            .await
     }
 
     async fn run_inner(&mut self) -> anyhow::Result<()> {
@@ -152,23 +172,23 @@ impl AppEventLoop {
                     // Skipping it left those results unwritten and the
                     // ivr.exec hook fell back to an empty default payload.
                     let reason = self.exit_reason.take().unwrap_or(ExitReason::Normal);
-                    self.issue_exit(reason).await?;
+                    self.issue_exit(ExitCause::nowless(reason)).await?;
                     break;
                 }
                 AppAction::Hangup { reason, code } => {
                     // Send hangup command
                     self.controller.hangup(reason.clone(), code).await?;
-                    self.issue_exit(ExitReason::Hangup).await?;
+                    self.issue_exit(ExitCause::nowless(ExitReason::Hangup)).await?;
                     break;
                 }
                 AppAction::Transfer(target) => {
                     self.controller.transfer(target).await?;
-                    self.issue_exit(ExitReason::Transferred).await?;
+                    self.issue_exit(ExitCause::nowless(ExitReason::Transferred)).await?;
                     break;
                 }
                 AppAction::Chain(next_app) => {
                     // Exit current app
-                    self.issue_exit(ExitReason::Chained).await?;
+                    self.issue_exit(ExitCause::nowless(ExitReason::Chained)).await?;
                     // Re-arm the flush for the SUCCESSOR: `exited` tracks the
                     // currently installed app, so the predecessor's mark must
                     // not suppress the successor's owed flush when its
@@ -194,8 +214,12 @@ impl AppEventLoop {
     }
 
     async fn exit_cancelled(&mut self) -> anyhow::Result<()> {
-        let reason = self.cancel_reason.lock().clone();
-        self.issue_exit(reason).await
+        let cause = self
+            .cancel_reason
+            .lock()
+            .clone()
+            .unwrap_or_else(|| ExitCause::nowless(ExitReason::Cancelled));
+        self.issue_exit(cause).await
     }
 
     async fn handle_next_event(&mut self) -> anyhow::Result<AppAction> {
@@ -482,6 +506,176 @@ mod tests {
             exits.lock().unwrap().as_slice(),
             ["chained", "error: command channel closed"]
         );
+    }
+
+    /// Cancel and the on_enter error are ready in the SAME poll: whichever
+    /// `tokio::select!` branch wins, `on_exit` must receive the hangup
+    /// reason the runtime RECORDED (`RemoteHangup(ByCaller)`), never a bare
+    /// `Error` — the queue decides "caller abandoned" from it (vendor
+    /// 2026-12-28: 100/100 rounds lost ByCaller on the error branch). The
+    /// branch choice is tokio's random select order, so every round must
+    /// produce the same recorded reason.
+    #[tokio::test]
+    async fn cancel_racing_enter_error_preserves_the_recorded_hangup_reason() {
+        use crate::call::app::{AppEventLoop, CallController, CallInfo, ApplicationContext, ExitCause};
+        use crate::callrecord::CallRecordHangupReason;
+        use crate::config::Config;
+        use crate::proxy::proxy_call::sip_session::SipSessionHandle;
+        use chrono::Utc;
+
+        for _ in 0..64 {
+            let exits = Arc::new(Mutex::new(Vec::new()));
+            let (cmd_tx, _cmd_rx_gone) = tokio::sync::mpsc::channel(16);
+            drop(_cmd_rx_gone);
+            let handle = SipSessionHandle::new_for_test("test-session", cmd_tx);
+            let (_event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (controller, timer_rx) = CallController::new(handle, event_rx);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            // `stop_app_with_exit_reason` records the cause, then cancels:
+            // both are already in effect before the loop's first poll.
+            cancel.cancel();
+            let ctx = ApplicationContext::new(
+                sea_orm::DatabaseConnection::default(),
+                CallInfo {
+                    session_id: "test-session".into(),
+                    caller: "caller".into(),
+                    callee: "callee".into(),
+                    direction: "inbound".into(),
+                    started_at: Utc::now(),
+                    sip_headers: Default::default(),
+                    route_name: None,
+                },
+                Arc::new(Config::default()),
+                reqwest::Client::new(),
+            );
+            let event_loop = AppEventLoop::new(
+                Box::new(ErrorOnEnterApp {
+                    exits: exits.clone(),
+                }),
+                controller,
+                ctx,
+                cancel,
+                timer_rx,
+            )
+            .with_cancel_reason(Arc::new(parking_lot::Mutex::new(Some(
+                ExitCause::nowless(ExitReason::RemoteHangup(Some(
+                    CallRecordHangupReason::ByCaller,
+                ))),
+            ))));
+            // Branch-dependent (Cancelled → Ok, on_enter Err → Err).
+            let _ = crate::utils::spawn(event_loop.run()).await;
+
+            assert_eq!(
+                exits.lock().unwrap().as_slice(),
+                ["remote_hangup(Some(ByCaller))"],
+                "the recorded hangup reason must survive both select orders"
+            );
+        }
+    }
+
+    /// The recorded business time must reach the app: whatever branch wins
+    /// the first poll, `on_exit_at` receives the cause's `occurred_at`
+    /// (the caller's BYE instant) together with its reason, so the queue
+    /// can stamp its abandoned terminal with WHEN the hangup happened — not
+    /// with the emission time after a slow cleanup (vendor review
+    /// 2026-12-28, RP59 ordering).
+    struct CauseCaptureApp {
+        causes: Arc<Mutex<Vec<(String, Option<chrono::DateTime<chrono::Utc>>)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CallApp for CauseCaptureApp {
+        fn app_type(&self) -> CallAppType {
+            CallAppType::Custom
+        }
+
+        fn name(&self) -> &str {
+            "cause-capture"
+        }
+
+        async fn on_enter(
+            &mut self,
+            _controller: &mut CallController,
+            _context: &ApplicationContext,
+        ) -> anyhow::Result<AppAction> {
+            Err(anyhow::anyhow!("command channel closed"))
+        }
+
+        async fn on_exit(&mut self, reason: ExitReason) -> anyhow::Result<()> {
+            unreachable!("on_exit_at must be used when a cause is recorded")
+        }
+
+        async fn on_exit_at(
+            &mut self,
+            reason: ExitReason,
+            occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> anyhow::Result<()> {
+            self.causes
+                .lock()
+                .unwrap()
+                .push((reason.to_string(), occurred_at));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn recorded_cause_hands_its_business_time_to_on_exit_in_both_select_orders() {
+        use crate::call::app::{AppEventLoop, CallController, CallInfo, ApplicationContext, ExitCause};
+        use crate::callrecord::CallRecordHangupReason;
+        use crate::config::Config;
+        use crate::proxy::proxy_call::sip_session::SipSessionHandle;
+        use chrono::Utc;
+
+        let hungup_at = Utc::now() - chrono::Duration::milliseconds(250);
+        for _ in 0..64 {
+            let causes = Arc::new(Mutex::new(Vec::new()));
+            let (cmd_tx, _cmd_rx_gone) = tokio::sync::mpsc::channel(16);
+            drop(_cmd_rx_gone);
+            let handle = SipSessionHandle::new_for_test("test-session", cmd_tx);
+            let (_event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (controller, timer_rx) = CallController::new(handle, event_rx);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            cancel.cancel();
+            let ctx = ApplicationContext::new(
+                sea_orm::DatabaseConnection::default(),
+                CallInfo {
+                    session_id: "test-session".into(),
+                    caller: "caller".into(),
+                    callee: "callee".into(),
+                    direction: "inbound".into(),
+                    started_at: Utc::now(),
+                    sip_headers: Default::default(),
+                    route_name: None,
+                },
+                Arc::new(Config::default()),
+                reqwest::Client::new(),
+            );
+            let event_loop = AppEventLoop::new(
+                Box::new(CauseCaptureApp {
+                    causes: causes.clone(),
+                }),
+                controller,
+                ctx,
+                cancel,
+                timer_rx,
+            )
+            .with_cancel_reason(Arc::new(parking_lot::Mutex::new(Some(ExitCause {
+                reason: ExitReason::RemoteHangup(Some(CallRecordHangupReason::ByCaller)),
+                occurred_at: Some(hungup_at),
+            }))));
+            // Branch-dependent (Cancelled → Ok, on_enter Err → Err).
+            let _ = crate::utils::spawn(event_loop.run()).await;
+
+            let causes = causes.lock().unwrap().clone();
+            assert_eq!(
+                causes,
+                [(
+                    "remote_hangup(Some(ByCaller))".to_string(),
+                    Some(hungup_at)
+                )],
+                "both select orders must hand the recorded reason AND business time to on_exit_at"
+            );
+        }
     }
 
     struct ErrorOnDtmfApp {

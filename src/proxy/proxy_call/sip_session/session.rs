@@ -7901,8 +7901,16 @@ impl SipSession {
                 // before we cancel the event loop. persist is spawned, so a brief
                 // bounded grace is enough for on_record_complete to kick it off.
                 self.finalize_recording_for_app_shutdown().await;
+                // Business time of the hangup: the app's terminal events are
+                // stamped with it (not with the cleanup's emission time).
+                let hungup_at = chrono::Utc::now();
                 self.cancel_token.cancel();
-                if self.app_runtime.is_running() {
+                // The lock-waiting probe: the synchronous `is_running` reports
+                // `false` while a writer holds the bookkeeping lock, which
+                // routed a live app past `stop_app` and into the completion
+                // branch (e2e 2026-12-28: the app's own exit then emitted a
+                // second terminal).
+                if self.app_runtime.is_running_async().await {
                     // A teardown BYE must not overwrite an earlier system cause.
                     let exit_reason = match self.meta.hangup_reason.as_ref() {
                         Some(
@@ -7921,8 +7929,23 @@ impl SipSession {
                     };
                     let _ = self
                         .app_runtime
-                        .stop_app_with_exit_reason(Some("caller_hangup".to_string()), exit_reason)
+                        .stop_app_with_exit_reason_at(
+                            Some("caller_hangup".to_string()),
+                            exit_reason,
+                            hungup_at,
+                        )
                         .await;
+                } else if matches!(
+                    self.meta.hangup_reason,
+                    Some(CallRecordHangupReason::ByCaller)
+                ) {
+                    // No app is running: a queue entry whose app already died
+                    // with a bare error (no terminal emitted) is completed as
+                    // an abandonment now that the caller has hung up — exactly
+                    // once (vendor 2026-12-28, "command error first, caller
+                    // hangup confirmed later"). Entries their app closed, and
+                    // calls that never entered a queue, are left alone.
+                    self.complete_open_queue_entry(hungup_at).await;
                 }
             }
             _ => {}
@@ -7977,6 +8000,52 @@ impl SipSession {
         self.caller_dialog = None;
         self.update_media_path().await;
         self.update_snapshot_cache();
+    }
+
+    /// Complete a queue entry that still owes a terminal — its app died with
+    /// a bare error before emitting one — now that the caller hung up. Thin
+    /// wiring over [`crate::call::app::queue::complete_open_entry_on_caller_hangup`]
+    /// (atomic claim of the entry marker, both terminals stamped with
+    /// `hungup_at`).
+    async fn complete_open_queue_entry(&self, hungup_at: chrono::DateTime<chrono::Utc>) -> bool {
+        let Some(session_vars) = self
+            .app_runtime
+            .app_context()
+            .map(|context| context.session_vars.clone())
+        else {
+            return false;
+        };
+        let queue_id = self.meta.queue_name.clone().unwrap_or_default();
+        let skill_groups: Vec<String> = self
+            .meta
+            .skill_group_id
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        let waited_secs = self
+            .server
+            .active_call_registry
+            .get_context_meta(&self.context.session_id)
+            .and_then(|meta| meta.queue_entered_at)
+            .map(|entered| {
+                entered
+                    .signed_duration_since(hungup_at)
+                    .num_seconds()
+                    .unsigned_abs()
+            })
+            .unwrap_or(0);
+        crate::call::app::queue::complete_open_entry_on_caller_hangup(
+            &session_vars,
+            self.server.rwi_gateway.as_ref(),
+            self.server.agent_registry.as_ref(),
+            &self.context.session_id,
+            &queue_id,
+            &skill_groups,
+            waited_secs,
+            hungup_at,
+        )
+        .await
     }
 
     /// Release the agent leg for a server-driven (API) customer-anchored
@@ -10252,6 +10321,16 @@ impl SipSession {
                 // call is transferred back into their own queue.
                 transfer_in: self.queue_entry_is_transfer_in(),
             });
+        }
+
+        // Open the entry for the session: the queue app records its terminal
+        // under the same key when it emits one, so a caller hangup after a
+        // bare-error app exit can complete it exactly once.
+        if let Some(ctx) = self.app_runtime.app_context() {
+            ctx.session_vars.insert(
+                crate::call::app::queue::QUEUE_TERMINAL_VAR.to_string(),
+                "open".to_string(),
+            );
         }
 
         if let Err(e) = self

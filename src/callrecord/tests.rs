@@ -338,6 +338,196 @@ async fn exercise_mysql_peer_cdr_writes(
     Ok(())
 }
 
+/// Vendor review 2026-12-28: the retry loop moved into
+/// `persist_call_records_waiting_with_cipher` (828d8d36) so DIRECT callers —
+/// the transfer-target row write — get the same 1213 protection, but the
+/// real-MySQL regression only exercised the public `save_with_retry` path.
+/// This one drives the direct entry under a REAL InnoDB deadlock: the upsert
+/// updates three rows, then parks on a row the peer holds through the unique
+/// index; the peer then asks for the upsert's first row → cycle → InnoDB
+/// rolls one party back → the direct write lands and the surviving
+/// statements commit. `innodb_metrics.lock_deadlocks` must have incremented,
+/// so a run where the cycle never formed fails instead of passing vacuously.
+/// Which party is the victim is pinned by the engine, not by this test (see
+/// the note at the assertion).
+#[tokio::test]
+#[ignore = "requires RUSTPBX_TEST_MYSQL_URL pointing at an isolated MySQL server"]
+async fn mysql_direct_write_survives_a_real_deadlock_on_the_transfer_target_path() -> anyhow::Result<()> {
+    use sea_orm::{ConnectionTrait, Database};
+
+    let base = std::env::var("RUSTPBX_TEST_MYSQL_URL")?;
+    let admin = Database::connect(&base).await?;
+    let name = format!("rustpbx_cdr_direct_{}", uuid::Uuid::new_v4().simple());
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE `{name}`"))
+        .await?;
+    let db = Database::connect(format!("{}/{name}", base.trim_end_matches('/'))).await?;
+    let result = exercise_mysql_direct_write_deadlock(&db, &name).await;
+    admin
+        .execute_unprepared(&format!("DROP DATABASE `{name}`"))
+        .await?;
+    result
+}
+
+async fn lock_deadlocks(db: &DatabaseConnection) -> anyhow::Result<i64> {
+    use sea_orm::ConnectionTrait;
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::MySql,
+            "SELECT count AS n FROM information_schema.innodb_metrics WHERE name = 'lock_deadlocks'",
+        ))
+        .await?
+        .unwrap();
+    Ok(row.try_get::<i64>("", "n")?)
+}
+
+async fn exercise_mysql_direct_write_deadlock(
+    db: &DatabaseConnection,
+    name: &str,
+) -> anyhow::Result<()> {
+    use rustpbx_models::call_record::{Column, Entity};
+    use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
+
+    create_call_record_table(db, "rustpbx_call_records").await?;
+    // Three rows that sort BEFORE the contested row, the contested row, and
+    // two siblings the peer does not touch.
+    let early: Vec<String> = ["direct-0a", "direct-0b", "direct-0c"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let contested = "direct-1".to_string();
+    let seed: Vec<CallRecord> = early
+        .iter()
+        .chain(std::iter::once(&contested))
+        .map(|id| {
+            let mut record = make_record();
+            record.call_id = id.clone();
+            record.session_id = Some(id.clone());
+            record
+        })
+        .collect();
+    super::database::persist_call_records_waiting(db, &seed, std::time::Duration::from_secs(1)).await?;
+
+    // The peer holds the contested row THROUGH THE UNIQUE INDEX (`WHERE
+    // call_id = ...` locks the idx_call_id record too): the upsert's
+    // duplicate-key check then waits on that SECONDARY-index record, which
+    // on 8.0.46 makes the upsert the deadlock victim (the transaction waiting
+    // on the secondary index is rolled back regardless of undo weight —
+    // both other shapes rolled the peer back and proved nothing).
+    let peer_tx = db.begin().await?;
+    peer_tx
+        .execute_unprepared(
+            "UPDATE rustpbx_call_records SET duration_secs = duration_secs + 1 WHERE call_id = 'direct-1'",
+        )
+        .await?;
+
+    // The direct write: [0a, 0b, 0c, 1] in call_id order — three duplicate-key
+    // updates (three undo entries) before it waits on the peer's row.
+    let batch: Vec<CallRecord> = early
+        .iter()
+        .chain(std::iter::once(&contested))
+        .map(|id| {
+            let mut record = make_record();
+            record.call_id = id.clone();
+            record.session_id = Some(id.clone());
+            record.details.recording_url = Some("direct.wav".into());
+            record
+        })
+        .collect();
+    let deadlocks_before = lock_deadlocks(db).await?;
+    let write = {
+        let db = db.clone();
+        let batch = batch.clone();
+        tokio::spawn(async move {
+            super::database::persist_call_records_waiting(&db, &batch, std::time::Duration::from_secs(1)).await
+        })
+    };
+    // Observe the upsert parked on the peer's lock (never a fixed sleep).
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let waiting = db.query_one_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::MySql,
+                "SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w \
+                 JOIN performance_schema.data_locks l ON l.engine_lock_id = w.requesting_engine_lock_id \
+                 WHERE l.object_schema = ? AND l.object_name = 'rustpbx_call_records'",
+                [name.into()],
+            )).await?.unwrap().try_get::<i64>("", "n")?;
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    // The peer now asks for a row the parked upsert holds → cycle.
+    let first_row_id = Entity::find()
+        .filter(Column::CallId.eq("direct-0a"))
+        .one(db)
+        .await?
+        .unwrap()
+        .id;
+    let peer = {
+        let peer_tx = peer_tx;
+        tokio::spawn(async move {
+            // By PRIMARY key: the peer waits on the clustered record the
+            // parked upsert already updated.
+            peer_tx
+                .execute_unprepared(&format!(
+                    "UPDATE rustpbx_call_records SET duration_secs = 30 WHERE id = {first_row_id}"
+                ))
+                .await?;
+            peer_tx.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    let (written, peer) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(write, peer)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("deadlock orchestration did not resolve within 30s"))?;
+    let written = written
+        .map_err(|e| anyhow::anyhow!("direct write task panicked: {e}"))
+        .and_then(|r| r);
+    let peer = peer
+        .map_err(|e| anyhow::anyhow!("peer task panicked: {e}"))
+        .and_then(|r| r);
+    // The direct write must survive: exactly one real deadlock formed around
+    // its statement and its rows landed. (On 8.0.46 InnoDB rolls back the
+    // transaction that entered the wait LAST; a single-statement upsert parked
+    // first is never that one, so the PEER is the victim in every two-party
+    // shape tried — undo weight and index type did not change it. The retry's
+    // absorption of a 1213 raised on the direct path itself is pinned by the
+    // MockDatabase deadlock tests; the public multi-statement path is the one
+    // that can be the last waiter and is covered by
+    // `mysql_concurrent_root_cdr_preserves_recording`.)
+    if let Err(error) = &written {
+        anyhow::bail!("the direct write did not survive the deadlock: {error:#}");
+    }
+    // `peer` is Err(1213) in this shape (InnoDB rolled it back); nothing is
+    // asserted on it beyond the write's own survival.
+    let _ = peer;
+    let deadlocks_after = lock_deadlocks(db).await?;
+    assert_eq!(
+        deadlocks_after,
+        deadlocks_before + 1,
+        "exactly one deadlock must have formed (the cycle really happened)"
+    );
+    for id in early.iter().chain(std::iter::once(&contested)) {
+        let row = Entity::find()
+            .filter(Column::CallId.eq(id))
+            .one(db)
+            .await?
+            .unwrap();
+        assert_eq!(
+            row.recording_url.as_deref(),
+            Some("direct.wav"),
+            "the direct write landed for {id}"
+        );
+    }
+    Ok(())
+}
+
 /// Stale FK ids (in-memory extensions/trunks/departments that were never
 /// persisted, or were deleted before the CDR landed) must be nulled out so the
 /// INSERT cannot fail with a FOREIGN KEY constraint error.

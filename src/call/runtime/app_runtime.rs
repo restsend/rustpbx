@@ -103,6 +103,19 @@ pub trait AppRuntime: Send + Sync {
         self.stop_app(reason).await
     }
 
+    /// `stop_app_with_exit_reason` with the BUSINESS TIME of the cause (the
+    /// caller's BYE instant for a hangup). The runtime records it next to the
+    /// reason so the app's `on_exit_at` can stamp its terminal events with it.
+    /// Runtimes that cannot carry it keep the two-argument behavior.
+    async fn stop_app_with_exit_reason_at(
+        &self,
+        reason: Option<String>,
+        exit_reason: crate::call::app::ExitReason,
+        _occurred_at: chrono::DateTime<chrono::Utc>,
+    ) -> AppResult<()> {
+        self.stop_app_with_exit_reason(reason, exit_reason).await
+    }
+
     /// Inject an event into the running application
     ///
     /// # Arguments
@@ -115,6 +128,14 @@ pub trait AppRuntime: Send + Sync {
 
     /// Check if an application is currently running
     fn is_running(&self) -> bool;
+
+    /// `is_running` that waits for the runtime's bookkeeping lock instead of
+    /// sampling it. The synchronous form is a best-effort probe (it reports
+    /// `false` while a writer holds the lock); decisions that pick between
+    /// "stop the app" and "the app is already gone" must use this one.
+    async fn is_running_async(&self) -> bool {
+        self.is_running()
+    }
 
     /// Get the name of the currently running application (if any)
     fn current_app(&self) -> Option<String>;

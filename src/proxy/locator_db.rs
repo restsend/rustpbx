@@ -1089,24 +1089,72 @@ impl Locator for DbLocator {
             return Ok(None);
         }
 
-        // Primary-key snapshot delete (same shape as `unregister_with_address`).
+        // Delete only the exact rows the lookup observed — primary key plus
+        // the `last_modified` the lookup saw. An in-place renewal (same
+        // address, same transport, only `last_modified` moves) can commit
+        // between the lookup and this statement; without the timestamp the
+        // snapshot still named the row and the stale goodbye removed the
+        // renewed binding (vendor review 2026-12-28). Survivors are read
+        // inside the transaction so only the rows actually deleted are
+        // reported as removed (same shape as the user-scoped path).
         let candidate_ids: Vec<i64> = removed_locations.iter().map(|model| model.id).collect();
+        let mut snapshots = Condition::any();
+        for model in &removed_locations {
+            snapshots = snapshots.add(
+                Condition::all()
+                    .add(Column::Id.eq(model.id))
+                    .add(Column::Destination.eq(&host))
+                    .add(Column::Transport.eq(&transport))
+                    .add(Column::LastModified.eq(model.last_modified)),
+            );
+        }
+        let transaction = self.db.begin().await.map_err(|e| {
+            anyhow::anyhow!("Database error starting strict unregister with address: {}", e)
+        })?;
         Entity::delete_many()
-            .filter(Column::Id.is_in(candidate_ids))
-            .filter(Column::Destination.eq(&host))
-            .filter(Column::Transport.eq(&transport))
-            .exec(&self.db)
+            .filter(Column::Id.is_in(candidate_ids.clone()))
+            .filter(snapshots)
+            .exec(&transaction)
             .await
-            .map_err(|e| anyhow::anyhow!("Database error on strict unregister with address: {}", e))?;
-
+            .map_err(|e| {
+                anyhow::anyhow!("Database error on strict unregister with address: {}", e)
+            })?;
+        let survivors: HashSet<i64> = Entity::find()
+            .select_only()
+            .column(Column::Id)
+            .filter(Column::Id.is_in(candidate_ids))
+            .into_tuple::<i64>()
+            .all(&transaction)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("Database error verifying strict unregister with address: {}", e)
+            })?
+            .into_iter()
+            .collect();
+        transaction.commit().await.map_err(|e| {
+            anyhow::anyhow!("Database error committing strict unregister with address: {}", e)
+        })?;
+        let now_epoch = now_epoch_secs();
         let mut locations = Vec::new();
         for loc in removed_locations {
-            match model_to_location(&loc, now_epoch_secs(), Instant::now()) {
+            if survivors.contains(&loc.id) {
+                debug!(
+                    aor = %loc.aor,
+                    id = loc.id,
+                    %addr,
+                    "binding renewed in place before its goodbye landed (kept)"
+                );
+                continue;
+            }
+            match model_to_location(&loc, now_epoch, Instant::now()) {
                 Ok(location) => locations.push(location),
                 Err(e) => {
                     warn!(error = %e, aor = %loc.aor, "skipping unparsable unregistered location row");
                 }
             }
+        }
+        if locations.is_empty() {
+            return Ok(None);
         }
         info!(
             count = locations.len(),
@@ -1148,6 +1196,9 @@ impl Locator for DbLocator {
         // the replacement, and it must not be reported as removed either
         // (production 2026-12-02, vendor D: a stale goodbye deleted the
         // freshly registered replacement and the agent became unreachable).
+        // An IN-PLACE renewal moves only `last_modified` (same address, same
+        // transport) — the timestamp rides the snapshot for that shape
+        // (vendor review 2026-12-28: the renewed binding was deleted).
         // Same shape as `delete_expired_snapshots`: snapshot predicate, then
         // a survivors read inside the transaction.
         let mut snapshots = Condition::any();
@@ -1157,7 +1208,8 @@ impl Locator for DbLocator {
                 Condition::all()
                     .add(Column::Id.eq(model.id))
                     .add(Column::Destination.eq(&host))
-                    .add(Column::Transport.eq(&transport)),
+                    .add(Column::Transport.eq(&transport))
+                    .add(Column::LastModified.eq(model.last_modified)),
             );
         }
         let transaction = self
@@ -2300,11 +2352,11 @@ mod tests {
         let (locator, writer) = goodbye_race_locator(&dir).await;
         let aor: rsipstack::sip::Uri = "sip:1001@pbx.example.com".try_into().unwrap();
         let old: SipAddr = SipAddr {
-            r#type: Some(Transport::Wss),
+            r#type: Some(Transport::Ws),
             addr: "10.0.0.1:40001".try_into().unwrap(),
         };
         let new: SipAddr = SipAddr {
-            r#type: Some(Transport::Wss),
+            r#type: Some(Transport::Ws),
             addr: "10.0.0.2:40002".try_into().unwrap(),
         };
         locator
@@ -2363,6 +2415,82 @@ mod tests {
         assert!(removed.is_none(), "a late goodbye finds nothing of its own");
         assert!(locator.has_active_binding_for_user("1001").await.unwrap());
         assert_eq!(Entity::find().all(locator.test_connection()).await.unwrap().len(), 1);
+    }
+
+    /// Vendor review 2026-12-28 (locator residual): the goodbye loses the
+    /// race against an IN-PLACE renewal — same address, same transport, only
+    /// `last_modified` moves — so the `Id + Destination + Transport` snapshot
+    /// still named the row and the DELETE removed the renewed binding (their
+    /// experiment: 1 row deleted, the grace path's `LastModified < cutoff`
+    /// already protected). Both grace-free paths now carry `LastModified` in
+    /// the snapshot: the DELETE matches 0 rows, the survivors read keeps the
+    /// binding and nothing is reported as removed. Same orchestration as the
+    /// replacement race above; only the committed change differs.
+    async fn assert_in_place_renewal_survives_stale_goodbye(user_scoped: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (locator, writer) = goodbye_race_locator(&dir).await;
+        let aor: rsipstack::sip::Uri = "sip:1001@pbx.example.com".try_into().unwrap();
+        let addr: SipAddr = SipAddr {
+            r#type: Some(Transport::Ws),
+            addr: "10.0.0.1:40001".try_into().unwrap(),
+        };
+        locator
+            .register("1001", Some("pbx.example.com"), goodbye_race_binding(&aor, addr.clone()))
+            .await
+            .unwrap();
+
+        // The renewal `register()` issues for the SAME connection: the same
+        // in-place UPDATE, only `last_modified` moves. In flight, holding the
+        // write lock, not yet committed.
+        let tx = writer.begin().await.unwrap();
+        let row = Entity::find().one(&tx).await.unwrap().expect("the seat's row");
+        let stale_modified = row.last_modified;
+        let mut renewal: ActiveModel = row.into();
+        renewal.last_modified = Set(stale_modified + 10);
+        renewal.update(&tx).await.unwrap();
+
+        // The old connection's goodbye arrives now: its SELECT reads the
+        // pre-renewal row, its DELETE parks on the writer's lock.
+        let goodbye = tokio::spawn({
+            let locator = locator.clone();
+            let addr = addr.clone();
+            async move {
+                if user_scoped {
+                    locator.unregister_user_with_address_now("1001", &addr).await
+                } else {
+                    locator.unregister_with_address_now(&addr).await
+                }
+            }
+        });
+        // Lower bound on the ordering only (SELECT before the commit); the
+        // outcome is decided by the lock, never by this wait.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+
+        // The renewal commits — BEFORE the goodbye's DELETE lands.
+        tx.commit().await.unwrap();
+        let removed = goodbye.await.unwrap().unwrap();
+        assert!(
+            removed.is_none(),
+            "the row is the renewal's — nothing to report as removed: {removed:?}"
+        );
+
+        let left = locator.lookup(&aor).await.unwrap();
+        assert_eq!(
+            left.len(),
+            1,
+            "the binding renewed in place before the delete survives"
+        );
+        assert!(locator.has_active_binding_for_user("1001").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stale_goodbye_cannot_delete_a_binding_renewed_in_place_user_scoped() {
+        assert_in_place_renewal_survives_stale_goodbye(true).await;
+    }
+
+    #[tokio::test]
+    async fn stale_goodbye_cannot_delete_a_binding_renewed_in_place_address_scoped() {
+        assert_in_place_renewal_survives_stale_goodbye(false).await;
     }
 
     /// The same check-then-act race seen from REGISTER's side: the row

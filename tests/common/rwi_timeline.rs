@@ -40,6 +40,11 @@ impl RwiTimeline {
         self.events.len()
     }
 
+    /// The call's captured envelopes in arrival order (exact-count audits).
+    pub fn events(&self) -> &[serde_json::Value] {
+        &self.events
+    }
+
     fn etype<'a>(&self, ev: &'a serde_json::Value) -> &'a str {
         ev["event_type"].as_str().unwrap_or("")
     }

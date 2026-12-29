@@ -589,14 +589,25 @@ impl RwiGateway {
     /// it from the `CallMetaStore`, and forward one enriched entry to both the
     /// webhook handler and the event tap. Broadcast targets do not cache —
     /// they are direct global sends.
-    fn dispatch(&self, dispatch_call_id: &CallId, event: &RwiEvent, target: DispatchTarget) {
+    fn dispatch(
+        &self,
+        dispatch_call_id: &CallId,
+        event: &RwiEvent,
+        target: DispatchTarget,
+        at: Option<DateTime<Utc>>,
+    ) {
         let event = self.snapshot_recording_identity(event);
         let event = &event;
+        // The wire `timestamp` (webhook) comes from this instant. Callers that
+        // know the business time of what they are reporting (a caller hangup
+        // observed before a slow cleanup) pass it; everything else is stamped
+        // at emission.
+        let cached_at = at.unwrap_or_else(chrono::Utc::now);
         match target {
             DispatchTarget::Broadcast { webhook } => {
                 let enriched = self.enrich_flat_event(event);
                 let entry = EventCacheEntry {
-                    cached_at: chrono::Utc::now(),
+                    cached_at,
                     call_id: enriched.call_id.clone().unwrap_or_default(),
                     event: enriched.clone(),
                     delivery: None,
@@ -633,7 +644,7 @@ impl RwiGateway {
                 self.cache_event(dispatch_call_id, event);
                 let enriched = self.enrich_flat_event(event);
                 let entry = EventCacheEntry {
-                    cached_at: chrono::Utc::now(),
+                    cached_at,
                     call_id: dispatch_call_id.clone(),
                     event: enriched.clone(),
                     delivery: None,
@@ -649,7 +660,7 @@ impl RwiGateway {
                 self.cache_event(dispatch_call_id, event);
                 let enriched = self.enrich_flat_event(event);
                 let entry = EventCacheEntry {
-                    cached_at: chrono::Utc::now(),
+                    cached_at,
                     call_id: dispatch_call_id.clone(),
                     event: enriched.clone(),
                     delivery: None,
@@ -669,7 +680,7 @@ impl RwiGateway {
                 self.cache_event(dispatch_call_id, event);
                 let enriched = self.enrich_flat_event(event);
                 let entry = EventCacheEntry {
-                    cached_at: chrono::Utc::now(),
+                    cached_at,
                     call_id: dispatch_call_id.clone(),
                     event: enriched.clone(),
                     delivery: None,
@@ -1021,11 +1032,34 @@ impl RwiGateway {
     /// Call-scoped broadcasts are enriched with flat context (caller/callee/
     /// names/direction) from the `CallMetaStore` exactly like call_owner events.
     pub fn broadcast_event(&self, event: &RwiEvent) {
-        self.dispatch(&String::new(), event, DispatchTarget::Broadcast { webhook: true });
+        self.dispatch(&String::new(), event, DispatchTarget::Broadcast { webhook: true }, None);
+    }
+
+    /// `broadcast_event` with an explicit business time: the webhook
+    /// `timestamp` reports when the reported fact HAPPENED (e.g. the caller's
+    /// BYE), not when this node got around to emitting it.
+    pub fn broadcast_event_at(&self, event: &RwiEvent, at: DateTime<Utc>) {
+        self.dispatch(
+            &String::new(),
+            event,
+            DispatchTarget::Broadcast { webhook: true },
+            Some(at),
+        );
+    }
+
+    /// `broadcast` with an explicit business time (see [`Self::broadcast_event_at`]).
+    pub fn broadcast_at<E: RwiEventSpec>(&self, event: &E, at: DateTime<Utc>) {
+        let flat = RwiEvent::from_spec(event, None);
+        self.dispatch(
+            &String::new(),
+            &flat,
+            DispatchTarget::Broadcast { webhook: true },
+            Some(at),
+        );
     }
 
     pub(crate) fn broadcast_event_without_webhook(&self, event: &RwiEvent) {
-        self.dispatch(&String::new(), event, DispatchTarget::Broadcast { webhook: false });
+        self.dispatch(&String::new(), event, DispatchTarget::Broadcast { webhook: false }, None);
     }
 
     pub(crate) fn has_webhook(&self) -> bool {
@@ -1322,7 +1356,7 @@ impl RwiGateway {
 
     pub fn broadcast<E: RwiEventSpec>(&self, event: &E) {
         let flat = RwiEvent::from_spec(event, None);
-        self.dispatch(&String::new(), &flat, DispatchTarget::Broadcast { webhook: true });
+        self.dispatch(&String::new(), &flat, DispatchTarget::Broadcast { webhook: true }, None);
     }
 
     pub fn send_to_owner<E: RwiEventSpec>(&self, event: &E) {
@@ -1331,7 +1365,7 @@ impl RwiGateway {
             return;
         };
         let flat = RwiEvent::from_spec(event, None);
-        self.dispatch(&cid, &flat, DispatchTarget::Owner(&cid));
+        self.dispatch(&cid, &flat, DispatchTarget::Owner(&cid), None);
     }
 
     /// Deliver to the owning session AND to every session subscribed to the
@@ -1345,7 +1379,7 @@ impl RwiGateway {
             return;
         };
         let flat = RwiEvent::from_spec(event, None);
-        self.dispatch(&cid, &flat, DispatchTarget::OwnerAndFanOut);
+        self.dispatch(&cid, &flat, DispatchTarget::OwnerAndFanOut, None);
     }
 
     /// Publish a mirror transition only to the controlling WebSocket.
@@ -1361,7 +1395,7 @@ impl RwiGateway {
 
     pub(crate) fn send_flat_to_owner(&self, event: &RwiEvent) {
         if let Some(call_id) = event.call_id.as_ref() {
-            self.dispatch(call_id, event, DispatchTarget::Owner(call_id));
+            self.dispatch(call_id, event, DispatchTarget::Owner(call_id), None);
         }
     }
 
@@ -1371,7 +1405,7 @@ impl RwiGateway {
     /// webhook/tap exactly like [`Self::send_to_owner`].
     pub fn send_to_owner_at<E: RwiEventSpec>(&self, call_id: &CallId, event: &E) {
         let flat = RwiEvent::from_spec(event, None);
-        self.dispatch(call_id, &flat, DispatchTarget::Owner(call_id));
+        self.dispatch(call_id, &flat, DispatchTarget::Owner(call_id), None);
     }
 
     pub fn fan_out<E: RwiEventSpec>(&self, context: &str, event: &E) {
@@ -1389,7 +1423,7 @@ impl RwiGateway {
             return;
         };
         let flat = RwiEvent::from_spec(event, None);
-        self.dispatch(&cid, &flat, DispatchTarget::FanOut(context, exclude));
+        self.dispatch(&cid, &flat, DispatchTarget::FanOut(context, exclude), None);
     }
 }
 
@@ -1449,6 +1483,45 @@ mod tests {
             token: "t".into(),
             scopes: vec![],
         }
+    }
+
+    /// Business time on the wire: `broadcast_at` stamps `cached_at` — the
+    /// webhook `timestamp` source — with the GIVEN instant, not the emission
+    /// time. A terminal emitted late (after a reservation release) must still
+    /// carry the hangup's business time, or the downstream routing point
+    /// sees the abandonment as later than the root hangup (vendor review
+    /// 2026-12-28, RP59 ordering: 1 µs late was enough to lose it).
+    #[tokio::test]
+    async fn broadcast_at_carries_the_business_time_not_the_emission_time() {
+        use crate::rwi::QueueLeft;
+        let gw = RwiGateway::new();
+        let mut tap = gw.subscribe_events();
+        let hungup_at = chrono::Utc::now() - chrono::Duration::milliseconds(1_500);
+
+        gw.broadcast_at(
+            &QueueLeft {
+                call_id: "c1".into(),
+                queue_id: "q".into(),
+                reason: Some("abandoned".into()),
+                skill_groups: None,
+            },
+            hungup_at,
+        );
+        let entry = tap.recv().await.unwrap();
+        assert_eq!(entry.cached_at.timestamp_millis(), hungup_at.timestamp_millis());
+
+        let mut tap = gw.subscribe_events();
+        let raw = RwiEvent {
+            event_type: "skill_group_call_abandoned",
+            call_id: Some("c1".into()),
+            payload: serde_json::json!({}),
+        };
+        gw.broadcast_event_at(&raw, hungup_at);
+        let entry = tap.recv().await.unwrap();
+        assert_eq!(
+            entry.cached_at.timestamp_millis(),
+            hungup_at.timestamp_millis()
+        );
     }
 
     /// Transcript delivery: `send_to_owner_and_fan_out` reaches the owning

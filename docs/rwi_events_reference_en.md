@@ -1220,8 +1220,37 @@ Dispatch: broadcast (relayed by the CC ACD bridge; the core Queue app does not e
 |-------|------|-------------|
 | `call_id` | String | Call identifier |
 | `queue_id` | String | Queue ID |
-| `reason` | Option\<String\> | Leave reason |
+| `reason` | Option\<String\> | Leave reason - see the table below |
 | *+ctx* | | Flat context fields |
+
+**`reason` values (one per emitting site in the code, revised 2026-12-29)**
+
+| `reason` | Meaning | Caller abandonment? | Skill-group event | Pinned by |
+|---|---|---|---|---|
+| `connected` | An agent answered; the call leaves the queue | No | `skill_group_call_left{connected}` | `an_answered_queue_call_reports_no_abandonment` (cc e2e) |
+| `abandoned` | The caller hung up before connecting (including a hangup racing a command error, and the unavailable decision before a busy / no-answer / timeout fallback) | **Yes** (abandon counter +1) | `skill_group_call_abandoned` | `caller_hangup_before_first_poll_emits_paired_abandoned_terminal`, `caller_hangup_right_after_the_queue_answers_closes_the_entry_exactly_once` (cc e2e), `test_fallback_transfer_records_the_abandonment_exactly_once` |
+| `overflow` | Sequential overflow stage change: leaves the current stage and queues into the next one - **not** a terminal | No | `skill_group_call_queued` (new group) | `test_sequential_overflow_switches_stage` |
+| `error` | The queue app exited with a bare error and NO recorded caller hangup (session command channel full or closed, system fault); pairs the join, the entry stays open | No | none | `command_channel_full_without_caller_hangup_cleans_up_without_abandoning`, `session_death_without_caller_hangup_cleans_up_without_abandoning` |
+| `cancelled` | A system cancel with no recorded caller hangup (node shutdown, session drop, a server-side stop to re-route the call) | No | none | `system_cancel_without_caller_hangup_pairs_the_join_without_abandoning` |
+
+> **Exactly-once contract**: every TERMINAL `queue_left` of one queue entry (one
+> `queue_joined`) is produced exactly once. The queue app's own exit and the
+> session-side completion (a caller hangup that arrives after the app was
+> already gone) share one atomic entry marker, so neither order duplicates
+> (`the_apps_own_exit_does_not_emit_after_the_session_completed_the_entry`,
+> `on_exit_twice_emits_the_abandoned_terminal_once`). A call may therefore carry
+> TWO `queue_left` events: `error` first (the app died, join paired), then
+> `abandoned` once the caller hangs up
+> (`caller_hangup_after_a_bare_error_exit_completes_the_abandoned_pair_once`).
+> Consumers distinguish by `reason` or dedupe terminals, and must accept
+> `error` / `cancelled` as legal values.
+>
+> **Business time**: the `abandoned` `queue_left` and `skill_group_call_abandoned`
+> are stamped with the caller's hangup instant (recorded by the session and
+> carried along with the exit cause), not the emission time - never later than
+> the root `call_hangup`, whatever the arrival order
+> (`abandoned_terminals_carry_the_recorded_hangup_time_not_the_emission_time`;
+> asserted every round by the cc e2e).
 
 #### queue_wait_timeout
 

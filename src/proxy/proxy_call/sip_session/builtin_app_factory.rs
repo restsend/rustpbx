@@ -524,7 +524,16 @@ impl BuiltinAppFactory {
 
                 let mut app = crate::call::app::queue::QueueApp::new(plan, config)
                     .with_call_id(context.call_info.session_id.clone())
-                    .with_trace_enqueued_at(pending.joined_at);
+                    .with_trace_enqueued_at(pending.joined_at)
+                    // The gateway must be in place before the loop task
+                    // starts: a caller hangup cancelling the loop before
+                    // `on_enter` captures it would leave `on_exit` unable to
+                    // emit the abandoned `queue_left` terminal.
+                    .with_rwi_gateway(context.rwi_gateway.clone())
+                    // The entry records its terminal in the session's
+                    // variable bag so a caller hangup after a bare-error
+                    // exit can complete it exactly once.
+                    .with_session_vars(context.session_vars.clone());
                 // A transfer-in entry inherits the transferrer's identity as
                 // caller ANI — the self-dispatch exclusion must stay off or
                 // a transfer back into their own queue would never dispatch

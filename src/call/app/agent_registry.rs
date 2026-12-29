@@ -730,6 +730,24 @@ pub trait AgentRegistry: Send + Sync {
     ) {
     }
 
+    /// `notify_call_abandoned` with the BUSINESS TIME of the abandonment —
+    /// the caller's BYE instant as recorded by the runtime — so the emitted
+    /// terminal reports when the hangup happened rather than when the
+    /// cleanup got around to notifying (vendor review 2026-12-28: a
+    /// late-stamped abandonment lost the downstream routing-point terminal).
+    /// Backends that cannot carry it keep the plain notification.
+    async fn notify_call_abandoned_at(
+        &self,
+        call_id: &str,
+        queue_id: &str,
+        waited_secs: u64,
+        skill_groups: &[String],
+        _occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        self.notify_call_abandoned(call_id, queue_id, waited_secs, skill_groups)
+            .await
+    }
+
     /// Notify the dispatcher that a queued call moved from one overflow /
     /// escalation skill group to the next (sequential rotation). Implementations
     /// keep waiting-depth accounting paired per group

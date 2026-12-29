@@ -443,10 +443,20 @@ async fn establish_webrtc_to_webrtc_call(
     Ok((alice_dialog_id, bob_dialog_id.expect("bob dialog")))
 }
 
-/// 20 ms PCMU payloads with a recognizable per-packet fill pattern.
+/// 20 ms PCMU payloads with a recognizable per-packet fill pattern: the fill
+/// value cycles through the 32 values `base..base+31`. Every `base` used by
+/// the tests is a multiple of 32 (below 0xE0), so the stages and legs never
+/// share a fill value — early media cannot pass for post-answer audio, nor
+/// one leg's audio for the other's (vendor review 2026-12-28: the old
+/// 64-value cycle overlapped 0x50-based post-answer audio with 0x70-based
+/// early media). 32 distinct values per stage also keep the
+/// "distinct matched payloads" diversity assertions meaningful. `0xFF`
+/// (the recorder's silence fill) is never produced.
 fn patterned_pcmu_payloads(count: usize, base: u8) -> Vec<Vec<u8>> {
+    debug_assert_eq!(base % 32, 0, "stage bases must be 32-aligned to stay disjoint");
+    debug_assert!(base < 0xE0, "the range must stop short of the 0xFF silence fill");
     (0..count)
-        .map(|i| vec![base.wrapping_add((i % 64) as u8); 160])
+        .map(|i| vec![base.wrapping_add((i % 32) as u8); 160])
         .collect()
 }
 
@@ -454,28 +464,123 @@ fn patterned_pcmu_payloads(count: usize, base: u8) -> Vec<Vec<u8>> {
 /// byte-identical bytes, at ANY offset. The recorder anchors each leg's
 /// first packet at its wall-clock capture position, so payload boundaries
 /// sit on that leg's own timeline rather than on a 160-byte grid from the
-/// start of the file. Payloads from `patterned_pcmu_payloads` are
-/// constant-valued, so a run of one value spanning a full payload is an
-/// exact payload match; the recorder's 0xFF silence fill never counts.
+/// start of the file; a run of `160 * k` bytes of one value is `k` whole
+/// payloads of that value. Matching is ONE-TO-ONE per fill value: a fill
+/// value in the recording vouches for at most as many sent packets as there
+/// are whole runs of it, never for every sent packet sharing the value (the
+/// old set-membership scorer turned 11 real packets into 41). The recorder's
+/// 0xFF silence fill never counts.
 fn count_payload_runs(channel: &[u8], sent: &[Vec<u8>]) -> usize {
-    let mut full_runs = std::collections::HashSet::new();
+    // Whole constant-valued payloads the channel carries, per fill value.
+    let mut received: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
     let mut start = 0usize;
     for i in 1..=channel.len() {
         if i == channel.len() || channel[i] != channel[start] {
-            if i - start >= 160 {
-                full_runs.insert(channel[start]);
+            let value = channel[start];
+            if value != 0xFF && i - start >= 160 {
+                *received.entry(value).or_default() += (i - start) / 160;
             }
             start = i;
         }
     }
-    sent.iter()
-        .filter(|payload| {
-            payload.len() == 160
-                && payload[0] != 0xFF
-                && payload.iter().all(|&byte| byte == payload[0])
-                && full_runs.contains(&payload[0])
-        })
-        .count()
+    // Sent packets per fill value (constant-valued, non-silence payloads).
+    let mut sent_per_value: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+    for payload in sent {
+        if payload.len() == 160
+            && payload[0] != 0xFF
+            && payload.iter().all(|&byte| byte == payload[0])
+        {
+            *sent_per_value.entry(payload[0]).or_default() += 1;
+        }
+    }
+    sent_per_value
+        .iter()
+        .map(|(value, count)| (*count).min(received.get(value).copied().unwrap_or(0)))
+        .sum()
+}
+
+/// Scoring contract of `count_payload_runs` / `patterned_pcmu_payloads`
+/// (vendor review 2026-12-28: the set-membership scorer turned 11 real
+/// packets into 41 and let early media satisfy the post-answer check).
+/// Every sample below is built like the real recorder lays a leg out: each
+/// received packet anchored at an arbitrary offset, `0xFF` silence between.
+#[cfg(test)]
+mod audio_scoring_tests {
+    use super::*;
+
+    /// Pass threshold of the recording assertions.
+    const THRESHOLD: usize = 40;
+
+    fn recorded_leg(received: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, payload) in received.iter().enumerate() {
+            // Arbitrary (non-160-aligned) anchor per packet.
+            out.extend(std::iter::repeat(0xFF).take(7 + (i * 13) % 160));
+            out.extend_from_slice(payload);
+        }
+        out.extend(std::iter::repeat(0xFF).take(1000));
+        out
+    }
+
+    #[test]
+    fn eleven_real_packets_score_eleven_and_fail() {
+        let sent = patterned_pcmu_payloads(200, 0x60);
+        let score = count_payload_runs(&recorded_leg(&sent[..11]), &sent);
+        assert_eq!(score, 11, "one received packet vouches for one sent packet");
+        assert!(score < THRESHOLD);
+    }
+
+    #[test]
+    fn thirty_nine_real_packets_fail_and_forty_pass() {
+        let sent = patterned_pcmu_payloads(200, 0x60);
+        assert_eq!(count_payload_runs(&recorded_leg(&sent[..39]), &sent), 39);
+        assert!(count_payload_runs(&recorded_leg(&sent[..39]), &sent) < THRESHOLD);
+        assert_eq!(count_payload_runs(&recorded_leg(&sent[..40]), &sent), 40);
+        assert!(count_payload_runs(&recorded_leg(&sent[..40]), &sent) >= THRESHOLD);
+    }
+
+    #[test]
+    fn all_silence_scores_zero() {
+        let sent = patterned_pcmu_payloads(200, 0x60);
+        let leg = vec![0xFF; 200 * 160 + 5_000];
+        assert_eq!(count_payload_runs(&leg, &sent), 0);
+    }
+
+    #[test]
+    fn the_other_legs_audio_does_not_count() {
+        let alice_sent = patterned_pcmu_payloads(200, 0x60);
+        let leg_a = recorded_leg(&patterned_pcmu_payloads(200, 0xA0));
+        assert_eq!(count_payload_runs(&leg_a, &alice_sent), 0);
+    }
+
+    #[test]
+    fn early_media_alone_does_not_satisfy_the_post_answer_check() {
+        let post_answer = patterned_pcmu_payloads(200, 0x60);
+        let early_media = patterned_pcmu_payloads(100, 0x40);
+        let leg_a = recorded_leg(&early_media);
+        let score = count_payload_runs(&leg_a, &post_answer);
+        assert_eq!(score, 0, "stage patterns must not overlap");
+        assert!(score < THRESHOLD);
+    }
+
+    #[test]
+    fn a_dropped_segment_counts_as_missing() {
+        let sent = patterned_pcmu_payloads(200, 0x60);
+        let mut received = sent[..100].to_vec();
+        received.extend_from_slice(&sent[160..]);
+        assert_eq!(count_payload_runs(&recorded_leg(&received), &sent), 140);
+    }
+
+    #[test]
+    fn one_received_run_vouches_for_one_packet_only() {
+        let sent = patterned_pcmu_payloads(200, 0x60);
+        // One full cycle: every fill value present exactly once.
+        let score = count_payload_runs(&recorded_leg(&sent[..32]), &sent);
+        assert_eq!(
+            score, 32,
+            "a value in the recording cannot vouch for every sent packet sharing it"
+        );
+    }
 }
 
 /// Count received PT-matching packets whose payload is byte-identical to one
@@ -657,7 +762,7 @@ async fn test_webrtc_pcmu_rtp_fastpath_recording_both_legs_audio_impl() -> Resul
     // microphone right away — mirror that with a pre-answer audio burst.
     alice.wait_webrtc_connected(Duration::from_secs(15)).await?;
     let early_browser_ssrc = alice.webrtc_sender_ssrc();
-    let browser_early_payloads = patterned_pcmu_payloads(100, 0x70);
+    let browser_early_payloads = patterned_pcmu_payloads(100, 0x40);
     for (i, payload) in browser_early_payloads.iter().enumerate() {
         alice
             .send_webrtc_rtp(
@@ -675,7 +780,7 @@ async fn test_webrtc_pcmu_rtp_fastpath_recording_both_legs_audio_impl() -> Resul
     // Early media: the callee starts sending RTP right after the 183.
     let proxy_media = crate::common::rtp_utils::extract_media_endpoint(&offer_to_bob)
         .ok_or_else(|| anyhow::anyhow!("no media endpoint in forwarded offer"))?;
-    let early_payloads = patterned_pcmu_payloads(100, 0xE0);
+    let early_payloads = patterned_pcmu_payloads(100, 0x00);
     let early_packets: Vec<RtpPacket> = early_payloads
         .iter()
         .enumerate()
@@ -706,7 +811,7 @@ async fn test_webrtc_pcmu_rtp_fastpath_recording_both_legs_audio_impl() -> Resul
     // ── Send real audio in BOTH directions ──
     // A: browser (alice) → proxy, SRTP-protected, recognizable pattern.
     let ssrc = alice.webrtc_sender_ssrc();
-    let alice_payloads = patterned_pcmu_payloads(200, 0x50);
+    let alice_payloads = patterned_pcmu_payloads(200, 0x60);
     for (i, payload) in alice_payloads.iter().enumerate() {
         alice
             .send_webrtc_rtp(
@@ -842,7 +947,7 @@ async fn test_webrtc_pcmu_to_rtp_pcmu_real_srtp_bidir_audio_impl() -> Result<()>
 
     // ── Direction A: WebRTC → RTP (SRTP unprotect → plain relay) ──
     let ssrc = alice.webrtc_sender_ssrc();
-    let sent_payloads = patterned_pcmu_payloads(150, 0x30);
+    let sent_payloads = patterned_pcmu_payloads(150, 0x20);
     for (i, payload) in sent_payloads.iter().enumerate() {
         alice
             .send_webrtc_rtp(
@@ -870,7 +975,7 @@ async fn test_webrtc_pcmu_to_rtp_pcmu_real_srtp_bidir_audio_impl() -> Result<()>
     assert!(bob_distinct >= 20, "matched payloads should span many seqs");
 
     // ── Direction B: RTP → WebRTC (plain → SRTP protect) ──
-    let bob_sent_payloads = patterned_pcmu_payloads(150, 0x90);
+    let bob_sent_payloads = patterned_pcmu_payloads(150, 0x80);
     let bob_packets: Vec<RtpPacket> = bob_sent_payloads
         .iter()
         .enumerate()
@@ -1147,7 +1252,7 @@ async fn test_webrtc_to_baresip_flow_ring_answer_sdp_change_dtmf_impl() -> Resul
     // ── 4. Post-answer bidirectional audio through the re-negotiated path ──
     // The proxy must send toward media endpoint B (the changed 200 SDP port).
     let ssrc = alice.webrtc_sender_ssrc();
-    let alice_payloads = patterned_pcmu_payloads(150, 0x50);
+    let alice_payloads = patterned_pcmu_payloads(150, 0x60);
     for (i, payload) in alice_payloads.iter().enumerate() {
         alice
             .send_webrtc_rtp(
@@ -1251,7 +1356,7 @@ async fn test_webrtc_to_baresip_flow_ring_answer_sdp_change_dtmf_impl() -> Resul
     );
 
     // ── 6. Audio continues after DTMF ──
-    let tail_payloads = patterned_pcmu_payloads(60, 0x70);
+    let tail_payloads = patterned_pcmu_payloads(60, 0x40);
     let tail_packets: Vec<RtpPacket> = tail_payloads
         .iter()
         .enumerate()
@@ -1595,7 +1700,7 @@ async fn test_webrtc_pcmu_to_webrtc_pcmu_fastpath_bidir_audio_impl() -> Result<(
 
     // ── Direction A: alice(WebRTC) → bob(WebRTC) ──
     let ssrc = alice.webrtc_sender_ssrc();
-    let sent_payloads = patterned_pcmu_payloads(150, 0x30);
+    let sent_payloads = patterned_pcmu_payloads(150, 0x20);
     for (i, payload) in sent_payloads.iter().enumerate() {
         alice
             .send_webrtc_rtp(
@@ -1632,7 +1737,7 @@ async fn test_webrtc_pcmu_to_webrtc_pcmu_fastpath_bidir_audio_impl() -> Result<(
 
     // ── Direction B: bob(WebRTC) → alice(WebRTC) ──
     let bob_ssrc = bob.webrtc_sender_ssrc();
-    let bob_sent_payloads = patterned_pcmu_payloads(150, 0x90);
+    let bob_sent_payloads = patterned_pcmu_payloads(150, 0x80);
     for (i, payload) in bob_sent_payloads.iter().enumerate() {
         bob.send_webrtc_rtp(
             0,

@@ -231,6 +231,28 @@ impl fmt::Display for ExitReason {
     }
 }
 
+/// A lifecycle cause the runtime recorded before cancelling an invocation:
+/// the exit reason plus the business time it happened (the caller's BYE
+/// instant for a hangup). `occurred_at` lets terminal events report WHEN the
+/// fact happened instead of when the cleanup got around to emitting them
+/// (vendor review 2026-12-28: a late-stamped abandonment lost the downstream
+/// routing-point terminal).
+#[derive(Debug, Clone)]
+pub struct ExitCause {
+    pub reason: ExitReason,
+    pub occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl ExitCause {
+    /// A cause without a business time (plain app-driven exits).
+    pub fn nowless(reason: ExitReason) -> Self {
+        Self {
+            reason,
+            occurred_at: None,
+        }
+    }
+}
+
 /// External events that can be delivered to a [`CallApp`].
 ///
 /// These are events originating from outside the call session itself,
@@ -352,6 +374,22 @@ pub trait CallApp: Send + Sync {
     async fn on_exit(&mut self, reason: ExitReason) -> anyhow::Result<()> {
         let _ = reason;
         Ok(())
+    }
+
+    /// `on_exit` together with the BUSINESS TIME of the lifecycle cause —
+    /// the instant the cause happened (a caller's BYE for `RemoteHangup`),
+    /// as recorded by the runtime before cancelling. Apps that emit terminal
+    /// events stamp them with it (see [`crate::rwi::RwiGateway::broadcast_at`])
+    /// so a terminal emitted after a slow cleanup still carries when the
+    /// fact happened. `None` when no cause was recorded (plain exits, bare
+    /// errors). Defaults to [`Self::on_exit`].
+    async fn on_exit_at(
+        &mut self,
+        reason: ExitReason,
+        occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<()> {
+        let _ = occurred_at;
+        self.on_exit(reason).await
     }
 }
 

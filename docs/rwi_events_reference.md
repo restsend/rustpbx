@@ -1328,9 +1328,31 @@ Step-Mode IVR 跟踪事件。每一步 provider 往返或动作执行完成时�
 |------|------|------|
 | `call_id` | String | 呼叫标识 |
 | `queue_id` | String | 队列 ID |
-| `reason` | Option\<String\> | 离开原因（`connected` / `abandoned` / `timeout` / `fallback` / `overflow` / `system_error`） |
+| `reason` | Option\<String\> | 离开原因，取值见下表 |
 | `skill_groups` | Option\<Vec\<String\>\> | 该呼叫排过的**全部**技能组（主组在前，溢出阶段按加入顺序）；非技能组路由时省略该字段（向后兼容） |
 | *+ctx* | | 扁平化上下文 |
+
+**`reason` 取值（与代码逐一对应，2026-12-29 修订）**
+
+| `reason` | 含义 | 是否主叫放弃 | 对应的技能组事件 | 钉住它的测试 |
+|---|---|---|---|---|
+| `connected` | 坐席接通，呼叫离开队列 | 否 | `skill_group_call_left{connected}` | `an_answered_queue_call_reports_no_abandonment`（cc e2e） |
+| `abandoned` | 主叫挂断且未接通（含已记录挂断原因的竞态；含无坐席/忙/超时后执行回退前的不可用判定） | **是**（放弃计数 +1） | `skill_group_call_abandoned` | `caller_hangup_before_first_poll_emits_paired_abandoned_terminal`、`caller_hangup_right_after_the_queue_answers_closes_the_entry_exactly_once`（cc e2e）、`test_fallback_transfer_records_the_abandonment_exactly_once` |
+| `overflow` | 顺序溢出换组：离开当前阶段并排入下一组，**不是**终态 | 否 | `skill_group_call_queued`（新组） | `test_sequential_overflow_switches_stage` |
+| `error` | 队列应用带错退出且**没有**主叫挂断记录（会话命令通道满/关闭、系统故障）；仅配对入队，入口保持未结 | 否 | 无 | `command_channel_full_without_caller_hangup_cleans_up_without_abandoning`、`session_death_without_caller_hangup_cleans_up_without_abandoning` |
+| `cancelled` | 系统取消且没有主叫挂断记录（节点关机、会话丢弃、服务端为改派停止应用） | 否 | 无 | `system_cancel_without_caller_hangup_pairs_the_join_without_abandoning` |
+
+> **恰一次合同**：一次入队（一条 `queue_joined`）的每个**终态** `queue_left` 恰好产生一次——队列应用
+> 自身的退出与会话侧的补齐（主叫稍后才挂断时）共用一个原子入口标记，任一顺序都不会重复
+> （`the_apps_own_exit_does_not_emit_after_the_session_completed_the_entry`、
+> `on_exit_twice_emits_the_abandoned_terminal_once`）。因此**同一 `call_id` 可能出现两条
+> `queue_left`**：先是 `error`（应用带错退出、配对入队），主叫随后挂断再补一条 `abandoned`
+> （`caller_hangup_after_a_bare_error_exit_completes_the_abandoned_pair_once`）。消费方应按
+> `reason` 区分或对终态做幂等，并把 `error` / `cancelled` 视为合法取值。
+>
+> **业务时间**：`abandoned` 的 `queue_left` 与 `skill_group_call_abandoned` 的时间戳是**主叫挂断时刻**
+> （会话记录、随退出原因一路传到事件），不再是发射时刻——无论到达顺序都不晚于根 `call_hangup`
+> （`abandoned_terminals_carry_the_recorded_hangup_time_not_the_emission_time`；cc e2e 逐轮断言）。
 
 #### queue_overflow_joined
 

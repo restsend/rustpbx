@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::call::app::{ApplicationContext, CallApp, CallController, ControllerEvent, ExitReason};
+use crate::call::app::{ApplicationContext, CallApp, CallController, ControllerEvent, ExitCause, ExitReason};
 use crate::call::domain::CallCommand;
 use crate::proxy::proxy_call::sip_session::SipSessionHandle;
 
@@ -20,7 +20,12 @@ use super::{AppResult, AppRuntime, AppRuntimeError};
 struct RunningApp {
     name: String,
     cancel_token: CancellationToken,
-    cancel_reason: Arc<parking_lot::Mutex<ExitReason>>,
+    /// Lifecycle cause recorded by `stop_app_with_exit_reason[_at]` before
+    /// the token is cancelled; `None` until then (never armed — e.g. the sync
+    /// cancellation on drop). The event loop reads it on its error exit so a
+    /// caller hangup racing a command error keeps its recorded cause and
+    /// business time.
+    cancel_reason: Arc<parking_lot::Mutex<Option<ExitCause>>>,
     /// Generation claimed by the `start_app` that installed this slot.
     /// Lets the event-loop teardown clear its own registration on natural
     /// exit without ever clobbering a successor's.
@@ -96,6 +101,39 @@ impl DefaultAppRuntime {
         }
         self.handle.set_app_event_sender(None);
     }
+
+    async fn stop_with_cause(&self, reason: Option<String>, cause: ExitCause) -> AppResult<()> {
+        let running = {
+            let running = self.running.read().await;
+            running.clone()
+        };
+
+        match running {
+            Some(running) => {
+                // Store the lifecycle cause before interrupting an in-flight callback.
+                *running.cancel_reason.lock() = Some(cause);
+                // Cancel the event loop
+                running.cancel_token.cancel();
+
+                // Clear running state
+                {
+                    let mut running_guard = self.running.write().await;
+                    *running_guard = None;
+                }
+
+                tracing::info!(
+                    session_id = %self.session_id,
+                    "App {} stopped for session {}: {}",
+                    running.name,
+                    self.session_id,
+                    reason.unwrap_or_else(|| "no reason".to_string())
+                );
+
+                Ok(())
+            }
+            None => Err(AppRuntimeError::NotRunning),
+        }
+    }
 }
 
 impl Drop for DefaultAppRuntime {
@@ -162,7 +200,7 @@ impl AppRuntime for DefaultAppRuntime {
         // `set_app_event_sender(None)`, dropping the successor's channel and
         // killing the new IVR with ExitReason::Normal.
         let cancel_token = CancellationToken::new();
-        let cancel_reason = Arc::new(parking_lot::Mutex::new(ExitReason::Cancelled));
+        let cancel_reason = Arc::new(parking_lot::Mutex::new(None));
 
         // Reserve the running slot: the AlreadyRunning check and the install
         // happen under ONE write lock, so concurrent start_app calls
@@ -355,36 +393,23 @@ impl AppRuntime for DefaultAppRuntime {
         reason: Option<String>,
         exit_reason: ExitReason,
     ) -> AppResult<()> {
-        let running = {
-            let running = self.running.read().await;
-            running.clone()
-        };
+        self.stop_with_cause(reason, ExitCause::nowless(exit_reason)).await
+    }
 
-        match running {
-            Some(running) => {
-                // Store the lifecycle cause before interrupting an in-flight callback.
-                *running.cancel_reason.lock() = exit_reason;
-                // Cancel the event loop
-                running.cancel_token.cancel();
-
-                // Clear running state
-                {
-                    let mut running_guard = self.running.write().await;
-                    *running_guard = None;
-                }
-
-                tracing::info!(
-                    session_id = %self.session_id,
-                    "App {} stopped for session {}: {}",
-                    running.name,
-                    self.session_id,
-                    reason.unwrap_or_else(|| "no reason".to_string())
-                );
-
-                Ok(())
-            }
-            None => Err(AppRuntimeError::NotRunning),
-        }
+    async fn stop_app_with_exit_reason_at(
+        &self,
+        reason: Option<String>,
+        exit_reason: ExitReason,
+        occurred_at: chrono::DateTime<chrono::Utc>,
+    ) -> AppResult<()> {
+        self.stop_with_cause(
+            reason,
+            ExitCause {
+                reason: exit_reason,
+                occurred_at: Some(occurred_at),
+            },
+        )
+        .await
     }
 
     fn inject_event(&self, event: serde_json::Value) -> AppResult<()> {
@@ -399,6 +424,10 @@ impl AppRuntime for DefaultAppRuntime {
                 "no app running or channel closed".to_string(),
             ))
         }
+    }
+
+    async fn is_running_async(&self) -> bool {
+        self.running.read().await.is_some()
     }
 
     fn is_running(&self) -> bool {

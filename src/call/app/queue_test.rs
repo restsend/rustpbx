@@ -714,115 +714,630 @@ mod tests {
         assert_eq!(agent.current_calls, 0, "no capacity leak");
     }
 
-    /// Production early-abandon shape (2026-12-28): the seat is pre-reserved,
-    /// the queue app starts, and the caller's BYE tears the session command
-    /// channel down while `on_enter` is still running — the hold-music Play
-    /// fails with "command channel closed". The event loop must still flush
-    /// `on_exit` exactly once: the abandoned `queue_left` terminal reaches the
-    /// RWI stream and the phantom reservation goes back to Idle (previously
-    /// both were lost — no `queue_left` / `skill_group_call_abandoned` for CCF,
-    /// agent stranded in Ringing until the 120s stale sweep).
+    /// Production-shape probes for the queue early-hangup review
+    /// (vendor 2026-12-28): resource cleanup vs business abandonment.
     #[cfg(feature = "contact-center")]
-    #[tokio::test]
-    async fn session_death_during_enter_still_emits_abandoned_terminal() {
-        use crate::addons::cc::agent::AgentStatus;
+    mod early_hangup {
+        use super::*;
         use crate::addons::cc::agent_registry_adapter::CcAgentRegistryAdapter;
-        use crate::call::app::{AppEventLoop, CallController};
-        use crate::proxy::proxy_call::sip_session::SipSessionHandle;
-        use crate::rwi::{RwiGateway, RwiGatewayRef};
         use tokio_util::sync::CancellationToken;
 
-        let cc = crate::addons::cc::CcAddonState::new();
-        cc.agent_registry
-            .register("agent1".into(), vec![], 1)
-            .await
-            .unwrap();
-        cc.agent_registry
-            .update_status("agent1", AgentStatus::Idle)
-            .await
-            .unwrap();
-        // Seat pre-reserved before the queue app starts (the assign precedes
-        // the queue application in the production timeline).
-        cc.agent_registry
-            .update_status(
-                "agent1",
-                AgentStatus::Ringing {
-                    call_id: "test-session".into(),
-                    since: Instant::now(),
-                },
+        /// How the queue app's session command channel fails.
+        enum SessionChannel {
+            /// Receiver dropped: every command fails with "command channel
+            /// closed" (session gone — no caller-hangup evidence by itself).
+            Closed,
+            /// Capacity-1 channel pre-filled with one command, receiver alive:
+            /// every command fails with "command channel full" (vendor Q1).
+            Full,
+        }
+
+        struct QueueRun {
+            result: anyhow::Result<()>,
+            tap: tokio::sync::broadcast::Receiver<crate::rwi::EventCacheEntry>,
+            events: tokio::sync::mpsc::UnboundedReceiver<
+                crate::addons::cc::agent_registry_adapter::SkillGroupEvent,
+            >,
+            metrics: Arc<crate::addons::cc::metrics::MetricsCollector>,
+            /// The session's variable bag the entry records its terminal in.
+            session_vars: Arc<dashmap::DashMap<String, String>>,
+            /// Kept alive for `SessionChannel::Full`.
+            _cmd_rx: Option<tokio::sync::mpsc::Receiver<CallCommand>>,
+        }
+
+        /// RWI events observed on the gateway tap, in arrival order:
+        /// `(event_type, reason, cached_at)` — `cached_at` is the webhook
+        /// `timestamp` source.
+        fn drain_tap_entries(
+            tap: &mut tokio::sync::broadcast::Receiver<crate::rwi::EventCacheEntry>,
+        ) -> Vec<(String, Option<String>, chrono::DateTime<chrono::Utc>)> {
+            let mut out = Vec::new();
+            while let Ok(entry) = tap.try_recv() {
+                let reason = entry
+                    .event
+                    .payload
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                out.push((entry.event.event_type.to_string(), reason, entry.cached_at));
+            }
+            out
+        }
+
+        /// Terminal RWI events on the tap as `(event_type, reason)`.
+        fn drain_tap(
+            tap: &mut tokio::sync::broadcast::Receiver<crate::rwi::EventCacheEntry>,
+        ) -> Vec<(String, Option<String>)> {
+            drain_tap_entries(tap)
+                .into_iter()
+                .map(|(kind, reason, _)| (kind, reason))
+                .collect()
+        }
+
+        /// The `skill_group_call_abandoned` events the CC adapter translated, in
+        /// arrival order: `(call_id, occurred_at)`.
+        fn drain_abandoned_entries(
+            events: &mut tokio::sync::mpsc::UnboundedReceiver<
+                crate::addons::cc::agent_registry_adapter::SkillGroupEvent,
+            >,
+        ) -> Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> {
+            use crate::addons::cc::agent_registry_adapter::SkillGroupEvent;
+            let mut out = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let SkillGroupEvent::CallAbandoned {
+                    call_id, occurred_at, ..
+                } = event
+                {
+                    out.push((call_id, occurred_at));
+                }
+            }
+            out
+        }
+
+        /// Call ids of the `skill_group_call_abandoned` events, in arrival order.
+        fn drain_abandoned_events(
+            events: &mut tokio::sync::mpsc::UnboundedReceiver<
+                crate::addons::cc::agent_registry_adapter::SkillGroupEvent,
+            >,
+        ) -> Vec<String> {
+            drain_abandoned_entries(events).into_iter().map(|(id, _)| id).collect()
+        }
+
+        /// Run a production-shaped QueueApp (external join, pre-reserved seat,
+        /// hold music, skill group) against a failing session command channel.
+        async fn run_queue_against_session(
+            registry: CcAgentRegistryAdapter,
+            channel: SessionChannel,
+            cancel: CancellationToken,
+            cancel_reason: Option<Arc<parking_lot::Mutex<Option<crate::call::app::ExitCause>>>>,
+        ) -> QueueRun {
+            use crate::call::app::{AppEventLoop, CallController};
+            use crate::proxy::proxy_call::sip_session::SipSessionHandle;
+            use crate::rwi::{RwiGateway, RwiGatewayRef};
+
+            let gateway: RwiGatewayRef = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+            let tap = gateway.read().subscribe_events();
+            let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
+            let metrics = Arc::new(crate::addons::cc::metrics::MetricsCollector::new());
+            let registry = Arc::new(
+                registry
+                    .with_skill_group_event_tx(event_tx)
+                    .with_metrics(metrics.clone()),
+            );
+
+            let mut ctx = queue_test_context("");
+            ctx.rwi_gateway = Some(gateway.clone());
+            let session_vars = ctx.session_vars.clone();
+            // `SipSession::start_queue_app` opens the entry before the app
+            // starts; the harness mirrors it.
+            session_vars.insert("queue_terminal".to_string(), "open".to_string());
+
+            let mut config = build_simple_queue_config();
+            // Production timing: the call was already answered upstream, so the
+            // app dies starting hold music — not at the answer command.
+            config.accept_immediately = false;
+            config.skill_group = Some("sg-test".into());
+            let queue = QueueApp::new(config.to_plan(), config)
+                .with_agent_registry(registry)
+                .with_call_id("test-session".into())
+                // `queue_joined` was broadcast by `start_queue_app` — the app
+                // must never emit a second join.
+                .with_joined_emitted_externally()
+                // Handed over at construction like `builtin_app_factory`
+                // does, so a cancel before `on_enter` still finds it.
+                .with_rwi_gateway(Some(gateway.clone()))
+                .with_session_vars(session_vars.clone());
+
+            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(1);
+            let cmd_rx = match channel {
+                // Drop the receiver EXPLICITLY: a binding left untouched in a
+                // match arm stays alive to the end of the function (which
+                // awaits the loop) and the channel never closes.
+                SessionChannel::Closed => {
+                    drop(cmd_rx);
+                    None
+                }
+                SessionChannel::Full => {
+                    cmd_tx
+                        .try_send(CallCommand::UpdateQueueMeta {
+                            queue_name: None,
+                            queue_label: None,
+                            skill_group_id: None,
+                        })
+                        .expect("pre-fill the capacity-1 command channel");
+                    Some(cmd_rx)
+                }
+            };
+            let handle = SipSessionHandle::new_for_test("test-session", cmd_tx);
+            let (_event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (controller, timer_rx) = CallController::new(handle, event_rx);
+            let mut event_loop =
+                AppEventLoop::new(Box::new(queue), controller, ctx, cancel.child_token(), timer_rx);
+            if let Some(reason) = cancel_reason {
+                event_loop = event_loop.with_cancel_reason(reason);
+            }
+            let join = crate::utils::spawn(event_loop.run());
+            let result = join.await.expect("event loop task panicked");
+
+            QueueRun {
+                result,
+                tap,
+                events,
+                metrics,
+                session_vars,
+                _cmd_rx: cmd_rx,
+            }
+        }
+
+        /// Fresh CC state with one seat reserved for this call BEFORE the queue
+        /// app starts (production: the assign precedes the queue application).
+        async fn cc_with_seat_reserved_for(call_id: &str) -> Arc<crate::addons::cc::CcAddonState> {
+            use crate::addons::cc::agent::AgentStatus;
+            let cc = Arc::new(crate::addons::cc::CcAddonState::new());
+            cc.agent_registry
+                .register("agent1".into(), vec![], 1)
+                .await
+                .unwrap();
+            cc.agent_registry
+                .update_status("agent1", AgentStatus::Idle)
+                .await
+                .unwrap();
+            cc.agent_registry
+                .update_status(
+                    "agent1",
+                    AgentStatus::Ringing {
+                        call_id: call_id.into(),
+                        since: Instant::now(),
+                    },
+                )
+                .await
+                .unwrap();
+            cc
+        }
+
+        fn adapter_for(cc: &crate::addons::cc::CcAddonState) -> CcAgentRegistryAdapter {
+            CcAgentRegistryAdapter::new(
+                cc.agent_registry.clone(),
+                cc.acd_engine.clone(),
+                "pbx.invalid",
             )
+        }
+
+        /// Observe (never sleep-and-assume) the spawned abandoned-counter write.
+        async fn wait_abandoned_count(
+            metrics: &Arc<crate::addons::cc::metrics::MetricsCollector>,
+            expected: u64,
+        ) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(m) = metrics.get_metrics("sg-test").await
+                        && m.calls_abandoned == expected
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
             .await
-            .unwrap();
-        let registry = Arc::new(CcAgentRegistryAdapter::new(
-            cc.agent_registry.clone(),
-            cc.acd_engine.clone(),
-            "pbx.invalid",
-        ));
+            .unwrap_or_else(|_| panic!("abandoned counter must reach {expected}"));
+        }
 
-        let gateway: RwiGatewayRef = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
-        let mut tap = gateway.read().subscribe_events();
+        /// Vendor Q1: the command channel is FULL and nobody hung up. The app
+        /// must give the original error back, release the invalid reservation,
+        /// and record NO abandonment — neither event, no counter increment.
+        #[tokio::test]
+        async fn command_channel_full_without_caller_hangup_cleans_up_without_abandoning() {
+            use crate::addons::cc::agent::AgentStatus;
+            use crate::call::app::queue::QUEUE_TERMINAL_VAR;
 
-        let mut ctx = queue_test_context("");
-        ctx.rwi_gateway = Some(gateway.clone());
+            let cc = cc_with_seat_reserved_for("test-session").await;
+            let mut run = run_queue_against_session(
+                adapter_for(&cc),
+                SessionChannel::Full,
+                CancellationToken::new(),
+                None,
+            )
+            .await;
 
-        let mut config = build_simple_queue_config();
-        // Production timing: the call was already answered upstream, so the
-        // app dies starting hold music — not at the answer command.
-        config.accept_immediately = false;
-        config.skill_group = Some("sg-test".into());
-        let queue = QueueApp::new(config.to_plan(), config)
-            .with_agent_registry(registry)
-            .with_call_id("test-session".into());
+            let err = run
+                .result
+                .expect_err("the channel-full error must stay authoritative");
+            assert!(
+                err.to_string().contains("command channel full"),
+                "original error must propagate, got: {err}"
+            );
+            let agent = cc.agent_registry.get_agent("agent1").await.unwrap();
+            assert!(
+                matches!(agent.status, AgentStatus::Idle),
+                "invalid reservation must still be released, got {}",
+                agent.status
+            );
+            // The join is still paired — with a NON-abandon terminal: the queue
+            // app is gone and nobody will ever dispatch this caller, so the
+            // entry ends here with reason `error`.
+            assert_eq!(
+                drain_tap(&mut run.tap),
+                [("queue_left".to_string(), Some("error".to_string()))],
+                "no caller hangup → exactly one non-abandon queue_left"
+            );
+            assert!(
+                drain_abandoned_events(&mut run.events).is_empty(),
+                "no caller hangup → no skill_group_call_abandoned"
+            );
+            assert_eq!(
+                run.metrics
+                    .get_metrics("sg-test")
+                    .await
+                    .map(|m| m.calls_abandoned)
+                    .unwrap_or(0),
+                0,
+                "no caller hangup → no abandoned counter increment"
+            );
+            // The entry stays owed: when the caller DOES hang up later, the
+            // session completes it as an abandonment exactly once (vendor
+            // Q2, third shape).
+            assert_eq!(
+                run.session_vars
+                    .get(QUEUE_TERMINAL_VAR)
+                    .map(|v| v.value().to_string()),
+                Some("open".to_string()),
+                "the error terminal pairs the join without closing the entry"
+            );
+        }
 
-        // Assemble the stack exactly like MockCallStack, but drop the session
-        // command receiver: the caller's BYE removed the session, so every
-        // session command fails with "command channel closed".
-        let (cmd_tx, _cmd_rx_gone) = tokio::sync::mpsc::channel(256);
-        drop(_cmd_rx_gone);
-        let handle = SipSessionHandle::new_for_test("test-session", cmd_tx);
-        let (_event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (controller, timer_rx) = CallController::new(handle, event_rx);
-        let cancel = CancellationToken::new();
-        let event_loop =
-            AppEventLoop::new(Box::new(queue), controller, ctx, cancel.child_token(), timer_rx);
-        let join = crate::utils::spawn(event_loop.run());
+        /// Session gone WITHOUT any recorded caller hangup (closed channel, no
+        /// cancel, no BYE): cleanup only — original error, reservation released,
+        /// zero abandonment. "closed" alone is not caller-hangup evidence.
+        #[tokio::test]
+        async fn session_death_without_caller_hangup_cleans_up_without_abandoning() {
+            use crate::addons::cc::agent::AgentStatus;
+            use crate::call::app::queue::QUEUE_TERMINAL_VAR;
 
-        let err = join
-            .await
-            .expect("event loop task panicked")
-            .expect_err("the channel-closed error must stay authoritative");
-        assert!(
-            err.to_string().contains("command channel closed"),
-            "original error must propagate, got: {err}"
-        );
+            let cc = cc_with_seat_reserved_for("test-session").await;
+            let mut run = run_queue_against_session(
+                adapter_for(&cc),
+                SessionChannel::Closed,
+                CancellationToken::new(),
+                None,
+            )
+            .await;
 
-        // on_exit flushed: the phantom reservation is released straight to Idle.
-        let agent = cc.agent_registry.get_agent("agent1").await.unwrap();
-        assert!(
-            matches!(agent.status, AgentStatus::Idle),
-            "reservation must be released when on_enter dies mid-flight, got {}",
-            agent.status
-        );
+            let err = run
+                .result
+                .expect_err("the channel-closed error must stay authoritative");
+            assert!(
+                err.to_string().contains("command channel closed"),
+                "original error must propagate, got: {err}"
+            );
+            let agent = cc.agent_registry.get_agent("agent1").await.unwrap();
+            assert!(
+                matches!(agent.status, AgentStatus::Idle),
+                "reservation must be released, got {}",
+                agent.status
+            );
+            assert_eq!(
+                drain_tap(&mut run.tap),
+                [("queue_left".to_string(), Some("error".to_string()))],
+                "no hangup → the non-abandon pairing terminal only"
+            );
+            assert!(drain_abandoned_events(&mut run.events).is_empty());
+            assert_eq!(
+                run.session_vars
+                    .get(QUEUE_TERMINAL_VAR)
+                    .map(|v| v.value().to_string()),
+                Some("open".to_string()),
+                "entry still owed for a later caller hangup"
+            );
+            assert_eq!(
+                run.metrics
+                    .get_metrics("sg-test")
+                    .await
+                    .map(|m| m.calls_abandoned)
+                    .unwrap_or(0),
+                0
+            );
+        }
 
-        // The RWI stream must carry the joined → abandoned-left pair IN ORDER
-        // (driving the app directly, on_enter emits queue_joined itself;
-        // production emits it earlier via start_queue_app — the pairing and
-        // ordering contract is the same).
-        let joined = tokio::time::timeout(Duration::from_secs(2), tap.recv())
-            .await
-            .expect("queue_joined must arrive on the gateway tap")
-            .expect("tap stays open");
-        assert_eq!(joined.event.event_type, "queue_joined");
-        let entry = tokio::time::timeout(Duration::from_secs(2), tap.recv())
-            .await
-            .expect("queue_left terminal must arrive on the gateway tap")
-            .expect("tap stays open");
-        assert_eq!(entry.call_id, "test-session");
-        assert_eq!(entry.event.event_type, "queue_left");
-        assert_eq!(
-            entry.event.payload.get("reason").and_then(|v| v.as_str()),
-            Some("abandoned")
-        );
+        /// A SYSTEM cancel with no recorded caller hangup (node shutdown,
+        /// session drop, a server-side stop to re-route the call) is not an
+        /// abandonment either: the join is paired with
+        /// `queue_left{reason:"cancelled"}`, no skill_group_call_abandoned,
+        /// no counter increment (before: counted as a caller abandon).
+        #[tokio::test]
+        async fn system_cancel_without_caller_hangup_pairs_the_join_without_abandoning() {
+            use crate::addons::cc::agent::AgentStatus;
+            use crate::call::app::queue::QUEUE_TERMINAL_VAR;
+
+            let cc = cc_with_seat_reserved_for("test-session").await;
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let mut run = run_queue_against_session(
+                adapter_for(&cc),
+                SessionChannel::Closed,
+                cancel,
+                None,
+            )
+            .await;
+
+            let agent = cc.agent_registry.get_agent("agent1").await.unwrap();
+            assert!(
+                matches!(agent.status, AgentStatus::Idle),
+                "the reserved seat is released on a system cancel, got {}",
+                agent.status
+            );
+            // Both select orders are legitimate: the cancel observed first
+            // pairs with `cancelled` (entry closed); on_enter hitting the dead
+            // session first pairs with `error` (entry left owed). Either way
+            // it is NOT an abandonment.
+            let terminals = drain_tap(&mut run.tap);
+            assert_eq!(terminals.len(), 1, "exactly one pairing terminal: {terminals:?}");
+            assert_eq!(terminals[0].0, "queue_left");
+            assert!(
+                matches!(terminals[0].1.as_deref(), Some("cancelled") | Some("error")),
+                "non-abandon reason only, got {:?}",
+                terminals[0].1
+            );
+            assert!(drain_abandoned_events(&mut run.events).is_empty());
+            assert_eq!(
+                run.metrics
+                    .get_metrics("sg-test")
+                    .await
+                    .map(|m| m.calls_abandoned)
+                    .unwrap_or(0),
+                0,
+                "a system cancel is not a caller abandonment"
+            );
+            assert_ne!(
+                run.session_vars
+                    .get(QUEUE_TERMINAL_VAR)
+                    .map(|v| v.value().to_string()),
+                Some("abandoned".to_string()),
+                "the entry is never recorded as abandoned"
+            );
+        }
+
+        /// Vendor Q2, third shape: the queue app dies with a bare error (the
+        /// join is paired by `queue_left{error}`), the caller hangs up LATER.
+        /// The session-side completion then emits the abandoned pair exactly
+        /// once — the error terminal did not close the entry.
+        #[tokio::test]
+        async fn caller_hangup_after_a_bare_error_exit_completes_the_abandoned_pair_once() {
+            use crate::call::app::agent_registry::AgentRegistry;
+            use crate::call::app::queue;
+            use crate::call::app::queue::QUEUE_TERMINAL_VAR;
+
+            let cc = cc_with_seat_reserved_for("test-session").await;
+            let gateway: crate::rwi::RwiGatewayRef = Arc::new(parking_lot::RwLock::new(
+                crate::rwi::RwiGateway::new(),
+            ));
+            let mut run = run_queue_against_session(
+                adapter_for(&cc),
+                SessionChannel::Full,
+                CancellationToken::new(),
+                None,
+            )
+            .await;
+            assert_eq!(
+                drain_tap(&mut run.tap),
+                [("queue_left".to_string(), Some("error".to_string()))]
+            );
+            assert_eq!(
+                run.session_vars
+                    .get(QUEUE_TERMINAL_VAR)
+                    .map(|v| v.value().to_string()),
+                Some("open".to_string())
+            );
+            // The run's own gateway already left scope inside the harness; the
+            // completion below uses a fresh sink on the same entry marker.
+            let mut tap = gateway.read().subscribe_events();
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let registry: Arc<dyn AgentRegistry> = Arc::new(
+                adapter_for(&cc).with_skill_group_event_tx(tx),
+            );
+            assert!(
+                queue::complete_open_entry_on_caller_hangup(
+                    &run.session_vars,
+                    Some(&gateway),
+                    Some(&registry),
+                    "test-session",
+                    "sg-test",
+                    &["sg-test".to_string()],
+                    1,
+                    chrono::Utc::now(),
+                )
+                .await,
+                "a later caller hangup completes the still-owed entry"
+            );
+            let terminals = drain_tap(&mut tap);
+            assert_eq!(
+                terminals,
+                [("queue_left".to_string(), Some("abandoned".to_string()))],
+                "exactly one abandoned terminal after the error terminal"
+            );
+            let abandoned: Vec<_> = {
+                let mut out = Vec::new();
+                while let Ok(event) = events.try_recv() {
+                    if matches!(
+                        event,
+                        crate::addons::cc::agent_registry_adapter::SkillGroupEvent::CallAbandoned { .. }
+                    ) {
+                        out.push(());
+                    }
+                }
+                out
+            };
+            assert_eq!(abandoned.len(), 1, "exactly one skill_group_call_abandoned");
+        }
+
+        /// Vendor Q2: enqueued + seat reserved, the caller hangs up BEFORE the
+        /// queue task's first poll (hangup reason recorded as ByCaller) and the
+        /// session command channel is gone. Both `tokio::select!` orders at the
+        /// first poll (cancel observed first / on_enter failing first) must give
+        /// the SAME outcome: the abandoned pair exactly once, no second join, the
+        /// seat released, the counter +1. Pre-fix the cancel-first order lost the
+        /// queue_left and stranded the seat (~50% of rounds).
+        #[tokio::test]
+        async fn caller_hangup_before_first_poll_emits_paired_abandoned_terminal() {
+            use crate::addons::cc::agent::AgentStatus;
+            use crate::callrecord::CallRecordHangupReason;
+
+            for round in 0..48 {
+                let cc = cc_with_seat_reserved_for("test-session").await;
+                let cancel = CancellationToken::new();
+                cancel.cancel();
+                let reason = Arc::new(parking_lot::Mutex::new(Some(
+                    crate::call::app::ExitCause::nowless(
+                        crate::call::app::ExitReason::RemoteHangup(Some(CallRecordHangupReason::ByCaller)),
+                    ),
+                )));
+                let mut run = run_queue_against_session(
+                    adapter_for(&cc),
+                    SessionChannel::Closed,
+                    cancel,
+                    Some(reason),
+                )
+                .await;
+                // Branch-dependent (Cancelled → Ok, on_enter Err → Err): never
+                // assert on `run.result` here.
+
+                let agent = cc.agent_registry.get_agent("agent1").await.unwrap();
+                assert!(
+                    matches!(agent.status, AgentStatus::Idle),
+                    "round {round}: seat must be released, got {}",
+                    agent.status
+                );
+                assert_eq!(
+                    drain_tap(&mut run.tap),
+                    [("queue_left".to_string(), Some("abandoned".to_string()))],
+                    "round {round}: exactly one abandoned queue_left, no second join, no third event"
+                );
+                assert_eq!(
+                    drain_abandoned_events(&mut run.events),
+                    ["test-session"],
+                    "round {round}: exactly one skill_group_call_abandoned"
+                );
+                wait_abandoned_count(&run.metrics, 1).await;
+            }
+        }
+
+        /// Business time on the wire: with the hangup's instant recorded on the
+        /// cause, BOTH abandon terminals carry it — `queue_left.cached_at`
+        /// (the webhook `timestamp`) and `skill_group_call_abandoned`'s
+        /// `occurred_at` — although they are emitted later, after the
+        /// reservation release. Vendor 2026-12-28: a terminal stamped at
+        /// emission time can land after the root hangup and lose the
+        /// downstream routing-point terminal (1 µs was enough). The entry
+        /// also records its terminal in the session variables so the session
+        /// never completes it a second time.
+        #[tokio::test]
+        async fn abandoned_terminals_carry_the_recorded_hangup_time_not_the_emission_time() {
+            use crate::callrecord::CallRecordHangupReason;
+            use crate::call::app::queue::QUEUE_TERMINAL_VAR;
+
+            let hungup_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+            let cc = cc_with_seat_reserved_for("test-session").await;
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let reason = Arc::new(parking_lot::Mutex::new(Some(
+                crate::call::app::ExitCause {
+                    reason: crate::call::app::ExitReason::RemoteHangup(Some(
+                        CallRecordHangupReason::ByCaller,
+                    )),
+                    occurred_at: Some(hungup_at),
+                },
+            )));
+            let mut run = run_queue_against_session(
+                adapter_for(&cc),
+                SessionChannel::Closed,
+                cancel,
+                Some(reason),
+            )
+            .await;
+
+            let taps = drain_tap_entries(&mut run.tap);
+            assert_eq!(taps.len(), 1, "exactly one terminal: {taps:?}");
+            assert_eq!(taps[0].0, "queue_left");
+            assert_eq!(taps[0].1.as_deref(), Some("abandoned"));
+            assert_eq!(
+                taps[0].2.timestamp_millis(),
+                hungup_at.timestamp_millis(),
+                "queue_left must carry the hangup's business time"
+            );
+            let abandoned = drain_abandoned_entries(&mut run.events);
+            assert_eq!(abandoned.len(), 1);
+            assert_eq!(
+                abandoned[0].1.map(|t| t.timestamp_millis()),
+                Some(hungup_at.timestamp_millis()),
+                "skill_group_call_abandoned must carry the hangup's business time"
+            );
+            assert_eq!(
+                run.session_vars
+                    .get(QUEUE_TERMINAL_VAR)
+                    .map(|v| v.value().to_string()),
+                Some("abandoned".to_string()),
+                "the entry records its terminal for the session"
+            );
+        }
+
+        /// Reservation ownership: a seat already bound to ANOTHER call must not
+        /// be released by this call's exit cleanup (vendor: a seat taken by the
+        /// next call).
+        #[tokio::test]
+        async fn exit_cleanup_never_releases_a_seat_bound_to_another_call() {
+            use crate::addons::cc::agent::AgentStatus;
+            use crate::callrecord::CallRecordHangupReason;
+
+            let cc = cc_with_seat_reserved_for("other-call").await;
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let reason = Arc::new(parking_lot::Mutex::new(Some(
+                crate::call::app::ExitCause::nowless(
+                    crate::call::app::ExitReason::RemoteHangup(Some(CallRecordHangupReason::ByCaller)),
+                ),
+            )));
+            let mut run = run_queue_against_session(
+                adapter_for(&cc),
+                SessionChannel::Closed,
+                cancel,
+                Some(reason),
+            )
+            .await;
+
+            let agent = cc.agent_registry.get_agent("agent1").await.unwrap();
+            assert!(
+                matches!(
+                    &agent.status,
+                    AgentStatus::Ringing { call_id, .. } if call_id == "other-call"
+                ),
+                "a seat bound to another call must stay reserved, got {}",
+                agent.status
+            );
+            // No reservation of ours → the queue entry still closes exactly once.
+            assert_eq!(
+                drain_tap(&mut run.tap),
+                [("queue_left".to_string(), Some("abandoned".to_string()))]
+            );
+        }
     }
 
     // ── 8. Queue with agent busy event - retry next agent ──
@@ -969,6 +1484,68 @@ mod tests {
             .join()
             .await
             .expect("should exit after queue transfer");
+    }
+
+    /// Vendor acceptance 2026-12-28 ("an effectively transferred-out call
+    /// adds no caller abandonment, no duplicate notification or count"):
+    /// the no-agent busy fallback hands the call to another queue. The
+    /// abandonment is decided ONCE at the unavailable decision - one
+    /// `queue_left{abandoned}` and one dispatcher notification - and the
+    /// loop's subsequent Transferred exit adds nothing (latch + entry
+    /// marker).
+    #[tokio::test]
+    async fn test_fallback_transfer_records_the_abandonment_exactly_once() {
+        use std::sync::Arc;
+        let mut plan = build_simple_queue();
+        plan.dial_strategy = Some(DialStrategy::Sequential(vec![]));
+        plan.fallback = Some(QueueFallbackAction::Failure(FailureAction::Transfer(
+            crate::call::TransferEndpoint::Queue("overflow".to_string()),
+        )));
+        let registry = Arc::new(HookRecordingRegistry::new().with_resolve_uris(vec![vec![]]));
+        let gateway: crate::rwi::RwiGatewayRef = Arc::new(parking_lot::RwLock::new(
+            crate::rwi::RwiGateway::new(),
+        ));
+        let mut tap = gateway.read().subscribe_events();
+        // Skill events on (dispatcher notifications), wait retention off
+        // (no skill group) so the busy fallback runs at once.
+        let mut config = build_simple_queue_config();
+        config.skill_routing_enabled = true;
+        let queue = QueueApp::new(plan, config)
+            .with_agent_registry(registry.clone())
+            .with_rwi_gateway(Some(gateway));
+
+        let mut stack = MockCallStack::run(Box::new(queue), "caller", "1000");
+        stack
+            .assert_cmd(
+                2000,
+                "Transfer",
+                |c| matches!(c, CallCommand::Transfer { target, .. } if target == "queue:overflow"),
+            )
+            .await;
+        stack
+            .join()
+            .await
+            .expect("should exit after queue transfer");
+
+        let abandoned = registry.abandoned.lock().unwrap().clone();
+        assert_eq!(
+            abandoned.len(),
+            1,
+            "exactly one dispatcher notification across the fallback and the exit: {abandoned:?}"
+        );
+        let mut abandoned_terminals = 0;
+        let mut other_left = 0;
+        while let Ok(entry) = tap.try_recv() {
+            if entry.event.event_type == "queue_left" {
+                if entry.event.payload.get("reason").and_then(|v| v.as_str()) == Some("abandoned") {
+                    abandoned_terminals += 1;
+                } else {
+                    other_left += 1;
+                }
+            }
+        }
+        assert_eq!(abandoned_terminals, 1, "exactly one queue_left{{abandoned}}");
+        assert_eq!(other_left, 0, "no other queue_left for the entry");
     }
 
     // ── 12. Queue with no hold music configured ──
@@ -3085,6 +3662,13 @@ mod tests {
             vec![(None, None, Some("support_l2".to_string()))],
             "UpdateQueueMeta must move the session to the overflow group"
         );
+        // An overflow re-dispatch is NOT an abandonment (vendor acceptance
+        // 2026-12-28): no dispatcher notification, and the RWI audit below
+        // pins the only queue_left to the {overflow} stage change.
+        assert!(
+            registry.abandoned.lock().unwrap().is_empty(),
+            "an overflow re-dispatch must not notify abandoned"
+        );
 
         // RWI event order: queue_left{overflow} THEN queue_overflow_joined.
         let mut events: Vec<(String, serde_json::Value)> = Vec::new();
@@ -4221,7 +4805,12 @@ mod tests {
             matches!(hold_cmd, CallCommand::Play { .. }),
             "wait retention must play hold/comfort, got {hold_cmd:?}"
         );
-        stack.cancel();
+        // A real caller hangup (RemoteHangup). `stack.cancel()` models a
+        // SYSTEM cancel with no recorded hangup, which pairs the join with
+        // `queue_left{cancelled}` and is not an abandonment (operator
+        // decision 2026-12-28) — the earlier form of this test pinned the
+        // defect as the contract.
+        stack.remote_hangup();
         let _ = stack.join().await;
 
         let abandoned = registry.abandoned.lock().unwrap();
