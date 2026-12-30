@@ -691,6 +691,18 @@ pub enum CallCommand {
         reply: oneshot::Sender<std::result::Result<DeviceDialTarget, String>>,
     },
 
+    /// Call pickup: another phone takes over this still-ringing call. Only
+    /// accepted while the session is dialing and an outgoing leg rings
+    /// (`target_user: Some` restricts it to legs dialing that extension).
+    /// On success the ringing legs are cancelled and the caller is answered
+    /// into `room`, which the picker's own session joins.
+    #[serde(skip)]
+    Pickup {
+        target_user: Option<String>,
+        room: String,
+        reply: oneshot::Sender<std::result::Result<(), String>>,
+    },
+
     /// Join a conference mixer (for supervisor monitor, attended-transfer, or 3-way calling)
     JoinMixer {
         /// Mixer ID / conference room ID
