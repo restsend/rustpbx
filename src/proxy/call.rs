@@ -3119,7 +3119,8 @@ impl CallModule {
             }
         };
         info!(?target, picked = %ringing.session_id(), picker = %session_id, "Picking up call");
-        let mut dialplan = Dialplan::new(session_id.clone(), tx.original.clone(), DialDirection::Inbound);
+        let mut dialplan = Dialplan::new(session_id.clone(), tx.original.clone(), DialDirection::Inbound)
+            .with_media(self.inner.server.default_media_config());
         dialplan.media.proxy_mode = crate::config::MediaProxyMode::All;
         dialplan.flow = DialplanFlow::Application {
             app_name: "conference".into(),
