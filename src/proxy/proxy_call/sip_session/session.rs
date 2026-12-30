@@ -476,11 +476,28 @@ pub struct SipSessionHandle {
     /// registry's removal tell them apart so the first session's teardown
     /// cannot delete the second session's entry.
     instance: uuid::Uuid,
+    /// Woken when a session hook asks for the early agent-segment install
+    /// while the connect hook is still running (the session awaits this in
+    /// `await_connect_hooks`): the capture never queues behind the hook's
+    /// own status work on a short call.
+    early_recording: Arc<tokio::sync::Notify>,
 }
 impl SipSessionHandle {
     /// Unique token of the underlying session instance (see [`Self::instance`]).
     pub(crate) fn instance_token(&self) -> uuid::Uuid {
         self.instance
+    }
+
+    /// Ask the session to install an authorized agent segment right away
+    /// (`PendingAgentSegmentStart` must already be set). The connect hook
+    /// may still be running — a status write can wait on a lock — and the
+    /// capture must not queue behind it on a short call.
+    pub(crate) fn request_early_recording(&self) {
+        self.early_recording.notify_one();
+    }
+
+    pub(crate) fn early_recording(&self) -> Arc<tokio::sync::Notify> {
+        self.early_recording.clone()
     }
 
     pub(crate) fn for_application(&self) -> Self {
@@ -595,6 +612,7 @@ impl SipSessionHandle {
             app_event_bridge: crate::proxy::proxy_call::state::AppEventBridge::new(),
             application_source: false,
             instance: uuid::Uuid::new_v4(),
+            early_recording: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -1102,6 +1120,7 @@ impl SipSession {
             app_event_bridge: crate::proxy::proxy_call::state::AppEventBridge::new(),
             application_source: false,
             instance: uuid::Uuid::new_v4(),
+            early_recording: Arc::new(tokio::sync::Notify::new()),
         };
 
         (handle, cmd_rx)
@@ -1817,6 +1836,7 @@ impl SipSession {
             app_event_bridge: app_event_bridge.clone(),
             application_source: false,
             instance: uuid::Uuid::new_v4(),
+            early_recording: Arc::new(tokio::sync::Notify::new()),
         };
 
         // Build ApplicationContext for call apps (IVR, voicemail, etc.).
@@ -4739,7 +4759,7 @@ impl SipSession {
     /// is confirmed (200 OK) and attached as the caller dialog, so addons
     /// learn the call connected — the CC addon transitions the agent
     /// Ringing/Idle → Busy.
-    pub(crate) async fn fire_on_call_connected_hooks(&self, leg_id: &LegId) {
+    pub(crate) async fn fire_on_call_connected_hooks(&mut self, leg_id: &LegId) {
         if self.server.session_hooks.is_empty() {
             return;
         }
@@ -4751,9 +4771,47 @@ impl SipSession {
             .legs
             .get_dialog(leg_id)
             .map(|dialog| dialog.id().local_tag.clone());
-        for hook in self.server.session_hooks.iter() {
-            hook.on_call_connected(&ctx).await;
+        self.await_connect_hooks(&ctx).await;
+    }
+
+    /// Await every hook's `on_call_connected`, installing an authorized
+    /// agent segment the moment a hook asks for it. A hook suspended on a
+    /// database write must not hold the capture start behind it: the
+    /// recorder only needs the caller capture, which exists before the 200
+    /// reaches the agent on a direct dial (2026-12-30 vendor repro: a 300 ms
+    /// lock wait turned 100 ms direct dials into 44-byte segments). A wake
+    /// without caller media keeps the marker for the next consumption point;
+    /// hooks that never ask are just awaited, and one final pass after the
+    /// hooks covers media that became ready while they ran.
+    async fn await_connect_hooks(
+        &mut self,
+        ctx: &crate::proxy::proxy_call::session_hooks::CallSessionContext,
+    ) {
+        let hooks = self.server.session_hooks.clone();
+        let wake = self
+            .server
+            .active_call_registry
+            .get_handle(&self.context.session_id)
+            .map(|handle| handle.early_recording());
+        for hook in hooks.iter() {
+            let fut = hook.on_call_connected(ctx);
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut fut => break,
+                    _ = async {
+                        match wake.as_ref() {
+                            Some(notify) => notify.notified().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        self.start_pending_agent_segment().await;
+                    }
+                }
+            }
         }
+        self.start_pending_agent_segment().await;
         self.sync_agent_context_to_rwi_meta();
     }
 
@@ -9598,10 +9656,7 @@ impl SipSession {
                     .legs
                     .get_dialog(&target_leg)
                     .map(|dialog| dialog.id().local_tag.clone());
-                for hook in self.server.session_hooks.iter() {
-                    hook.on_call_connected(&ctx).await;
-                }
-                self.sync_agent_context_to_rwi_meta();
+                self.await_connect_hooks(&ctx).await;
             }
             self.mark_transferred_with(Some(
                 serde_json::json!({"target": pending.target, "kind": "sip"}),
@@ -12882,6 +12937,25 @@ impl SipSession {
 
         // Caller media setup is complete and the final response is ready.
         // The answer timing installs its recorder immediately before 200 OK.
+        // An agent segment authorized at dial time (the seat reservation) is
+        // installed here too: the capture is live from the first RTP, and a
+        // hook that is still running cannot delay or lose it.
+        if !self.server.session_hooks.is_empty() {
+            let hook_ctx = self.session_hook_ctx();
+            for hook in self.server.session_hooks.iter() {
+                if let Some(config) = hook.agent_segment_for_answer(&hook_ctx).await {
+                    let result = self.handle_start_recording(config).await;
+                    if !result.success {
+                        warn!(
+                            session_id = %self.id,
+                            error = ?result.message,
+                            "answer-time agent segment failed to start"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
         self.set_auto_recorder_traced(Some(crate::config::RecordingAutoStartAt::Answer))
             .await;
 
@@ -17854,10 +17928,7 @@ impl SipSession {
                     // `leg_role: "agent"`), enriched with the agent context.
                     if !self.server.session_hooks.is_empty() {
                         let ctx = self.session_hook_ctx_for_leg(&leg_id);
-                        for hook in self.server.session_hooks.iter() {
-                            hook.on_call_connected(&ctx).await;
-                        }
-                        self.sync_agent_context_to_rwi_meta();
+                        self.await_connect_hooks(&ctx).await;
                     }
                     // One-shot: the queue-app answer path (accept_call) may
                     // have already emitted under an app-startup race — see
@@ -17875,10 +17946,7 @@ impl SipSession {
                     && !self.server.session_hooks.is_empty()
                 {
                     let ctx = self.session_hook_ctx();
-                    for hook in self.server.session_hooks.iter() {
-                        hook.on_call_connected(&ctx).await;
-                    }
-                    self.sync_agent_context_to_rwi_meta();
+                    self.await_connect_hooks(&ctx).await;
                 }
 
                 // Customer-anchored blind transfer: hand the session

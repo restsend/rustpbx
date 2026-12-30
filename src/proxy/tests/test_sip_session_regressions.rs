@@ -1783,6 +1783,115 @@ async fn pending_agent_segment_starts_at_bridge_setup_and_ignores_the_queued_dup
 /// Neighbor cell: a bypassed call (no anchored media) cannot record. The
 /// queued command was always denied by the media capability check without
 /// touching the call trace; the early start must take the same check —
+/// The connect hook asks the session for the early agent-segment install
+/// while it is still running: a hook's own status write can wait on a
+/// database lock, and on a direct dial the session has already bridged and
+/// replied 200 before the hooks — the queued command would only run after
+/// the hook returns, so a short call's capture started after its hangup
+/// (2026-12-30 vendor repro: a 300 ms lock wait turned 100 ms direct dials
+/// into 44-byte segments with `recording.started` traced). The session must
+/// install the recorder while the hook is blocked, not after it returns.
+#[tokio::test]
+async fn connect_hook_wake_installs_the_pending_segment_while_the_hook_is_blocked() {
+    use crate::call::domain::RecordConfig;
+    use crate::proxy::proxy_call::session_hooks::{CallSessionHook, PendingAgentSegmentStart};
+    use crate::proxy::proxy_call::sip_session::SipSessionHandle;
+    use std::sync::OnceLock;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_path = dir.path().join("agent-segment.wav").to_string_lossy().into_owned();
+    let config = RecordConfig {
+        path: out_path.clone(),
+        unique_id: Some("seg-wake".to_string()),
+        segment_type: Some("agent".to_string()),
+        label: Some("1001".to_string()),
+        notify_app: Some(false),
+        ..Default::default()
+    };
+
+    // The hook needs the session's own handle (the wake target), which only
+    // exists once the session is built — handed over through this slot.
+    let shared_handle: Arc<OnceLock<SipSessionHandle>> = Arc::new(OnceLock::new());
+    let out_for_hook = out_path.clone();
+    struct GatedHook {
+        shared_handle: Arc<OnceLock<SipSessionHandle>>,
+        config: RecordConfig,
+        out_path: std::path::PathBuf,
+    }
+    #[async_trait]
+    impl CallSessionHook for GatedHook {
+        async fn on_call_connected(&self, ctx: &CallSessionContext) {
+            ctx.extensions
+                .write()
+                .insert(PendingAgentSegmentStart(self.config.clone()));
+            let handle = self
+                .shared_handle
+                .get()
+                .expect("the test hands over the session handle")
+                .clone();
+            handle.request_early_recording();
+            // Simulate the hook's own status work waiting on a database
+            // lock: the session must install the recorder meanwhile — the
+            // recorder's WAV header appears as soon as capture starts.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if self.out_path.exists() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!(
+                "the recorder must be installed while the connect hook is still blocked"
+            );
+        }
+    }
+
+    let dialplan = build_dialplan_with_mode(MediaProxyMode::Auto)
+        .with_application("ivr".to_string(), None, true);
+    let hooks: Vec<Arc<dyn CallSessionHook>> = vec![Arc::new(GatedHook {
+        shared_handle: shared_handle.clone(),
+        config: config.clone(),
+        out_path: out_for_hook.into(),
+    })];
+    let (server, _) = create_test_server_with_session_hooks(ProxyConfig::default(), hooks).await;
+    let (mut session, handle, _cmd_rx) =
+        build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+    assert!(
+        shared_handle.set(handle.clone()).is_ok(),
+        "one handle handover per session"
+    );
+    // Production registers the handle in `serve`; the wake lookup reads it here.
+    server
+        .active_call_registry
+        .register_handle("test-session".to_string(), handle.clone());
+    setup_recording_test_media(&mut session).await;
+    assert!(
+        !session.media.recording.has_recorder().await,
+        "nothing is installed until the session acts on the marker"
+    );
+
+    session
+        .fire_on_call_connected_hooks(&LegId::from("callee"))
+        .await;
+
+    assert!(
+        session.media.recording.has_recorder().await,
+        "the authorized segment must be installed"
+    );
+    assert!(
+        session
+            .extensions
+            .read()
+            .get::<PendingAgentSegmentStart>()
+            .is_none(),
+        "the marker is consumed exactly once"
+    );
+    assert!(
+        std::path::Path::new(&out_path).exists(),
+        "the recorder opened the segment file"
+    );
+}
+
 /// not attempt a recorder and log a spurious start-failed error.
 #[tokio::test]
 async fn pending_agent_segment_in_a_bypassed_call_leaves_no_start_failed_trace() {

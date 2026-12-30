@@ -392,6 +392,21 @@ pub trait CallSessionHook: Send + Sync {
         Ok(())
     }
 
+    /// The agent recording segment authorized at DIAL time (the outbound
+    /// seat reservation), if this answered call still belongs to the dialing
+    /// agent: the session installs the capture at answer time — before the
+    /// 200 OK and the first RTP — because a hook-time install runs after the
+    /// media allocation and cannot cover a short call's audio
+    /// (2026-12-30 vendor repro: 44-byte segments with `recording.started`
+    /// traced). In-memory only: never a database access, so the answer is
+    /// never delayed. Default: None.
+    async fn agent_segment_for_answer(
+        &self,
+        _ctx: &CallSessionContext,
+    ) -> Option<crate::call::domain::RecordConfig> {
+        None
+    }
+
     /// Called once both legs are connected (200 OK acknowledged by caller).
     async fn on_call_connected(&self, _ctx: &CallSessionContext) {}
 
