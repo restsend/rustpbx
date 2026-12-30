@@ -12,7 +12,7 @@ use object_store::{Attribute, Attributes, PutOptions};
 use serde_json::json;
 use tracing::{info, warn};
 
-use super::recording_artifacts::upload_success_marker_path;
+use super::recording_artifacts::{SegmentReadySnapshot, upload_success_marker_path, write_upload_marker};
 
 use crate::{
     call_errors::{ErrSeverity, TraceEvent, TraceKind, append_trace},
@@ -1205,6 +1205,113 @@ async fn sweep_uploaded_locals(root: &Path, cutoff: std::time::Duration) -> Resu
     Ok(())
 }
 
+/// Associate an upload with its episode even when a different segment
+/// becomes the main recording URL before the failed CDR is replayed.
+async fn mark_http_retry(
+    record: &CallRecord,
+    media: &CallRecordMedia,
+    address: &str,
+    elapsed_ms: u64,
+    error: &str,
+) {
+    let mut pending_rows = Vec::new();
+    if record.database_writeback_id().is_none() && record.owns_cdr_row() {
+        pending_rows.push(record.call_id.clone());
+        if record.session_id.as_deref() == Some(record.call_id.as_str()) {
+            pending_rows.push(super::database::episode_id(record));
+        }
+    }
+    let segment = segment_ready_snapshot(record, media);
+    if let Err(err) = write_upload_marker(
+        Path::new(&media.path),
+        address,
+        elapsed_ms,
+        error,
+        record.database_writeback_id(),
+        Some(&media_source_tag(media)),
+        pending_rows,
+        Some(segment),
+    )
+    .await
+    {
+        warn!(call_id = %record.call_id, session_id = ?record.session_id, path = %media.path, %err,
+              "failed to write recording upload retry marker");
+    }
+}
+
+/// Serialize the segment merge with other post-call writers. An upload
+/// may only replace its own local path, never a sibling's remote URL.
+async fn store_retried_segment(
+    db: &sea_orm::DatabaseConnection,
+    call_id: &str,
+    source: &Path,
+    url: &str,
+    segment: &SegmentReadySnapshot,
+    awaiting_replay: bool,
+) -> Result<()> {
+    use crate::models::call_record::{ActiveModel, Column, Entity};
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, DbBackend, EntityTrait, QueryFilter, QuerySelect, Set,
+        TransactionTrait,
+    };
+    let tx = db.begin().await?;
+    let query = Entity::find().filter(Column::CallId.eq(call_id));
+    let query = if db.get_database_backend() == DbBackend::Sqlite {
+        query
+    } else {
+        query.lock_exclusive()
+    };
+    let Some(row) = query.one(&tx).await? else {
+        tx.rollback().await?;
+        anyhow::ensure!(!awaiting_replay, "replayed CDR disappeared during upload");
+        return Ok(());
+    };
+    let path = source.to_string_lossy();
+    let mut metadata = row
+        .metadata
+        .clone()
+        .filter(|m| m.is_object())
+        .unwrap_or_else(|| json!({}));
+    if awaiting_replay {
+        anyhow::ensure!(
+            metadata["start_time"] == segment.start_time.to_rfc3339(),
+            "replayed CDR changed during upload"
+        );
+    }
+    let segments = metadata
+        .as_object_mut()
+        .unwrap()
+        .entry("recording_segments")
+        .or_insert_with(|| json!([]));
+    let segments = segments
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("invalid recording_segments"))?;
+    if let Some(existing) = segments
+        .iter_mut()
+        .find(|item| item["path"] == path.as_ref())
+    {
+        existing["upload_url"] = json!(url);
+    } else {
+        segments.push(
+            json!({"path":path,"track_id":segment.media.track_id,"size":segment.media.size,"upload_url":url}),
+        );
+    }
+    let replace_main = segment.media.track_id != "signaling"
+        && row
+            .recording_url
+            .as_deref()
+            .is_none_or(|old| old == path.as_ref() || old.is_empty());
+    let mut active: ActiveModel = row.into();
+    if replace_main {
+        active.recording_url = Set(Some(url.to_owned()));
+    }
+    active.metadata = Set(Some(metadata));
+    active.updated_at = Set(chrono::Utc::now());
+    active.update_without_returning(&tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 impl RecordingRetryWorker {
     pub fn with_runtime(runtime: Arc<RecordingUploadRuntime>) -> Self {
         Self {
@@ -1385,6 +1492,33 @@ impl RecordingRetryWorker {
             RecordingType::S3 => "s3",
             _ => return Ok(()),
         };
+        // Replay retains the precise start time in metadata even when the
+        // SQL timestamps are rounded. Older markers only have the local path.
+        if !marker.pending_rows.is_empty() {
+            use crate::models::call_record::{Column, Entity};
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+            let Some(db) = self.db.as_ref() else {
+                return Ok(());
+            };
+            marker.call_id = Entity::find()
+                .select_only()
+                .columns([Column::CallId, Column::RecordingUrl, Column::Metadata])
+                .filter(Column::CallId.is_in(marker.pending_rows.clone()))
+                .into_tuple::<(String, Option<String>, Option<serde_json::Value>)>()
+                .all(db)
+                .await?
+                .into_iter()
+                .find(|(_, recording, metadata)| match &marker.segment {
+                    Some(segment) => metadata
+                        .as_ref()
+                        .is_some_and(|m| m["start_time"] == segment.start_time.to_rfc3339()),
+                    None => recording.as_deref() == Some(source.to_string_lossy().as_ref()),
+                })
+                .map(|(id, _, _)| id);
+            if marker.call_id.is_none() {
+                return Ok(());
+            }
+        }
         crate::metrics::recording::retry_attempt(dest);
         let started = std::time::Instant::now();
         match self
@@ -1404,6 +1538,16 @@ impl RecordingRetryWorker {
                 crate::metrics::recording::upload_latency_seconds(latency, dest);
                 if latency > policy.effective_upload_sla_secs() as f64 {
                     crate::metrics::recording::upload_sla_breach(dest);
+                }
+                // Keep the marker and local audio until the write-back succeeds.
+                if let (Some(url), Some(db), Some(call_id)) = (
+                    uploaded_url.as_deref(), self.db.as_ref(), marker.call_id.as_deref(),
+                ) {
+                    if let Some(segment) = &marker.segment {
+                        store_retried_segment(db, call_id, &source, url, segment, !marker.pending_rows.is_empty()).await?;
+                    } else {
+                        crate::models::call_record::set_recording_url(db, call_id, url).await?;
+                    }
                 }
                 settle_uploaded_local(
                     policy.effective_keep_local_days(),
@@ -1438,17 +1582,6 @@ impl RecordingRetryWorker {
                     )],
                 )
                 .await;
-                // The CDR row still points at the (now removed) local file
-                // when the initial attempt failed: write the final URL back.
-                if let (Some(url), Some(db), Some(call_id)) = (
-                    uploaded_url.as_deref(),
-                    self.db.as_ref(),
-                    marker.call_id.as_deref(),
-                ) && let Err(err) =
-                    crate::models::call_record::set_recording_url(db, call_id, url).await
-                {
-                    warn!(call_id, %err, "failed to write back recording_url after retry");
-                }
                 // The initial attempt only notifies on success: re-emit the
                 // segment's ready notification now that the file is in
                 // storage, or the recording index never hears of it. The
@@ -1996,6 +2129,40 @@ impl CallRecordHook for RecordingUploadHook {
         Ok(())
     }
 
+    async fn on_record_interrupted(&self, records: &[CallRecord]) {
+        let Some(policy) = self.runtime.policy() else {
+            return;
+        };
+        if policy.effective_recording_type() != RecordingType::Http {
+            return;
+        }
+        let Some(address) = policy.url.as_deref() else {
+            return;
+        };
+        for record in records {
+            for media in &record.recorder {
+                let path = Path::new(&media.path);
+                if media
+                    .extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.contains_key("uploadUrl"))
+                    || !path.is_file()
+                    || upload_success_marker_path(path).exists()
+                {
+                    continue;
+                }
+                // Cancellation can interrupt the marker write itself.
+                let marker = crate::callrecord::upload_failed_marker_path(path);
+                if let Ok(bytes) = tokio::fs::read(&marker).await
+                    && serde_json::from_slice::<UploadFailedMarker>(&bytes).is_ok()
+                {
+                    continue;
+                }
+                mark_http_retry(record, media, address, 0, "shutdown interrupted upload").await;
+            }
+        }
+    }
+
     async fn on_record_completed(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
         use crate::callrecord::{RecordingSubdir, local_archive_path};
         use std::time::Instant;
@@ -2471,28 +2638,7 @@ impl CallRecordHook for RecordingUploadHook {
                                     ),
                                 )
                                 .await;
-                                if let Err(write_err) =
-                                    crate::callrecord::write_upload_failed_marker_with_segment(
-                                        Path::new(&path),
-                                        &address,
-                                        elapsed_ms,
-                                        &err.to_string(),
-                                        record.database_writeback_id(),
-                                        Some(&source_tag),
-                                        record
-                                            .recorder
-                                            .get(index)
-                                            .map(|media| segment_ready_snapshot(record, media)),
-                                    )
-                                    .await
-                                {
-                                    warn!(
-                                        call_id = %record.call_id,
-                                        path,
-                                        %write_err,
-                                        "failed to write upload failure marker"
-                                    );
-                                }
+                                mark_http_retry(record, &record.recorder[index], &address, elapsed_ms, &err.to_string()).await;
                             }
                         }
                     }
@@ -4194,6 +4340,7 @@ mod tests {
             error: "boom".into(),
             attempts: 1,
             call_id: Some("c1".into()),
+            pending_rows: Vec::new(),
             source: Some("agent".into()),
             segment: None,
         };
@@ -4958,6 +5105,270 @@ mod tests {
         assert!(
             trace.iter().all(|entry| entry["code"] != "recording.uploaded"),
             "no uploaded event expected without a running manager: {trace:?}"
+        );
+    }
+
+    async fn retry_fixture() -> (
+        tempfile::TempDir,
+        sea_orm::DatabaseConnection,
+        RecordingPolicy,
+        CallRecord,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry-episode.wav");
+        tokio::fs::write(&path, b"wav").await.unwrap();
+        let db = crate::callrecord::tests::in_memory_db().await;
+        crate::callrecord::create_call_record_table(&db, "rustpbx_call_records")
+            .await
+            .unwrap();
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            path: Some(dir.path().display().to_string()),
+            url: Some("http://127.0.0.1:1/recording".into()),
+            ..Default::default()
+        };
+        let now = chrono::Utc::now();
+        let record = CallRecord {
+            call_id: "retry-root".into(),
+            session_id: Some("retry-root".into()),
+            start_time: now - chrono::Duration::seconds(5),
+            answer_time: Some(now - chrono::Duration::seconds(4)),
+            end_time: now,
+            recorder: vec![CallRecordMedia {
+                unique_id: None,
+                track_id: "mixed".into(),
+                path: path.display().to_string(),
+                size: 3,
+                extra: None,
+            }],
+            ..Default::default()
+        };
+        (dir, db, policy, record)
+    }
+
+    #[tokio::test]
+    async fn recovery_mixed_segments_preserves_the_successful_url() {
+        use crate::callrecord::{DatabaseSaveFailed, database::insert_call_record_if_absent};
+        use axum::{Router, routing::post};
+        let (dir, db, mut policy, mut record) = retry_fixture().await;
+        let path = dir.path().join("retry-episode.wav");
+        let marker = crate::callrecord::upload_failed_marker_path(&path);
+        let second = dir.path().join("second.wav");
+        tokio::fs::write(&second, b"wav").await.unwrap();
+        let mut media = record.recorder[0].clone();
+        media.path = second.display().to_string();
+        media.track_id = "segment:agent:2".into();
+        record.recorder.push(media);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/recording", listener.local_addr().unwrap());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().route(
+            "/recording",
+            post(move || {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        axum::http::StatusCode::BAD_REQUEST
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let retry_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retries = retry_calls.clone();
+        let app = app.route(
+            "/retry",
+            post(move || {
+                let attempt = retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        axum::http::StatusCode::BAD_REQUEST
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        policy.url = Some(url.clone());
+        let (hook, _, _) = RecordingUploadHook::new(policy.clone()).unwrap();
+        record.extensions.insert(DatabaseSaveFailed);
+        hook.on_record_completed(std::slice::from_mut(&mut record))
+            .await
+            .unwrap();
+        assert!(marker.exists() && path.exists());
+        assert_eq!(record.details.recording_url.as_deref(), Some(url.as_str()));
+        insert_call_record_if_absent(&db, &record, &rustpbx_crypto::IdentityCipher)
+            .await
+            .unwrap();
+        policy.url = Some(url.replace("/recording", "/retry"));
+        let worker = RecordingRetryWorker::with_runtime(Arc::new(
+            RecordingUploadRuntime::for_policy(Some(policy)),
+        ))
+        .with_db(db.clone());
+        for attempt in 0..3 {
+            worker
+                .scan_once(worker.runtime.resolve_targets().unwrap())
+                .await
+                .unwrap();
+            if attempt == 0 {
+                let retained: UploadFailedMarker =
+                    serde_json::from_slice(&tokio::fs::read(&marker).await.unwrap()).unwrap();
+                assert!(path.exists() && !retained.pending_rows.is_empty());
+                assert_eq!(
+                    retained.segment.unwrap().start_time.to_rfc3339(),
+                    record.start_time.to_rfc3339()
+                );
+            }
+        }
+        assert_eq!(retry_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            !marker.exists() && !path.exists(),
+            "first segment stranded after replay"
+        );
+        let row = stored_row(&db, "retry-root").await;
+        assert_eq!(row.recording_url.as_deref(), Some(url.as_str()));
+        let metadata = row.metadata.unwrap();
+        let segments = metadata["recording_segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        for (file, expected) in [(&path, url.replace("/recording", "/retry")), (&second, url)] {
+            assert!(
+                segments
+                    .iter()
+                    .any(|seg| seg["path"] == file.to_string_lossy().as_ref()
+                        && seg["upload_url"] == expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_shutdown_during_http_leaves_a_retryable_upload() {
+        use axum::{Router, routing::post};
+        let (dir, db, mut policy, record) = retry_fixture().await;
+        let path = dir.path().join("retry-episode.wav");
+        let marker = crate::callrecord::upload_failed_marker_path(&path);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        policy.url = Some(format!(
+            "http://{}/recording",
+            listener.local_addr().unwrap()
+        ));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let signal = entered.clone();
+        let app = Router::new().route(
+            "/recording",
+            post(move || {
+                signal.notify_one();
+                std::future::pending::<axum::http::StatusCode>()
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (hook, _, _) = RecordingUploadHook::new(policy.clone()).unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut manager = crate::callrecord::CallRecordManagerBuilder::new()
+            .with_main_db(db.clone())
+            .with_cancel_token(token.clone())
+            .with_hook(Box::new(hook))
+            .build()
+            .await
+            .unwrap();
+        manager.sender.send(record).await.unwrap();
+        let h = tokio::spawn(async move { manager.serve().await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+        // A truncated marker must not suppress recovery of the interrupted file.
+        tokio::fs::write(&marker, b"{").await.unwrap();
+        token.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(8), h)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(path.exists());
+        assert!(stored_row(&db, "retry-root").await.recording_url.is_some());
+        assert!(
+            serde_json::from_slice::<UploadFailedMarker>(&tokio::fs::read(&marker).await.unwrap())
+                .is_ok(),
+            "HTTP cancelled after DB commit without a usable retry marker"
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/recording", listener.local_addr().unwrap());
+        policy.url = Some(url.clone());
+        let app = Router::new().route("/recording", post(|| async { axum::http::StatusCode::OK }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let worker = RecordingRetryWorker::with_runtime(Arc::new(
+            RecordingUploadRuntime::for_policy(Some(policy)),
+        ))
+        .with_db(db.clone());
+        worker
+            .scan_once(worker.runtime.resolve_targets().unwrap())
+            .await
+            .unwrap();
+        assert!(!path.exists() && !marker.exists());
+        assert_eq!(
+            stored_row(&db, "retry-root").await.recording_url.as_deref(),
+            Some(url.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_waits_for_replayed_episode_before_removing_recording() {
+        use crate::callrecord::{DatabaseSaveFailed, database::insert_call_record_if_absent};
+        use axum::{Router, routing::post};
+        let (dir, db, mut policy, mut record) = retry_fixture().await;
+        let path = dir.path().join("retry-episode.wav");
+        let marker = crate::callrecord::upload_failed_marker_path(&path);
+        let (hook, _, _) = RecordingUploadHook::new(policy.clone()).unwrap();
+        let mut earlier = record.clone();
+        earlier.start_time -= chrono::Duration::hours(1);
+        earlier.end_time -= chrono::Duration::hours(1);
+        earlier.details.recording_url = Some("old.wav".into());
+        insert_call_record_if_absent(&db, &earlier, &rustpbx_crypto::IdentityCipher)
+            .await
+            .unwrap();
+        record.extensions.insert(DatabaseSaveFailed);
+        hook.on_record_completed(std::slice::from_mut(&mut record))
+            .await
+            .unwrap();
+        assert!(marker.exists());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/recording", listener.local_addr().unwrap());
+        let app = Router::new().route("/recording", post(|| async { axum::http::StatusCode::OK }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        policy.url = Some(url.clone());
+        let worker = RecordingRetryWorker::with_runtime(Arc::new(
+            RecordingUploadRuntime::for_policy(Some(policy)),
+        ))
+        .with_db(db.clone());
+        worker
+            .scan_once(worker.runtime.resolve_targets().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            marker.exists() && path.exists(),
+            "must retain the only association before replay"
+        );
+        insert_call_record_if_absent(&db, &record, &rustpbx_crypto::IdentityCipher)
+            .await
+            .unwrap();
+        worker
+            .scan_once(worker.runtime.resolve_targets().unwrap())
+            .await
+            .unwrap();
+        assert!(!marker.exists() && !path.exists());
+        assert_eq!(
+            stored_row(&db, "retry-root").await.recording_url.as_deref(),
+            Some("old.wav")
+        );
+        assert!(
+            CallRecordEntity::find()
+                .filter(Column::RecordingUrl.eq(url))
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 

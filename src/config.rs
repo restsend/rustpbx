@@ -871,7 +871,8 @@ pub struct ClusterConfig {
     #[serde(default = "default_session_max_age")]
     pub session_max_age_secs: u64,
     /// Relay SIP locator/presence events to cluster peers. Default false:
-    /// locator/presence fan-out stays local. Peers converge without it —
+    /// routine fan-out stays local. Addons may still relay selected binding
+    /// changes such as a changed client address. Peers converge without full relay —
     /// CC agent state rides the AGENT_STATUS broadcast plus the periodic
     /// reconcile scan, SIP call routing reads the shared locator table, and
     /// each peer's SIP presence mirror for CC agents is kept fresh by the
@@ -1272,6 +1273,24 @@ pub enum CallRecordStorageConfig {
 }
 
 impl CallRecordStorageConfig {
+    /// Only a file-backed SQLite URL can be shared by the daily writer and console.
+    pub(crate) fn daily_sqlite(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Database {
+                database_url: Some(url),
+                table_name,
+                rotate: RotationMode::Daily,
+                ..
+            } if url.starts_with("sqlite:")
+                && !url.contains(":memory:")
+                && !url.contains("mode=memory") =>
+            {
+                Some((url, table_name))
+            }
+            _ => None,
+        }
+    }
+
     /// Build the generic HTTP upload config for `type = "http"`. The CDR JSON
     /// is sent as a multipart text field (default `calllog.json`) to preserve
     /// the historical wire format.

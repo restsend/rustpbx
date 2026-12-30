@@ -4,6 +4,7 @@
 <div class="p-6">
     <div class="mx-auto max-w-7xl space-y-6" x-data='callRecordsConsole({
             basePath: {{ (base_path | default("/console")) | tojson }},
+            dailyCdr: {{ daily_cdr | default(false) | tojson }},
             filter_options: {{ filter_options | default({}) | tojson }},
             list_url: {{ list_url | default("/console/call-records") | tojson }},
             page_size_options: {{ page_size_options | default([10, 25, 50]) | tojson }},
@@ -62,14 +63,15 @@
                                 </template>
                             </div>
 
+                            <span x-show="dailyCdr" class="text-xs text-slate-500">UTC</span>
                             <!-- Custom Range Inputs (Visible if Custom) -->
                             <div x-show="dateRangePreset === 'custom'"
                                 class="flex items-center gap-1 border-l border-slate-200 pl-1 ml-1">
                                 <input type="date" x-model="dateFrom"
                                     class="rounded-md border-0 bg-transparent px-2 py-1 text-xs font-medium text-slate-600 focus:ring-2 focus:ring-sky-200"
                                     aria-label="{{ "call_record.date_from" | t }}">
-                                <span class="text-slate-400">-</span>
-                                <input type="date" x-model="dateTo"
+                                <span x-show="!dailyCdr" class="text-slate-400">-</span>
+                                <input x-show="!dailyCdr" type="date" x-model="dateTo"
                                     class="rounded-md border-0 bg-transparent px-2 py-1 text-xs font-medium text-slate-600 focus:ring-2 focus:ring-sky-200"
                                     aria-label="{{ "call_record.date_to" | t }}">
                             </div>
@@ -189,7 +191,7 @@
                                             <input type="date" x-model="dateFrom"
                                                 class="mt-1 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
                                         </label>
-                                        <label class="flex flex-col text-[11px] font-semibold text-slate-500">
+                                        <label x-show="!dailyCdr" class="flex flex-col text-[11px] font-semibold text-slate-500">
                                             <span>To</span>
                                             <input type="date" x-model="dateTo"
                                                 class="mt-1 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200">
@@ -599,6 +601,7 @@
             numberMatch: 'contains',
             statusFilter: 'any',
             directionFilter: 'any',
+            dailyCdr: false,
             dateRangePreset: 'custom',
             _updatingPreset: false,
             datePresets: [
@@ -657,7 +660,10 @@
             persistentFilters: [],
             applyDatePreset(presetKey) {
                 const now = new Date();
-                const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+                // Daily SQLite filenames follow the UTC calendar.
+                const today = this.dailyCdr
+                    ? new Date(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+                    : new Date(now.getFullYear(), now.getMonth(), now.getDate());
                 const formatDate = (d) => {
                     const year = d.getFullYear();
                     const month = String(d.getMonth() + 1).padStart(2, '0');
@@ -722,6 +728,11 @@
             },
             init() {
                 const data = typeof payload === 'string' ? JSON.parse(payload || '{}') : (payload || {});
+
+                this.dailyCdr = data.dailyCdr === true;
+                if (this.dailyCdr) {
+                    this.datePresets = this.datePresets.filter(p => ['today', 'yesterday', 'custom'].includes(p.value));
+                }
 
                 // Load translations
                 if (data.translations && typeof data.translations === 'object') {
@@ -818,7 +829,7 @@
                 this.syncActiveFilters();
 
                 if (!this.dateFrom) {
-                    this.applyDatePreset('last_7_days');
+                    this.applyDatePreset(this.dailyCdr ? 'today' : 'last_7_days');
                 } else if (!Array.isArray(data.records) || !data.records.length) {
                     this.fetchRecords({ page: this.currentPage });
                 }
@@ -837,7 +848,7 @@
                 this.$watch('directionFilter', immediateWatcher);
                 this.$watch('billingStatusFilter', immediateWatcher);
                 this.$watch('dateFrom', immediateWatcher);
-                this.$watch('dateTo', immediateWatcher);
+                if (!this.dailyCdr) this.$watch('dateTo', immediateWatcher);
                 this.$watch('onlyTranscribed', immediateWatcher);
                 this.$watch('allLegs', immediateWatcher);
                 this.$watch('selectedDepartments', immediateWatcher);
@@ -845,6 +856,7 @@
                 this.$watch('selectedOutboundSipTrunks', immediateWatcher);
                 this.$watch('selectedTags', immediateWatcher);
                 this.$watch('dateFrom', () => {
+                    if (this.dailyCdr) this.dateTo = this.dateFrom;
                     if (!this._updatingPreset) {
                         this.dateRangePreset = 'custom';
                     }
@@ -971,8 +983,9 @@
                     filters.dateFrom = this.dateFrom;
                 }
 
-                if (this.dateTo) {
-                    filters.dateTo = this.dateTo;
+                const dateTo = this.dailyCdr ? this.dateFrom : this.dateTo;
+                if (dateTo) {
+                    filters.dateTo = dateTo;
                 }
 
                 if (this.onlyTranscribed) {
@@ -1189,7 +1202,7 @@
                     this._sync.filters = false;
                     // The list reads the last seven days whenever no range is
                     // named; show that range instead of an empty one.
-                    this.applyDatePreset('last_7_days');
+                    this.applyDatePreset(this.dailyCdr ? 'today' : 'last_7_days');
                 });
             },
             async copyCallId(callId) {
@@ -1614,7 +1627,7 @@
                     if (key === 'date_range') {
                         // A list without a named range reads the last seven
                         // days; show that range instead of an empty one.
-                        this.applyDatePreset('last_7_days');
+                        this.applyDatePreset(this.dailyCdr ? 'today' : 'last_7_days');
                         return;
                     }
                     this.applyFilters();

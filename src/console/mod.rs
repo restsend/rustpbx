@@ -114,60 +114,31 @@ impl ConsoleState {
         }))
     }
 
-    /// Return a connection for querying CDRs.
-    /// - When rotation is disabled: returns the main database connection.
-    /// - When rotation is enabled (SQLite daily): opens/returns a connection
-    ///   to the daily file for the given date (defaults to today).
+    fn daily_cdr(&self) -> Option<(&str, &str)> {
+        self.callrecord_cfg.as_ref()?.storage.daily_sqlite()
+    }
+
     pub async fn cdr_db(&self, date: Option<&str>) -> DatabaseConnection {
-        let Some(cfg) = &self.callrecord_cfg else {
-            return self.db.clone();
-        };
-        let crate::config::CallRecordStorageConfig::Database {
-            database_url: _,
-            table_name,
-            skip_create_table: _,
-            rotate,
-        } = &cfg.storage
-        else {
-            return self.db.clone();
-        };
-        if *rotate != crate::config::RotationMode::Daily {
-            return self.db.clone();
-        }
-        // Daily rotation: derive the file path and return (or cache) the
-        // connection.
-        let date_str = date.unwrap_or_else(|| Box::leak(today_string().into_boxed_str()));
-        let key = format!("{}{}", table_name, date_str);
+        self.try_cdr_db(date).await.unwrap_or_else(|err| {
+            warn!(%err, "Failed to open daily CDR file");
+            self.db.clone()
+        })
+    }
 
-        // Check cache
+    async fn try_cdr_db(&self, date: Option<&str>) -> Result<DatabaseConnection> {
+        let Some((base, table_name)) = self.daily_cdr() else {
+            return Ok(self.db.clone());
+        };
+        let day = date.map(str::to_owned).unwrap_or_else(today_string);
+        let key = format!("{table_name}{day}");
         if let Some(conn) = self.cdr_conn_cache.get(&key) {
-            return conn.clone();
+            return Ok(conn.clone());
         }
-
-        // Build the daily URL and connect
-        // We reconstruct the database_url from config.
-        let daily_url = {
-            let base = match &cfg.storage {
-                crate::config::CallRecordStorageConfig::Database { database_url, .. } => {
-                    database_url
-                        .as_deref()
-                        .unwrap_or("sqlite:./call_records.db")
-                }
-                _ => "sqlite:./call_records.db",
-            };
-            derive_daily_url(base, date_str)
-        };
-
-        match crate::models::connect_db(&daily_url, None).await {
-            Ok(conn) => {
-                self.cdr_conn_cache.insert(key.clone(), conn.clone());
-                conn
-            }
-            Err(e) => {
-                warn!("Failed to open daily CDR file {}: {}", daily_url, e);
-                self.db.clone()
-            }
-        }
+        // A historical lookup must not create an empty database on disk.
+        let url = derive_daily_url(base, &day);
+        let conn = sea_orm::Database::connect(url).await?;
+        self.cdr_conn_cache.insert(key, conn.clone());
+        Ok(conn)
     }
 
     // ------------------------------------------------------------------

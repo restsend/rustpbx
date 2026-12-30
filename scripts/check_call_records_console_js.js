@@ -46,8 +46,8 @@ function watchProperty(component, name, fn) {
         enumerable: true,
     });
 }
-function make() {
-    const component = factory({});
+function make(options = {}) {
+    const component = factory(options);
     component.$watch = (name, fn) => watchProperty(component, name, fn);
     component.$nextTick = (fn) => Promise.resolve().then(fn);
     component.payloads = [];
@@ -147,6 +147,20 @@ async function main() {
     check('all_time: preset selector names it', c.dateRangePreset === 'all_time', c.dateRangePreset);
     const allTime = c.payloads[c.payloads.length - 1] || {};
     check('all_time: the list is reloaded from that start date', allTime.filters && allTime.filters.dateFrom === '2000-01-01' && allTime.filters.dateTo === fmt(today), JSON.stringify(allTime.filters));
+
+    c = make({ dailyCdr: true });
+    c.init();
+    await settle(600);
+    const utcDay = new Date().toISOString().slice(0, 10);
+    check('daily: opens on the UTC writer day', c.dateFrom === utcDay && c.dateTo === utcDay, c.dateFrom);
+    check('daily: excludes multi-day presets', c.datePresets.every(p => ['today', 'yesterday', 'custom'].includes(p.value)), JSON.stringify(c.datePresets));
+    c.dateFrom = '2026-09-15';
+    await settle(600);
+    const selected = c.buildRequestPayload().filters;
+    check('daily: selecting a day queries only that file', selected.dateFrom === '2026-09-15' && selected.dateTo === selected.dateFrom, JSON.stringify(selected));
+    c.clearFilters();
+    await settle(600);
+    check('daily: clearing returns to UTC today', c.dateFrom === utcDay && c.dateTo === utcDay, c.dateFrom);
 
     let failed = 0;
     for (const r of results) {

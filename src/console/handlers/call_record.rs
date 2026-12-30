@@ -254,6 +254,38 @@ pub fn api_urls() -> Router<Arc<ConsoleState>> {
 /// whole table through memory.
 const EXPORT_MAX_ROWS: u64 = 50_000;
 
+/// A rotated query reads one UTC file. Reject ranges instead of returning
+/// the first day's rows as if they covered the entire selection.
+async fn filtered_cdr_db(
+    state: &ConsoleState,
+    filters: &mut QueryCallRecordFilters,
+) -> Result<DatabaseConnection, Response> {
+    if state.daily_cdr().is_none() {
+        return Ok(state.db().clone());
+    }
+    let mut selected = None;
+    for raw in [&filters.date_from, &filters.date_to].into_iter().flatten() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let day = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
+            .map_err(|_| bad_request("Expected a UTC date in YYYY-MM-DD format"))?;
+        if selected.is_some_and(|previous| previous != day) {
+            return Err(bad_request(
+                "Daily SQLite records require a single UTC date",
+            ));
+        }
+        selected = Some(day);
+    }
+    let day = selected.unwrap_or_else(|| Utc::now().date_naive());
+    filters.date_from = Some(day.to_string());
+    filters.date_to = Some(day.to_string());
+    state
+        .try_cdr_db(Some(&day.format("%Y%m%d").to_string()))
+        .await
+        .map_err(|_| internal_error("Failed to open daily CDR file"))
+}
+
 /// CSV export of the CDR list with the same filters as the console list
 /// view. Batched fetch (cursor by id) so a large result does not need to be
 /// materialized as sea-orm models all at once.
@@ -262,8 +294,11 @@ pub(crate) async fn export_call_records_csv(
     AuthRequired(_): AuthRequired,
     Query(filters): Query<QueryCallRecordFilters>,
 ) -> Response {
-    let cdr_date = filters.date_from.as_deref();
-    let cdb = state.cdr_db(cdr_date).await;
+    let mut filters = filters;
+    let cdb = match filtered_cdr_db(&state, &mut filters).await {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
     let candidates = query_candidates(&state, &Some(filters.clone())).await;
     // The export keeps the whole history: a window the caller did not ask
     // for would make it a silently truncated export.
@@ -1808,6 +1843,7 @@ async fn page_call_records(
         json!({
             "nav_active": "call-records",
             "base_path": state.base_path(),
+            "daily_cdr": state.daily_cdr().is_some(),
             "filter_options": filters,
             "list_url": state.url_for("/call-records"),
             "page_size_options": vec![10, 25, 50],
@@ -1824,14 +1860,12 @@ async fn query_call_records(
 ) -> Response {
     // A request without a filters object is an empty one, so that the
     // default window below applies to it as well (GET without parameters).
-    let filters = payload
-        .filters
-        .clone()
-        .or_else(|| Some(QueryCallRecordFilters::default()));
-    // Determine CDR date from filter date_from (fallback to today).
-    let cdr_date = filters.as_ref().and_then(|f| f.date_from.as_deref());
-    let cdb = state.cdr_db(cdr_date).await;
-
+    let mut filters = payload.filters.clone().unwrap_or_default();
+    let cdb = match filtered_cdr_db(&state, &mut filters).await {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
+    let filters = Some(filters);
     let rdb = state.db();
     let candidates = query_candidates(&state, &filters).await;
     let condition = build_condition(
@@ -6940,6 +6974,72 @@ mod cipher_view_tests {
     ) -> (StatusCode, Value) {
         list_window_request(state, filters, 1, 20).await
     }
+
+        #[tokio::test]
+        async fn daily_cdr_list_rejects_cross_file_ranges_and_uses_writer_date() {
+            use crate::config::{CallRecordConfig, CallRecordStorageConfig, RotationMode};
+            use sea_orm::ConnectionTrait;
+            let (state, day, dir) = list_window_state().await;
+            let cfg = CallRecordConfig {
+                storage: CallRecordStorageConfig::Database {
+                    database_url: Some(format!("sqlite://{}/daily.db", dir.path().display())),
+                    table_name: "rustpbx_call_records".into(),
+                    skip_create_table: true,
+                    rotate: RotationMode::Daily,
+                },
+                ..Default::default()
+            };
+            let daily =
+                ConsoleState::initialize(state.db().clone(), ConsoleConfig::default(), Some(cfg))
+                    .await
+                    .unwrap();
+            let filters = QueryCallRecordFilters {
+                date_from: Some("2000-01-01".into()),
+                date_to: Some(day.to_string()),
+                ..Default::default()
+            };
+            let response = query_call_records(
+                State(daily.clone()),
+                AuthRequired(superuser()),
+                Json(forms::ListQuery {
+                    filters: Some(filters.clone()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let csv = export_call_records_csv(
+                State(daily.clone()),
+                AuthRequired(superuser()),
+                Query(filters),
+            )
+            .await;
+            assert_eq!(csv.status(), StatusCode::BAD_REQUEST);
+            assert!(daily.cdr_conn_cache.is_empty());
+            let path = dir
+                .path()
+                .join(format!("daily-{}.db", day.format("%Y%m%d")));
+            state
+                .db()
+                .execute_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DbBackend::Sqlite,
+                    "VACUUM INTO ?",
+                    [path.to_string_lossy().into_owned().into()],
+                ))
+                .await
+                .unwrap();
+            let single = QueryCallRecordFilters {
+                date_to: Some(day.to_string()),
+                ..Default::default()
+            };
+            let (status, body) = list_first_page(daily.clone(), Some(single.clone())).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["ids"], json!(["win-old"]));
+            let csv =
+                export_call_records_csv(State(daily), AuthRequired(superuser()), Query(single))
+                    .await;
+            assert_eq!(csv.status(), StatusCode::OK);
+        }
 
     /// A list that names no start date used to read the whole table (the
     /// unbounded COUNT and summary of the 2026-12-24 PRD slow log). It reads

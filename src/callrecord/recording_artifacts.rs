@@ -292,6 +292,9 @@ pub struct UploadFailedMarker {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// Candidate row IDs while the built-in saver is awaiting CDR replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_rows: Vec<String>,
     /// Canonical source tag (`agent` / `ivr` / …) the upload was routed to,
     /// so the retry worker re-uploads into the same per-source bucket.
     /// Absent on markers written before per-source routing existed — those
@@ -370,6 +373,20 @@ pub async fn write_upload_failed_marker_with_segment(
     recording_source: Option<&str>,
     segment: Option<SegmentReadySnapshot>,
 ) -> std::io::Result<()> {
+    write_upload_marker(source, address, duration_ms, error, call_id, recording_source, Vec::new(), segment).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_upload_marker(
+    source: &Path,
+    address: &str,
+    duration_ms: u64,
+    error: &str,
+    call_id: Option<&str>,
+    recording_source: Option<&str>,
+    pending_rows: Vec<String>,
+    segment: Option<SegmentReadySnapshot>,
+) -> std::io::Result<()> {
     let path = upload_failed_marker_path(source);
     let prior = tokio::fs::read(&path)
         .await
@@ -390,6 +407,11 @@ pub async fn write_upload_failed_marker_with_segment(
         call_id: call_id
             .map(|s| s.to_string())
             .or_else(|| prior.as_ref().and_then(|m| m.call_id.clone())),
+        pending_rows: if pending_rows.is_empty() {
+            prior.as_ref().map(|m| m.pending_rows.clone()).unwrap_or_default()
+        } else {
+            pending_rows
+        },
         source: recording_source
             .map(|s| s.to_string())
             .or_else(|| prior.as_ref().and_then(|m| m.source.clone())),

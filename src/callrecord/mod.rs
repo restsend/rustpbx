@@ -18,9 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    future::{Future, pending},
     path::Path,
-    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -522,6 +520,10 @@ pub trait CallRecordHook: Send + Sync {
     async fn on_record_enrich(&self, _records: &mut [CallRecord]) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Persist unfinished work when shutdown interrupts the completion phase.
+    /// Only local recovery bookkeeping belongs here, never a network retry.
+    async fn on_record_interrupted(&self, _records: &[CallRecord]) {}
 
     /// Side-effect phase: runs **after** the batch has been saved. Used for
     /// uploads, webhook emission, billing, CSAT linkage, metrics, etc.
@@ -1123,6 +1125,7 @@ pub struct CallRecordManager {
     track_queue_latency: bool,
     cancel_token: CancellationToken,
     receiver: CallRecordReceiver,
+    replay: Option<fallback_replay::FallbackReplayWorker>,
     saver: Box<dyn CallRecordSaver>,
     hooks: Vec<Box<dyn CallRecordHook>>,
 }
@@ -1233,28 +1236,47 @@ impl CallRecordManagerBuilder {
             .max(1);
         let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
         let track_queue_latency = config.as_ref().is_some_and(|c| c.track_queue_latency);
-        let overflow: Option<Arc<dyn CallRecordOverflowHandler>> = overflow_handler.or_else(|| {
-            let from_config = |c: &CallRecordConfig| {
-                LocalFileOverflowHandler::from_config(c)
-                    .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
-            };
-            match config.as_ref() {
-                // Explicit config wins: a Some(dir) enables the archive,
-                // None / empty string disables it (read-only filesystems).
-                Some(c) => from_config(c),
-                // No [callrecord] section at all: the default archive
-                // directory still applies so an overloaded database never
-                // loses the record.
-                None => from_config(&CallRecordConfig::default()),
+        let local_archive = overflow_handler.is_none();
+        let settings = config.as_ref().cloned().unwrap_or_default();
+        let overflow: Option<Arc<dyn CallRecordOverflowHandler>> = match overflow_handler {
+            Some(handler) => Some(handler),
+            None => match settings.resolved_fallback_dir() {
+                Some(dir) => Some(LocalFileOverflowHandler::configured(
+                    dir.into(),
+                    cipher.clone(),
+                    channel_capacity,
+                )?),
+                None => None,
+            },
+        };
+        // Only the built-in saver can acknowledge a replay into the main DB.
+        let mut replay = None;
+        let mut builtin = |db: DatabaseConnection| {
+            if local_archive {
+                if let Some(dir) = settings.resolved_fallback_dir()
+                    && settings.fallback_replay_interval_secs > 0
+                {
+                    replay = Some(fallback_replay::FallbackReplayWorker::new(
+                        dir.into(),
+                        db.clone(),
+                        cipher.clone(),
+                        Duration::from_secs(settings.fallback_replay_interval_secs),
+                        settings.fallback_replay_batch,
+                    ));
+                }
             }
-        });
+            Box::new(BuiltinDatabaseSaver {
+                db,
+                cipher: cipher.clone(),
+            })
+        };
         let saver: Box<dyn CallRecordSaver> = match config.map(|c| c.storage) {
             // No [callrecord] section → default: database → rustpbx_call_records
             None => {
                 let db = main_db.ok_or_else(|| {
                     anyhow::anyhow!("main_db is required when [callrecord] is not configured")
                 })?;
-                Box::new(BuiltinDatabaseSaver { db, cipher })
+                builtin(db)
             }
             // [callrecord] type = "database" with default settings → SeaORM path
             Some(CallRecordStorageConfig::Database {
@@ -1266,7 +1288,7 @@ impl CallRecordManagerBuilder {
                 let db = main_db.ok_or_else(|| {
                     anyhow::anyhow!("main_db is required for default call record storage")
                 })?;
-                Box::new(BuiltinDatabaseSaver { db, cipher })
+                builtin(db)
             }
             // Database variant with custom settings → raw SQL
             Some(CallRecordStorageConfig::Database {
@@ -1275,46 +1297,37 @@ impl CallRecordManagerBuilder {
                 skip_create_table,
                 rotate,
             }) => {
-                let (db, _db_url) = match &database_url {
-                    Some(url) => (
-                        crate::models::connect_db(url, pool_config.as_ref()).await?,
-                        url.clone(),
-                    ),
-                    None => (
-                        main_db.clone().ok_or_else(|| {
-                            anyhow::anyhow!("either database_url or main_db is required")
-                        })?,
-                        "main".to_string(),
-                    ),
-                };
-                let is_sqlite = database_url
-                    .as_deref()
-                    .map_or(true, |u| u.starts_with("sqlite:"))
-                    || db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite;
-
-                if rotate == crate::config::RotationMode::Daily && is_sqlite {
+                if let Some((base_url, _)) = settings.storage.daily_sqlite() {
+                    let current_date = today_string();
+                    let url = derive_daily_url(base_url, &current_date);
+                    let db = crate::models::connect_db(&url, pool_config.as_ref()).await?;
                     // SQLite daily file rotation
                     if !skip_create_table {
                         create_call_record_table(&db, &table_name).await?;
                     }
                     // The current day's file may predate the upgrade.
                     ensure_session_id_column(&db, &table_name).await;
-                    let base_url = database_url.unwrap_or_else(|| "sqlite:memory:".to_string());
                     Box::new(RotatingSqliteSaver {
-                        base_url,
+                        base_url: base_url.to_owned(),
                         table_name,
                         skip_create_table,
                         state: std::sync::Arc::new(tokio::sync::Mutex::new(RotateState {
-                            current_date: today_string(),
+                            current_date,
                             db,
                         })),
                     })
                 } else {
                     if rotate == crate::config::RotationMode::Daily {
                         warn!(
-                            "Daily rotation is only supported for SQLite; writing without rotation"
+                            "Daily rotation requires a file-backed SQLite URL; writing without rotation"
                         );
                     }
+                    let db = match &database_url {
+                        Some(url) => crate::models::connect_db(url, pool_config.as_ref()).await?,
+                        None => main_db.clone().ok_or_else(|| {
+                            anyhow::anyhow!("either database_url or main_db is required")
+                        })?,
+                    };
                     if !skip_create_table {
                         create_call_record_table(&db, &table_name).await?;
                     }
@@ -1392,6 +1405,7 @@ impl CallRecordManagerBuilder {
             cancel_token,
             sender,
             overflow,
+            replay,
             receiver,
             saver,
             hooks,
@@ -2105,6 +2119,23 @@ pub(crate) fn stamp_node_identity(record: &mut CallRecord) {
 impl CallRecordManager {
     pub async fn serve(&mut self) {
         let token = self.cancel_token.clone();
+        if let Some(worker) = self.replay.take() {
+            // Drop the replay future on reload, even during an active scan.
+            let replay = async {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {}
+                    _ = worker.serve() => {}
+                }
+            };
+            tokio::join!(self.serve_records(), replay);
+        } else {
+            self.serve_records().await;
+        }
+    }
+
+    async fn serve_records(&mut self) {
+        let token = self.cancel_token.clone();
         let batch_size = self.batch_size.max(1);
         let track_queue_latency = self.track_queue_latency;
         info!(
@@ -2122,23 +2153,36 @@ impl CallRecordManager {
         let hooks = &self.hooks;
         let overflow = self.overflow.as_deref();
         let mut records = Vec::with_capacity(batch_size);
-        let mut receiver_closed = false;
-        let mut shutting_down = false;
-        let mut shutdown_timeout: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(pending());
-
+        // Poll the same deadline while waiting for records AND while a
+        // saver or hook is in flight. Cancellation still admits late CDRs.
+        let mut saved;
+        let mut completing;
+        let deadline = async {
+            token.cancelled().await;
+            sleep(Duration::from_secs(5)).await;
+        };
+        tokio::pin!(deadline);
         loop {
-            if receiver_closed {
-                break;
-            }
-
             records.clear();
+            saved = false;
+            completing = false;
             tokio::select! {
+                biased;
+                _ = &mut deadline => break,
+                _ = gauge_interval.tick() => {
+                    crate::metrics::cdr::set_queue_current(receiver.len());
+                    continue;
+                }
                 received = receiver.recv_many(&mut records, batch_size) => {
                     if received == 0 {
-                        receiver_closed = true;
-                        continue;
+                        break;
                     }
-
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = &mut deadline => break,
+                _ = async {
                     if track_queue_latency {
                         let now = Instant::now();
                         for record in records.iter_mut() {
@@ -2166,6 +2210,7 @@ impl CallRecordManager {
                     let save_failed = save_result.is_err();
                     match save_result {
                         Ok(file_names) => {
+                            saved = true;
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {
                                 warn!(
@@ -2221,6 +2266,7 @@ impl CallRecordManager {
                     // gated off by the saver's `DatabaseSaveFailed` stamp.
                     // They run BEFORE the overflow drain so the archived
                     // snapshot carries their metadata side-effects.
+                    completing = true;
                     for hook in hooks {
                         if let Err(e) = hook.on_record_completed(&mut records).await {
                             warn!(batch_size = records.len(), "CallRecordHook failed: {}", e);
@@ -2241,28 +2287,21 @@ impl CallRecordManager {
                             "CallRecordManager routed failed batch to overflow handler"
                         );
                     }
-                }
-                _ = gauge_interval.tick(), if !shutting_down => {
-                    crate::metrics::cdr::set_queue_current(receiver.len());
-                }
-                _ = token.cancelled(), if !shutting_down => {
-                    shutting_down = true;
-                    info!(pending = receiver.len(), "CallRecordManager received shutdown");
-                    shutdown_timeout = Box::pin(sleep(Duration::from_secs(5)));
-                }
-                _ = &mut shutdown_timeout, if shutting_down => {
-                    warn!(
-                        pending = receiver.len(),
-                        "CallRecordManager shutdown timed out before the channel drained"
-                    );
-                    break;
-                }
+                } => {}
             }
         }
         receiver.close();
+        if completing {
+            for hook in hooks {
+                hook.on_record_interrupted(&records).await;
+            }
+        }
+        if saved {
+            records.clear();
+        }
         if let Some(overflow) = overflow {
             let mut drained = 0usize;
-            while let Ok(mut record) = receiver.try_recv() {
+            for mut record in records.drain(..).chain(std::iter::from_fn(|| receiver.try_recv().ok())) {
                 stamp_node_identity(&mut record);
                 overflow.on_overflow(record);
                 drained += 1;

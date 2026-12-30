@@ -14,13 +14,8 @@
 //! - **At-least-once per file, at-most-once per row**: a file is consumed
 //!   (deleted) only after the insert is durably acknowledged or proven
 //!   redundant; a crash between insert and delete re-replays harmlessly.
-//! - **Node-local**: the archive directory is per-node disk, so multi-node
-//!   clusters need no coordination and duplicate replays of the same
-//!   carried call converge on the unique call_id.
-//!
-//! Files on disk are the plaintext wire format (the archive stays
-//! parseable by hand); the cipher seals them at insert time, exactly like
-//! the live save path.
+//! - **Node-local**: carried legs are archived separately. Only owner
+//!   snapshots enter replay. Legacy plaintext files remain readable.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,7 +70,6 @@ impl FallbackReplayWorker {
             batch = self.batch,
             "fallback replay worker started"
         );
-        self.scan_once().await;
         let mut tick = tokio::time::interval(self.interval);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -93,12 +87,7 @@ impl FallbackReplayWorker {
         }
         let mut replayed = 0u64;
         let mut quarantined = 0u64;
-        let mut skipped_young = 0u64;
-        for (path, age_secs) in candidates {
-            if age_secs < MIN_FILE_AGE_SECS as f64 {
-                skipped_young += 1;
-                continue;
-            }
+        for (path, _) in candidates {
             let content = match tokio::fs::read_to_string(&path).await {
                 Ok(content) => content,
                 Err(err) => {
@@ -111,7 +100,11 @@ impl FallbackReplayWorker {
                     continue;
                 }
             };
-            let record: CallRecord = match serde_json::from_str(&content) {
+            let record: CallRecord = match super::parse_call_record_ciphered(&content, self.cipher.as_ref()).await {
+                Err(err) if !err.is::<serde_json::Error>() => {
+                    warn!(path = %path.display(), %err, "CDR decode unavailable; retaining archive");
+                    return;
+                }
                 Ok(record) => record,
                 // Old + unparseable is corrupt (a crash mid-write leaves an
                 // empty file behind) and is quarantined for hand inspection
@@ -154,9 +147,18 @@ impl FallbackReplayWorker {
                         debug!(call_id = %record.call_id, path = %path.display(), "fallback replay consumed an overflow CDR whose row already exists");
                     }
                 }
-                // The database is unavailable: every remaining file in this
-                // scan would fail the same way. Stop, leave everything in
-                // place, try again next tick.
+                Err(err) if row_rejected(&err) => {
+                    // Defer this file through the existing age gate, even with
+                    // batch=1. Preserve its contents for retry after repair.
+                    crate::metrics::cdr::fallback_replay_failed(1, "db_error");
+                    let deferred = async {
+                        let file = tokio::fs::File::open(&path).await?;
+                        file.into_std().await.set_modified(SystemTime::now())
+                    }.await;
+                    warn!(call_id = %record.call_id, path = %path.display(), %err, ?deferred,
+                        "CDR rejected by database; retaining file and continuing replay");
+                }
+                // Connection, schema and lock failures still stop this scan.
                 Err(err) => {
                     crate::metrics::cdr::fallback_replay_failed(1, "db_error");
                     warn!(
@@ -168,13 +170,12 @@ impl FallbackReplayWorker {
                 }
             }
         }
-        if replayed > 0 || quarantined > 0 || skipped_young > 0 {
+        if replayed > 0 || quarantined > 0 {
             crate::metrics::cdr::fallback_replayed(replayed);
             info!(
                 root = %self.root.display(),
                 replayed,
                 quarantined,
-                skipped_young,
                 "fallback replay scan finished"
             );
         }
@@ -203,15 +204,43 @@ impl FallbackReplayWorker {
                 let Some(age) = file_age_secs(&path).await else {
                     continue;
                 };
-                if name.ends_with(".json") {
+                if name.ends_with(".json") && age >= MIN_FILE_AGE_SECS as f64 {
                     files.push((path, age));
                 }
             }
         }
-        files.sort_by(|a, b| a.1.total_cmp(&b.1));
+        files.sort_by(|a, b| b.1.total_cmp(&a.1));
         files.truncate(self.batch);
         Some(files)
     }
+}
+
+/// Only isolate data and constraint errors. A generic database failure
+/// must not turn into a full batch of retries against an unhealthy pool.
+fn row_rejected(error: &anyhow::Error) -> bool {
+    use sea_orm::{DbErr, RuntimeErr::SqlxError};
+    let Some(DbErr::Exec(SqlxError(err)) | DbErr::Query(SqlxError(err))) =
+        error.downcast_ref::<DbErr>()
+    else {
+        return false;
+    };
+    let Some(db) = err.as_database_error() else {
+        return false;
+    };
+    if let Some(mysql) = db.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+        return matches!(
+            mysql.number(),
+            1048 | 1062 | 1264 | 1292 | 1366 | 1406 | 1452 | 1644 | 3819
+        );
+    }
+    db.code().is_some_and(|code| {
+        if db.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some() {
+            return code
+                .parse::<i32>()
+                .is_ok_and(|n| matches!(n & 0xff, 18 | 19 | 20));
+        }
+        code.starts_with("22") || code.starts_with("23")
+    })
 }
 
 fn quarantine_path(path: &Path) -> PathBuf {
@@ -319,6 +348,174 @@ mod tests {
             .unwrap()
             .map(|row| row.recording_url)
             .flatten()
+    }
+
+    #[tokio::test]
+    async fn replay_respects_row_ownership_and_disjoint_episodes() {
+        use crate::callrecord::{CallRecordOverflowHandler, CdrRowOwner, LocalFileOverflowHandler};
+        let (dir, db) = replay_db().await;
+        let sink = LocalFileOverflowHandler::new(dir.path().to_owned());
+        let worker = worker_for(&dir, &db);
+        let mut peer = sample_record("carried");
+        peer.extensions.insert(CdrRowOwner(false));
+        sink.on_overflow(peer);
+        let first = sample_record("reused");
+        let mut later = first.clone();
+        later.start_time += chrono::Duration::hours(1);
+        later.end_time += chrono::Duration::hours(1);
+        for record in [first, later.clone(), later] {
+            sink.on_overflow(record);
+        }
+        for file in std::fs::read_dir(dir.path().join("20261223")).unwrap() {
+            backdate(&file.unwrap().path(), 120);
+        }
+        worker.scan_once().await;
+        let rows = CallRecordEntity::find().all(&db).await.unwrap();
+        let ids: Vec<_> = rows.iter().map(|row| row.call_id.as_str()).collect();
+        assert!(
+            ids.len() == 2
+                && ids.contains(&"reused")
+                && ids.iter().any(|id| id.starts_with("cdr-")),
+            "{ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_uses_the_configured_file_cipher() {
+        let (dir, db) = replay_db().await;
+        let cipher = Arc::new(crate::callrecord::tests::RoundTripCipher);
+        let manager = crate::callrecord::CallRecordManagerBuilder::new()
+            .with_main_db(db.clone())
+            .with_cipher(cipher.clone())
+            .with_config(crate::config::CallRecordConfig {
+                fallback_dir: Some(dir.path().display().to_string()),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let sink = manager.overflow.unwrap();
+        sink.on_overflow(sample_record("sealed"));
+        sink.flush();
+        let path = dir.path().join("20261223/sealed.json");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()["caller"],
+            "e1.cdr.1001"
+        );
+        backdate(&path, 120);
+        let mut worker = worker_for(&dir, &db);
+        worker.cipher = cipher;
+        worker.scan_once().await;
+        let row = CallRecordEntity::find().one(&db).await.unwrap().unwrap();
+        assert_eq!(row.from_number.as_deref(), Some("e1.cdr.1001"));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn replay_fail_closed_does_not_spill_plaintext() {
+        let (dir, db) = replay_db().await;
+        let manager = crate::callrecord::CallRecordManagerBuilder::new()
+            .with_main_db(db)
+            .with_cipher(Arc::new(rustpbx_crypto::WritePolicyCipher::new(
+                Arc::new(crate::callrecord::tests::FailingCipher),
+                rustpbx_crypto::OnEncodeError::FailClosed,
+            )))
+            .with_config(crate::config::CallRecordConfig {
+                fallback_dir: Some(dir.path().display().to_string()),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let sink = manager.overflow.unwrap();
+        sink.on_overflow(sample_record("failed"));
+        sink.flush();
+        assert!(!dir.path().join("20261223/failed.json").exists());
+    }
+
+    #[tokio::test]
+    async fn recovery_one_bad_row_does_not_block_a_single_slot_batch() {
+        use sea_orm::ConnectionTrait;
+        let (dir, db) = replay_db().await;
+        db.execute_unprepared(
+            "CREATE TRIGGER reject_one BEFORE INSERT ON rustpbx_call_records
+             WHEN NEW.call_id='bad' BEGIN SELECT RAISE(ABORT,'bad row'); END",
+        )
+        .await
+        .unwrap();
+        let bad = write_overflow_file(dir.path(), "bad", 500);
+        let good = write_overflow_file(dir.path(), "good", 200);
+        let mut worker = worker_for(&dir, &db);
+        worker.batch = 1;
+        for _ in 0..3 {
+            worker.scan_once().await;
+        }
+        assert!(bad.exists());
+        assert!(!good.exists(), "valid CDR still blocked after three passes");
+        db.execute_unprepared("DROP TRIGGER reject_one")
+            .await
+            .unwrap();
+        backdate(&bad, 120);
+        worker.scan_once().await;
+        assert!(!bad.exists());
+        assert_eq!(count_rows(&db, "rustpbx_call_records").await, 2);
+    }
+
+    async fn replay_app(dir: &Path, local: bool) -> crate::app::AppState {
+        let mut config: crate::config::Config = toml::from_str(
+            r#"
+            database_url = "sqlite::memory:"
+            [callrecord]
+            type = "database"
+            fallback_replay_interval_secs = 1
+            [proxy]
+            addr = "127.0.0.1"
+        "#,
+        )
+        .unwrap();
+        let cdr = config.callrecord.as_mut().unwrap();
+        cdr.fallback_dir = Some(dir.display().to_string());
+        if local {
+            cdr.storage = crate::config::CallRecordStorageConfig::Local {
+                root: dir.join("primary").display().to_string(),
+            };
+        }
+        crate::app::AppStateBuilder::new()
+            .with_config(config)
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replay_leaves_custom_storage_archives_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_overflow_file(dir.path(), "custom", 120);
+        let app = replay_app(dir.path(), true).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        app.token().cancel();
+        assert!(path.exists());
+        assert_eq!(count_rows(app.db(), "rustpbx_call_records").await, 0);
+    }
+
+    #[tokio::test]
+    async fn replay_stops_with_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = write_overflow_file(dir.path(), "first", 120);
+        let app = replay_app(dir.path(), false).await;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while first.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        app.token().cancel();
+        let next = write_overflow_file(dir.path(), "next", 120);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(next.exists());
     }
 
     #[tokio::test]
@@ -473,10 +670,13 @@ mod tests {
             .map(|id| write_overflow_file(dir.path(), id, 120))
             .collect();
 
+        let fresh = write_overflow_file(dir.path(), "young", 0);
+        let oldest = write_overflow_file(dir.path(), "oldest", 900);
         worker.scan_once().await;
-
+        assert!(fresh.exists());
+        assert!(!oldest.exists());
         let consumed = paths.iter().filter(|p| !p.exists()).count();
-        assert_eq!(consumed, 2, "one scan is capped at the batch size");
+        assert_eq!(consumed + 1, 2, "one scan is capped at the batch size");
         assert_eq!(count_rows(&db, "rustpbx_call_records").await, 2);
     }
 

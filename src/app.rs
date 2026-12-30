@@ -436,10 +436,6 @@ impl AppStateBuilder {
         let mut callrecord_stats = None;
         let mut callrecord_overflow = None;
         let mut callrecord_manager = None;
-        // (archive dir, scan interval secs, per-scan batch) for the fallback
-        // replay worker; filled only when the core-local overflow archive is
-        // in play (no addon override).
-        let mut fallback_replay: Option<(String, u64, usize)> = None;
         let mut recording_upload_manager: Option<RecordingUploadManager> = None;
         let mut recording_retry_policy: Option<crate::config::RecordingPolicy> = None;
         // Late-bound handle to the SipFlow wrapper, shared with the call-record
@@ -533,19 +529,10 @@ impl AppStateBuilder {
             for hook in addon_registry.get_call_record_hooks(&config, &db_conn) {
                 builder = builder.with_hook(hook);
             }
-            // An addon override relocates the archive; the core replay
-            // worker only scans the core-local fallback directory.
             let addon_overflow = addon_registry.get_call_record_overflow_handler(&config);
             if let Some(handler) = addon_overflow.as_ref() {
                 builder = builder.with_overflow_handler(handler.clone());
             }
-            if addon_overflow.is_none() {
-                let cdr_config = config.callrecord.clone().unwrap_or_default();
-                fallback_replay = cdr_config
-                    .resolved_fallback_dir()
-                    .map(|dir| (dir.to_string(), cdr_config.fallback_replay_interval_secs, cdr_config.fallback_replay_batch));
-            }
-
             let manager = builder.build().await?;
             let sender = manager.sender.clone();
             callrecord_overflow = manager.overflow.clone();
@@ -811,21 +798,6 @@ impl AppStateBuilder {
                 manager.serve().await;
             });
             *app_state.callrecord_handle.lock().await = Some(handle);
-        }
-
-        if let Some((dir, interval_secs, batch)) = fallback_replay
-            && interval_secs > 0
-        {
-            let worker = crate::callrecord::fallback_replay::FallbackReplayWorker::new(
-                std::path::PathBuf::from(dir),
-                db_conn.clone(),
-                cipher.cdr.clone(),
-                std::time::Duration::from_secs(interval_secs),
-                batch,
-            );
-            crate::utils::spawn(async move {
-                worker.serve().await;
-            });
         }
 
         // Start RWI webhook handler if configured.

@@ -237,6 +237,38 @@ async fn exercise_mysql_peer_cdr_writes(
             saver.save(std::slice::from_ref(record)).await
         }
     };
+    let replay = make_record();
+    for _ in 0..2 {
+        database::insert_call_record_if_absent(db, &replay, &rustpbx_crypto::IdentityCipher)
+            .await?;
+    }
+    assert!(
+        Entity::find()
+            .filter(Column::CallId.eq(&replay.call_id))
+            .one(db)
+            .await?
+            .is_some()
+    );
+    let mut root_replay = make_record();
+    root_replay.call_id = "replayed-root".into();
+    root_replay.session_id = Some(root_replay.call_id.clone());
+    for _ in 0..2 {
+        for _ in 0..2 {
+            database::insert_call_record_if_absent(
+                db,
+                &root_replay,
+                &rustpbx_crypto::IdentityCipher,
+            )
+            .await?;
+        }
+        root_replay.start_time += chrono::Duration::hours(1);
+        root_replay.end_time += chrono::Duration::hours(1);
+    }
+    let replayed = Entity::find()
+        .filter(Column::SessionId.eq("replayed-root"))
+        .all(db)
+        .await?;
+    assert_eq!(replayed.len(), 2, "one row per distinct replayed episode");
     for i in 0..32 {
         let root = format!("peer-root-{i}");
         let mut owner = make_record();
@@ -648,6 +680,32 @@ async fn test_custom_saver_writes_full_schema() {
 }
 
 // ── RotatingSqliteSaver ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn daily_cdr_builder_writes_first_batch_to_today_file() {
+    let dir = TempDir::new().unwrap();
+    let base = format!("sqlite://{}/cdr.db", dir.path().display());
+    let manager = CallRecordManagerBuilder::new()
+        .with_config(CallRecordConfig {
+            storage: CallRecordStorageConfig::Database {
+                database_url: Some(base.clone()),
+                table_name: "rustpbx_call_records".into(),
+                skip_create_table: false,
+                rotate: RotationMode::Daily,
+            },
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    manager.saver.save(&[make_record()]).await.unwrap();
+    let day = today_string();
+    assert!(dir.path().join(format!("cdr-{day}.db")).exists());
+    let db = crate::models::connect_db(&derive_daily_url(&base, &day), None)
+        .await
+        .unwrap();
+    assert_eq!(count_rows(&db, "rustpbx_call_records").await, 1);
+}
 
 #[tokio::test]
 async fn test_rotating_sqlite_saver_creates_daily_file() {
@@ -4334,7 +4392,21 @@ async fn mysql_composes_concurrent_postcall_metadata_updates() {
         vec![serde_json::json!({"kind": "Recording", "message": "late upload", "detail": {"callee": "13812348000"}})],
         Some(cipher.as_ref()),
     );
-    let (persist, fragment, trace_append) = tokio::join!(persist, fragment, trace_append);
+    // Run the carrying node's real save phase before its concurrent hooks.
+    // Direct updates on a row that has not been inserted yet are no-ops.
+    let mut carried = record.clone();
+    carried.extensions.insert(CdrRowOwner(false));
+    let peer = async {
+        database::persist_call_records_with_cipher(
+            &db,
+            std::slice::from_ref(&carried),
+            cipher.as_ref(),
+        )
+        .await
+        .unwrap();
+        tokio::join!(fragment, trace_append)
+    };
+    let ((fragment, trace_append), persist) = tokio::join!(peer, persist);
     persist.unwrap();
     fragment.unwrap();
     trace_append.unwrap();
@@ -4653,6 +4725,7 @@ async fn test_save_failure_routes_batch_to_overflow_and_completed_hooks_still_ru
         track_queue_latency: false,
         cancel_token: CancellationToken::new(),
         receiver,
+        replay: None,
         saver: Box::new(FailingSaver),
         hooks: vec![Box::new(TrackingHook {
             enriched: enriched.clone(),
