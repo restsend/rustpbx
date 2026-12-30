@@ -610,6 +610,21 @@ impl ClusterEventHub {
         {
             return;
         }
+        self.broadcast_locator(event);
+    }
+
+    /// An addon may select a binding change needed by peers even when
+    /// routine locator fan-out is disabled. Full relay already covers it.
+    pub fn relay_selected_locator_event(&self, event: &LocatorEvent) {
+        if !self
+            .relay_locator_presence_events
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.broadcast_locator(event);
+        }
+    }
+
+    fn broadcast_locator(&self, event: &LocatorEvent) {
         let msg = ClusterLocatorMessage::from(event);
         if let Some(ref sync) = *self.cluster_sync.read() {
             sync.broadcast(event_etags::LOCATOR, msg.aor(), &msg);

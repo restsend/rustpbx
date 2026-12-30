@@ -112,7 +112,9 @@ pub type RealmChecker =
 /// callers must fail open and keep the time-grace behavior.
 #[derive(Clone, Default)]
 pub struct StreamBindingLiveness {
-    endpoint: Option<Arc<EndpointInner>>,
+    // The inspector is cloned before the endpoint is built and is owned
+    // by that endpoint. Share the attachment without creating a cycle.
+    endpoint: Arc<parking_lot::RwLock<std::sync::Weak<EndpointInner>>>,
     /// Answer override — tests inject reachability without an endpoint.
     oracle: Option<Arc<dyn Fn(&SipAddr) -> Option<bool> + Send + Sync>>,
 }
@@ -128,7 +130,7 @@ impl StreamBindingLiveness {
     /// `SipServerRef.endpoint`).
     pub fn attached(inner: Arc<EndpointInner>) -> Self {
         Self {
-            endpoint: Some(inner),
+            endpoint: Arc::new(parking_lot::RwLock::new(Arc::downgrade(&inner))),
             oracle: None,
         }
     }
@@ -136,13 +138,13 @@ impl StreamBindingLiveness {
     /// Answers from `oracle` instead of a real connection table — tests.
     pub fn with_oracle(oracle: Arc<dyn Fn(&SipAddr) -> Option<bool> + Send + Sync>) -> Self {
         Self {
-            endpoint: None,
+            endpoint: Default::default(),
             oracle: Some(oracle),
         }
     }
 
     pub fn attach(&mut self, inner: Arc<EndpointInner>) {
-        self.endpoint = Some(inner);
+        *self.endpoint.write() = Arc::downgrade(&inner);
     }
 
     /// `Some(true)` = a live stream connection exists for this remote address
@@ -163,7 +165,7 @@ impl StreamBindingLiveness {
         if let Some(oracle) = &self.oracle {
             return oracle(addr);
         }
-        let endpoint = self.endpoint.as_ref()?;
+        let endpoint = self.endpoint.read().upgrade()?;
         let transport_layer = &endpoint.transport_layer;
         let listens: HashSet<SipAddr> = transport_layer.get_listen_addrs().into_iter().collect();
         // `get_addrs()` = listeners + every tracked connection address. A
@@ -261,6 +263,19 @@ pub trait Locator: Send + Sync {
         }
         self.has_active_bindings(username, Some("localhost")).await
     }
+    /// Observe the current binding without authorizing a logout or removal.
+    async fn current_binding(
+        &self,
+        username: &str,
+        realm: Option<&str>,
+        local_lock: &LocatorEventLock,
+    ) -> Result<Option<Location>> {
+        let current = self
+            .lock_active_registrations(username, realm, local_lock)
+            .await?;
+        Ok(current.bindings.into_iter().next())
+    }
+
     /// Read exact active bindings without emitting expiry or registration events.
     /// Shared stores hold a row lock across the caller's authorized operation.
     async fn lock_active_registrations(
@@ -338,6 +353,10 @@ pub trait Locator: Send + Sync {
         anyhow::bail!("unregister_all_for_user not supported by this locator backend")
     }
     async fn lookup(&self, uri: &rsipstack::sip::Uri) -> Result<Vec<Location>>;
+    /// Observe a Contact without triggering expiry cleanup or offline events.
+    async fn observe_contact(&self, uri: &rsipstack::sip::Uri) -> Result<Vec<Location>> {
+        self.lookup(uri).await
+    }
     /// Read persisted registration leases without expiry cleanup or presence events.
     /// Unsupported backends must remain unknown instead of reporting a cached view.
     async fn diagnostic_lookup(&self, _uri: &rsipstack::sip::Uri) -> Result<Vec<Location>> {
@@ -3064,6 +3083,20 @@ mod tests {
             home_proxy: home,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn db_contention_inspector_sees_endpoint_attached_after_construction() {
+        let (server, _) = crate::proxy::tests::common::create_test_server().await;
+        let mut liveness = StreamBindingLiveness::detached();
+        let inspector = liveness.clone();
+        let peer = SipAddr {
+            r#type: Some(Transport::Wss),
+            addr: "192.0.2.10:443".try_into().unwrap(),
+        };
+        assert_eq!(inspector.has_live_stream_connection(&peer), None);
+        liveness.attach(server.endpoint.inner.clone());
+        assert_eq!(inspector.has_live_stream_connection(&peer), Some(false));
     }
 
     fn oracle_all(value: bool) -> StreamBindingLiveness {
