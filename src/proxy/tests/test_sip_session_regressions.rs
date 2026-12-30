@@ -1711,6 +1711,172 @@ fn recording_disabled_still_arms_capture_and_allows_on_demand_start() {
     });
 }
 
+/// The CC hook authorizes the agent segment at connect and leaves a session
+/// marker next to the queued command. The session installs the recorder at
+/// its next bridge setup — before the media waits that routinely take
+/// hundreds of milliseconds to seconds on WebRTC legs — so a short call's
+/// recorder exists before its hangup is processed (the 2026-12-24..29
+/// "late recorder" class: recorder created 465–807 ms AFTER the hangup,
+/// 44-byte files). The queued duplicate is then a no-op, not a failure.
+#[tokio::test]
+async fn pending_agent_segment_starts_at_bridge_setup_and_ignores_the_queued_duplicate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_path = dir.path().join("agent-segment.wav").to_string_lossy().into_owned();
+    let dialplan = build_dialplan_with_mode(MediaProxyMode::Auto)
+        .with_application("ivr".to_string(), None, true);
+    let mut session = build_session(dialplan).await;
+    setup_recording_test_media(&mut session).await;
+
+    let config = crate::call::domain::RecordConfig {
+        path: out_path,
+        unique_id: Some("seg-early".to_string()),
+        segment_type: Some("agent".to_string()),
+        label: Some("1001".to_string()),
+        notify_app: Some(false),
+        ..Default::default()
+    };
+    session
+        .extensions
+        .write()
+        .insert(crate::proxy::proxy_call::session_hooks::PendingAgentSegmentStart(
+            config.clone(),
+        ));
+    assert!(
+        !session.media.recording.has_recorder().await,
+        "nothing is installed until the session acts on the marker"
+    );
+
+    let _ = session
+        .setup_bridge(LegId::from("caller"), LegId::from("callee"))
+        .await;
+    assert!(
+        session.media.recording.has_recorder().await,
+        "the segment must be installed at bridge setup, ahead of the media waits"
+    );
+    assert!(
+        session
+            .extensions
+            .read()
+            .get::<crate::proxy::proxy_call::session_hooks::PendingAgentSegmentStart>()
+            .is_none(),
+        "the marker is consumed exactly once"
+    );
+
+    // The loop reaches the queued command later: same segment, no failure.
+    let result = session
+        .execute_command(CallCommand::StartRecording { config }, None)
+        .await;
+    assert!(
+        result.success,
+        "the queued duplicate of an installed segment must succeed: {result:?}"
+    );
+    assert!(session.media.recording.has_recorder().await);
+    assert!(
+        !session.meta.trace.iter().any(|event| {
+            event.code.as_deref()
+                == Some(crate::callrecord::recording_upload::recording_trace_codes::START_FAILED)
+        }),
+        "a duplicate start must not leave a start-failed trace"
+    );
+}
+
+/// Neighbor cell: a bypassed call (no anchored media) cannot record. The
+/// queued command was always denied by the media capability check without
+/// touching the call trace; the early start must take the same check —
+/// not attempt a recorder and log a spurious start-failed error.
+#[tokio::test]
+async fn pending_agent_segment_in_a_bypassed_call_leaves_no_start_failed_trace() {
+    let dialplan = build_dialplan_with_mode(MediaProxyMode::Auto)
+        .with_targets(crate::call::DialStrategy::Sequential(vec![]));
+    let mut session = build_session(dialplan).await;
+    assert_eq!(session.media_profile.path, MediaPathMode::Bypass);
+    let config = crate::call::domain::RecordConfig {
+        unique_id: Some("seg-bypass".to_string()),
+        segment_type: Some("agent".to_string()),
+        notify_app: Some(false),
+        ..Default::default()
+    };
+    session
+        .extensions
+        .write()
+        .insert(crate::proxy::proxy_call::session_hooks::PendingAgentSegmentStart(
+            config,
+        ));
+
+    let _ = session
+        .setup_bridge(LegId::from("caller"), LegId::from("callee"))
+        .await;
+
+    assert!(!session.media.recording.has_recorder().await);
+    assert!(
+        !session.meta.trace.iter().any(|event| {
+            event.code.as_deref()
+                == Some(crate::callrecord::recording_upload::recording_trace_codes::START_FAILED)
+        }),
+        "a bypassed call must not grow a spurious start-failed trace"
+    );
+}
+
+/// Neighbor cell: the caller's media is not negotiated yet when the bridge
+/// is set up (ICE/DTLS still pending). The early start must neither fail
+/// into the trace nor consume the marker — the next bridge setup retries,
+/// and the queued command remains the fallback.
+#[tokio::test]
+async fn pending_agent_segment_waits_for_caller_media_and_keeps_the_marker() {
+    let dialplan = build_dialplan_with_mode(MediaProxyMode::Auto)
+        .with_application("ivr".to_string(), None, true);
+    let mut session = build_session(dialplan).await;
+    assert_ne!(session.media_profile.path, MediaPathMode::Bypass);
+    assert!(
+        session.media.caller_offer.is_none(),
+        "no caller media exists yet"
+    );
+    let config = crate::call::domain::RecordConfig {
+        unique_id: Some("seg-late-media".to_string()),
+        segment_type: Some("agent".to_string()),
+        notify_app: Some(false),
+        ..Default::default()
+    };
+    session
+        .extensions
+        .write()
+        .insert(crate::proxy::proxy_call::session_hooks::PendingAgentSegmentStart(
+            config,
+        ));
+
+    let _ = session
+        .setup_bridge(LegId::from("caller"), LegId::from("callee"))
+        .await;
+    assert!(
+        !session.media.recording.has_recorder().await,
+        "nothing can be installed without caller media"
+    );
+    assert!(
+        session
+            .extensions
+            .read()
+            .get::<crate::proxy::proxy_call::session_hooks::PendingAgentSegmentStart>()
+            .is_some(),
+        "the marker is kept for the next bridge setup"
+    );
+    assert!(
+        !session.meta.trace.iter().any(|event| {
+            event.code.as_deref()
+                == Some(crate::callrecord::recording_upload::recording_trace_codes::START_FAILED)
+        }),
+        "waiting for media is not a failure"
+    );
+
+    setup_recording_test_media(&mut session).await;
+    let _ = session
+        .setup_bridge(LegId::from("caller"), LegId::from("callee"))
+        .await;
+    assert!(
+        session.media.recording.has_recorder().await,
+        "the segment starts once the caller media exists"
+    );
+}
+
 #[tokio::test]
 async fn recording_enabled_manual_start_creates_idle_capture_task() {
     let dir = tempfile::tempdir().expect("tempdir");

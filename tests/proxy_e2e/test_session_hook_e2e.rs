@@ -582,3 +582,175 @@ async fn test_hook_wholesale_caller_not_registered() -> Result<()> {
     cancel_token.cancel();
     Ok(())
 }
+
+// ─── Outbound dial admission (`on_outbound_dial`) ───────────────────────────
+
+/// A hook that gates `on_outbound_dial`: records that it ran, and refuses the
+/// dial with 486 when asked to.
+#[derive(Clone)]
+struct DialGateHook {
+    refuse: bool,
+    dial_admitted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl CallSessionHook for DialGateHook {
+    async fn on_outbound_dial(
+        &self,
+        _ctx: &CallSessionContext,
+    ) -> Result<(), (rsipstack::sip::StatusCode, String)> {
+        self.dial_admitted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.refuse {
+            return Err((rsipstack::sip::StatusCode::BusyHere, "gate".to_string()));
+        }
+        Ok(())
+    }
+}
+
+async fn start_server_with_dial_gate(
+    refuse: bool,
+) -> Result<(TestEnv, Arc<std::sync::atomic::AtomicBool>)> {
+    let port = portpicker::pick_unused_port().unwrap_or(15081);
+    let mut proxy_config = test_helpers::test_proxy_config(port);
+    proxy_config.media_proxy = MediaProxyMode::Auto;
+    proxy_config.ensure_user = Some(false);
+    proxy_config.enable_latching = false;
+    let config = Arc::new(proxy_config);
+
+    let user_backend = MemoryUserBackend::new(None);
+    for user in test_users() {
+        user_backend.create_user(user).await?;
+    }
+
+    let dial_admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = DialGateHook {
+        refuse,
+        dial_admitted: dial_admitted.clone(),
+    };
+    let cancel_token = CancellationToken::new();
+
+    let builder = test_helpers::register_standard_modules(
+        SipServerBuilder::new(config)
+            .with_user_backend(Box::new(user_backend))
+            .with_locator(Box::new(MemoryLocator::new()))
+            .with_cancel_token(cancel_token.clone())
+            .with_session_hook(Arc::new(hook)),
+    );
+
+    let server = Arc::new(builder.build().await?);
+    let registry = server.get_inner().active_call_registry.clone();
+    let ct = cancel_token.clone();
+    let _server_handle = rustpbx::utils::spawn(async move {
+        tokio::select! {
+            _ = ct.cancelled() => {}
+            result = server.serve() => {
+                if let Err(e) = result {
+                    tracing::warn!("Test server error: {:?}", e);
+                }
+            }
+        }
+    });
+    sleep(Duration::from_millis(200)).await;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    Ok((
+        TestEnv {
+            port,
+            registry,
+            events,
+            cancel_token,
+            _server_handle,
+        },
+        dial_admitted,
+    ))
+}
+
+/// The hook runs BEFORE the first outbound INVITE leaves the PBX: by the time
+/// the callee's phone sees the INVITE, the admission already happened.
+#[tokio::test]
+async fn test_hook_on_outbound_dial_runs_before_the_callee_is_dialled() -> Result<()> {
+    let (env, dial_admitted) = start_server_with_dial_gate(false).await?;
+    let alice = Arc::new(create_ua(env.port, "alice", "password123").await?);
+    alice.register().await?;
+    let bob = create_ua(env.port, "bob", "password456").await?;
+    bob.register().await?;
+
+    let alice_sdp = make_sdp(21200);
+    let bob_sdp = make_sdp(21210);
+    let alice_clone = alice.clone();
+    let caller_handle =
+        rustpbx::utils::spawn(async move { alice_clone.make_call("bob", Some(alice_sdp)).await });
+
+    let mut bob_dialog_id = None;
+    let mut observed_admission_before_invite = false;
+    for _ in 0..60 {
+        let events = bob.process_dialog_events().await?;
+        for event in events {
+            if let TestUaEvent::IncomingCall(id, _) = event {
+                observed_admission_before_invite = dial_admitted.load(std::sync::atomic::Ordering::SeqCst);
+                bob.answer_call(&id, Some(bob_sdp.clone())).await?;
+                bob_dialog_id = Some(id);
+                break;
+            }
+        }
+        if bob_dialog_id.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(bob_dialog_id.is_some(), "Bob should receive the INVITE");
+    assert!(
+        observed_admission_before_invite,
+        "on_outbound_dial must have run before the callee's INVITE left the PBX"
+    );
+    tokio::time::timeout(Duration::from_secs(5), caller_handle)
+        .await
+        .expect("make_call timed out")?
+        .expect("make_call failed");
+    drop(env);
+    Ok(())
+}
+
+/// A refusal ends the dial before the callee is dialled: the caller gets the
+/// hook's status and the callee's phone never rings.
+#[tokio::test]
+async fn test_hook_on_outbound_dial_refusal_never_dials_the_callee() -> Result<()> {
+    let (env, dial_admitted) = start_server_with_dial_gate(true).await?;
+    let alice = Arc::new(create_ua(env.port, "alice", "password123").await?);
+    alice.register().await?;
+    let bob = create_ua(env.port, "bob", "password456").await?;
+    bob.register().await?;
+
+    let alice_sdp = make_sdp(21220);
+    let alice_clone = alice.clone();
+    let caller_handle =
+        rustpbx::utils::spawn(async move { alice_clone.make_call("bob", Some(alice_sdp)).await });
+
+    // The callee must stay silent for a while …
+    let mut callee_saw_invite = false;
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(1500) {
+        for event in bob.process_dialog_events().await? {
+            if matches!(event, TestUaEvent::IncomingCall(..)) {
+                callee_saw_invite = true;
+            }
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!callee_saw_invite, "a refused dial must never reach the callee");
+    assert!(
+        dial_admitted.load(std::sync::atomic::Ordering::SeqCst),
+        "the refusal came from the hook"
+    );
+    // … and the caller's dial fails instead of ringing on.
+    let outcome = tokio::time::timeout(Duration::from_secs(8), caller_handle).await;
+    let failed = match outcome {
+        Ok(Ok(Err(_))) => true,
+        Ok(Ok(Ok(_))) => false,
+        Ok(Err(_)) => true,
+        Err(_) => true,
+    };
+    assert!(failed, "the caller's dial must fail, not establish");
+    drop(env);
+    Ok(())
+}

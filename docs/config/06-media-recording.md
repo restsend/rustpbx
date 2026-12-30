@@ -502,6 +502,27 @@ when the agent leg leaves while the customer call continues (CSAT survey,
 return-to-IVR). Sessions already recording (policy full-call recording or a
 previous segment) are left untouched.
 
+The switch is also editable from the console (`GET` / `PUT` / `DELETE
+/cc/recording/config`). Every node reads that override through a cache, so
+the answer path of a call never waits on it: the node that wrote the change
+applies it at once, the other nodes apply it within
+`override_cache_ttl_secs` (default 30; `0` reads the database on every
+decision), and a failed read is never cached — the startup switch decides
+that one call and the next decision reads again
+(`recording_override_is_read_once_per_ttl_on_the_answer_path`,
+`recording_override_read_error_is_not_cached`,
+`console_update_refreshes_the_override_on_the_writing_node`).
+
+An agent segment never depends on a database write succeeding: a dispatched
+answer starts it on the dispatch claim alone, every other flow decides on the
+registry snapshot when the writer lock cannot be taken, and the CDR trace
+says what happened. `recording.agent_connect_skipped` carries the `reason`
+the start was not attempted; `recording.agent_connect_degraded` names the
+`stage` that decided on the snapshot
+(`readonly_at_connect_still_starts_the_dispatched_recording`,
+`readonly_outbound_answer_falls_back_to_the_registry_snapshot`,
+`readonly_consult_answer_falls_back_with_parent_binding`).
+
 ### SIP Signaling JSONL Sidecar
 
 When `[recording] enabled = true` is used **without** a `[sipflow]` backend (or with `force_file = true`), each recorded call additionally writes a SIP signalling sidecar next to the WAV file:

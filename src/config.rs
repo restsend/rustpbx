@@ -4147,6 +4147,7 @@ bucket = "default-recordings"
             session_registry_ttl_secs: 3600,
             session_registry_heartbeat_secs: 30,
             session_max_age_secs: 43200,
+            relay_locator_presence_events: false,
         };
         let toml_str = toml::to_string(&config).unwrap();
         let parsed: ClusterConfig = toml::from_str(&toml_str).unwrap();

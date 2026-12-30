@@ -374,6 +374,10 @@ record_on_agent_connect = true
 
 开启后，坐席接通时 CC addon 自动启动一段 `segment_type = "agent"` 的录音（以坐席 id 作为 label）；坐席挂断但客户通话继续时（满意度调查、回 IVR）自动收段。已在录音中的会话（策略整通话录音或前一段未结束）不会被改动。
 
+这个开关也可以在控制台改（`GET` / `PUT` / `DELETE /cc/recording/config`）。每个节点都经缓存读取该覆盖，呼叫的应答路径不会为它等待数据库：写入变更的节点立即生效，其余节点在 `override_cache_ttl_secs`（缺省 30；`0` = 每次决策都读库）内生效；读库失败不会被缓存——该次决策由启动开关决定，下一次决策重新读（`recording_override_is_read_once_per_ttl_on_the_answer_path`、`recording_override_read_error_is_not_cached`、`console_update_refreshes_the_override_on_the_writing_node`）。
+
+坐席段从不依赖数据库写成功：派发应答仅凭派发认领起段，其余流程在拿不到写锁时按注册表快照决策，CDR trace 说明发生了什么。`recording.agent_connect_skipped` 的 `reason` 说明为何没有尝试起段；`recording.agent_connect_degraded` 的 `stage` 说明是哪一步改为按快照决策（`readonly_at_connect_still_starts_the_dispatched_recording`、`readonly_outbound_answer_falls_back_to_the_registry_snapshot`、`readonly_consult_answer_falls_back_with_parent_binding`）。
+
 ### SIP 信令 JSONL 伴随文件
 
 使用 `[recording] enabled = true` 且**没有**配置 `[sipflow]` 后端（或使用 `force_file = true`）时，每通录音都会在 WAV 文件旁额外写入 SIP 信令伴随文件：

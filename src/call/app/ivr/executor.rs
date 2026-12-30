@@ -9568,6 +9568,11 @@ mod tests {
         use std::io::{BufRead, BufReader, Read, Write};
 
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+        // The response head and body are two writes. With Nagle on, the second
+        // small segment waits for the client's delayed ACK (~40 ms on Linux) —
+        // longer than a test's per-request budget — and the client reads a 200
+        // with an empty body. A real HTTP server disables Nagle.
+        stream.set_nodelay(true)?;
         let mut reader = BufReader::new(stream.try_clone()?);
         loop {
             // Request line: `POST /ivr/step HTTP/1.1`

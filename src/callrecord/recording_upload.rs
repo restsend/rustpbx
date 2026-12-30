@@ -75,6 +75,13 @@ pub mod recording_trace_codes {
     /// client-reported busy (cluster/presence sync) had overwritten the
     /// dispatch-bound ringing state, and preserved the agent recording start.
     pub const AGENT_CONNECT_RACE_RESCUED: &str = "recording.agent_connect_race_rescued";
+    /// The agent-connect hook could not take the database writer lock (or
+    /// reconcile the shared agent state) and decided on the registry snapshot
+    /// instead: the agent recording start never waits on a database write.
+    /// `detail.stage` names the step that degraded, `detail.error` the
+    /// database error. Explains a segment that started while the shared
+    /// status writes were failing.
+    pub const AGENT_CONNECT_DEGRADED: &str = "recording.agent_connect_degraded";
     /// The queue's dispatch claim (recording reservation) was still held at the
     /// agent answer even though the shared status showed a foreign/stale state —
     /// the recording start was preserved and the binding repaired BEST-EFFORT.
@@ -512,6 +519,9 @@ pub(crate) struct PendingRecordingUpload {
     pub source_tag: String,
     pub call_id: Option<String>,
     pub call_start_time: Option<chrono::DateTime<chrono::Utc>>,
+    /// What the segment's ready notification needs, kept with the failure
+    /// marker when the queued upload fails (see `SegmentReadySnapshot`).
+    pub segment: Option<crate::callrecord::SegmentReadySnapshot>,
 }
 
 pub struct RecordingUploadHook {
@@ -992,13 +1002,14 @@ impl RecordingUploadManager {
                 } else {
                     spec.bucket.clone()
                 };
-                if let Err(write_err) = crate::callrecord::write_upload_failed_marker_ex(
+                if let Err(write_err) = crate::callrecord::write_upload_failed_marker_with_segment(
                     &pending.path,
                     &address,
                     started.elapsed().as_millis() as u64,
                     &err.to_string(),
-                    None,
+                    pending.call_id.as_deref(),
                     Some(&pending.source_tag),
+                    pending.segment.clone(),
                 )
                 .await
                 {
@@ -1061,6 +1072,10 @@ pub struct RecordingRetryWorker {
     db: Option<sea_orm::DatabaseConnection>,
     /// See [`RecordingUploadHook::cipher`].
     cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+    /// See [`RecordingUploadHook::rwi_gateway`] — a retried upload re-emits
+    /// its segment's `recording_metadata_available` (the initial attempt only
+    /// notifies on success).
+    rwi_gateway: Option<RwiGatewayRef>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1192,7 +1207,12 @@ async fn sweep_uploaded_locals(root: &Path, cutoff: std::time::Duration) -> Resu
 
 impl RecordingRetryWorker {
     pub fn with_runtime(runtime: Arc<RecordingUploadRuntime>) -> Self {
-        Self { runtime, db: None, cipher: None }
+        Self {
+            runtime,
+            db: None,
+            cipher: None,
+            rwi_gateway: None,
+        }
     }
 
     /// Attach the main-DB handle for post-save CDR trace patches and the
@@ -1208,6 +1228,13 @@ impl RecordingRetryWorker {
         cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
     ) -> Self {
         self.cipher = cipher;
+        self
+    }
+
+    /// The RWI gateway a successful retry re-emits the segment's ready
+    /// notification through (builder style).
+    pub fn with_rwi_gateway(mut self, gateway: RwiGatewayRef) -> Self {
+        self.rwi_gateway = Some(gateway);
         self
     }
 
@@ -1422,6 +1449,24 @@ impl RecordingRetryWorker {
                 {
                     warn!(call_id, %err, "failed to write back recording_url after retry");
                 }
+                // The initial attempt only notifies on success: re-emit the
+                // segment's ready notification now that the file is in
+                // storage, or the recording index never hears of it. The
+                // HTTP upload returns its URL; an S3 upload does not, so its
+                // object URL is derived the same way the upload manager does.
+                let ready_url = uploaded_url.clone().or_else(|| {
+                    s3_object_url(policy, targets, &source, marker.source.as_deref())
+                });
+                if let (Some(snapshot), Some(url), Some(gateway)) = (
+                    marker.segment.as_ref(),
+                    ready_url.as_deref(),
+                    self.rwi_gateway.as_ref(),
+                ) {
+                    let (record, media) = call_record_from_snapshot(snapshot.clone());
+                    if let Some(event) = segment_metadata_event(&record, &media, url) {
+                        gateway.read().broadcast_event(&event);
+                    }
+                }
             }
             Err(err) => {
                 crate::metrics::recording::upload_failure(dest);
@@ -1541,6 +1586,24 @@ impl RecordingRetryWorker {
             other => Err(anyhow!("unsupported recording type for retry: {other:?}")),
         }
     }
+}
+
+/// The object URL a retried S3 upload landed at (the upload manager's own
+/// `spec.s3_url(&key)` for the same key), or `None` when the policy is not
+/// S3 / has no target for the marker's source. Notification only: the CDR
+/// `recording_url` write-back stays HTTP-only, as before.
+fn s3_object_url(
+    policy: &RecordingPolicy,
+    targets: &RecordingTargets,
+    source: &Path,
+    source_tag: Option<&str>,
+) -> Option<String> {
+    if policy.effective_recording_type() != RecordingType::S3 {
+        return None;
+    }
+    let spec = targets.spec_for_tag(source_tag)?;
+    let key = RecordingUploadHook::storage_key_with_prefix(policy, spec.root.as_deref(), source);
+    Some(spec.s3_url(&key))
 }
 
 fn source_path_from_marker(marker_path: &Path) -> Option<PathBuf> {
@@ -1672,37 +1735,101 @@ impl RecordingUploadHook {
         let Some(ref gw) = self.rwi_gateway else {
             return;
         };
-        if media.track_id == "signaling" {
-            return;
+        if let Some(event) = segment_metadata_event(record, media, url) {
+            gw.read().broadcast_event(&event);
         }
-        let metadata = build_segment_recording_metadata(record, media, url);
-        let gw_ref = gw.read();
-        // POST-CALL event: recording finalization runs asynchronously after
-        // session teardown, when the originate's RWI ownership entry is
-        // already released — owner-routed delivery would be silently
-        // dropped (production: `recording_metadata_available` never reached
-        // WS consumers on RWI-originated recordings). Broadcast instead:
-        // the webhook tap fires for every delivery and the event carries
-        // its `call_id`, so consumers filter by call.
-        let event = crate::rwi::RecordingMetadataAvailable {
-            call_id: record.call_id.clone(),
-            metadata,
-        };
-        // The gateway may already have discarded live metadata. Keep the
-        // persisted business ID on the event used by the recording index.
-        let mut event = crate::rwi::RwiEvent::from_spec(&event, None);
-        if let Some(root) = record
-            .details
-            .metadata
-            .as_ref()
-            .and_then(|meta| meta.get("consult_parent_session_id"))
-            .and_then(serde_json::Value::as_str)
-            .or(record.session_id.as_deref())
-        {
-            event.payload["session_id"] = json!(root);
-        }
-        gw_ref.broadcast_event(&event);
     }
+}
+
+/// The `recording_metadata_available` event of ONE segment — `None` for the
+/// signalling track, which never notifies. Shared by the upload hook (initial
+/// success) and the retry worker (a retried upload re-emits it).
+fn segment_metadata_event(
+    record: &CallRecord,
+    media: &CallRecordMedia,
+    url: &str,
+) -> Option<crate::rwi::RwiEvent> {
+    if media.track_id == "signaling" {
+        return None;
+    }
+    let metadata = build_segment_recording_metadata(record, media, url);
+    // POST-CALL event: recording finalization runs asynchronously after
+    // session teardown, when the originate's RWI ownership entry is
+    // already released — owner-routed delivery would be silently
+    // dropped (production: `recording_metadata_available` never reached
+    // WS consumers on RWI-originated recordings). Broadcast instead:
+    // the webhook tap fires for every delivery and the event carries
+    // its `call_id`, so consumers filter by call.
+    let event = crate::rwi::RecordingMetadataAvailable {
+        call_id: record.call_id.clone(),
+        metadata,
+    };
+    // The gateway may already have discarded live metadata. Keep the
+    // persisted business ID on the event used by the recording index.
+    let mut event = crate::rwi::RwiEvent::from_spec(&event, None);
+    if let Some(root) = record
+        .details
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("consult_parent_session_id"))
+        .and_then(serde_json::Value::as_str)
+        .or(record.session_id.as_deref())
+    {
+        event.payload["session_id"] = json!(root);
+    }
+    Some(event)
+}
+
+/// Capture what one segment's ready notification needs from a call record.
+fn segment_ready_snapshot(
+    record: &CallRecord,
+    media: &CallRecordMedia,
+) -> crate::callrecord::SegmentReadySnapshot {
+    crate::callrecord::SegmentReadySnapshot {
+        call_id: record.call_id.clone(),
+        session_id: record.session_id.clone(),
+        caller: record.caller.clone(),
+        callee: record.callee.clone(),
+        direction: record.details.direction.clone(),
+        start_time: record.start_time,
+        end_time: record.end_time,
+        metadata: record.details.metadata.clone(),
+        media: media.clone(),
+    }
+}
+
+/// Rebuild the call-record slice `build_segment_recording_metadata` reads
+/// from a marker's [`SegmentReadySnapshot`] (see the retry worker: a retried
+/// upload re-emits its ready notification from it).
+fn call_record_from_snapshot(
+    snapshot: crate::callrecord::SegmentReadySnapshot,
+) -> (CallRecord, CallRecordMedia) {
+    let crate::callrecord::SegmentReadySnapshot {
+        call_id,
+        session_id,
+        caller,
+        callee,
+        direction,
+        start_time,
+        end_time,
+        metadata,
+        media,
+    } = snapshot;
+    let record = CallRecord {
+        call_id,
+        session_id,
+        caller,
+        callee,
+        start_time,
+        end_time,
+        details: crate::callrecord::CallDetails {
+            direction,
+            metadata,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    (record, media)
 }
 
 /// Metadata keys that stay CDR/console-only and are stripped from the
@@ -1870,9 +1997,7 @@ impl CallRecordHook for RecordingUploadHook {
     }
 
     async fn on_record_completed(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
-        use crate::callrecord::{
-            RecordingSubdir, local_archive_path, write_upload_failed_marker_ex,
-        };
+        use crate::callrecord::{RecordingSubdir, local_archive_path};
         use std::time::Instant;
 
         // Runs AFTER `CallRecordSaver::save`: the in-memory trace append keeps
@@ -2046,6 +2171,10 @@ impl CallRecordHook for RecordingUploadHook {
                             source_tag: source_tag.clone(),
                             call_id: record.database_writeback_id().map(str::to_owned),
                             call_start_time: Some(record.start_time),
+                            segment: record
+                                .recorder
+                                .get(index)
+                                .map(|media| segment_ready_snapshot(record, media)),
                         }) {
                         Ok(()) => {
                             info!(
@@ -2342,15 +2471,20 @@ impl CallRecordHook for RecordingUploadHook {
                                     ),
                                 )
                                 .await;
-                                if let Err(write_err) = write_upload_failed_marker_ex(
-                                    Path::new(&path),
-                                    &address,
-                                    elapsed_ms,
-                                    &err.to_string(),
-                                    record.database_writeback_id(),
-                                    Some(&source_tag),
-                                )
-                                .await
+                                if let Err(write_err) =
+                                    crate::callrecord::write_upload_failed_marker_with_segment(
+                                        Path::new(&path),
+                                        &address,
+                                        elapsed_ms,
+                                        &err.to_string(),
+                                        record.database_writeback_id(),
+                                        Some(&source_tag),
+                                        record
+                                            .recorder
+                                            .get(index)
+                                            .map(|media| segment_ready_snapshot(record, media)),
+                                    )
+                                    .await
                                 {
                                     warn!(
                                         call_id = %record.call_id,
@@ -2880,6 +3014,7 @@ mod tests {
                 source_tag: "full".to_string(),
                 call_id: Some("s3-upload-test".to_string()),
                 call_start_time: None,
+                segment: None,
             })
             .await
             .expect("queue missing path");
@@ -2889,6 +3024,7 @@ mod tests {
                 source_tag: "full".to_string(),
                 call_id: Some("s3-upload-test".to_string()),
                 call_start_time: None,
+                segment: None,
             })
             .await
             .expect("queue recording");
@@ -3999,6 +4135,7 @@ mod tests {
                 source_tag: "agent".to_string(),
                 call_id: Some("per-source-test".to_string()),
                 call_start_time: None,
+                segment: None,
             })
             .await
             .expect("queue agent");
@@ -4008,6 +4145,7 @@ mod tests {
                 source_tag: "ivr".to_string(),
                 call_id: Some("per-source-test".to_string()),
                 call_start_time: None,
+                segment: None,
             })
             .await
             .expect("queue unmapped tag → default");
@@ -4057,9 +4195,11 @@ mod tests {
             attempts: 1,
             call_id: Some("c1".into()),
             source: Some("agent".into()),
+            segment: None,
         };
         let json = serde_json::to_value(&marker).expect("serialize");
         assert_eq!(json["source"], "agent");
+        assert!(json.get("segment").is_none(), "no snapshot, no key");
         let parsed: UploadFailedMarker = serde_json::from_value(json).expect("round-trip");
         assert_eq!(parsed.source.as_deref(), Some("agent"));
     }
@@ -4717,6 +4857,7 @@ mod tests {
                         source_tag: "full".to_string(),
                         call_id: Some("s3-manager-trace".to_string()),
                         call_start_time: Some(chrono::Utc::now() - chrono::Duration::seconds(2)),
+                        segment: None,
                     })
                     .await
                     .expect("queue missing");
@@ -4726,6 +4867,7 @@ mod tests {
                         source_tag: "full".to_string(),
                         call_id: Some("s3-manager-trace".to_string()),
                         call_start_time: Some(chrono::Utc::now() - chrono::Duration::seconds(2)),
+                        segment: None,
                     })
                     .await
                     .expect("queue recording");
@@ -4880,6 +5022,265 @@ mod tests {
         let entry = trace_entry(&trace, "recording.retry_succeeded");
         assert_eq!(entry["detail"]["attempts"], 2);
         assert_eq!(entry["detail"]["url"], format!("http://{addr}/recording"));
+    }
+
+    /// The queued (S3) upload path: a failed queue upload writes its marker
+    /// with the call id and the segment's notification snapshot, and the
+    /// retry worker re-emits the ready notification once the upload lands —
+    /// the same contract the HTTP path has. Storage is a local directory
+    /// standing in for the bucket: a read-only one fails every upload, a
+    /// fresh one accepts them.
+    #[tokio::test]
+    async fn queued_upload_failure_keeps_the_segment_and_the_retry_re_emits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recorder_root = dir.path().join("recordings");
+        tokio::fs::create_dir_all(&recorder_root)
+            .await
+            .expect("create recorder root");
+        let recording = recorder_root.join("call.wav");
+        tokio::fs::write(&recording, b"wav")
+            .await
+            .expect("write recording");
+        // A read-only object root: the storage builds fine, every write fails.
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir_all(&blocked).expect("blocked root");
+        let mut permissions = std::fs::metadata(&blocked).unwrap().permissions();
+        assert!(!cfg!(windows));
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&blocked, permissions).expect("read-only root");
+        let policy = RecordingPolicy {
+            recording_type: Some(RecordingType::S3),
+            path: Some(recorder_root.to_string_lossy().into_owned()),
+            root: Some("recordings".into()),
+            bucket: Some("recordings".into()),
+            ..Default::default()
+        };
+        let runtime = Arc::new(RecordingUploadRuntime::for_policy(Some(policy.clone())));
+        runtime.seed_storage(
+            &policy,
+            Storage::new(&StorageConfig::Local {
+                path: blocked.to_string_lossy().into_owned(),
+            })
+            .expect("blocked storage"),
+        );
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let mut manager = RecordingUploadManager {
+            runtime: runtime.clone(),
+            receiver,
+            db: None,
+            cipher: None,
+        };
+        let uploader = crate::utils::spawn(async move { manager.serve().await });
+        let now = chrono::Utc::now();
+        sender
+            .send(PendingRecordingUpload {
+                path: recording.clone(),
+                source_tag: "agent".to_string(),
+                call_id: Some("s3-retry-call".to_string()),
+                call_start_time: Some(now),
+                segment: Some(crate::callrecord::SegmentReadySnapshot {
+                    call_id: "s3-retry-call".to_string(),
+                    session_id: Some("s3-retry-call".to_string()),
+                    caller: "sip:1001@pbx.test".to_string(),
+                    callee: "sip:customer@trunk.test".to_string(),
+                    direction: "outbound".to_string(),
+                    start_time: now,
+                    end_time: now,
+                    metadata: Some(HashMap::from([(
+                        "agent_id".to_string(),
+                        json!("1001"),
+                    )])),
+                    media: CallRecordMedia {
+                        unique_id: Some("uid-s3".to_string()),
+                        track_id: "segment:agent:1".to_string(),
+                        path: "call.wav".to_string(),
+                        size: 3,
+                        extra: Some(HashMap::from([(
+                            "segment_type".to_string(),
+                            json!("agent"),
+                        )])),
+                    },
+                }),
+            })
+            .await
+            .expect("queue recording");
+        drop(sender);
+        uploader.await.expect("uploader task");
+
+        let marker = crate::callrecord::upload_failed_marker_path(&recording);
+        let body: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&marker)
+                .await
+                .expect("failure marker written"),
+        )
+        .expect("marker json");
+        assert_eq!(body["call_id"], "s3-retry-call", "the queued path keeps the call id");
+        assert_eq!(body["segment"]["call_id"], "s3-retry-call");
+        assert_eq!(body["segment"]["media"]["uniqueId"], "uid-s3");
+        assert!(recording.exists(), "the failed upload keeps the local file");
+
+        // A working bucket + the retry worker with a gateway: one notification.
+        runtime.seed_storage(
+            &policy,
+            Storage::new(&StorageConfig::Local {
+                path: dir.path().join("objects").to_string_lossy().into_owned(),
+            })
+            .expect("working storage"),
+        );
+        let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+        let mut event_rx = gateway.read().subscribe_events();
+        let worker = RecordingRetryWorker::with_runtime(runtime.clone())
+            .with_rwi_gateway(gateway.clone());
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert!(!marker.exists(), "marker cleared after retry success");
+
+        let mut seen = 0;
+        let deadline = std::time::Duration::from_millis(500);
+        let start = std::time::Instant::now();
+        loop {
+            match tokio::time::timeout(deadline.saturating_sub(start.elapsed()), event_rx.recv())
+                .await
+            {
+                Ok(Ok(entry)) => {
+                    if entry.call_id != "s3-retry-call"
+                        || entry.event.event_type != "recording_metadata_available"
+                    {
+                        continue;
+                    }
+                    seen += 1;
+                    assert_eq!(entry.event.payload["metadata"]["unique_id"], "uid-s3");
+                    assert_eq!(entry.event.payload["metadata"]["source"], "agent");
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                    panic!("event tap lagged by {n} messages");
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_timeout) => break,
+            }
+        }
+        assert_eq!(
+            seen, 1,
+            "a retried queued upload must re-emit exactly one ready notification"
+        );
+    }
+
+    /// 2026-12-24 review: five uploads failed first and succeeded on retry;
+    /// the files existed in storage but never reached the recording index —
+    /// the initial attempt only notifies on success and the retry success
+    /// branch did not re-emit. The marker keeps the segment's notification
+    /// snapshot; a successful retry re-emits it with the final URL.
+    #[tokio::test]
+    async fn retry_success_re_emits_the_segment_ready_notification() {
+        use axum::{Router, body::Bytes, routing::post};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("retry-notify.wav");
+        tokio::fs::write(&path, b"wav-bytes").await.expect("write");
+        let marker = crate::callrecord::upload_failed_marker_path(&path);
+        let now = chrono::Utc::now().to_rfc3339();
+        let body = serde_json::json!({
+            "time": now,
+            "address": "http://placeholder",
+            "duration_ms": 1,
+            "error": "previous failure",
+            "attempts": 1,
+            "call_id": "retry-notify-call",
+            "segment": {
+                "call_id": "retry-notify-call",
+                "session_id": "retry-notify-call",
+                "caller": "sip:1001@pbx.test",
+                "callee": "sip:customer@trunk.test",
+                "direction": "outbound",
+                "start_time": now,
+                "end_time": now,
+                "metadata": {"agent_id": "1001"},
+                "media": {
+                    "uniqueId": "uid-retry",
+                    "trackId": "segment:agent:1",
+                    "path": "retry-notify.wav",
+                    "size": 9,
+                    "extra": {"segment_type": "agent"}
+                }
+            }
+        });
+        tokio::fs::write(&marker, serde_json::to_vec_pretty(&body).unwrap())
+            .await
+            .expect("write marker");
+
+        let app = Router::new().route(
+            "/recording",
+            post(|_body: Bytes| async { axum::http::StatusCode::OK }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+        let mut event_rx = gateway.read().subscribe_events();
+        let db = trace_test_db("retry-notify-call").await;
+        let policy = RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(RecordingType::Http),
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            url: Some(format!("http://{addr}/recording")),
+            retry_interval_secs: Some(60),
+            ..Default::default()
+        };
+        let worker = RecordingRetryWorker::with_runtime(Arc::new(
+            RecordingUploadRuntime::for_policy(Some(policy)),
+        ))
+        .with_db(db.clone())
+        .with_rwi_gateway(gateway.clone());
+        worker
+            .scan_once(worker.runtime.resolve_targets().ok().flatten())
+            .await
+            .expect("scan");
+        assert!(!marker.exists(), "marker cleared after retry success");
+
+        let mut seen = 0u32;
+        let deadline = std::time::Duration::from_millis(500);
+        let start = std::time::Instant::now();
+        loop {
+            match tokio::time::timeout(deadline.saturating_sub(start.elapsed()), event_rx.recv())
+                .await
+            {
+                Ok(Ok(entry)) => {
+                    if entry.call_id != "retry-notify-call"
+                        || entry.event.event_type != "recording_metadata_available"
+                    {
+                        continue;
+                    }
+                    seen += 1;
+                    let metadata = &entry.event.payload["metadata"];
+                    assert_eq!(metadata["unique_id"], "uid-retry");
+                    assert_eq!(metadata["filename"], "retry-notify.wav");
+                    assert_eq!(metadata["source"], "agent");
+                    assert_eq!(metadata["agent_id"], "1001", "call-level extras ride along");
+                    assert!(
+                        entry.event.payload.to_string().contains(&format!("http://{addr}/recording")),
+                        "the notification must carry the final URL: {}",
+                        entry.event.payload
+                    );
+                    assert_eq!(metadata["full"], false, "one notification per segment");
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                    panic!("event tap lagged by {n} messages");
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_timeout) => break,
+            }
+        }
+        assert_eq!(
+            seen, 1,
+            "a successful retry must re-emit exactly one ready notification"
+        );
     }
 
     #[tokio::test]

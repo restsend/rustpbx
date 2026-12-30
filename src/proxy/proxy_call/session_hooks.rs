@@ -133,6 +133,14 @@ pub struct VerifiedConsultationParent {
     pub root_session_id: String,
 }
 
+/// An agent recording segment the CC hook authorized at connect. The hook
+/// also queues the same start as a command; the session consumes this marker
+/// first, at its next bridge setup — ahead of the media waits that otherwise
+/// hold the queued command past a short call's hangup — and the later
+/// duplicate command is a no-op for the same segment id.
+#[derive(Debug, Clone)]
+pub struct PendingAgentSegmentStart(pub crate::call::domain::RecordConfig);
+
 /// Lightweight context passed to every session-hook callback.
 /// All fields are cheaply cloneable.
 pub struct CallSessionContext {
@@ -370,6 +378,19 @@ pub trait CallSessionHook: Send + Sync {
     /// (e.g. 183 Session Progress with early media) and `false` for a plain
     /// 180 Ringing without SDP.
     async fn on_call_ringing(&self, _ctx: &CallSessionContext, _early_media: bool) {}
+
+    /// Called once before the first outbound INVITE of the dialplan leaves
+    /// the PBX — after authentication, routing and policy have decided the
+    /// call. A hook that owns the caller's seat reserves it here with the
+    /// same atomic primitive the inbound dispatch uses, and refuses the dial
+    /// with `(status, reason)` when the seat is taken, so the called party
+    /// never receives a call the agent cannot take. Default: allow.
+    async fn on_outbound_dial(
+        &self,
+        _ctx: &CallSessionContext,
+    ) -> Result<(), (rsipstack::sip::StatusCode, String)> {
+        Ok(())
+    }
 
     /// Called once both legs are connected (200 OK acknowledged by caller).
     async fn on_call_connected(&self, _ctx: &CallSessionContext) {}

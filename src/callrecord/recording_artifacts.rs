@@ -298,6 +298,29 @@ pub struct UploadFailedMarker {
     /// retry into the default bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// What the segment's `recording_metadata_available` needs. The initial
+    /// attempt only notifies on success, so a retried upload would otherwise
+    /// exist in storage without ever reaching the recording index
+    /// (2026-12-24: five retried uploads, index miss on all five). Absent on
+    /// markers written before the snapshot existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<SegmentReadySnapshot>,
+}
+
+/// The slice of a call record that `recording_metadata_available` of ONE
+/// segment is built from; kept with a failed-upload marker so the retry
+/// worker can re-emit the notification once the upload succeeds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentReadySnapshot {
+    pub call_id: String,
+    pub session_id: Option<String>,
+    pub caller: String,
+    pub callee: String,
+    pub direction: String,
+    pub start_time: chrono::DateTime<chrono::Utc>,
+    pub end_time: chrono::DateTime<chrono::Utc>,
+    pub metadata: Option<std::collections::HashMap<String, serde_json::Value>>,
+    pub media: crate::callrecord::CallRecordMedia,
 }
 
 fn default_attempts() -> u32 {
@@ -322,6 +345,31 @@ pub async fn write_upload_failed_marker_ex(
     call_id: Option<&str>,
     recording_source: Option<&str>,
 ) -> std::io::Result<()> {
+    write_upload_failed_marker_with_segment(
+        source,
+        address,
+        duration_ms,
+        error,
+        call_id,
+        recording_source,
+        None,
+    )
+    .await
+}
+
+/// [`write_upload_failed_marker_ex`] plus the segment's ready-notification
+/// snapshot. A rewrite without a snapshot (a retry that failed again) keeps
+/// the snapshot the first failure stored.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_upload_failed_marker_with_segment(
+    source: &Path,
+    address: &str,
+    duration_ms: u64,
+    error: &str,
+    call_id: Option<&str>,
+    recording_source: Option<&str>,
+    segment: Option<SegmentReadySnapshot>,
+) -> std::io::Result<()> {
     let path = upload_failed_marker_path(source);
     let prior = tokio::fs::read(&path)
         .await
@@ -345,6 +393,7 @@ pub async fn write_upload_failed_marker_ex(
         source: recording_source
             .map(|s| s.to_string())
             .or_else(|| prior.as_ref().and_then(|m| m.source.clone())),
+        segment: segment.or_else(|| prior.as_ref().and_then(|m| m.segment.clone())),
     };
     let body = serde_json::to_vec_pretty(&marker).unwrap_or_default();
     tokio::fs::write(path, body).await

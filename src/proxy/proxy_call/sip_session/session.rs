@@ -10027,7 +10027,29 @@ impl SipSession {
         callee_state_rx: &mut mpsc::UnboundedReceiver<DialogState>,
     ) -> Result<(), CalleeError> {
         let flow = self.context.dialplan.flow.clone();
+        // Before the first outbound INVITE leaves the PBX: the hooks may
+        // reserve the caller's seat (an agent's own outbound) and refuse the
+        // dial when it is taken — the refusal rides the ordinary dialplan
+        // failure path (final response to the caller, teardown, hooks).
+        self.admit_outbound_dial().await?;
         self.execute_flow(&flow, callee_state_rx).await
+    }
+
+    /// Ask every session hook to admit the outbound dial; the first refusal
+    /// ends the dialplan with its status.
+    async fn admit_outbound_dial(&mut self) -> Result<(), CalleeError> {
+        if self.server.session_hooks.is_empty() {
+            return Ok(());
+        }
+        let ctx = self.session_hook_ctx();
+        for hook in self.server.session_hooks.iter() {
+            hook.on_outbound_dial(&ctx)
+                .await
+                .map_err(|(status, reason)| {
+                    super::util::into_callee_err(&status, Some(reason))
+                })?;
+        }
+        Ok(())
     }
 
     /// Prepare caller media for queue/app audio playback.
@@ -16661,167 +16683,7 @@ impl SipSession {
             }
 
             CallCommand::StartRecording { config } => {
-                let result = async {
-                    // Capture is attached when the caller peer is built,
-                    // so recording can be activated on demand at any
-                    // stage (IVR node, agent connect, API command) regardless
-                    // of the routing-time recording policy.
-                    let segment_type = config
-                        .segment_type
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "segment".to_string());
-                    let segment_id = config
-                        .segment_id
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()[..8].to_string());
-                    let label = self.recording_label(config.label.as_deref(), &segment_type);
-                    // Every start is a new segment in the logical call; the
-                    // auto-generated name additionally bumps past any file
-                    // collision left by segments of other legs (transfers).
-                    self.recording_seq = self.recording_seq.saturating_add(1);
-                    let mut seq = self.recording_seq;
-                    let path = if config.path.trim().is_empty() {
-                        let mut file_session_id = self.root_session_id_str();
-                        if self.context.dialplan.extensions
-                            .get::<crate::proxy::call::TrunkReentryCorrelation>()
-                            .is_some()
-                        {
-                            file_session_id.push('_');
-                            file_session_id.push_str(&self.context.session_id);
-                        }
-                        // Separate nodes cannot detect each other's files; supplied
-                        // recording identities must also distinguish their artifacts.
-                        if let Some(id) =
-                            config.unique_id.as_ref().filter(|id| !id.trim().is_empty())
-                        {
-                            file_session_id.push('_');
-                            file_session_id.push_str(id);
-                        }
-                        let (resolved_seq, resolved_path) = crate::callrecord::segmented_wav_path(
-                            &self.recording_root_dir(),
-                            &file_session_id,
-                            seq,
-                            &label,
-                        );
-                        seq = resolved_seq;
-                        self.recording_seq = resolved_seq;
-                        resolved_path.to_string_lossy().into_owned()
-                    } else {
-                        config.path.clone()
-                    };
-                    if let Some(parent) = std::path::Path::new(&path).parent() {
-                        let _ = tokio::fs::create_dir_all(parent).await;
-                    }
-                    let notify_app = config.notify_app.unwrap_or(true);
-                    // The recorder is single-tenant: an app-driven recording
-                    // (`notify_app = true` — the flow's deliverable) must
-                    // supersede the auto full-call recorder, or it would fail
-                    // with `recording_already_active` and the message would
-                    // be lost. Stop the auto segment (compliance keeps its
-                    // portion) before starting the app's recording.
-                    if notify_app
-                        && self.active_recording.as_ref().is_some_and(|r| {
-                            !r.notify_app && r.source == crate::callrecord::RecordingSource::Full
-                        })
-                    {
-                        info!(
-                            session_id = %self.id,
-                            "App recording supersedes the auto full-call recorder"
-                        );
-                        let _ = self.stop_and_publish_recording().await;
-                    }
-                    // Honor a caller-minted id (RWI `record.start` replies with
-                    // it immediately) or mint one here for the auto paths.
-                    let unique_id = config
-                        .unique_id
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                    let profile = self
-                        .media_leg(&LegId::from("caller"))
-                        .and_then(|peer| peer.negotiated())
-                        .ok_or_else(|| anyhow!("No caller media profile for recording"))?;
-                    let option = self.recorder_option(path.clone());
-                    self.media
-                        .recording
-                        .start_recording(
-                            profile,
-                            option,
-                            config.channels.unwrap_or(2),
-                            config.mono_caller_only.unwrap_or(false),
-                            config
-                                .max_duration_secs
-                                .map(|seconds| Duration::from_secs(seconds as u64)),
-                        )
-                        .await?;
-                    self.active_recording = Some(crate::callrecord::ActiveRecording {
-                        path,
-                        segment_type: segment_type.clone(),
-                        source: crate::callrecord::RecordingSource::classify(&segment_type),
-                        segment_id,
-                        seq,
-                        label,
-                        started_at: chrono::Utc::now(),
-                        notify_app,
-                        unique_id: unique_id.clone(),
-                        discard: config.discard.unwrap_or(false),
-                        metadata: self.extensions.read()
-                            .get::<std::collections::HashMap<String, String>>()
-                            .cloned().unwrap_or_default(),
-                    });
-                    if config.beep {
-                        self.handle_play(
-                            None,
-                            crate::call::domain::MediaSource::file("beep.wav"),
-                            None,
-                        )
-                        .await?;
-                    }
-                    Ok(unique_id)
-                }
-                .await;
-                let result: anyhow::Result<String> = result;
-                match result {
-                    Ok(unique_id) => {
-                        if let Some(active) = self.active_recording.as_ref() {
-                            self.record_trace(
-                                crate::call_errors::TraceEvent::new(
-                                    crate::call_errors::TraceKind::Recording,
-                                    format!("Recording started ({})", active.segment_type),
-                                )
-                                .severity(crate::call_errors::ErrSeverity::Info)
-                                .code(crate::callrecord::recording_upload::recording_trace_codes::STARTED)
-                                .detail(serde_json::json!({
-                                    "backend": "file",
-                                    "path": active.path,
-                                    "segment_type": active.segment_type,
-                                    "unique_id": active.unique_id,
-                                })),
-                            );
-                        }
-                        CommandResult {
-                            success: true,
-                            message: None,
-                            affected_leg: None,
-                            data: Some(serde_json::json!({ "unique_id": unique_id })),
-                            failure_kind: None,
-                        }
-                    }
-                    Err(e) => {
-                        self.record_trace(
-                            crate::call_errors::TraceEvent::new(
-                                crate::call_errors::TraceKind::Error,
-                                format!("Recording failed to start: {e}"),
-                            )
-                            .severity(crate::call_errors::ErrSeverity::Warn)
-                            .code(crate::callrecord::recording_upload::recording_trace_codes::START_FAILED)
-                            .detail(serde_json::json!({ "error": e.to_string() })),
-                        );
-                        CommandResult::failure(e.to_string())
-                    }
-                }
+                self.handle_start_recording(config).await
             }
 
             CallCommand::StopRecording => match self.stop_and_publish_recording().await {
@@ -20722,7 +20584,248 @@ impl SipSession {
         }
     }
 
+    /// Command path of `StartRecording`: install the recorder (or acknowledge the
+    /// segment the connect-time early start already installed) and report.
+    async fn handle_start_recording(
+        &mut self,
+        config: crate::call::domain::RecordConfig,
+    ) -> CommandResult {
+        // The connect-time early start (`start_pending_agent_segment`)
+        // may already have installed this exact segment: the queued
+        // duplicate is a no-op, not a `recording_already_active` failure.
+        if let Some(active) = self.active_recording.as_ref()
+            && config
+                .unique_id
+                .as_deref()
+                .is_some_and(|id| id == active.unique_id)
+        {
+            debug!(
+                session_id = %self.id,
+                unique_id = %active.unique_id,
+                "Recording already active for this segment — queued duplicate ignored"
+            );
+            return CommandResult {
+                success: true,
+                message: None,
+                affected_leg: None,
+                data: Some(serde_json::json!({ "unique_id": active.unique_id })),
+                failure_kind: None,
+            };
+        }
+        let result = async {
+            // Capture is attached when the caller peer is built,
+            // so recording can be activated on demand at any
+            // stage (IVR node, agent connect, API command) regardless
+            // of the routing-time recording policy.
+            let segment_type = config
+                .segment_type
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "segment".to_string());
+            let segment_id = config
+                .segment_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()[..8].to_string());
+            let label = self.recording_label(config.label.as_deref(), &segment_type);
+            // Every start is a new segment in the logical call; the
+            // auto-generated name additionally bumps past any file
+            // collision left by segments of other legs (transfers).
+            self.recording_seq = self.recording_seq.saturating_add(1);
+            let mut seq = self.recording_seq;
+            let path = if config.path.trim().is_empty() {
+                let mut file_session_id = self.root_session_id_str();
+                if self.context.dialplan.extensions
+                    .get::<crate::proxy::call::TrunkReentryCorrelation>()
+                    .is_some()
+                {
+                    file_session_id.push('_');
+                    file_session_id.push_str(&self.context.session_id);
+                }
+                // Separate nodes cannot detect each other's files; supplied
+                // recording identities must also distinguish their artifacts.
+                if let Some(id) =
+                    config.unique_id.as_ref().filter(|id| !id.trim().is_empty())
+                {
+                    file_session_id.push('_');
+                    file_session_id.push_str(id);
+                }
+                let (resolved_seq, resolved_path) = crate::callrecord::segmented_wav_path(
+                    &self.recording_root_dir(),
+                    &file_session_id,
+                    seq,
+                    &label,
+                );
+                seq = resolved_seq;
+                self.recording_seq = resolved_seq;
+                resolved_path.to_string_lossy().into_owned()
+            } else {
+                config.path.clone()
+            };
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            let notify_app = config.notify_app.unwrap_or(true);
+            // The recorder is single-tenant: an app-driven recording
+            // (`notify_app = true` — the flow's deliverable) must
+            // supersede the auto full-call recorder, or it would fail
+            // with `recording_already_active` and the message would
+            // be lost. Stop the auto segment (compliance keeps its
+            // portion) before starting the app's recording.
+            if notify_app
+                && self.active_recording.as_ref().is_some_and(|r| {
+                    !r.notify_app && r.source == crate::callrecord::RecordingSource::Full
+                })
+            {
+                info!(
+                    session_id = %self.id,
+                    "App recording supersedes the auto full-call recorder"
+                );
+                let _ = self.stop_and_publish_recording().await;
+            }
+            // Honor a caller-minted id (RWI `record.start` replies with
+            // it immediately) or mint one here for the auto paths.
+            let unique_id = config
+                .unique_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let profile = self
+                .media_leg(&LegId::from("caller"))
+                .and_then(|peer| peer.negotiated())
+                .ok_or_else(|| anyhow!("No caller media profile for recording"))?;
+            let option = self.recorder_option(path.clone());
+            self.media
+                .recording
+                .start_recording(
+                    profile,
+                    option,
+                    config.channels.unwrap_or(2),
+                    config.mono_caller_only.unwrap_or(false),
+                    config
+                        .max_duration_secs
+                        .map(|seconds| Duration::from_secs(seconds as u64)),
+                )
+                .await?;
+            self.active_recording = Some(crate::callrecord::ActiveRecording {
+                path,
+                segment_type: segment_type.clone(),
+                source: crate::callrecord::RecordingSource::classify(&segment_type),
+                segment_id,
+                seq,
+                label,
+                started_at: chrono::Utc::now(),
+                notify_app,
+                unique_id: unique_id.clone(),
+                discard: config.discard.unwrap_or(false),
+                metadata: self.extensions.read()
+                    .get::<std::collections::HashMap<String, String>>()
+                    .cloned().unwrap_or_default(),
+            });
+            if config.beep {
+                self.handle_play(
+                    None,
+                    crate::call::domain::MediaSource::file("beep.wav"),
+                    None,
+                )
+                .await?;
+            }
+            Ok(unique_id)
+        }
+        .await;
+        let result: anyhow::Result<String> = result;
+        match result {
+            Ok(unique_id) => {
+                if let Some(active) = self.active_recording.as_ref() {
+                    self.record_trace(
+                        crate::call_errors::TraceEvent::new(
+                            crate::call_errors::TraceKind::Recording,
+                            format!("Recording started ({})", active.segment_type),
+                        )
+                        .severity(crate::call_errors::ErrSeverity::Info)
+                        .code(crate::callrecord::recording_upload::recording_trace_codes::STARTED)
+                        .detail(serde_json::json!({
+                            "backend": "file",
+                            "path": active.path,
+                            "segment_type": active.segment_type,
+                            "unique_id": active.unique_id,
+                        })),
+                    );
+                }
+                CommandResult {
+                    success: true,
+                    message: None,
+                    affected_leg: None,
+                    data: Some(serde_json::json!({ "unique_id": unique_id })),
+                    failure_kind: None,
+                }
+            }
+            Err(e) => {
+                self.record_trace(
+                    crate::call_errors::TraceEvent::new(
+                        crate::call_errors::TraceKind::Error,
+                        format!("Recording failed to start: {e}"),
+                    )
+                    .severity(crate::call_errors::ErrSeverity::Warn)
+                    .code(crate::callrecord::recording_upload::recording_trace_codes::START_FAILED)
+                    .detail(serde_json::json!({ "error": e.to_string() })),
+                );
+                CommandResult::failure(e.to_string())
+            }
+        }
+    }
+
+    /// Install an agent recording segment the CC hook authorized at connect
+    /// (`PendingAgentSegmentStart`). Called at bridge setup on purpose: the
+    /// media selection below routinely waits hundreds of milliseconds to
+    /// seconds on WebRTC legs, and the queued `StartRecording` command only
+    /// runs after it — for a short call, after the hangup (44-byte WAV; the
+    /// 2026-12-24..29 "late recorder" class). The recorder only needs the
+    /// caller capture, so it starts as soon as that capture exists; the
+    /// queued command later finds the same segment id and is a no-op.
+    ///
+    /// The gate mirrors the queued command's path, so the early start never
+    /// adds a trace the queued one would not have left: without a caller
+    /// capture (a bypassed call never has one; ICE/DTLS still pending) nothing
+    /// is attempted and the marker is kept for the next bridge setup — the
+    /// bridge itself is deferred on the same condition.
+    pub(crate) async fn start_pending_agent_segment(&mut self) {
+        if self
+            .extensions
+            .read()
+            .get::<crate::proxy::proxy_call::session_hooks::PendingAgentSegmentStart>()
+            .is_none()
+        {
+            return;
+        }
+        if self
+            .media_leg(&LegId::from("caller"))
+            .and_then(|peer| peer.negotiated())
+            .is_none()
+        {
+            return;
+        }
+        let Some(config) = self
+            .extensions
+            .write()
+            .remove::<crate::proxy::proxy_call::session_hooks::PendingAgentSegmentStart>()
+            .map(|marker| marker.0)
+        else {
+            return;
+        };
+        let result = self.handle_start_recording(config).await;
+        if !result.success {
+            warn!(
+                session_id = %self.id,
+                error = ?result.message,
+                "Agent segment authorized at connect failed to start at bridge setup"
+            );
+        }
+    }
+
     pub(crate) async fn setup_bridge(&mut self, leg_a: LegId, leg_b: LegId) -> bool {
+        // Before anything below can wait on media.
+        self.start_pending_agent_segment().await;
         if leg_a == leg_b || !self.legs.contains_key(&leg_a) || !self.legs.contains_key(&leg_b) {
             return false;
         }

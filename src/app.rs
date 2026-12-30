@@ -795,6 +795,12 @@ impl AppStateBuilder {
             let worker = RecordingRetryWorker::with_runtime(recording_upload_runtime.clone())
                 .with_cipher(Some(cipher.cdr.clone()))
                 .with_db(db_conn.clone());
+            // A retried upload re-emits its segment's ready notification
+            // through the same gateway the initial attempt used.
+            let worker = match core.rwi_gateway.clone() {
+                Some(gateway) => worker.with_rwi_gateway(gateway),
+                None => worker,
+            };
             crate::utils::spawn(async move {
                 worker.serve().await;
             });

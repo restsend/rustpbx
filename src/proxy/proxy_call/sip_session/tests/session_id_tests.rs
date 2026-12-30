@@ -72,7 +72,15 @@ async fn attended_commit_on_home_dialog_reports_the_retained_agent_once() {
                 assert_eq!(status, StatusCode::Conflict);
             }
         } else {
-            assert!(response.is_none(), "plain talk cannot produce a PBX commit acknowledgement");
+            // Plain talk is not a commit. It is answered as an ordinary
+            // in-dialog marker UPDATE — confirmed by the PBX itself when no
+            // relay target exists, so the chairman's device never waits out
+            // the transaction timer — never as a Conflict, and it never
+            // publishes the retained event (asserted below).
+            let rsipstack::dialog::dialog::TransactionCommand::Respond { status, headers, .. } =
+                response.expect("a marker UPDATE gets a final response even without a relay target");
+            assert_eq!(status, StatusCode::OK);
+            assert!(headers.unwrap_or_default().is_empty());
         }
         let retained = events.try_recv().ok().map(|entry| entry.event);
         assert_eq!(retained.is_some(), expected, "commit root: {root:?}");

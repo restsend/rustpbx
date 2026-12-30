@@ -505,6 +505,9 @@ recording counter and `label` resolves from the explicit `label` param → the
 answering agent id → the current IVR name → `segment_type`. When the
 recording finishes (explicit stop or call hangup) the owner receives
 `record_stopped`, and the CDR carries the recording file (→ `recording_url`).
+A `record.start` whose `unique_id` names the segment that is already active
+succeeds without starting anything: a duplicate start is idempotent, not a
+failure.
 With `[recording]` enabled, `recording_metadata_available` is also emitted —
 exactly one per recording artifact (one per segmented file; one for the
 whole-call SipFlow artifact). There is no call-level summary event;
