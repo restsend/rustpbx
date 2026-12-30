@@ -87,6 +87,9 @@ enum MixerCommand {
     Remove(LegId),
     SetMuted { leg_id: LegId, muted: bool },
     SetGain { src: LegId, dst: LegId, gain: f32 },
+    /// Drop every route gain whose source is `src` (restores the default
+    /// fully-audible mix for that participant's uplink).
+    ClearRoutesFrom(LegId),
 }
 
 type MixerRequest = (MixerCommand, Option<oneshot::Sender<Result<()>>>);
@@ -191,6 +194,14 @@ impl ConferenceAudioMixer {
             src: src.clone(), dst: dst.clone(), gain,
         }).await {
             debug!(conf_id = %self.conf_id, %error, "Could not set conference route gain");
+        }
+    }
+
+    /// Clear every route gain originating from `src` so its uplink is heard
+    /// by all other participants again (whisper → barge upgrade).
+    pub async fn clear_route_gains_from(&self, src: &LegId) {
+        if let Err(error) = self.send_command(MixerCommand::ClearRoutesFrom(src.clone())).await {
+            debug!(conf_id = %self.conf_id, %error, "Could not clear conference route gains");
         }
     }
 
@@ -314,6 +325,11 @@ impl ConferenceAudioMixer {
                             } else {
                                 route_gains.insert((src, dst), gain);
                             }
+                            Ok(())
+                        }
+                        MixerCommand::ClearRoutesFrom(src) => {
+                            info!(%conf_id, %src, "Route gains cleared for source");
+                            route_gains.retain(|(route_src, _), _| route_src != &src);
                             Ok(())
                         }
                     };
@@ -1546,6 +1562,61 @@ mod tests {
 
         assert!(rx_cust.try_recv().is_ok(), "Customer should hear agent");
         assert!(rx_sup.try_recv().is_ok(), "Supervisor should hear agent");
+
+        mixer.stop().await;
+    }
+
+    /// Whisper → barge upgrade: clearing a source's route gains must restore
+    /// its uplink to every listener (the supervisor becomes audible to the
+    /// customer again after `supervisor.barge`).
+    #[tokio::test]
+    async fn test_clear_routes_from_restores_full_mix() {
+        let mixer = ConferenceAudioMixer::new("test-clear-routes".to_string(), 8000);
+        mixer.start();
+
+        let customer = LegId::new("customer");
+        let supervisor = LegId::new("supervisor");
+
+        let (_tx_cust, mut rx_cust) = mixer
+            .add_participant(customer.clone(), CodecType::PCMU)
+            .await
+            .unwrap();
+        let (tx_sup, mut rx_sup) = mixer
+            .add_participant(supervisor.clone(), CodecType::PCMU)
+            .await
+            .unwrap();
+
+        // Whisper isolation: the customer must not hear the supervisor.
+        mixer.set_route_gain(&supervisor, &customer, 0.0).await;
+        tx_sup
+            .send(AudioFrame::new(vec![5000i16; 160], 8000))
+            .await
+            .unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(30)).await;
+        if let Ok(frame) = rx_cust.try_recv() {
+            let has_supervisor_audio = frame.samples.iter().any(|&s| s.abs() > 100);
+            assert!(
+                !has_supervisor_audio,
+                "customer must not hear supervisor while the route is isolated"
+            );
+        }
+
+        // Barge: clear the isolation — the supervisor is audible again.
+        mixer.clear_route_gains_from(&supervisor).await;
+        tx_sup
+            .send(AudioFrame::new(vec![5000i16; 160], 8000))
+            .await
+            .unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(30)).await;
+        let frame = rx_cust
+            .try_recv()
+            .expect("customer must receive the mixed frame after barge");
+        assert!(
+            frame.samples.iter().any(|&s| s.abs() > 100),
+            "customer must hear the supervisor once the route is restored"
+        );
+        // The supervisor still does not hear itself.
+        assert_silent_or_empty(&mut rx_sup);
 
         mixer.stop().await;
     }

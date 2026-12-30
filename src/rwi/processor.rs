@@ -455,7 +455,11 @@ impl RwiCommandProcessor {
             } => {
                 self.get_handle(supervisor_call_id).await?;
                 self.get_handle(target_call_id).await?;
-                if !agent_leg.is_empty() {
+                // `agent_leg` is a leg NAME inside the target session
+                // ("caller"/"callee"), not a call id — validating it against
+                // the registry would reject every whisper that names a leg.
+                // Legacy call-id values are still checked.
+                if !agent_leg.is_empty() && !matches!(agent_leg.as_str(), "caller" | "callee") {
                     self.get_handle(agent_leg).await?;
                 }
                 return self
@@ -469,7 +473,7 @@ impl RwiCommandProcessor {
             } => {
                 self.get_handle(supervisor_call_id).await?;
                 self.get_handle(target_call_id).await?;
-                if !agent_leg.is_empty() {
+                if !agent_leg.is_empty() && !matches!(agent_leg.as_str(), "caller" | "callee") {
                     self.get_handle(agent_leg).await?;
                 }
                 return self
@@ -3881,10 +3885,16 @@ impl RwiCommandProcessor {
     /// Shared driver for supervisor listen/whisper/barge/takeover: dispatch the
     /// mode command to the target session and fan the "started" event out to
     /// the supervisor, target, and (optionally) agent-owner sessions.
+    ///
+    /// Barge/whisper/takeover carry an execution receipt, so a failure inside
+    /// the target session surfaces as a failed command response instead of a
+    /// "started" event with no media change (the old fire-and-forget behavior
+    /// reported success while the session-level leg lookup was still failing,
+    /// or — for takeover — while the agent kick had been silently skipped).
     async fn start_supervisor_mode<E>(
         &self,
         action: &str,
-        command: CallCommand,
+        mut command: CallCommand,
         event: E,
         supervisor_call_id: &str,
         target_call_id: &str,
@@ -3902,8 +3912,46 @@ impl RwiCommandProcessor {
             target_call_id
         );
 
-        if let Ok(handle) = self.get_handle(target_call_id).await {
-            let _ = handle.send_command(command);
+        let handle = self.get_handle(target_call_id).await?;
+        // Barge/whisper/takeover have a receipt slot; listen keeps its
+        // verified fire-and-forget semantics (it only bridges legs, has no
+        // kick step, and its media-level e2e covers the success path).
+        let receipt = match &mut command {
+            CallCommand::SupervisorBarge { reply, .. }
+            | CallCommand::SupervisorWhisper { reply, .. }
+            | CallCommand::SupervisorTakeover { reply, .. } => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                *reply = Some(tx);
+                Some(rx)
+            }
+            _ => None,
+        };
+        handle.send_command(command).map_err(|error| {
+            CommandError::CommandFailed(format!(
+                "failed to dispatch supervisor {action} to the target session: {error}"
+            ))
+        })?;
+        if let Some(receipt) = receipt {
+            // The session applies the mode change (bridges + supervisor join)
+            // inline in its command loop; five seconds covers bridge setup
+            // with ample headroom.
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), receipt)
+                .await
+                .map_err(|_| {
+                    CommandError::Timeout(format!(
+                        "supervisor {action} timed out waiting for the target session"
+                    ))
+                })?
+                .map_err(|_| {
+                    CommandError::CommandFailed(format!(
+                        "target session dropped the supervisor {action} command"
+                    ))
+                })?;
+            if !result.success {
+                return Err(CommandError::CommandFailed(result.message.unwrap_or_else(
+                    || format!("supervisor {action} failed in the target session"),
+                )));
+            }
         }
 
         info!(
@@ -3984,7 +4032,13 @@ impl RwiCommandProcessor {
             CallCommand::SupervisorWhisper {
                 supervisor_leg: LegId::new(supervisor_call_id),
                 target_leg: LegId::new(target_call_id),
-                supervisor_session_id: None,
+                // Cross-session: the supervisor leg lives in the supervisor's
+                // own session — mirror listen so the target session routes
+                // the join through the conference instead of failing the
+                // supervisor's session id against its caller/callee legs.
+                supervisor_session_id: Some(supervisor_call_id.to_string()),
+                agent_leg: (!agent_leg.is_empty()).then(|| agent_leg.to_string()),
+                reply: None,
             },
             crate::rwi::SupervisorWhisperStarted {
                 supervisor_call_id: supervisor_call_id.to_string(),
@@ -4008,7 +4062,9 @@ impl RwiCommandProcessor {
             CallCommand::SupervisorBarge {
                 supervisor_leg: LegId::new(supervisor_call_id),
                 target_leg: LegId::new(target_call_id),
-                supervisor_session_id: None,
+                // Cross-session: mirror listen/whisper (see above).
+                supervisor_session_id: Some(supervisor_call_id.to_string()),
+                reply: None,
             },
             crate::rwi::SupervisorBargeStarted {
                 supervisor_call_id: supervisor_call_id.to_string(),
@@ -4032,6 +4088,7 @@ impl RwiCommandProcessor {
                 supervisor_leg: LegId::new(supervisor_call_id),
                 target_leg: LegId::new(target_call_id),
                 supervisor_session_id: Some(supervisor_call_id.to_string()),
+                reply: None,
             },
             crate::rwi::SupervisorTakeoverStarted {
                 supervisor_call_id: supervisor_call_id.to_string(),
