@@ -444,6 +444,18 @@ impl crate::call::runtime::SessionRegistry for CachingSessionRegistry {
         owner
     }
 
+    fn invalidate_cached_route(&self, call_id: &str, before: Instant) -> bool {
+        let mut entries = self.entries.lock();
+        if entries
+            .get(call_id)
+            .is_some_and(|row| row.cached_at < before)
+        {
+            entries.remove(call_id);
+            return true;
+        }
+        false
+    }
+
     async fn lookup(&self, call_id: &str) -> Option<SessionInfo> {
         self.inner.lookup(call_id).await
     }
@@ -515,6 +527,10 @@ pub trait OwnerRoutedOp {
     fn method(&self) -> reqwest::Method {
         reqwest::Method::POST
     }
+    /// A read may follow a confirmed change of owner once. Never replay a write.
+    fn retry_on_owner_change(&self) -> bool {
+        false
+    }
     /// Wire body for the terminal endpoint.
     fn body(&self, session_id: &str) -> serde_json::Value;
 }
@@ -527,6 +543,10 @@ pub enum UserdataOp {
 }
 
 impl OwnerRoutedOp for UserdataOp {
+    fn retry_on_owner_change(&self) -> bool {
+        matches!(self, Self::Get)
+    }
+
     fn relative_path(&self, _session_id: &str) -> String {
         match self {
             UserdataOp::Set(_) => "cluster/set_userdata".to_string(),
@@ -651,6 +671,7 @@ pub async fn routed_op_on_owner(
     // all bounded by it — a per-request budget let the fan-out chain a
     // second full wait behind the first, landing outside the caller's own
     // timeout (perf review A060/A062).
+    let lookup_started = Instant::now();
     let deadline = tokio::time::Instant::now() + forward_timeout;
     let remaining = move || {
         let now = tokio::time::Instant::now();
@@ -731,38 +752,46 @@ pub async fn routed_op_on_owner(
             let method = op.method();
             let has_body = method != reqwest::Method::GET;
 
-            // 1. Targeted single-cast to the owning node — under the route's
-            //    remaining budget. ANY answer — a 404 included — is final:
-            //    the registry named this node as the owner, and in a cluster
-            //    where calls never migrate its "not found" means the call
-            //    does not exist. The old behavior let a 404 fall through to
-            //    the fan-out below, so exactly the requests callers make
-            //    while a call is ending paid a full peer-probing round
-            //    behind the caller's own timeout.
+            // A 404 never triggers fan-out. A reused id can have a new owner
+            // while the previous registration still lives in the read cache.
             let cast_peer = peer_for_node_id(peers, &owner);
             if let Some(peer) = &cast_peer {
-                let url = format!(
-                    "{}/{}",
-                    peer_ami_base(peer, ami_path),
-                    op.relative_path(&forward_id)
-                );
-                let body = op.body(&forward_id);
-                let started = std::time::Instant::now();
-                if let Some((status, resp)) = forward_json_with_timeout(
-                    client,
-                    &url,
-                    method.clone(),
-                    has_body.then_some(&body),
-                    remaining(),
-                )
-                .await
-                {
+                let send = async |peer: &ClusterPeer| {
+                    let url = format!("{}/{}", peer_ami_base(peer, ami_path), op.relative_path(&forward_id));
+                    let body = op.body(&forward_id);
+                    forward_json_with_timeout(client, &url, method.clone(), has_body.then_some(&body), remaining()).await
+                };
+                let started = Instant::now();
+                if let Some((status, resp)) = send(peer).await {
                     metrics::histogram!(
                         "cluster_forward_single_cast_latency_secs",
                         "op" => op.relative_path(""),
                     )
                     .record(started.elapsed().as_secs_f64());
                     if status == reqwest::StatusCode::NOT_FOUND {
+                        if op.retry_on_owner_change()
+                            && registry.invalidate_cached_route(session_id, lookup_started)
+                        {
+                            let fresh = match tokio::time::timeout_at(deadline, registry.lookup_checked(session_id)).await {
+                                Ok(Ok(row)) => row,
+                                Ok(Err(err)) => return OwnerOpOutcome::RegistryUnavailable(err.to_string()),
+                                Err(_) => return OwnerOpOutcome::OwnerUnreachable,
+                            };
+                            if let Some(row) = fresh
+                                && row.canonical_session_id() == forward_id
+                                && row.node_id != owner
+                            {
+                                if self_node_id == Some(row.node_id.as_str()) {
+                                    return OwnerOpOutcome::ApplyLocally;
+                                }
+                                if let Some(next) = peer_for_node_id(peers, &row.node_id)
+                                    && let Some((status, body)) = send(next).await
+                                {
+                                    return OwnerOpOutcome::Applied(status, body);
+                                }
+                                return OwnerOpOutcome::OwnerUnreachable;
+                            }
+                        }
                         metrics::counter!("cluster_forward_owner_404_final_total").increment(1);
                     }
                     return OwnerOpOutcome::Applied(status, resp);
@@ -1802,6 +1831,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cached_404_rechecks_owner_before_reading_again() {
+        use crate::call::runtime::{MemorySessionRegistry, SessionInfo};
+        let (old, _old_rx, old_hits) = spawn_peer(axum::http::StatusCode::NOT_FOUND).await;
+        let (new, _new_rx, new_hits) = spawn_peer(axum::http::StatusCode::OK).await;
+        let raw: SessionRegistryRef =
+            MemorySessionRegistry::new("local", Duration::from_secs(60), Duration::from_secs(3600));
+        let cache = CachingSessionRegistry::new(raw.clone(), Duration::from_secs(5), 8);
+        let row =
+            |peer: &ClusterPeer| SessionInfo::new("id", format!("{}:{}", peer.addr, peer.sip_port));
+        raw.register(&row(&old)).await.unwrap();
+        cache.lookup_checked("id").await.unwrap().unwrap();
+        raw.unregister(&row(&old)).await.unwrap();
+        raw.register(&row(&new)).await.unwrap();
+        let outcome = routed_op_on_owner(
+            &cache,
+            &[old, new],
+            None,
+            "",
+            &reqwest::Client::new(),
+            "id",
+            &UserdataOp::Get,
+            USERDATA_FORWARD_TIMEOUT,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            OwnerOpOutcome::Applied(reqwest::StatusCode::OK, _)
+        ));
+        assert_eq!((count(&old_hits), count(&new_hits)), (1, 1));
+    }
+
     /// The cache expires at the TTL: after it lapses the next op reads the
     /// registry again (bounded staleness, never indefinite).
     #[tokio::test]
@@ -1895,7 +1956,7 @@ mod tests {
 
     /// A cached entry whose owner has since ended the call meets the
     /// owner-404-is-final contract: the forward returns 404 fast — no
-    /// fan-out, no registry re-read needed for correctness.
+    /// fan-out, one recheck only for a cached hit.
     #[tokio::test]
     async fn forward_registry_stale_entry_meets_the_owner_404_final() {
         let (owner_peer, _rx, owner_hits) = spawn_peer(axum::http::StatusCode::NOT_FOUND).await;
@@ -1925,7 +1986,7 @@ mod tests {
         }
         assert_eq!(count(&owner_hits), 2);
         assert_eq!(count(&bystander_hits), 0);
-        assert_eq!(count(&reads), 1, "the second op rides the cache");
+        assert_eq!(count(&reads), 2, "only a cached 404 rechecks the registry");
     }
 
     /// Invariant 2: registry resolves the owner to THIS node → ApplyLocally,

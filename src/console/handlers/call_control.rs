@@ -712,8 +712,8 @@ fn get_call_userdata_local(state: &Arc<ConsoleState>, session_id: &str) -> Respo
             .into_response();
     };
 
-    let data = gateway.read().get_user_data(&session_id.to_string());
-    Json(json!({ "data": serde_json::Value::Object(data) })).into_response()
+    let (status, body) = crate::handler::ami::apply_userdata_get_local(gateway, session_id);
+    (status, Json(body)).into_response()
 }
 
 /// Cluster peers configured on this node, if clustering is enabled.
@@ -870,14 +870,17 @@ mod tests {
     /// row 3). The op routes to the registry-named owner instead.
     #[tokio::test]
     async fn userdata_ops_for_an_adopted_leg_route_to_the_owner_node() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let owner = Router::new().fallback(|| async { Json(json!({"data": {"owner": true}})) });
+        tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
         let app = crate::app::AppStateBuilder::new().with_config(crate::config::Config {
             database_url: "sqlite::memory:".into(),
             cluster: Some(crate::config::ClusterConfig {
-                // Unbound loopback ports: connection refused, never a hang.
                 peers: vec![crate::config::ClusterPeer {
                     addr: "127.0.0.1".to_string(),
                     sip_port: 1,
-                    ami_port: 1,
+                    ami_port: port,
                 }],
                 session_registry_backend: "memory".into(),
                 ..Default::default()
@@ -909,6 +912,8 @@ mod tests {
                 ..Default::default()
             },
         );
+        let local = get_call_userdata_local(&state, ROOT).status();
+        let terminal = crate::handler::ami::apply_userdata_get_local(gateway, ROOT).0;
         // The shared registry names the PEER as the root's owner.
         server
             .session_registry
@@ -922,6 +927,26 @@ mod tests {
         assert!(
             !matches!(route, UserdataRoute::Local),
             "an adopted leg must not answer root-keyed userdata ops locally"
+        );
+        let processor = crate::rwi::processor::RwiCommandProcessor::new(
+            server.active_call_registry.clone(),
+            gateway.clone(),
+            server.conference_manager.clone(),
+        )
+        .with_sip_server(server.clone());
+        let result = processor
+            .process_command(crate::rwi::session::RwiCommandPayload::GetUserData {
+                call_id: ROOT.into(),
+            })
+            .await;
+        assert!(
+            matches!(&result, Ok(crate::rwi::processor::CommandResult::UserData { user_data })
+            if user_data["owner"] == true),
+            "{result:?}, local={local}, terminal={terminal}"
+        );
+        assert_eq!(
+            (local, terminal),
+            (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND)
         );
         app.token().cancel();
     }

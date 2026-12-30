@@ -262,6 +262,35 @@ impl RwiCommandProcessor {
         &self,
         command: RwiCommandPayload,
     ) -> Result<CommandResult, CommandError> {
+        // An adopted leg owns its handle, but the root owns its userdata.
+        // Only the ingress may forward. A terminal must never route again.
+        if let RwiCommandPayload::GetUserData { call_id } = &command
+            && self
+                .gateway
+                .read()
+                .meta_store
+                .get_sync(call_id)
+                .is_some_and(|meta| meta.is_adopted_root_key(call_id))
+        {
+            return match self
+                .route_to_owner(call_id, &crate::proxy::cluster_forward::UserdataOp::Get)
+                .await?
+            {
+                RoutedOutcome::Forwarded(reqwest::StatusCode::OK, body) => {
+                    Ok(CommandResult::UserData {
+                        user_data: body.get("data").cloned().ok_or_else(|| {
+                            CommandError::CommandFailed("missing owner userdata".into())
+                        })?,
+                    })
+                }
+                RoutedOutcome::Forwarded(reqwest::StatusCode::NOT_FOUND, _) => {
+                    Err(CommandError::CallNotFound(call_id.clone()))
+                }
+                _ => Err(CommandError::CommandFailed(format!(
+                    "cannot read userdata from owner of '{call_id}'"
+                ))),
+            };
+        }
         // Owner routing: a session-scoped command for a call hosted on a peer
         // must execute THERE.  Loop-safe — the terminal endpoint runs
         // `process_command_local`, which contains no routing code and never
@@ -2270,11 +2299,7 @@ impl RwiCommandProcessor {
         call_id: &str,
         op: &impl crate::proxy::cluster_forward::OwnerRoutedOp,
     ) -> Result<RoutedOutcome, CommandError> {
-        let hosted_locally = self.call_registry.get_handle(call_id).is_some();
         let cluster_server = self.sip_server.as_ref().filter(|s| !s.cluster_peers.is_empty());
-        if hosted_locally {
-            return Ok(RoutedOutcome::Local);
-        }
         let Some(server) = cluster_server else {
             // Single node (or no server context, e.g. unit tests): the local
             // apply is the only truth.
@@ -2315,56 +2340,12 @@ impl RwiCommandProcessor {
         }
     }
 
-    /// Local (non-forwarded) userdata op — the previous inline behavior.
-    ///
-    /// An ADOPTED leg hosting the root's id must NOT serve root-keyed
-    /// userdata from the leg's private snapshot (review: a GET must return
-    /// the MAIN call's object, not the agent-side view) — the op routes to
-    /// the owner like the REST handler does. Without a cluster route the
-    /// command fails closed with a clear error instead of answering
-    /// agent-side data. Commands other than userdata keep their local
-    /// semantics: for them the leg IS the live session.
+    /// Terminal operations must never forward or expose an adopted leg's private snapshot.
     async fn userdata_op_local(
         &self,
         call_id: &str,
         op: crate::proxy::cluster_forward::UserdataOp,
     ) -> Result<CommandResult, CommandError> {
-        // An ADOPTED leg hosting the root's id serves the leg's private
-        // snapshot through the resolution order — never the root's object.
-        // Route to the owner (whose registry row the §3 ownership fix keeps
-        // intact); fail closed when no cluster route exists.
-        if self
-            .gateway
-            .read()
-            .meta_store
-            .get_sync(call_id)
-            .is_some_and(|meta| meta.is_adopted_root_key(call_id))
-        {
-            match self.route_to_owner(call_id, &op).await? {
-                RoutedOutcome::Local => {
-                    return Err(CommandError::CommandFailed(format!(
-                        "call '{call_id}' resolves to this node only through an adopted leg; \
-                         its userdata lives on the owner node"
-                    )));
-                }
-                RoutedOutcome::Forwarded(status, body) => {
-                    return match status {
-                        reqwest::StatusCode::OK => Ok(CommandResult::UserData {
-                            user_data: body
-                                .get("data")
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Object(Default::default())),
-                        }),
-                        reqwest::StatusCode::NOT_FOUND => {
-                            Err(CommandError::CallNotFound(call_id.to_string()))
-                        }
-                        other => Err(CommandError::CommandFailed(format!(
-                            "owner returned {other}"
-                        ))),
-                    };
-                }
-            }
-        }
         match op {
             crate::proxy::cluster_forward::UserdataOp::Set(data) => {
                 let Some(map) = data.as_object().cloned() else {
@@ -2396,6 +2377,9 @@ impl RwiCommandProcessor {
             }
             crate::proxy::cluster_forward::UserdataOp::Get => {
                 let gw = self.gateway.read();
+                if gw.meta_store.get_sync(call_id).is_some_and(|meta| meta.is_adopted_root_key(call_id)) {
+                    return Err(CommandError::CallNotFound(call_id.to_string()));
+                }
                 let user_data = gw.get_user_data(&call_id.to_string());
                 Ok(CommandResult::UserData {
                     user_data: serde_json::Value::Object(user_data),

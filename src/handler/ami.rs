@@ -2744,7 +2744,11 @@ pub fn apply_userdata_get_local(
     session_id: &str,
 ) -> (StatusCode, serde_json::Value) {
     let gateway = gateway.read();
-    if !gateway.meta_store.contains_key(session_id) {
+    if !gateway
+        .meta_store
+        .get_sync(session_id)
+        .is_some_and(|meta| !meta.is_adopted_root_key(session_id))
+    {
         return (
             StatusCode::NOT_FOUND,
             serde_json::json!({ "message": "Call not found" }),

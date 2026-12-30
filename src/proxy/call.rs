@@ -872,7 +872,7 @@ impl CallModule {
                 .await
             {
                 Ok(Some(user)) => (true, user.display_name),
-                Ok(None) => {
+                Ok(None) | Err(crate::proxy::auth::AuthError::NotFound) => {
                     let in_cluster = matches!(
                         self.inner.server.locator.lookup(&callee_uri).await,
                         Ok(locs) if !locs.is_empty()
@@ -6939,6 +6939,62 @@ mod tests {
             let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
             let caller = SipUser::try_from(&tx).unwrap();
             let plan = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Outbound);
+        }
+
+        // The HTTP backend represents an absent extension as AuthError::NotFound.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+                if uri
+                    .query()
+                    .unwrap_or_default()
+                    .starts_with("username=900001&")
+                {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({"username": "900001"})),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::json!({"reason":"not_found"})),
+                    )
+                }
+            });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let backend = crate::proxy::user_http::HttpUserBackend::new(
+                &url,
+                &None,
+                &None,
+                &None,
+                &None,
+                &None,
+                &None,
+                &None,
+                &None,
+                &Some(0),
+                &None,
+            );
+            let mut cfg = (*server_ref.proxy_config.load_full()).clone();
+            cfg.udp_port = portpicker::pick_unused_port();
+            let cfg = Arc::new(cfg);
+            let http = SipServerBuilder::new(cfg.clone())
+                .with_user_backend(Box::new(backend))
+                .build()
+                .await
+                .unwrap();
+            let http_module = CallModule::new(cfg, http.inner.clone());
+            let cookie = trunk_cookie();
+            cookie.insert_extension(crate::call::cookie::AuthenticatedSipUser);
+            let req = make_invite("900001", "phone.lan", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = http_module
+                .build_dialplan(&mut tx, cookie, &caller)
+                .await
+                .unwrap();
             assert_eq!(plan.direction, DialDirection::Outbound);
         }
 
