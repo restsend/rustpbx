@@ -230,6 +230,11 @@ pub trait SessionRegistry: Send + Sync + 'static {
         Ok(self.lookup_owner(call_id).await)
     }
 
+    /// Discard a cached route that predated this lookup. Direct registries have no stale route.
+    fn invalidate_cached_route(&self, _call_id: &str, _before: std::time::Instant) -> bool {
+        false
+    }
+
     /// Full session info for `call_id`.
     async fn lookup(&self, call_id: &str) -> Option<SessionInfo>;
 
