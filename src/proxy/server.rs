@@ -269,6 +269,10 @@ pub struct SipServerBuilder {
     call_router: Option<Box<dyn CallRouter>>,
     module_fns: HashMap<String, FnCreateProxyModule>,
     locator: Option<Box<dyn Locator>>,
+    /// Externally-provided session registry (embedder backend, e.g. an
+    /// embedder-provided registry implementation). Takes precedence over the
+    /// `[cluster].session_registry_backend` selection when set.
+    session_registry: Option<crate::call::runtime::SessionRegistryRef>,
     callrecord_sender: Option<Arc<arc_swap::ArcSwapOption<CallRecordSender>>>,
     callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     message_inspectors: Vec<Box<dyn MessageInspector>>,
@@ -340,6 +344,7 @@ impl SipServerBuilder {
             call_router: None,
             module_fns: HashMap::new(),
             locator: None,
+            session_registry: None,
             callrecord_sender: None,
             callrecord_overflow: None,
             message_inspectors: Vec::new(),
@@ -493,6 +498,21 @@ impl SipServerBuilder {
 
     pub fn with_locator(mut self, locator: Box<dyn Locator>) -> Self {
         self.locator = Some(locator);
+        self
+    }
+
+    /// Inject an externally-provided session registry (embedder backend,
+    /// e.g. an embedder-provided backend). Takes precedence over the
+    /// `[cluster].session_registry_backend` selection and works with or
+    /// without `[cluster]` peers — a `NodeHeartbeat` is spawned for the
+    /// injected registry too so its rows stay fresh while the node holds
+    /// live sessions (kept alive through a rolling drain, since the
+    /// heartbeat owns its own cancellation token).
+    pub fn with_session_registry(
+        mut self,
+        registry: crate::call::runtime::SessionRegistryRef,
+    ) -> Self {
+        self.session_registry = Some(registry);
         self
     }
 
@@ -1445,6 +1465,34 @@ impl SipServerBuilder {
                 .as_ref()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "local".to_string());
+            // External injection (embedder backend, e.g. an embedder-provided session registry)
+            // registry) takes precedence over `[cluster]`-driven selection
+            // and works without any `[cluster]` config at all.  The
+            // heartbeat keeps the injected rows fresh through a rolling
+            // drain: the heartbeat task owns its own cancellation token,
+            // so it keeps ticking while the predecessor holds calls.
+            if let Some(injected) = self.session_registry.clone() {
+                let heartbeat = self
+                    .cluster_config
+                    .as_ref()
+                    .map(|c| Duration::from_secs(c.session_registry_heartbeat_secs))
+                    .unwrap_or_else(|| Duration::from_secs(30));
+                let live_ids_registry = active_call_registry.clone();
+                let live_call_ids: crate::call::runtime::LiveCallIdsFn =
+                    Arc::new(move || live_ids_registry.live_call_ids());
+                let heartbeat_task = crate::call::runtime::NodeHeartbeat::spawn(
+                    injected.clone(),
+                    node_id,
+                    heartbeat,
+                    live_call_ids,
+                );
+                info!(
+                    backend = "external",
+                    heartbeat_secs = heartbeat.as_secs(),
+                    "session registry: injected backend selected"
+                );
+                (injected, std::sync::Mutex::new(Some(heartbeat_task)))
+            } else {
             match self.cluster_config.as_ref() {
                 Some(cfg) if !cfg.peers.is_empty() => {
                     let ttl = Duration::from_secs(cfg.session_registry_ttl_secs);
@@ -1493,6 +1541,7 @@ impl SipServerBuilder {
                     Arc::new(NoopSessionRegistry),
                     std::sync::Mutex::new(None),
                 ),
+            }
             }
         };
         // The forwarding path's cached view of the same registry. Built for

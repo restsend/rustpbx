@@ -578,6 +578,24 @@ impl RollingRuntime {
             && Self::now_ms() - last <= self.config.manifest_fresh_window().as_millis() as i64
     }
 
+    /// Successor side: does the predecessor's live manifest own `call_id`?
+    /// Gated on an active handover window (this process is the successor and
+    /// the manifest is fresh) — a stale or absent manifest answers false.
+    pub fn manifest_owns_call(&self, call_id: &str) -> bool {
+        !self.is_predecessor_role() && self.predecessor_alive() && self.old_call_known(call_id)
+    }
+
+    /// Successor side: loopback base (`http://127.0.0.1:<predecessor_port>`)
+    /// of the predecessor's management listener during an active handover
+    /// window, else None. The listener serves the full console router for
+    /// the predecessor's live resources (see `serve_predecessor_listener`).
+    pub fn predecessor_api_base(&self) -> Option<String> {
+        if self.is_predecessor_role() || !self.predecessor_alive() {
+            return None;
+        }
+        Some(self.predecessor_base())
+    }
+
     fn old_call_known(&self, call_id: &str) -> bool {
         let set = self.old_calls.read().unwrap();
         if set.contains(call_id) {
@@ -2150,6 +2168,90 @@ pub async fn ami_forward_middleware(
             let req = Request::from_parts(parts, axum::body::Body::from(bytes));
             next.run(req).await
         }
+    }
+}
+
+/// Console 命令的滚动期转发（L3）的结果。命名对齐
+/// `cluster_forward::OwnerOpOutcome` 的既有语义族。
+pub enum ConsoleForwardOutcome {
+    /// Gate 不适用（非 successor / 窗口未开 / manifest 不含该 call /
+    /// predecessor 已确认死亡）——调用方继续正常回退（cluster / 本地 404）。
+    NotApplicable,
+    /// predecessor 已执行命令，透传其响应。
+    Forwarded(axum::response::Response),
+    /// gate 通过（predecessor 存活且持有该会话）但转发本身失败——
+    /// 必须 503，绝不跌落成误导性的"call not found"。
+    Unreachable(String),
+}
+
+/// Console 命令的滚动期转发（L3）：本地 registry miss 后，若 handover 窗口
+/// 活跃且 predecessor 的 manifest 持有该会话，把命令原样转发到 predecessor
+/// 的 loopback 管理 listener（它挂着完整 console router，drain 期专门服务
+/// 自己的在途资源）。
+pub async fn maybe_forward_console_command_to_predecessor(
+    state: &AppState,
+    session_id: &str,
+    auth_headers: &axum::http::HeaderMap,
+    payload: &serde_json::Value,
+) -> ConsoleForwardOutcome {
+    let Some(rolling) = state.rolling.as_ref() else {
+        return ConsoleForwardOutcome::NotApplicable;
+    };
+    if !rolling.manifest_owns_call(session_id) {
+        return ConsoleForwardOutcome::NotApplicable;
+    }
+    let Some(base) = rolling.predecessor_api_base() else {
+        return ConsoleForwardOutcome::NotApplicable;
+    };
+    let url = format!("{base}/api/calls/active/{session_id}/commands");
+    let mut req = rolling.http.request(axum::http::Method::POST, &url);
+    for (name, value) in auth_headers.iter() {
+        // HOST/CONTENT_LENGTH 由转发目标重建；CONTENT_TYPE 由 .json() 重设。
+        if name == axum::http::header::HOST
+            || name == axum::http::header::CONTENT_LENGTH
+            || name == axum::http::header::CONTENT_TYPE
+        {
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    let started = std::time::Instant::now();
+    let resp = match req.json(payload).timeout(Duration::from_secs(10)).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            // connect refused = predecessor 进程已退，它的通话随之死亡——
+            // 此时诚实的本地 404 是正确答案；其余传输失败（超时/重置）代表
+            // "无法知道"，必须 503 而非误导性的 call not found。
+            if e.is_connect() {
+                warn!(session_id, error = %e,
+                    "rolling: predecessor gone (connect refused) — its calls ended with it");
+                return ConsoleForwardOutcome::NotApplicable;
+            }
+            warn!(session_id, error = %e, "rolling: console command forward failed");
+            return ConsoleForwardOutcome::Unreachable(e.to_string());
+        }
+    };
+    // reqwest 与 axum 的 http 版本可能不同：经 u16 转换（对齐 AMI 转发中间件）。
+    let status = axum::http::StatusCode::from_u16(resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .cloned();
+    let body = resp.bytes().await.unwrap_or_default();
+    info!(
+        session_id,
+        status = status.as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "rolling: console command forwarded to predecessor"
+    );
+    let mut out = axum::http::Response::builder().status(status);
+    if let Some(ct) = content_type {
+        out = out.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    match out.body(axum::body::Body::from(body)) {
+        Ok(r) => ConsoleForwardOutcome::Forwarded(r.into_response()),
+        Err(_) => ConsoleForwardOutcome::Unreachable("response rebuild failed".to_string()),
     }
 }
 
