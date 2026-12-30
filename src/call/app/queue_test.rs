@@ -4,7 +4,7 @@
 //! without any SIP stack, media, or database.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::call::app::CallApp;
     use crate::call::app::agent_registry::AgentRegistry;
     use crate::call::app::queue::{QueueApp, QueueConfig};
@@ -1161,6 +1161,7 @@ mod tests {
                     Some(&registry),
                     "test-session",
                     "sg-test",
+                    Some("sg-test"),
                     &["sg-test".to_string()],
                     1,
                     chrono::Utc::now(),
@@ -2769,7 +2770,9 @@ mod tests {
     /// AgentRegistry double that delegates presence duties to
     /// [`MemoryRegistry`] and records the escalation + skill-group lifecycle
     /// hook invocations for assertions.
-    struct HookRecordingRegistry {
+    pub(crate) struct HookRecordingRegistry {
+        pub(crate) exit_gate: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
+        scans: std::sync::atomic::AtomicUsize,
         inner: crate::call::app::agent_registry::memory::MemoryRegistry,
         ring_timeout: Option<Duration>,
         escalation_calls: std::sync::Mutex<Vec<(String, Vec<String>, bool)>>,
@@ -2790,7 +2793,7 @@ mod tests {
         /// Late retry admission: target, call, priority, excluded agent ids.
         retry_resolves: std::sync::Mutex<Vec<(String, String, i32, Vec<String>)>>,
         release_requests: std::sync::Mutex<Vec<(String, String)>>,
-        abandoned: std::sync::Mutex<Vec<(String, String, u64)>>,
+        pub(crate) abandoned: std::sync::Mutex<Vec<(String, String, u64)>>,
         timeouts: std::sync::Mutex<Vec<(String, String, u64)>>,
         fallbacks: std::sync::Mutex<Vec<(String, String, String, String)>>,
         /// strict-FIFO gate hook counters (register/begin/release call ids).
@@ -2814,8 +2817,10 @@ mod tests {
     }
 
     impl HookRecordingRegistry {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
+                exit_gate: None,
+                scans: Default::default(),
                 inner: crate::call::app::agent_registry::memory::MemoryRegistry::new(),
                 ring_timeout: None,
                 escalation_calls: std::sync::Mutex::new(Vec::new()),
@@ -2868,6 +2873,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AgentRegistry for HookRecordingRegistry {
+        async fn agents_ringing_for_call(&self, _: &str) -> Vec<String> {
+            if let Some((entered, resume)) = &self.exit_gate
+                && self
+                    .scans
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    == 1
+            {
+                entered.notify_one();
+                resume.notified().await;
+            }
+            Vec::new()
+        }
+
         fn agent_ring_timeout(&self) -> Option<Duration> {
             self.ring_timeout
         }

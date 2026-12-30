@@ -106,7 +106,7 @@ mod app_test;
 mod ivr_test;
 
 #[cfg(test)]
-mod queue_test;
+pub(crate) mod queue_test;
 
 #[cfg(test)]
 mod queue_recovery_test;

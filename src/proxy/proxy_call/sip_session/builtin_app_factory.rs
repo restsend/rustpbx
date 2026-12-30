@@ -533,7 +533,8 @@ impl BuiltinAppFactory {
                     // The entry records its terminal in the session's
                     // variable bag so a caller hangup after a bare-error
                     // exit can complete it exactly once.
-                    .with_session_vars(context.session_vars.clone());
+                    .with_session_vars(context.session_vars.clone())
+                    .with_queue_entry(context);
                 // A transfer-in entry inherits the transferrer's identity as
                 // caller ANI — the self-dispatch exclusion must stay off or
                 // a transfer back into their own queue would never dispatch

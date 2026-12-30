@@ -15,6 +15,101 @@ mod packet_diagnostics_tests;
 mod transfer_target_dialog_tests;
 
 #[tokio::test]
+async fn queue_lifecycle_hangup_during_error_cleanup() {
+    check_queue_error_hangup(true, true).await;
+}
+
+#[tokio::test]
+async fn queue_lifecycle_hangup_after_error_uses_display_and_skill_ids() {
+    check_queue_error_hangup(false, true).await;
+}
+
+#[tokio::test]
+async fn queue_lifecycle_direct_queue_has_no_skill_abandon() {
+    check_queue_error_hangup(false, false).await;
+}
+
+async fn check_queue_error_hangup(during_cleanup: bool, skill: bool) {
+    use crate::call::app::queue_test::tests::HookRecordingRegistry;
+    use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
+    use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+
+    let gateway = crate::rwi::RwiGateway::new();
+    let mut tap = gateway.subscribe_events();
+    let (mut server, _) = create_test_server_with_rwi_gateway(
+        Default::default(),
+        Arc::new(parking_lot::RwLock::new(gateway)),
+    )
+    .await;
+    let mut registry = HookRecordingRegistry::new();
+    registry.exit_gate = during_cleanup.then(Default::default);
+    let registry = Arc::new(registry);
+    Arc::get_mut(&mut server).unwrap().agent_registry = Some(registry.clone());
+    let request = create_test_request(
+        rsipstack::sip::Method::Invite,
+        "alice",
+        None,
+        "example.test",
+        None,
+    );
+    let dialplan = crate::call::Dialplan::new(
+        "queue-error".into(),
+        request,
+        crate::call::DialDirection::Inbound,
+    );
+    let (mut session, _handle, commands) = build_session_with_cmd_rx_on(server, dialplan).await;
+    drop(commands);
+    let queue = if skill {
+        "skill-group:sales"
+    } else {
+        "sip:a@example.com"
+    };
+    let (mut plan, _) =
+        crate::call::QueuePlan::from_app_params(&serde_json::json!({"queue": queue})).unwrap();
+    plan.accept_immediately = false;
+    if skill {
+        plan.label = Some("Support".into());
+    }
+    session.start_queue_app(plan, None).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        if let Some((entered, resume)) = &registry.exit_gate {
+            entered.notified().await;
+            resume.notify_one();
+        } else {
+            while session.app_runtime.is_running_async().await {
+                tokio::task::yield_now().await;
+            }
+        }
+        session
+            .handle_dialog_state(DialogState::Terminated(
+                session.caller_dialog_id(),
+                TerminatedReason::UacBye,
+            ))
+            .await
+            .unwrap();
+        loop {
+            let event = tap.recv().await.unwrap().event;
+            if event.event_type == "queue_left" && event.payload["reason"] == "abandoned" {
+                assert_eq!(
+                    event.payload["queue_id"],
+                    if skill { "Support" } else { queue }
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("missing abandoned terminal");
+    let abandoned = registry.abandoned.lock().unwrap();
+    if skill {
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].1, "sales");
+    } else {
+        assert!(abandoned.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn attended_partner_hangs_up_while_the_peer_update_is_pending() {
     use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
     use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
