@@ -4,7 +4,7 @@
 
 - **集群必须全节点一起升级**。坐席状态事务不再通过范围 DELETE 清理 `cc_entity_extras`（意图改为每键一行的 slot 行原地更新/清空）。仍在旧版本上的节点会继续保留 gap 锁，两个旧节点之间仍会死锁；已升级节点与旧节点相邻不会死锁，混合期间功能安全。
 - 无 DDL：本批次没有新增或修改任何迁移，无需提前改表或建索引。所用索引均为既有迁移已建立的索引。
-- 外部直接读 `cc_entity_extras` 的查询：投递后的 webhook outbox 行、消费后的 deferred-offline 行不再被删除，而是 `value = ''`。需要“无此意图”语义的读取方应把空值视为无行。
+- 外部直接读 `cc_entity_extras` 的查询：投递后的 webhook outbox 用 `events` 为空数组的 JSON 表示无待投事件，兼容旧空串和已删除行。消费后的 deferred-offline 仍用 `value = ''` 表示无待处理意图。
 
 ## 行为变化
 
