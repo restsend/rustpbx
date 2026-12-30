@@ -8,7 +8,7 @@ use super::util::{
     sip_status_to_hangup_reason, trunk_host_port,
 };
 use super::{live_quality, transfer};
-use crate::call::app::queue::QueueSignal;
+use crate::call::app::queue::{QueueEntry, QueueSignal};
 use crate::call::{DialDirection, OutboundTrunkContext, TrunkContext};
 use crate::proxy::call::parse_allowed_codecs;
 use rsipstack::sip::{HeadersExt, ToTypedHeader};
@@ -7993,17 +7993,17 @@ impl SipSession {
                             hungup_at,
                         )
                         .await;
-                } else if matches!(
-                    self.meta.hangup_reason,
-                    Some(CallRecordHangupReason::ByCaller)
-                ) {
-                    // No app is running: a queue entry whose app already died
-                    // with a bare error (no terminal emitted) is completed as
-                    // an abandonment now that the caller has hung up — exactly
-                    // once (vendor 2026-12-28, "command error first, caller
-                    // hangup confirmed later"). Entries their app closed, and
-                    // calls that never entered a queue, are left alone.
-                    self.complete_open_queue_entry(hungup_at).await;
+                }
+                // A running app may already have sampled a command failure
+                // before stop recorded the BYE. Hand it to the same entry in
+                // either case, including a concurrent natural runtime exit.
+                if matches!(self.meta.hangup_reason, Some(CallRecordHangupReason::ByCaller))
+                    && let Some(ctx) = self.app_runtime.app_context()
+                {
+                    let entry = ctx.session_extensions.read().get::<Arc<QueueEntry>>().cloned();
+                    if let Some(entry) = entry {
+                        entry.caller_hung_up(ctx, self.server.agent_registry.as_ref(), hungup_at).await;
+                    }
                 }
             }
             _ => {}
@@ -8058,52 +8058,6 @@ impl SipSession {
         self.caller_dialog = None;
         self.update_media_path().await;
         self.update_snapshot_cache();
-    }
-
-    /// Complete a queue entry that still owes a terminal — its app died with
-    /// a bare error before emitting one — now that the caller hung up. Thin
-    /// wiring over [`crate::call::app::queue::complete_open_entry_on_caller_hangup`]
-    /// (atomic claim of the entry marker, both terminals stamped with
-    /// `hungup_at`).
-    async fn complete_open_queue_entry(&self, hungup_at: chrono::DateTime<chrono::Utc>) -> bool {
-        let Some(session_vars) = self
-            .app_runtime
-            .app_context()
-            .map(|context| context.session_vars.clone())
-        else {
-            return false;
-        };
-        let queue_id = self.meta.queue_name.clone().unwrap_or_default();
-        let skill_groups: Vec<String> = self
-            .meta
-            .skill_group_id
-            .iter()
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .collect();
-        let waited_secs = self
-            .server
-            .active_call_registry
-            .get_context_meta(&self.context.session_id)
-            .and_then(|meta| meta.queue_entered_at)
-            .map(|entered| {
-                entered
-                    .signed_duration_since(hungup_at)
-                    .num_seconds()
-                    .unsigned_abs()
-            })
-            .unwrap_or(0);
-        crate::call::app::queue::complete_open_entry_on_caller_hangup(
-            &session_vars,
-            self.server.rwi_gateway.as_ref(),
-            self.server.agent_registry.as_ref(),
-            &self.context.session_id,
-            &queue_id,
-            &skill_groups,
-            waited_secs,
-            hungup_at,
-        )
-        .await
     }
 
     /// Release the agent leg for a server-driven (API) customer-anchored
@@ -10145,6 +10099,25 @@ impl SipSession {
         overflow_overrides: Option<crate::call::app::QueueOverflowOverrides>,
     ) -> Result<()> {
         use crate::call::DialStrategy;
+
+        // The old app sweeps ringing seats by call id. Finish that sweep
+        // before the next entry can reserve seats or publish its join.
+        let previous = self.extensions.read().get::<Arc<QueueEntry>>().cloned();
+        if let Some(previous) = previous
+            && !previous.finished.is_cancelled()
+        {
+            let current = self.app_runtime.current_app_invocation().await;
+            if current.map(|app| app.app_execution_id) == previous.invocation_id {
+                let _ = self
+                    .app_runtime
+                    .stop_app(Some("queue replacement".into()))
+                    .await;
+            }
+            const QUEUE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+            tokio::time::timeout(QUEUE_CLEANUP_TIMEOUT, previous.finished.cancelled())
+                .await
+                .map_err(|_| anyhow!("previous queue cleanup timed out"))?;
+        }
 
         let agents = match &plan.dial_strategy {
             Some(DialStrategy::Sequential(l)) => l.clone(),

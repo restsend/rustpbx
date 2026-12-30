@@ -714,6 +714,10 @@ pub trait AgentRegistry: Send + Sync {
         (uris, group)
     }
 
+    /// Release waiting depth when an app stops dispatching without a caller
+    /// abandonment. A later confirmed hangup may still count as abandoned.
+    async fn clear_queue_wait(&self, _call_id: &str) {}
+
     /// Notify the dispatcher that a queued call was abandoned by the caller
     /// before any agent answered. Default no-op; addon implementations (e.g. CC)
     /// use it to emit skill-group lifecycle events (`skill_group_call_abandoned`).

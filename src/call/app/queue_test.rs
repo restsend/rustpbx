@@ -1161,6 +1161,7 @@ mod tests {
                     Some(&registry),
                     "test-session",
                     "sg-test",
+                    Some("sg-test"),
                     &["sg-test".to_string()],
                     1,
                     chrono::Utc::now(),
