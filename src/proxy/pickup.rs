@@ -13,19 +13,17 @@
 //! hung up.
 
 use crate::call::domain::{CallCommand, HangupCommand};
+use crate::call::runtime::{ConferenceId, ConferenceServer};
 use crate::callrecord::CallRecordHangupReason;
 use crate::proxy::active_call_registry::{ActiveProxyCallRegistry, ActiveProxyCallStatus};
 use crate::proxy::proxy_call::sip_session::SipSessionHandle;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 
 /// How long the ringing session may take to answer the request.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long both parties may take to reach the room before the picker is
-/// released again.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a pickup request names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,73 +122,37 @@ pub async fn claim(
     Err(last_error)
 }
 
-/// Tie the picked-up call and the picker's session together: once both have
-/// been in `room`, whichever leaves first gets the other one hung up. When
-/// the two never meet (the caller hung up meanwhile, the answer failed),
-/// both are released. The task also ends when `cancel` fires (server
-/// shutdown).
+/// Tie the picked-up call and the picker's session together: whichever ends
+/// first gets the other one hung up, and `room` is removed. `picker` is
+/// `None` when the picker's session is already over. The task also ends when
+/// `cancel` fires (server shutdown).
 pub fn couple(
-    registry: Arc<ActiveProxyCallRegistry>,
-    conferences: Arc<crate::call::runtime::ConferenceServer>,
+    conferences: Arc<ConferenceServer>,
     ringing: SipSessionHandle,
-    picker_session_id: String,
-    room: String,
+    picker: Option<SipSessionHandle>,
+    room: ConferenceId,
     cancel: CancellationToken,
 ) {
     crate::utils::spawn(async move {
-        let room_id = crate::call::runtime::ConferenceId::from(room.as_str());
-        let release_both = |reason: &str| {
-            hang_up(&ringing, reason);
-            if let Some(picker) = registry.get_handle(&picker_session_id) {
-                hang_up(&picker, reason);
-            }
-        };
-        // Phase 1: both parties reach the room (the peak is kept even when
-        // one of them leaves again right away).
-        let deadline = tokio::time::Instant::now() + JOIN_TIMEOUT;
-        loop {
-            let met = conferences
-                .get_conference(&room_id)
-                .await
-                .is_some_and(|room| room.max_participants_seen >= 2);
-            if met {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                warn!(%room, picker = %picker_session_id, "Pickup: parties never met; releasing both");
-                release_both("pickup_failed");
-                return;
-            }
+        if let Some(picker) = &picker {
             tokio::select! {
                 _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                _ = ringing.closed() => {}
+                _ = picker.closed() => {}
             }
         }
-        info!(%room, ringing = %ringing.session_id(), picker = %picker_session_id, "Pickup connected");
-        // Phase 2: the first departure ends the call for the other side.
-        loop {
-            let both_present = conferences
-                .get_conference(&room_id)
-                .await
-                .is_some_and(|room| room.participants.len() >= 2);
-            if !both_present {
-                break;
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = ringing.closed() => break,
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-            }
+        info!(room = %room.0, "Pickup: one side ended; hanging up the other");
+        hang_up(&ringing);
+        if let Some(picker) = &picker {
+            hang_up(picker);
         }
-        info!(%room, "Pickup: one side left; hanging up the other");
-        release_both("pickup_partner_hangup");
-        conferences.destroy_conference(&room_id).await.ok();
+        conferences.destroy_conference(&room).await.ok();
     });
 }
 
-fn hang_up(handle: &SipSessionHandle, reason: &str) {
+fn hang_up(handle: &SipSessionHandle) {
     let _ = handle.send_command(CallCommand::Hangup(HangupCommand::local(
-        reason,
+        "pickup_partner_hangup",
         Some(CallRecordHangupReason::BySystem),
         None,
     )));

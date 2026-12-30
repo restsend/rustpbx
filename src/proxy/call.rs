@@ -3119,23 +3119,23 @@ impl CallModule {
             }
         };
         info!(?target, picked = %ringing.session_id(), picker = %session_id, "Picking up call");
-        pickup::couple(
-            self.inner.server.active_call_registry.clone(),
-            conferences,
-            ringing,
-            session_id.clone(),
-            room.0.clone(),
-            self.inner.server.cancel_token.child_token(),
-        );
-        let mut dialplan = Dialplan::new(session_id, tx.original.clone(), DialDirection::Inbound);
+        let mut dialplan = Dialplan::new(session_id.clone(), tx.original.clone(), DialDirection::Inbound);
         dialplan.media.proxy_mode = crate::config::MediaProxyMode::All;
         dialplan.flow = DialplanFlow::Application {
             app_name: "conference".into(),
             app_params: Some(serde_json::json!({"id": room.0})),
             auto_answer: true,
         };
-        self.build_and_serve_dialplan(tx, cookie, dialplan).await?;
-        Ok(true)
+        // Returns once the picker's INVITE is settled; its session runs on.
+        let served = self.build_and_serve_dialplan(tx, cookie, dialplan).await;
+        pickup::couple(
+            conferences,
+            ringing,
+            self.inner.server.active_call_registry.get_handle(&session_id),
+            room,
+            self.inner.server.cancel_token.child_token(),
+        );
+        served.map(|()| true)
     }
 
     /// When an in-dialog BYE/INFO arrives on a node that does not own the
