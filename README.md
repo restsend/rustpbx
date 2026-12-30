@@ -156,8 +156,8 @@ JSON-over-WebSocket for in-call control: `originate`, `answer`, `hangup`, `bridg
 | [Configuration Guide](docs/configuration.md) | All config options |
 | [API Integration Guide](docs/api_integration_guide.md) | HTTP Router, Webhooks, Call Control |
 | [RWI Protocol](docs/rwi.md) | WebSocket Interface |
-| [Outbound Dial SSE API](docs/outbound_dial_api.md) | Predictive outbound dialing |
-| [Live Transcript SSE API](docs/live_transcript_api.md) | Real-time transcription |
+| [Outbound Dial SSE API](docs/api_integration_guide.md#outbound-dial-sse) | Predictive outbound dialing |
+| [Live Transcript SSE API](docs/api_integration_guide.md#211-live-call-transcription-sse) | Real-time transcription |
 | [Engineering Guidelines](docs/engineering_guidelines.md) | Coding standards, collaboration & quality gates ([中文](docs/engineering_guidelines_zh.md)) |
 
 ## Contributing
