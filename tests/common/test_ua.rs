@@ -421,6 +421,45 @@ impl TestUa {
         }
     }
 
+    /// Explicit unregister: REGISTER with `Expires: 0`, what a softphone
+    /// sends on logout or client exit. The registrar answers 200 and drops
+    /// the binding (the locator then raises `Unregistered`).
+    pub async fn unregister(&self) -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let dialog_layer = self
+                .dialog_layer
+                .as_ref()
+                .ok_or_else(|| anyhow!("TestUa not started"))?;
+            let credential = Credential {
+                username: self.config.username.clone(),
+                auth_username: None,
+                password: self.config.password.clone(),
+                realm: Some(self.config.realm.clone()),
+            };
+            let sip_server = rsipstack::sip::Uri {
+                scheme: Some(rsipstack::sip::Scheme::Sip),
+                auth: None,
+                host_with_port: self.config.proxy_addr.into(),
+                params: vec![],
+                headers: vec![],
+            };
+            let mut registration =
+                Registration::new(dialog_layer.endpoint.clone(), Some(credential));
+            let resp = registration
+                .register(sip_server, Some(0))
+                .await
+                .map_err(|e| e.into_anyhow())?;
+            if resp.status_code == rsipstack::sip::StatusCode::OK {
+                debug!("Unregistered {}", self.config.username);
+                Ok(())
+            } else {
+                Err(anyhow!("Unregister failed: {}", resp.status_code))
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("unregister timed out after 10s"))?
+    }
+
     /// Make a call with optional SDP
     pub async fn make_call(&self, callee: &str, sdp_offer: Option<String>) -> Result<DialogId> {
         tokio::time::timeout(
