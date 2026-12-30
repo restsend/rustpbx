@@ -6,7 +6,7 @@
 /// succeeding again the trunk is restored to healthy.
 use crate::proxy::routing::{TrunkConfig, parse_trunk_uri};
 use rsipstack::sip::{
-    Auth, Method, Param, Request, Scheme, SipMessage, Transport, Version,
+    Header, Method, Param, Request, Scheme, SipMessage, Transport, Version,
     headers::CallId,
     headers::typed::CSeq,
     typed::{From as FromHeader, To as ToHeader, Via},
@@ -58,7 +58,8 @@ pub async fn probe_trunk_with_timeout(
     timeout_dur: Duration,
 ) -> Result<u64, String> {
     let mut uri = parse_trunk_uri(dest).map_err(|err| err.to_string())?;
-    uri.auth = Some(Auth::from("health"));
+    // RFC 3261 §11: no user part when querying a server. Asterisk answers 404 to an unknown user.
+    uri.auth = None;
     let transport = uri.transport().cloned().unwrap_or_else(|| {
         if uri.scheme == Some(Scheme::Sips) {
             Transport::Tls
@@ -104,6 +105,7 @@ pub async fn probe_trunk_with_timeout(
         version: Version::V2,
         headers: vec![
             via.into(),
+            Header::MaxForwards(70.into()),
             from.into(),
             to.into(),
             call_id.into(),
@@ -501,7 +503,13 @@ mod tests {
                         tx = rx.recv() => {
                             if let Some(mut tx) = tx {
                                 if tx.original.method == Method::Options {
-                                    tx.reply(StatusCode::OK).await.ok();
+                                    // Like Asterisk: 404 for an unknown user, 200 without one.
+                                    let status = if tx.original.uri.auth.is_some() {
+                                        StatusCode::NotFound
+                                    } else {
+                                        StatusCode::OK
+                                    };
+                                    tx.reply(status).await.ok();
                                 }
                             }
                         }
