@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use tracing::warn;
 
@@ -13,7 +13,7 @@ use crate::utils::sanitize_id;
 /// `CallRecordManager` channel is full or closed.
 ///
 /// Core provides [`LocalFileOverflowHandler`] (writes one `{YYYYMMDD}/{call_id}.json`
-/// file directly on reject, with no extra thread or channel). Addons such as
+/// file directly, or through a bounded writer for async encryption). Addons such as
 /// `wholesale` can override this via `Addon::call_record_overflow_handler`
 /// (e.g. with a dedicated single-thread buffered JSONL writer).
 pub trait CallRecordOverflowHandler: Send + Sync {
@@ -29,6 +29,14 @@ pub trait CallRecordOverflowHandler: Send + Sync {
 /// to `{fallback_dir}/{YYYYMMDD}/{call_id}.json` (matching `LocalCallRecordSaver`).
 pub struct LocalFileOverflowHandler {
     root: String,
+    encrypted: Option<mpsc::SyncSender<ArchiveJob>>,
+}
+
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum ArchiveJob {
+    Record(Box<CallRecord>),
+    Flush(mpsc::Sender<()>),
 }
 
 impl LocalFileOverflowHandler {
@@ -39,7 +47,53 @@ impl LocalFileOverflowHandler {
     pub fn new(dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             root: dir.to_string_lossy().into_owned(),
+            encrypted: None,
         })
+    }
+
+    // The producer is synchronous, but cipher implementations may need a
+    // Tokio reactor. Keep one bounded writer only when encryption is enabled.
+    pub(super) fn configured(
+        dir: PathBuf,
+        cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
+        capacity: usize,
+    ) -> std::io::Result<Arc<Self>> {
+        let sink = Self::new(dir);
+        if !cipher.is_enabled() {
+            return Ok(sink);
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        let root = sink.root.clone();
+        std::thread::Builder::new()
+            .name("cdr-archive".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        ArchiveJob::Record(record) => {
+                            let content = runtime.block_on(async {
+                                tokio::time::timeout(
+                                    ARCHIVE_TIMEOUT,
+                                    super::format_call_record_ciphered(&record, cipher.as_ref()),
+                                )
+                                .await
+                                .map_err(anyhow::Error::from)
+                                .and_then(|result| result)
+                            });
+                            sink.write_record(&record, content);
+                        }
+                        ArchiveJob::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(Arc::new(Self {
+            root,
+            encrypted: Some(tx),
+        }))
     }
 }
 
@@ -76,10 +130,54 @@ fn overflow_file_stem(call_id: &str) -> String {
 
 impl CallRecordOverflowHandler for LocalFileOverflowHandler {
     fn on_overflow(&self, mut record: CallRecord) {
-        // Drop non-serializable extensions (e.g. `RwiCallRecordGuard`) before writing.
-        record.extensions.clear();
+        // Release runtime guards immediately. Only ownership survives archival.
+        record.extensions = super::cloned_row_ownership(&record.extensions);
+        if let Some(tx) = &self.encrypted {
+            if let Err(error) = tx.try_send(ArchiveJob::Record(Box::new(record))) {
+                crate::metrics::cdr::fallback_failed(1, "write_error");
+                if let mpsc::TrySendError::Full(ArchiveJob::Record(record))
+                | mpsc::TrySendError::Disconnected(ArchiveJob::Record(record)) = error
+                {
+                    warn!(call_id = %record.call_id, session_id = ?record.session_id,
+                          "CDR archive writer full or disconnected, record not archived");
+                }
+            }
+        } else {
+            self.write_record(&record, format_call_record(&record));
+        }
+    }
 
-        let content = match format_call_record(&record) {
+    fn flush(&self) {
+        if let Some(tx) = &self.encrypted {
+            let (done, wait) = mpsc::channel();
+            let deadline = Instant::now() + ARCHIVE_TIMEOUT;
+            let mut job = ArchiveJob::Flush(done);
+            loop {
+                match tx.try_send(job) {
+                    Ok(()) => {
+                        if wait
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .is_ok()
+                        {
+                            return;
+                        }
+                        break;
+                    }
+                    Err(mpsc::TrySendError::Full(pending)) if Instant::now() < deadline => {
+                        job = pending;
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            warn!("CDR archive flush did not complete before shutdown");
+        }
+    }
+}
+
+impl LocalFileOverflowHandler {
+    fn write_record(&self, record: &CallRecord, content: anyhow::Result<String>) {
+        let content = match content {
             Ok(c) => c,
             Err(err) => {
                 crate::metrics::cdr::fallback_failed(1, "serialize_error");
@@ -114,19 +212,28 @@ impl CallRecordOverflowHandler for LocalFileOverflowHandler {
 
         const MAX_CONFLICT_ATTEMPTS: u32 = 10_000;
         let stem = overflow_file_stem(&record.call_id);
+        // Preserve the peer fragment for diagnosis, outside the replay
+        // namespace. Only the minting session can create the canonical row.
+        let suffix = if record.owns_cdr_row() {
+            "json"
+        } else {
+            "carried"
+        };
         let mut opened = None;
         for attempt in 0..=MAX_CONFLICT_ATTEMPTS {
             let file_name = if attempt == 0 {
-                format!("{stem}.json")
+                format!("{stem}.{suffix}")
             } else {
-                format!("{stem}_{attempt}.json")
+                format!("{stem}_{attempt}.{suffix}")
             };
             let path = date_dir.join(file_name);
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.write(true).create_new(true).open(&path) {
                 Ok(file) => {
                     opened = Some((file, path));
                     break;
@@ -381,7 +488,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn shutdown_timeout_drains_remaining_queued_records_to_overflow_and_flushes() {
         use crate::callrecord::{CallRecordHook, CallRecordManagerBuilder};
         use crate::config::{CallRecordConfig, CallRecordStorageConfig};
@@ -393,7 +500,7 @@ mod tests {
         #[async_trait::async_trait]
         impl CallRecordHook for SlowHook {
             async fn on_record_enrich(&self, _records: &mut [CallRecord]) -> anyhow::Result<()> {
-                tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
+                std::future::pending::<()>().await;
                 Ok(())
             }
         }
@@ -443,17 +550,15 @@ mod tests {
             manager.serve().await;
         });
 
-        // Trigger shutdown first so the 5s shutdown_timeout timer begins.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        cancel.cancel();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
         let all_ids = ["sd-1", "sd-2", "sd-3", "sd-4"];
         for id in all_ids {
             send_call_record(&sender, Some(overflow.as_ref()), sample_record(id));
         }
 
-        tokio::time::timeout(std::time::Duration::from_secs(10), serve_handle)
+        tokio::task::yield_now().await;
+        assert_eq!(sender.capacity(), 1, "first record is in flight");
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(6), serve_handle)
             .await
             .expect("serve did not exit after shutdown timeout")
             .unwrap();
