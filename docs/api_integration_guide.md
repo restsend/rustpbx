@@ -387,8 +387,6 @@ The same segments are also delivered as standard RWI events
 (`transcript_started` / `transcript_segment` / `transcript_error` /
 `transcript_ended`) to webhooks / RWI WebSocket subscribers.
 
-Full protocol, config and examples: [Live Transcript SSE API](live_transcript_api.md)
-
 ### 2.2 System Management (CRUD)
 
 | Resource | Endpoint | Methods | Description |
@@ -526,8 +524,7 @@ auto_start = true
 ## Outbound Dial (SSE)
 
 `POST {ami_path}/outbound/dial` originates a call and streams every RWI
-event for it over one SSE connection. Full request/response contract and
-the `[outbound]` config: see [Outbound Dial SSE API](outbound_dial_api.md).
+event for it over one SSE connection.
 
 `on_answer` selects what happens once the dialed party answers:
 `execute_flow` (default), `bridge_to_leg`, `enqueue`, `app`, `webhook`, or

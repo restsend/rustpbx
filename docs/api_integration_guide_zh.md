@@ -366,8 +366,6 @@ REST 端点挂载在控制台的 `api_prefix` 下（默认为 `/api`，通过 `[
 
 同样的文本片段也会作为标准 RWI 事件（`transcript_started` / `transcript_segment` / `transcript_error` / `transcript_ended`）发送给 Webhook / RWI WebSocket 订阅者。
 
-完整协议、配置和示例：[实时转写 SSE API](live_transcript_api.md)。
-
 ### 2.2 系统管理（CRUD）
 
 | 资源 | 端点 | 方法 | 说明 |
@@ -498,7 +496,7 @@ auto_start = true
 
 ## 外呼（SSE）
 
-`POST {ami_path}/outbound/dial` 发起呼叫，并通过一个 SSE 连接流式输出该呼叫的每个 RWI 事件。完整请求/响应约定和 `[outbound]` 配置见 [外呼 SSE API](outbound_dial_api.md)。
+`POST {ami_path}/outbound/dial` 发起呼叫，并通过一个 SSE 连接流式输出该呼叫的每个 RWI 事件。
 
 ## 实时语音质检：部署、服务协议与结果查询
 
