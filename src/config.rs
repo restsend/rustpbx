@@ -1937,6 +1937,9 @@ pub struct ProxyConfig {
     pub latching_probation_max_packets: Option<u8>,
     #[serde(default)]
     pub trunks: HashMap<String, TrunkConfig>,
+    /// Withhold out-of-dialog keepalive replies during reversible withdrawal.
+    #[serde(default)]
+    pub silent_options_during_drain: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trunks_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2323,6 +2326,9 @@ pub enum RouteResult {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct AmiConfig {
+    /// Hex SHA-256 of a high-entropy bearer restricted to operational drain requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_token_sha256: Option<String>,
     pub allows: Option<Vec<String>>,
 }
 
@@ -2343,6 +2349,9 @@ pub struct GracefulShutdownConfig {
     /// the flag). Default `false`.
     #[serde(default)]
     pub enabled_at_startup: bool,
+    /// Continue serving initial INVITEs while a reversible drain withdraws OPTIONS.
+    #[serde(default)]
+    pub accept_invites_during_drain: bool,
 }
 
 impl Default for GracefulShutdownConfig {
@@ -2350,6 +2359,7 @@ impl Default for GracefulShutdownConfig {
         Self {
             drain_timeout_secs: default_graceful_shutdown_drain_timeout(),
             enabled_at_startup: false,
+            accept_invites_during_drain: false,
         }
     }
 }
@@ -2715,6 +2725,7 @@ impl Default for ProxyConfig {
             queues: HashMap::new(),
             queues_files: Vec::new(),
             trunks: HashMap::new(),
+            silent_options_during_drain: false,
             trunks_files: Vec::new(),
             queue_dir: None,
             ivr_dir: None,
@@ -2858,6 +2869,12 @@ impl Config {
             Some(c) => c.effective_timeout(),
             None => Some(std::time::Duration::from_secs(300)),
         }
+    }
+
+    pub(crate) fn accept_invites_during_drain(&self) -> bool {
+        self.graceful_shutdown
+            .as_ref()
+            .is_some_and(|config| config.accept_invites_during_drain)
     }
 
     /// Whether the process should boot already draining (maintenance
@@ -4267,6 +4284,7 @@ bucket = "default-recordings"
         original.database_url = "sqlite://test.db".to_string();
         original.demo_mode = true;
         original.ami = Some(AmiConfig {
+            drain_token_sha256: None,
             allows: Some(vec!["10.0.0.0/8".to_string()]),
         });
         original.recording = Some(RecordingPolicy::default());

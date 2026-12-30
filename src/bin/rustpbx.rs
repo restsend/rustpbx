@@ -38,6 +38,14 @@ async fn drain_and_stop(state: &rustpbx::app::AppState) {
     rustpbx::shutdown::drain_and_stop(state, timeout).await;
 }
 
+async fn finish_signal_drain<D: std::future::Future>(
+    drain: D,
+    app: impl std::future::Future,
+) -> D::Output {
+    // The app polls the SIP endpoint that handles BYE/CANCEL during the drain.
+    tokio::join!(drain, app).0
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LogRotationMode {
     Never,
@@ -752,7 +760,7 @@ fn main() -> Result<()> {
             // 500/503 to everything out-of-dialog and takes no traffic
             // until restarted without the flag.
             if state.config().start_draining_at_startup() {
-                rustpbx::shutdown::initiate();
+                rustpbx::shutdown::enter_maintenance();
                 info!(
                     "booting in drain mode ([graceful_shutdown].enabled_at_startup = true): \
                      new calls rejected (REGISTER/CANCEL pass), WS upgrades refused until restart"
@@ -789,13 +797,11 @@ fn main() -> Result<()> {
                     }
                     _ = tokio::signal::ctrl_c() => {
                         info!("received CTRL+C, initiating graceful drain");
-                        drain_and_stop(&state).await;
-                        let _ = app_future.await;
+                        finish_signal_drain(drain_and_stop(&state), app_future).await;
                     }
                     _ = sigterm_stream.recv() => {
                         info!("received SIGTERM, initiating graceful drain");
-                        drain_and_stop(&state).await;
-                        let _ = app_future.await;
+                        finish_signal_drain(drain_and_stop(&state), app_future).await;
                     }
                 }
             }
@@ -812,8 +818,7 @@ fn main() -> Result<()> {
                     }
                     _ = tokio::signal::ctrl_c() => {
                         info!("received CTRL+C, initiating graceful drain");
-                        drain_and_stop(&state).await;
-                        let _ = app_future.await;
+                        finish_signal_drain(drain_and_stop(&state), app_future).await;
                     }
                 }
             }
@@ -992,6 +997,19 @@ async fn dump_ddl(database_url: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn signal_drain_allows_app_to_finish_a_call_before_timeout() {
+        use rustpbx::shutdown::{DrainOutcome, wait_until_drained};
+
+        let active = std::cell::Cell::new(true);
+        let app = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            active.set(false);
+        };
+        let drain = wait_until_drained(|| !active.get(), Some(Duration::from_secs(5)));
+        assert_eq!(finish_signal_drain(drain, app).await, DrainOutcome::Drained);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn file_log_reporting_keeps_polling_app_until_completion() {

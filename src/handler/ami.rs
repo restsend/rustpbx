@@ -18,7 +18,7 @@ use axum::{
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, atomic::Ordering};
-use tokio::time::{Duration, sleep};
+use tokio::time::Duration;
 use tracing::{info, warn};
 
 pub fn ami_router(app_state: AppState) -> Router<AppState> {
@@ -34,6 +34,9 @@ pub fn ami_router(app_state: AppState) -> Router<AppState> {
         .route("/hangup/{id}", get(hangup_dialog))
         .route("/transactions", get(list_transactions))
         .route("/shutdown", post(shutdown_handler))
+        .route("/drain", get(drain_status))
+        .route("/drain/start", post(start_drain))
+        .route("/drain/release", post(release_drain))
         .route("/reload/trunks", post(reload_trunks_handler))
         .route("/trunk_registrations", get(trunk_registrations_handler))
         .route("/reload/routes", post(reload_routes_handler))
@@ -261,6 +264,148 @@ pub(super) async fn health_handler(State(state): State<AppState>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct DrainQuery {
+    detail: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn drain_status(State(state): State<AppState>, Query(query): Query<DrainQuery>) -> Response {
+    const DEFAULT_LIMIT: usize = 50;
+    const MAX_LIMIT: usize = 200;
+    let Some(detail) = query.detail else {
+        return drain_response(&state, crate::shutdown::drain_status());
+    };
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let status = crate::shutdown::drain_status();
+    let inner = &state.sip_server().inner;
+    let (total, items) = match detail.as_str() {
+        "wss" => inner.drain_conns.connection_details(limit),
+        "inbound" | "outbound" => {
+            let metadata = inner
+                .rwi_gateway
+                .as_ref()
+                .map(|gw| gw.read().meta_store.clone());
+            inner
+                .active_call_registry
+                .direction_details(&detail, limit, metadata.as_deref())
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    if state.token().is_cancelled() || !status.is_current() {
+        return StatusCode::CONFLICT.into_response();
+    }
+    Json(serde_json::json!({
+        "boot_id": status.boot_id,
+        "detail": detail,
+        "total": total,
+        "items": items,
+    }))
+    .into_response()
+}
+
+fn drain_response(state: &AppState, status: crate::shutdown::DrainStatus) -> Response {
+    let inner = &state.sip_server().inner;
+    // An admitted INVITE can move from pending to registered during collection.
+    let mut invites = 0usize;
+    let mut establishing = false;
+    inner
+        .drain_conns
+        .visit_live_invites(&inner.dialog_layer, |_, dialog| {
+            invites += 1;
+            establishing = establishing || dialog.is_none_or(|d| !d.state().is_confirmed());
+        });
+    let ((inbound, outbound, other), ringing) = inner.active_call_registry.direction_counts();
+    let probes = if inner.proxy_config.load().silent_options_during_drain {
+        inner.data_context.drain_probes.snapshot()
+    } else {
+        None
+    };
+    let mut response = Json(serde_json::json!({
+        "mode": status.mode,
+        "boot_id": status.boot_id,
+        "generation": status.generation,
+        "drain_id": status.drain_id,
+        "source_observed_at": chrono::Utc::now().to_rfc3339(),
+        "sample_seq": status.sample_seq,
+        "active_calls": inbound + outbound + other,
+        "active_inbound": inbound,
+        "active_outbound": outbound,
+        "active_other": other,
+        "accepted_invites_total": status.accepted_invites_total,
+        "accept_invites_during_drain": state.config().accept_invites_during_drain(),
+        "active_invites": invites,
+        "establishing": establishing || ringing,
+        "queued": inner.active_call_registry.has_queued_calls(),
+        "live_ws_total": inner.drain_conns.live_connections(),
+        "accepted_ws_total": inner.drain_conns.accepted_connections(),
+        "eviction_running": inner.drain_eviction_started.load(Ordering::SeqCst),
+    }));
+    if let Some(probes) = probes {
+        response.0["sbc_probes"] = probes;
+    }
+    if state.token().is_cancelled() || !status.is_current() {
+        return StatusCode::CONFLICT.into_response();
+    }
+    response.into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartDrain {
+    operation_id: String,
+    expected_boot_id: String,
+    expected_generation: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseDrain {
+    operation_id: String,
+    expected_boot_id: String,
+    drain_id: String,
+}
+
+const MAX_OPERATION_ID: usize = 128;
+
+async fn start_drain(State(state): State<AppState>, Json(req): Json<StartDrain>) -> Response {
+    if req.operation_id.trim().is_empty() || req.operation_id.len() > MAX_OPERATION_ID {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(status) = crate::shutdown::start_drain(
+        &state,
+        &req.expected_boot_id,
+        req.expected_generation,
+        req.operation_id,
+    ) else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    drain_response(&state, status)
+}
+
+async fn release_drain(State(state): State<AppState>, Json(req): Json<ReleaseDrain>) -> Response {
+    if req.operation_id.trim().is_empty() || req.operation_id.len() > MAX_OPERATION_ID {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let release = crate::shutdown::release_drain(
+        &state,
+        &req.expected_boot_id,
+        req.drain_id,
+        req.operation_id,
+    );
+    let status = tokio::select! {
+        _ = state.token().cancelled() => return StatusCode::CONFLICT.into_response(),
+        result = release => result,
+    };
+    match status {
+        Some(status) => drain_response(&state, status),
+        None => StatusCode::CONFLICT.into_response(),
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ShutdownRequest {
@@ -277,6 +422,7 @@ async fn shutdown_handler(
     body: Option<Json<ShutdownRequest>>,
 ) -> Response {
     let req = body.map(|Json(r)| r).unwrap_or_default();
+    let first = crate::shutdown::initiate_stop(Some(&state));
     if req.force {
         warn!(%client_ip, "Force shutdown initiated via /shutdown endpoint");
         state.token().cancel();
@@ -284,7 +430,7 @@ async fn shutdown_handler(
     }
 
     let active_calls = state.sip_server().inner.active_call_registry.count();
-    if crate::shutdown::is_draining() {
+    if !first {
         // Idempotent: already draining, just report current status.
         return (
             StatusCode::ACCEPTED,
@@ -296,7 +442,6 @@ async fn shutdown_handler(
             .into_response();
     }
 
-    crate::shutdown::initiate();
     info!(
         %client_ip,
         active_calls,
@@ -708,12 +853,9 @@ async fn reload_app_handler(
         .into_response();
     }
 
-    state.reload_requested.store(true, Ordering::Relaxed);
-    let cancel_token = state.token().clone();
-    crate::utils::spawn(async move {
-        sleep(Duration::from_millis(200)).await;
-        cancel_token.cancel();
-    });
+    if let Err(response) = crate::shutdown::request_reload(state, || Ok(())) {
+        return response;
+    }
 
     Json(serde_json::json!({
         "status": "ok",
@@ -3234,5 +3376,825 @@ mod cluster_tests {
         assert_eq!(v["trunks"], false);
         assert_eq!(v["routes"], false);
         assert_eq!(v["addons"][0], "queue");
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    async fn request(
+        router: &Router,
+        path: &str,
+        body: Value,
+        remote: bool,
+        status: StatusCode,
+    ) -> Value {
+        let ip = if remote {
+            "203.0.113.42:8080"
+        } else {
+            "127.0.0.1:8080"
+        };
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(if body.is_null() { "GET" } else { "POST" })
+                    .uri(format!("/ami/v1/{path}"))
+                    .extension(axum::extract::ConnectInfo(
+                        ip.parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{path}");
+        if status != StatusCode::OK {
+            return Value::Null;
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn test_app(path: Option<String>) -> (AppState, tempfile::TempDir) {
+        app_with_ami(path, crate::config::AmiConfig::default(), None).await
+    }
+
+    async fn app_with_ami(
+        path: Option<String>,
+        ami: crate::config::AmiConfig,
+        graceful_shutdown: Option<crate::config::GracefulShutdownConfig>,
+    ) -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(Config {
+                database_url: "sqlite::memory:".into(),
+                proxy: ProxyConfig {
+                    generated_dir: dir.path().display().to_string(),
+                    ..Default::default()
+                },
+                ami: Some(ami),
+                graceful_shutdown,
+                ..Default::default()
+            })
+            .with_config_metadata(path, chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        (app, dir)
+    }
+
+    #[tokio::test]
+    async fn drain_bearer_only_grants_drain_operations() {
+        use sha2::{Digest, Sha256};
+
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let secret = "test-drain-credential";
+        let digest = hex::encode(Sha256::digest(secret));
+        let ami = toml::from_str(&format!("drain_token_sha256 = '{digest}'")).unwrap();
+        let (app, _dir) = app_with_ami(None, ami, None).await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        let authorized = |value: &str| {
+            let header = format!("Bearer {value}")
+                .parse::<axum::http::HeaderValue>()
+                .unwrap();
+            router.clone().layer(axum::middleware::map_request(
+                move |mut req: axum::extract::Request| {
+                    req.headers_mut()
+                        .insert(axum::http::header::AUTHORIZATION, header.clone());
+                    async move { req }
+                },
+            ))
+        };
+        request(&router, "drain", Value::Null, true, StatusCode::FORBIDDEN).await;
+        request(
+            &authorized("wrong"),
+            "drain",
+            Value::Null,
+            true,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let allowed = authorized(secret);
+        request(
+            &allowed,
+            "dialogs",
+            Value::Null,
+            true,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let snapshot = request(&allowed, "drain", Value::Null, true, StatusCode::OK).await;
+        assert!(snapshot.get("items").is_none());
+        for kind in ["inbound", "outbound", "wss"] {
+            let path = format!("drain?detail={kind}&limit=50");
+            let page = request(&allowed, &path, Value::Null, true, StatusCode::OK).await;
+            assert_eq!(
+                page,
+                json!({"boot_id":snapshot["boot_id"],"detail":kind,"total":0,"items":[]})
+            );
+        }
+        for path in [
+            "drain?detail=bad",
+            "drain?detail=wss&limit=0",
+            "drain?detail=inbound&limit=201",
+        ] {
+            request(&allowed, path, Value::Null, true, StatusCode::BAD_REQUEST).await;
+        }
+        request(
+            &authorized("wrong"),
+            "drain?detail=wss",
+            Value::Null,
+            true,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let start = json!({"operation_id":"begin","expected_boot_id":snapshot["boot_id"],
+                           "expected_generation":snapshot["generation"]});
+        request(
+            &authorized("wrong"),
+            "drain/start",
+            start.clone(),
+            true,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let active = request(&allowed, "drain/start", start, true, StatusCode::OK).await;
+        let release = json!({"operation_id":"end","expected_boot_id":snapshot["boot_id"],
+                             "drain_id":active["drain_id"]});
+        request(
+            &router,
+            "drain/release",
+            release.clone(),
+            true,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        request(&allowed, "drain/release", release, true, StatusCode::OK).await;
+        app.token().cancel();
+    }
+
+    #[tokio::test]
+    async fn legacy_ami_preserves_forwarded_client_authorization() {
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (app, _dir) = test_app(None).await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        request(&router, "health", Value::Null, true, StatusCode::FORBIDDEN).await;
+        let forwarded = router.layer(axum::middleware::map_request(
+            |mut req: axum::extract::Request| async move {
+                req.headers_mut()
+                    .insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
+                req
+            },
+        ));
+        request(&forwarded, "health", Value::Null, true, StatusCode::OK).await;
+        #[cfg(feature = "commerce")]
+        request(&forwarded, "calls", Value::Null, true, StatusCode::OK).await;
+        app.token().cancel();
+    }
+
+    #[tokio::test]
+    async fn drain_ip_authorization_requires_an_allowed_transport_peer() {
+        let (app, _dir) = test_app(None).await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/ami/v1/drain")
+                    .extension(axum::extract::ConnectInfo(
+                        "203.0.113.42:8080".parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .header("x-forwarded-for", "127.0.0.1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        app.token().cancel();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn drain_cannot_start_once_reload_is_committed() {
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (app, _dir) = test_app(None).await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        let before = crate::shutdown::drain_status();
+        app.reload_requested.store(true, Ordering::Relaxed);
+        let start = json!({"operation_id":"late","expected_boot_id":before.boot_id,
+                           "expected_generation":before.generation});
+        request(&router, "drain/start", start, false, StatusCode::CONFLICT).await;
+        app.token().cancel();
+    }
+
+    async fn reloadable_app() -> (tempfile::NamedTempFile, AppState, tempfile::TempDir) {
+        let file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        std::fs::write(
+            file.path(),
+            "database_url = 'sqlite::memory:'\n[proxy]\naddr = '0.0.0.0'\n",
+        )
+        .unwrap();
+        let (app, dir) = test_app(Some(file.path().display().to_string())).await;
+        (file, app, dir)
+    }
+
+    #[tokio::test]
+    async fn failed_config_save_releases_reload_reservation() {
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (app, _dir) = test_app(None).await;
+        let error = crate::shutdown::request_reload(app.clone(), || {
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        })
+        .unwrap_err();
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let before = crate::shutdown::drain_status();
+        let start = json!({"operation_id":"retry","expected_boot_id":before.boot_id,
+                           "expected_generation":before.generation});
+        let router = ami_router(app.clone()).with_state(app.clone());
+        request(&router, "drain/start", start, false, StatusCode::OK).await;
+        app.token().cancel();
+        crate::shutdown::reset_for_tests();
+    }
+
+    #[tokio::test]
+    async fn force_shutdown_supersedes_a_scheduled_reload() {
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (_file, app, _dir) = reloadable_app().await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        request(&router, "reload/app", json!({}), false, StatusCode::OK).await;
+        assert!(app.reload_requested.load(Ordering::Relaxed));
+        request(
+            &router,
+            "shutdown",
+            json!({"force":true}),
+            false,
+            StatusCode::OK,
+        )
+        .await;
+        assert!(app.token().is_cancelled());
+        assert!(!app.reload_requested.load(Ordering::Relaxed));
+        request(
+            &router,
+            "reload/app",
+            json!({}),
+            false,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        crate::shutdown::reset_for_tests();
+    }
+
+    #[tokio::test]
+    async fn drain_blocks_reload_but_keeps_validation_available() {
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (_file, app, _dir) = reloadable_app().await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        let before = crate::shutdown::drain_status();
+        let start = json!({"operation_id":"first","expected_boot_id":before.boot_id,
+                           "expected_generation":before.generation});
+        request(&router, "drain/start", start, false, StatusCode::OK).await;
+        request(
+            &router,
+            "reload/app?check_only=true",
+            json!({}),
+            false,
+            StatusCode::OK,
+        )
+        .await;
+        request(
+            &router,
+            "reload/app",
+            json!({}),
+            false,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert!(!app.reload_requested.load(Ordering::Relaxed));
+        app.token().cancel();
+        crate::shutdown::reset_for_tests();
+    }
+
+    #[tokio::test]
+    async fn drain_response_rejects_a_sample_crossing_a_transition() {
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (app, _dir) = test_app(None).await;
+        let before = crate::shutdown::drain_status();
+        crate::shutdown::initiate();
+        let response = drain_response(&app, before);
+        app.token().cancel();
+        crate::shutdown::reset_for_tests();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn drain_release_after_runtime_reload_cannot_wait_for_a_retired_worker() {
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (app, _dir) = test_app(None).await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        let snapshot = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        let start = json!({
+            "operation_id":"before-reload",
+            "expected_boot_id":snapshot["boot_id"],
+            "expected_generation":snapshot["generation"]
+        });
+        let active = request(&router, "drain/start", start, false, StatusCode::OK).await;
+        // reload_app_handler cancels the runtime token, then main builds
+        // a new AppState in the same process.
+        app.token().cancel();
+        let (reloaded, _new_dir) = test_app(None).await;
+        let router = ami_router(reloaded.clone()).with_state(reloaded.clone());
+        let now = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(now["eviction_running"], false);
+        let release = json!({
+            "operation_id":"after-reload",
+            "expected_boot_id":now["boot_id"],
+            "drain_id":active["drain_id"]
+        });
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            request(
+                &router,
+                "drain/release",
+                release,
+                false,
+                StatusCode::CONFLICT,
+            ),
+        )
+        .await
+        .expect("a retired worker cannot finish a release");
+        assert!(crate::shutdown::is_draining());
+        assert!(!reloaded.token().is_cancelled());
+        reloaded.token().cancel();
+        crate::shutdown::reset_for_tests();
+    }
+
+    #[tokio::test]
+    async fn drain_silences_all_keepalives_but_observes_only_inbound_trunk_peers() {
+        use tokio::net::UdpSocket;
+        use tokio::time::{Duration, timeout};
+
+        async fn probe(socket: &UdpSocket, port: u16, sequence: u32) -> Option<String> {
+            let local = socket.local_addr().unwrap();
+            let message = format!(
+                "OPTIONS sip:127.0.0.1:{port} SIP/2.0\r\n\
+                 Via: SIP/2.0/UDP {local};rport;branch=z9hG4bK-{sequence}\r\n\
+                 From: <sip:probe@example.invalid>;tag=probe\r\n\
+                 To: <sip:127.0.0.1:{port}>\r\n\
+                 Call-ID: probe-{sequence}@example.invalid\r\n\
+                 CSeq: {sequence} OPTIONS\r\n\
+                 Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket
+                .send_to(message.as_bytes(), ("127.0.0.1", port))
+                .await
+                .unwrap();
+            let mut buf = [0; 2048];
+            let size = timeout(Duration::from_millis(300), socket.recv(&mut buf))
+                .await
+                .ok()?
+                .unwrap();
+            Some(
+                String::from_utf8_lossy(&buf[..size])
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned(),
+            )
+        }
+
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let port = portpicker::pick_unused_port().unwrap();
+        let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy = toml::from_str(&format!(
+            r#"addr = "127.0.0.1"
+               udp_port = {port}
+               modules = []
+               generated_dir = "{}"
+               silent_options_during_drain = true
+               [trunks.ingress]
+               direction = "inbound"
+               dest = ""
+               inbound_hosts = ["{}", "192.0.2.1/32", "198.51.100.0/24"]
+               [trunks.outbound]
+               direction = "outbound"
+               dest = "sip:192.0.2.2"
+               inbound_hosts = ["192.0.2.3"]"#,
+            dir.path().display(),
+            source.local_addr().unwrap()
+        ))
+        .unwrap();
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(Config {
+                database_url: "sqlite::memory:".into(),
+                proxy,
+                ami: Some(Default::default()),
+                graceful_shutdown: Some(
+                    toml::from_str("accept_invites_during_drain = true").unwrap(),
+                ),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let serving = crate::utils::spawn({
+            let app = app.clone();
+            async move { app.sip_server().serve().await }
+        });
+        let router = ami_router(app.clone()).with_state(app.clone());
+        assert!(
+            probe(&source, port, 1)
+                .await
+                .unwrap()
+                .starts_with("SIP/2.0 200")
+        );
+        let before = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        let start = json!({"expected_boot_id":before["boot_id"],"expected_generation":0,"operation_id":"start"});
+        let active = request(&router, "drain/start", start, false, StatusCode::OK).await;
+        assert_eq!(probe(&source, port, 1).await, None);
+        let replay = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert!(replay["sbc_probes"]["sources"][0]["first_silent_at"].is_null());
+        assert_eq!(probe(&source, port, 2).await, None);
+        assert_eq!(probe(&source, port, 2).await, None);
+        let repeated = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        let entry = &repeated["sbc_probes"]["sources"][0];
+        assert!(entry["first_silent_at"].is_string());
+        assert_eq!(entry["last_silent_at"], entry["first_silent_at"]);
+        assert_eq!(probe(&source, port, 12).await, None);
+        let next = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        let second = &next["sbc_probes"]["sources"][0];
+        assert_ne!(second["last_silent_at"], entry["last_silent_at"]);
+        assert_eq!(probe(&source, port, 2).await, None);
+        let retry = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        let retried = &retry["sbc_probes"]["sources"][0];
+        assert_eq!(retried["last_silent_at"], second["last_silent_at"]);
+        assert_eq!(retried["first_silent_at"], second["first_silent_at"]);
+        // A cached pre-drain request and two retries count as packets only.
+        assert_eq!(retried["silent_received"], 5);
+        assert_eq!(retried["silent_unique"], 2);
+        assert_eq!(probe(&other, port, 3).await, None);
+        let config = &app.sip_server().inner.proxy_config;
+        let saved = config.load_full();
+        let mut conference = (*saved).clone();
+        conference.conference_factory_uri = Some(format!("sip:127.0.0.1:{port}"));
+        config.store(Arc::new(conference));
+        assert!(
+            probe(&source, port, 9)
+                .await
+                .unwrap()
+                .starts_with("SIP/2.0 500")
+        );
+        let mut saturated = (*saved).clone();
+        saturated.max_concurrency = Some(0);
+        config.store(std::sync::Arc::new(saturated));
+        assert_eq!(probe(&source, port, 5).await, None);
+        assert_eq!(probe(&other, port, 8).await, None);
+        config.store(saved);
+        let status = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        let probes = &status["sbc_probes"];
+        assert_eq!(probes["silent"], true);
+        assert_eq!(
+            probes["allowed_sources"],
+            json!([source.local_addr().unwrap().to_string(), "192.0.2.1"])
+        );
+        assert_eq!(probes["sources"].as_array().unwrap().len(), 1);
+        let first = &probes["sources"][0];
+        assert_eq!(first["source"], source.local_addr().unwrap().to_string());
+        assert_eq!(first["silent_received"], 6);
+        assert_eq!(first["silent_unique"], 3);
+        assert!(first["first_silent_at"].is_string());
+        assert!(first["last_silent_at"].is_string());
+        assert!(first["last_ok_at"].is_null());
+        assert!(before["sbc_probes"]["sources"][0]["first_ok_at"].is_string());
+        assert!(before["sbc_probes"]["sources"][0]["last_ok_at"].is_string());
+        let release = json!({"expected_boot_id":before["boot_id"],"drain_id":active["drain_id"],"operation_id":"release"});
+        let released = request(&router, "drain/release", release, false, StatusCode::OK).await;
+        assert_eq!(released["sbc_probes"]["silent"], false);
+        assert_eq!(released["sbc_probes"]["sources"][0]["silent_received"], 0);
+        assert_eq!(released["sbc_probes"]["sources"][0]["silent_unique"], 0);
+        assert!(released["sbc_probes"]["sources"][0]["last_ok_at"].is_null());
+        assert!(
+            probe(&source, port, 4)
+                .await
+                .unwrap()
+                .starts_with("SIP/2.0 200")
+        );
+        let restored = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert!(restored["sbc_probes"]["sources"][0]["last_ok_at"].is_string());
+        assert!(restored["sbc_probes"]["sources"][0]["first_silent_at"].is_null());
+        let data = &app.sip_server().inner.data_context;
+        let mut changed = app.config().proxy.clone();
+        let trunk = changed.trunks.remove("ingress").unwrap();
+        changed.trunks.insert("renamed".into(), trunk);
+        data.reload_trunks(false, Some(Arc::new(changed.clone())))
+            .await
+            .unwrap();
+        assert!(
+            probe(&source, port, 6)
+                .await
+                .unwrap()
+                .starts_with("SIP/2.0 200")
+        );
+        let renamed = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(
+            renamed["sbc_probes"]["sources"][0]["first_ok_at"],
+            restored["sbc_probes"]["sources"][0]["first_ok_at"]
+        );
+        let path = dir.path().join("rustpbx.toml");
+        for enabled in [false, true] {
+            std::fs::write(
+                &path,
+                format!("[proxy]\naddr = \"127.0.0.1\"\nsilent_options_during_drain = {enabled}\n"),
+            )
+            .unwrap();
+            app.sip_server()
+                .inner
+                .reload_proxy_config(path.to_str().unwrap())
+                .await
+                .unwrap();
+            if !enabled {
+                let off = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+                assert!(off.get("sbc_probes").is_none());
+            }
+        }
+        let enabled = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(enabled["sbc_probes"]["sources"], json!([]));
+        // A known transport peer may cease to qualify for a response.
+        let acl = data.acl_inbound_trunks.swap(Default::default());
+        assert_eq!(probe(&source, port, 7).await, None);
+        data.acl_inbound_trunks.store(acl);
+        let ignored = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert!(ignored["sbc_probes"]["sources"][0]["last_ok_at"].is_null());
+        changed.trunks.get_mut("renamed").unwrap().inbound_hosts = vec!["192.0.2.1/32".into()];
+        data.reload_trunks(false, Some(Arc::new(changed.clone())))
+            .await
+            .unwrap();
+        let reloaded = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(
+            reloaded["sbc_probes"]["allowed_sources"],
+            json!(["192.0.2.1"])
+        );
+        assert_eq!(reloaded["sbc_probes"]["sources"], json!([]));
+        let mut both = changed.trunks["renamed"].clone();
+        both.direction = Some(crate::proxy::routing::TrunkDirection::Bidirectional);
+        both.inbound_hosts = vec![other.local_addr().unwrap().to_string()];
+        changed.trunks.insert("both".into(), both);
+        data.reload_trunks(false, Some(Arc::new(changed)))
+            .await
+            .unwrap();
+        assert!(
+            probe(&other, port, 11)
+                .await
+                .unwrap()
+                .starts_with("SIP/2.0 200")
+        );
+        let both = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(
+            both["sbc_probes"]["sources"][0]["source"],
+            other.local_addr().unwrap().to_string()
+        );
+        crate::shutdown::initiate();
+        assert!(
+            probe(&source, port, 10)
+                .await
+                .unwrap()
+                .starts_with("SIP/2.0 500")
+        );
+        app.token().cancel();
+        serving.abort();
+        crate::shutdown::reset_for_tests();
+    }
+
+    #[tokio::test]
+    async fn drain_admits_late_invites_only_when_configured_until_shutdown() {
+        use crate::shutdown::drain_reject_code;
+        use rsipstack::sip::{Method, StatusCode as SipCode};
+
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let config = toml::from_str("accept_invites_during_drain = true").unwrap();
+        let (app, _dir) = app_with_ami(None, Default::default(), Some(config)).await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        let before = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        let start = json!({"expected_boot_id":before["boot_id"],"expected_generation":0,"operation_id":"start"});
+        let active = request(&router, "drain/start", start, false, StatusCode::OK).await;
+        assert_eq!(
+            drain_reject_code(&Method::Options, None),
+            Some(SipCode::ServerInternalError)
+        );
+        let stale = crate::shutdown::drain_status();
+        assert_eq!(drain_reject_code(&Method::Invite, None), None);
+        assert_eq!(drain_response(&app, stale).status(), StatusCode::CONFLICT);
+        assert_eq!(drain_reject_code(&Method::Invite, Some("existing")), None);
+        let next = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(
+            next["accepted_invites_total"],
+            active["accepted_invites_total"].as_u64().unwrap() + 1
+        );
+        assert_eq!(next["active_invites"], 0);
+        crate::shutdown::initiate();
+        assert_eq!(
+            drain_reject_code(&Method::Invite, None),
+            Some(SipCode::ServiceUnavailable)
+        );
+        app.token().cancel();
+        crate::shutdown::reset_for_tests();
+    }
+
+    #[tokio::test]
+    async fn drain_distinguishes_call_setup_from_retained_queue_metadata() {
+        use crate::call::runtime::SessionId;
+        use crate::proxy::active_call_registry::{ActiveCallContextMeta, ActiveProxyCallStatus};
+        use crate::proxy::proxy_call::sip_session::SipSession;
+
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (app, _dir) = test_app(None).await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        let inner = &app.sip_server().inner;
+        let pending = inner.drain_conns.track_invite("pending");
+        let sample = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(sample["active_invites"], 1);
+        assert_eq!(sample["establishing"], true);
+        drop(pending);
+
+        let registry = &inner.active_call_registry;
+        let (handle, _rx) = SipSession::with_handle(SessionId::from("session"));
+        registry.register_handle("session".into(), handle);
+        registry.set_context_meta(
+            "session".into(),
+            ActiveCallContextMeta {
+                queue_id: Some("1001".into()),
+                ..Default::default()
+            },
+        );
+        let ringing = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(ringing["establishing"], true);
+        registry.update("session", |entry| {
+            entry.status = ActiveProxyCallStatus::Talking;
+            entry.answered_at = Some(chrono::Utc::now());
+        });
+        let answered = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(answered["queued"], true);
+        assert_eq!(answered["active_calls"], 1);
+        assert_eq!(answered["establishing"], false);
+        app.token().cancel();
+    }
+
+    #[tokio::test]
+    async fn drain_cancel_restart_and_shutdown_takeover() {
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (app, _dir) = test_app(None).await;
+        let router = ami_router(app.clone()).with_state(app.clone());
+        request(&router, "drain", Value::Null, true, StatusCode::FORBIDDEN).await;
+        let before = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(before["mode"], "running");
+        let invalid =
+            json!({"expected_boot_id":"stale","expected_generation":0,"operation_id":"wrong"});
+        request(&router, "drain/start", invalid, false, StatusCode::CONFLICT).await;
+        let mut start = json!({"expected_boot_id":before["boot_id"], "expected_generation":0, "operation_id":"first"});
+        request(
+            &router,
+            "drain/start",
+            start.clone(),
+            true,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let conns = &app.sip_server().inner.drain_conns;
+        let token = tokio_util::sync::CancellationToken::new();
+        let id = conns.register(token.clone());
+        let active = request(&router, "drain/start", start.clone(), false, StatusCode::OK).await;
+        assert_eq!(active["mode"], "draining");
+        assert_eq!(active["active_calls"], 0);
+        assert_eq!(active["active_inbound"], 0);
+        assert_eq!(active["active_outbound"], 0);
+        assert_eq!(active["active_other"], 0);
+        assert_eq!(active["accepted_invites_total"], 0);
+        assert_eq!(active["accept_invites_during_drain"], false);
+        assert!(active.get("sbc_probes").is_none());
+        assert_eq!(
+            crate::shutdown::drain_reject_code(&rsipstack::sip::Method::Invite, None),
+            Some(rsipstack::sip::StatusCode::ServiceUnavailable)
+        );
+        assert_eq!(active["active_invites"], 0);
+        assert_eq!(active["eviction_running"], true);
+        request(
+            &router,
+            "health",
+            Value::Null,
+            false,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        assert_eq!(
+            request(&router, "drain/start", start.clone(), false, StatusCode::OK).await["drain_id"],
+            active["drain_id"]
+        );
+        tokio::time::timeout(Duration::from_secs(3), token.cancelled())
+            .await
+            .unwrap();
+        let winding_down = request(&router, "drain", Value::Null, false, StatusCode::OK).await;
+        assert_eq!(winding_down["live_ws_total"], 1);
+        assert_eq!(winding_down["accepted_ws_total"], 1);
+        conns.unregister(id);
+        let release = json!({"expected_boot_id":before["boot_id"],"operation_id":"release", "drain_id":active["drain_id"]});
+        let idle = request(
+            &router,
+            "drain/release",
+            release.clone(),
+            false,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(idle["mode"], "running");
+        assert_eq!(idle["eviction_running"], false);
+        assert_eq!(idle["live_ws_total"], 0);
+        request(&router, "health", Value::Null, false, StatusCode::OK).await;
+        assert!(!app.token().is_cancelled());
+        request(
+            &router,
+            "drain/release",
+            release.clone(),
+            false,
+            StatusCode::OK,
+        )
+        .await;
+        request(
+            &router,
+            "drain/start",
+            start.clone(),
+            false,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        start["expected_generation"] = idle["generation"].clone();
+        start["operation_id"] = json!("second");
+        let second = tokio_util::sync::CancellationToken::new();
+        conns.register(second.clone());
+        let again = request(&router, "drain/start", start, false, StatusCode::OK).await;
+        assert_ne!(again["drain_id"], active["drain_id"]);
+        assert_eq!(again["accepted_ws_total"], 2);
+        tokio::time::timeout(Duration::from_secs(3), second.cancelled())
+            .await
+            .unwrap();
+        request(
+            &router,
+            "drain/release",
+            release.clone(),
+            false,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        // A real shutdown wins even if release is already waiting for
+        // the eviction loop to acknowledge its final batch.
+        let pending = crate::shutdown::release_drain(
+            &app,
+            before["boot_id"].as_str().unwrap(),
+            again["drain_id"].as_str().unwrap().to_owned(),
+            "racing".to_owned(),
+        );
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("release completed before the worker acknowledged it"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(crate::shutdown::drain_status().mode, "releasing");
+        request(&router, "shutdown", json!({}), false, StatusCode::OK).await;
+        assert!(pending.await.is_none());
+        request(&router, "shutdown", json!({}), false, StatusCode::ACCEPTED).await;
+        assert_eq!(
+            request(&router, "drain", Value::Null, false, StatusCode::OK).await["mode"],
+            "stopping"
+        );
+        let late = json!({
+            "drain_id":again["drain_id"],
+            "expected_boot_id":before["boot_id"],
+            "operation_id":"late"
+        });
+        request(&router, "drain/release", late, false, StatusCode::CONFLICT).await;
+        tokio::time::timeout(Duration::from_secs(5), app.token().cancelled())
+            .await
+            .unwrap();
+        crate::shutdown::reset_for_tests();
     }
 }

@@ -189,7 +189,9 @@ pub async fn sip_ws_handler(
     // Cancelling only the child `ws_token` instead leaves the socket
     // half-open, silently black-holing every later request on it (UPDATE /
     // BYE dropped without a reply, dev-1 2026-12-11).
-    let conn_id = drain.as_ref().map(|d| d.register(token.clone()));
+    let conn_id = drain
+        .as_ref()
+        .map(|d| d.register_channel(token.clone(), Some(&connection)));
 
     // From here on, every exit path (client Close/EOF, ping failure, idle
     // timeout, token cancellation, handler future being dropped mid-flight,
@@ -501,6 +503,80 @@ mod channel_cleanup_tests {
         // Connectionless slot: single handle per peer — the newcomer replaced
         // the old entry (still exactly one slot).
         assert_eq!(tl.connections_count(), 1);
+
+        let drain = DrainConns::new();
+        let old = drain.register_channel(CancellationToken::new(), Some(&old_conn));
+        let new = drain.register_channel(CancellationToken::new(), Some(&new_conn));
+        let mut binding = crate::call::Location {
+            aor: "sip:alice@example.org".parse().unwrap(),
+            destination: Some(shared_addr.clone()),
+            registered_username: Some("alice".into()),
+            last_modified: Some(std::time::Instant::now()),
+            expires: 50,
+            ..Default::default()
+        };
+        drain.note_registration(&old_conn, &binding);
+        drain.identify_registration(&binding, "old");
+        assert_eq!(drain.connection_details(1), (2, vec![String::new()]));
+        drain.unregister(old);
+        drain.note_registration(&new_conn, &binding);
+        assert_eq!(drain.connection_details(1), (1, vec![String::new()]));
+        drain.identify_registration(&binding, "alice-id");
+        assert_eq!(drain.connection_details(1), (1, vec!["alice-id".into()]));
+        let old_event = binding.clone();
+        binding.last_modified = Some(old_event.last_modified.unwrap() + Duration::from_millis(1));
+        drain.note_registration(&new_conn, &binding);
+        drain.identify_registration(&old_event, "stale");
+        assert_eq!(drain.connection_details(1), (1, vec!["alice-id".into()]));
+        binding.expires = 0;
+        drain.note_registration(&new_conn, &binding);
+        drain.identify_registration(&binding, "late-id");
+        assert_eq!(drain.connection_details(1), (1, vec![String::new()]));
+        binding.expires = 1;
+        binding.last_modified = Some(std::time::Instant::now() - Duration::from_secs(2));
+        drain.note_registration(&new_conn, &binding);
+        drain.identify_registration(&binding, "expired");
+        assert_eq!(drain.connection_details(1), (1, vec![String::new()]));
+        binding.last_modified = Some(std::time::Instant::now());
+        drain.note_registration(&new_conn, &binding);
+        drain.identify_registration(&binding, "alice-id");
+        // The socket survives an explicit presence logout.
+        drain.forget_location(&binding);
+        assert_eq!(drain.connection_details(1).1, [""]);
+        drain.note_registration(&new_conn, &binding);
+        drain.identify_registration(&binding, "alice-id");
+        let mut next_addr = shared_addr.clone();
+        next_addr.addr = "198.51.100.9:5061"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into();
+        let (_, rx) = mpsc::unbounded_channel();
+        let (tx, _) = mpsc::unbounded_channel();
+        let moved = ChannelConnection::create_connection(rx, tx, next_addr.clone(), None)
+            .await
+            .unwrap();
+        let next = drain.register_channel(CancellationToken::new(), Some(&moved));
+        let previous = binding.clone();
+        binding.destination = Some(next_addr);
+        binding.last_modified = Some(std::time::Instant::now());
+        drain.note_registration(&moved, &binding);
+        drain.identify_registration(&binding, "alice-id");
+        drain.forget_location(&previous);
+        assert_eq!(
+            drain
+                .connection_details(2)
+                .1
+                .iter()
+                .filter(|s| !s.is_empty())
+                .count(),
+            1
+        );
+        drain.unregister(new);
+        assert_eq!(drain.connection_details(1).1, ["alice-id"]);
+        drain.forget_registrations("alice", None);
+        assert_eq!(drain.connection_details(1), (1, vec![String::new()]));
+        drain.unregister(next);
+        assert_eq!(drain.connection_details(1), (0, vec![]));
 
         // The OLD session now ends and cleans up. Identity-based removal
         // must leave the replacement alone (an address-scoped delete would

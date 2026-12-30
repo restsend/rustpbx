@@ -2785,9 +2785,11 @@ impl SipSession {
             session.stamp_caller_agent_identity().await;
         }
 
-        server
-            .active_call_registry
-            .register_handle(session_id.clone(), handle.clone());
+        server.active_call_registry.register_directed_handle(
+            session_id.clone(),
+            handle.clone(),
+            &session.context.dialplan.direction,
+        );
 
         server
             .active_call_registry

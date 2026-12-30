@@ -917,6 +917,12 @@ impl RwiCommandProcessor {
             .ok_or_else(|| CommandError::CommandFailed("SIP server not available".into()))?
             .clone();
 
+        // Cover admission through the asynchronous handoff to the call registry.
+        let pending = server.drain_conns.track_invite(&req.call_id);
+        if crate::shutdown::is_draining() {
+            return Err(CommandError::CommandFailed("server is draining".into()));
+        }
+
         let destination_uri: rsipstack::sip::Uri =
             rsipstack::sip::Uri::try_from(req.destination.as_str()).map_err(|_| {
                 CommandError::CommandFailed(format!("invalid destination: {}", req.destination))
@@ -1594,6 +1600,7 @@ impl RwiCommandProcessor {
                 status: ActiveProxyCallStatus::Ringing,
             };
             registry.upsert(entry, handle.clone());
+            drop(pending);
 
             // Populate the CallMetaStore so events emitted from this originate
             // (call_created, call_ringing, ...) are enriched with call context
@@ -4165,6 +4172,60 @@ mod tests {
                 // produce the main call's object.
             }
         }
+    }
+
+    async fn originate_fixture() -> (RwiCommandProcessor, OriginateRequest) {
+        let (server, _) = create_test_server().await;
+        let processor = RwiCommandProcessor::new(
+            server.active_call_registry.clone(),
+            Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new())),
+            server.conference_manager.clone(),
+        )
+        .with_sip_server(server);
+        let request = serde_json::from_value(serde_json::json!({
+            "call_id": "drain-origin",
+            "destination": "sip:alice@127.0.0.1:5060",
+            "route_originated_calls": false
+        }))
+        .unwrap();
+
+        (processor, request)
+    }
+
+    #[tokio::test]
+    async fn drain_sees_accepted_originate_before_the_dial_task_runs() {
+        let (processor, request) = originate_fixture().await;
+        let _lock = crate::shutdown::drain_state_lock();
+        let result = processor
+            .process_command(RwiCommandPayload::Originate(request))
+            .await
+            .unwrap();
+        assert!(matches!(result, CommandResult::Originated { .. }));
+        let server = processor.sip_server.as_ref().unwrap();
+        assert_eq!(server.active_call_registry.count(), 0);
+        assert_eq!(
+            crate::shutdown::live_invite_call_ids(server),
+            ["drain-origin"]
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_rejects_new_originates_but_keeps_call_queries_available() {
+        let (processor, request) = originate_fixture().await;
+        let _lock = crate::shutdown::drain_state_lock();
+        crate::shutdown::enter_maintenance();
+        let result = processor
+            .process_command(RwiCommandPayload::Originate(request))
+            .await;
+        let calls = processor
+            .process_command(RwiCommandPayload::ListCalls)
+            .await;
+        crate::shutdown::reset_for_tests();
+
+        assert!(
+            matches!(result, Err(CommandError::CommandFailed(reason)) if reason.contains("draining"))
+        );
+        assert!(matches!(calls, Ok(CommandResult::ListCalls(calls)) if calls.is_empty()));
     }
 
     #[tokio::test]

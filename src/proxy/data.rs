@@ -36,6 +36,7 @@ use crate::{
 pub struct ProxyDataContext {
     config: RwLock<Arc<ProxyConfig>>,
     pub trunks: DashMap<String, TrunkConfig>,
+    pub(crate) drain_probes: crate::shutdown::DrainProbes,
     pub(crate) acl_inbound_trunks: ArcSwap<JointPrefixMap<IpNet, Vec<String>>>,
     pub queues: DashMap<String, RouteQueueConfig>,
     routes: RwLock<Vec<RouteRule>>,
@@ -144,6 +145,7 @@ impl ProxyDataContext {
         let ctx = Self {
             config: RwLock::new(config.clone()),
             trunks: DashMap::new(),
+            drain_probes: Default::default(),
             acl_inbound_trunks: ArcSwap::from_pointee(JointPrefixMap::new()),
             queues: DashMap::new(),
             routes: RwLock::new(Vec::new()),
@@ -538,16 +540,24 @@ impl ProxyDataContext {
             )
         });
 
+        let mut probe_sources = Vec::new();
         for (name, trunk) in inbound_trunks {
+            let track_probes = trunk.disabled != Some(true)
+                && matches!(
+                    trunk.direction,
+                    Some(TrunkDirection::Inbound | TrunkDirection::Bidirectional)
+                )
+                && trunk.transport.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("udp"));
             for host in &trunk.inbound_hosts {
                 let host = host.trim().trim_matches(|c| c == '<' || c == '>');
                 if host.is_empty() {
                     continue;
                 }
 
+                let socket = host.parse::<SocketAddr>().ok();
                 let network = if let Ok(network) = host.parse::<IpNet>() {
                     Some(network.trunc())
-                } else if let Ok(socket) = host.parse::<SocketAddr>() {
+                } else if let Some(socket) = socket {
                     Some(IpNet::from(socket.ip()))
                 } else if let Ok(ip) = host.parse::<IpAddr>() {
                     Some(IpNet::from(ip))
@@ -559,6 +569,14 @@ impl ProxyDataContext {
                     warn!(trunk = %name, host, "inbound host is not an IP address or CIDR");
                     continue;
                 };
+                // Only exact inbound peers provide timing evidence. Never
+                // expand broad ACL subnets or count outbound destinations.
+                if track_probes && network.prefix_len() == network.max_prefix_len() {
+                    probe_sources.push(match socket {
+                        Some(addr) => addr.to_string(),
+                        None => network.addr().to_string(),
+                    });
+                }
                 let candidates = acl_inbound_trunks.entry(network).or_default();
                 if !candidates.contains(name) {
                     candidates.push(name.clone());
@@ -589,6 +607,7 @@ impl ProxyDataContext {
             self.trunks.insert(k.clone(), v.clone());
         }
         self.acl_inbound_trunks.store(Arc::new(acl_inbound_trunks));
+        self.drain_probes.configure(probe_sources);
 
         let acl_enabled = config
             .modules

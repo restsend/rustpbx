@@ -5,6 +5,8 @@
 //!   work — refusing it makes the restsend-family client recycle its whole
 //!   WebSocket, cutting the call riding that connection; CANCEL has no
 //!   To-tag and must stay cancellable),
+//! - reversible drains may keep admitting initial INVITEs during withdrawal,
+//! - out-of-dialog keepalives may go unanswered during withdrawal,
 //! - other out-of-dialog requests are rejected (OPTIONS and HTTP health
 //!   checks reply 500, everything else 503) so the in-front load balancer
 //!   stops routing here,
@@ -13,23 +15,413 @@
 //! - idle WS/WSS connections (no live call) are disconnected so their
 //!   clients re-home onto the surviving nodes; connections carrying calls
 //!   are kept until the call ends,
-//! - the process exits after the last call ends.
+//! - only real shutdown waits for calls to finish and exits.
 //!
 //! The exit-wait itself lives in [`wait_until_drained`], shared by the
 //! AMI `/shutdown` handler and the SIGTERM/SIGINT path in `main` —
 //! `docker stop`, `systemctl stop` and the HTTP endpoint behave
 //! identically.
 //!
-//! The flag is process-global: a PBX process has a single lifecycle.
+//! The mode is process-global: a PBX process has a single lifecycle.
 
 use crate::app::AppState;
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use chrono::{DateTime, Utc};
+use rsipstack::transaction::key::TransactionKey;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-static DRAINING: AtomicBool = AtomicBool::new(false);
+static LIFECYCLE: parking_lot::Mutex<Lifecycle> = parking_lot::Mutex::new(Lifecycle {
+    mode: Mode::Running,
+    generation: 0,
+    sample_seq: 0,
+    accepted_invites_total: 0,
+    accept_invites: false,
+    last_release: None,
+});
+
+static BOOT_ID: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+struct Lifecycle {
+    mode: Mode,
+    generation: u64,
+    sample_seq: u64,
+    accepted_invites_total: u64,
+    accept_invites: bool,
+    last_release: Option<(String, String)>,
+}
+
+enum Mode {
+    Running,
+    Maintenance,
+    Draining {
+        id: String,
+        operation: String,
+    },
+    Releasing {
+        id: String,
+        operation: String,
+        done: CancellationToken,
+    },
+    Stopping,
+}
+
+/// One slot per configured transport peer. A vacant slot is authorized but
+/// has never sent a probe; it must not be counted as a live probe source.
+#[derive(Default)]
+pub(crate) struct DrainProbes(parking_lot::Mutex<BTreeMap<String, Option<ProbeTimes>>>);
+
+#[derive(Default, serde::Serialize)]
+struct ProbeTimes {
+    source: String,
+    #[serde(skip)]
+    transactions: Vec<(TransactionKey, Instant)>,
+    first_ok_at: Option<DateTime<Utc>>,
+    last_ok_at: Option<DateTime<Utc>>,
+    silent_received: u64,
+    silent_unique: Option<u64>,
+    first_silent_at: Option<DateTime<Utc>>,
+    last_silent_at: Option<DateTime<Utc>>,
+}
+
+pub(crate) enum ProbeAction {
+    Normal,
+    Observe(String, u64),
+    Silent,
+}
+
+impl DrainProbes {
+    pub(crate) fn configure(&self, sources: Vec<String>) {
+        let peers = sources
+            .into_iter()
+            .map(|s| (s, None))
+            .collect::<BTreeMap<_, _>>();
+        let mut current = self.0.lock();
+        if !current.keys().eq(peers.keys()) {
+            *current = peers;
+        }
+    }
+
+    pub(crate) fn forget_sources(&self) {
+        for slot in self.0.lock().values_mut() {
+            *slot = None;
+        }
+    }
+
+    fn reset(&self) {
+        for probe in self.0.lock().values_mut().flatten() {
+            probe.first_ok_at = None;
+            probe.last_ok_at = None;
+            probe.silent_received = 0;
+            probe.silent_unique = Some(0);
+            probe.first_silent_at = None;
+            probe.last_silent_at = None;
+        }
+    }
+
+    pub(crate) fn receive(
+        &self,
+        ip: Option<std::net::IpAddr>,
+        endpoint: &str,
+        key: Option<&TransactionKey>,
+        lifetime: Duration,
+    ) -> ProbeAction {
+        let state = LIFECYCLE.lock();
+        let action = if state.withdrawing() {
+            ProbeAction::Silent
+        } else {
+            ProbeAction::Normal
+        };
+        let Some(ip) = ip else { return action };
+        let mut peers = self.0.lock();
+        let source = if peers.contains_key(endpoint) {
+            endpoint.to_owned()
+        } else {
+            ip.to_string()
+        };
+        let Some(slot) = peers.get_mut(&source) else {
+            return action;
+        };
+        let times = slot.get_or_insert_with(|| ProbeTimes {
+            source,
+            silent_unique: Some(0),
+            ..Default::default()
+        });
+        if matches!(action, ProbeAction::Silent) {
+            times.silent_received += 1;
+        }
+        // Cached transactions count as arrivals but cannot advance the probe window.
+        let Some(key) = key else { return action };
+        // Keep overlapping UDP transactions across drain transitions for the
+        // same lifetime as the endpoint cache. At capacity, keep withholding
+        // replies but do not evict live keys or advance the observation window.
+        let now = Instant::now();
+        times.transactions.retain(|(_, at)| now.duration_since(*at) < lifetime);
+        if times.transactions.iter().any(|(seen, _)| seen == key) {
+            return action;
+        }
+        if times.transactions.len() >= 32 {
+            // A missing transaction key makes this round's unique count unknowable.
+            if matches!(action, ProbeAction::Silent) {
+                times.silent_unique = None;
+            }
+            return action;
+        }
+        times.transactions.push((key.clone(), now));
+        if matches!(state.mode, Mode::Running) {
+            return ProbeAction::Observe(times.source.clone(), state.generation);
+        }
+        if matches!(action, ProbeAction::Silent) {
+            times.silent_unique = times.silent_unique.map(|n| n + 1);
+            Self::observe(
+                &mut times.first_silent_at,
+                &mut times.last_silent_at,
+                Some(Utc::now()),
+            );
+        }
+        action
+    }
+
+    // Neither a failed reply nor a probe after a gap can complete a previous window.
+    fn observe(
+        first: &mut Option<DateTime<Utc>>,
+        last: &mut Option<DateTime<Utc>>,
+        now: Option<DateTime<Utc>>,
+    ) {
+        const MAX_GAP: chrono::Duration = chrono::Duration::seconds(90);
+        if !matches!((*last, now), (Some(prev), Some(at)) if at >= prev && at - prev <= MAX_GAP) {
+            *first = now;
+        }
+        *last = now;
+    }
+
+    pub(crate) fn replied(&self, source: &str, generation: u64, ok: bool) {
+        let state = LIFECYCLE.lock();
+        if !matches!(state.mode, Mode::Running) || state.generation != generation {
+            return;
+        }
+        if let Some(Some(times)) = self.0.lock().get_mut(source) {
+            Self::observe(
+                &mut times.first_ok_at,
+                &mut times.last_ok_at,
+                ok.then(Utc::now),
+            );
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<serde_json::Value> {
+        let silent = LIFECYCLE.lock().withdrawing();
+        let peers = self.0.lock();
+        (!peers.is_empty()).then(|| {
+            serde_json::json!({
+                "silent": silent,
+                "allowed_sources": peers.keys().collect::<Vec<_>>(),
+                "sources": peers.values().flatten().collect::<Vec<_>>(),
+            })
+        })
+    }
+}
+
+impl Lifecycle {
+    fn withdrawing(&self) -> bool {
+        self.accept_invites && matches!(self.mode, Mode::Draining { .. } | Mode::Releasing { .. })
+    }
+}
+
+pub(crate) struct DrainStatus {
+    pub mode: &'static str,
+    pub generation: u64,
+    pub boot_id: &'static str,
+    pub drain_id: Option<String>,
+    pub sample_seq: u64,
+    pub accepted_invites_total: u64,
+}
+
+pub(crate) fn drain_status() -> DrainStatus {
+    snapshot(&mut LIFECYCLE.lock())
+}
+
+fn snapshot(state: &mut Lifecycle) -> DrainStatus {
+    state.sample_seq += 1;
+    let (mode, drain_id) = identity(state);
+    DrainStatus {
+        mode,
+        generation: state.generation,
+        boot_id: BOOT_ID.as_str(),
+        drain_id: drain_id.map(str::to_owned),
+        sample_seq: state.sample_seq,
+        accepted_invites_total: state.accepted_invites_total,
+    }
+}
+
+fn identity(state: &Lifecycle) -> (&'static str, Option<&str>) {
+    match &state.mode {
+        Mode::Running => ("running", None),
+        Mode::Maintenance => ("maintenance", None),
+        Mode::Stopping => ("stopping", None),
+        Mode::Draining { id, .. } => ("draining", Some(id.as_str())),
+        Mode::Releasing { id, .. } => ("releasing", Some(id.as_str())),
+    }
+}
+
+impl DrainStatus {
+    pub(crate) fn is_current(&self) -> bool {
+        let state = LIFECYCLE.lock();
+        state.generation == self.generation
+            && state.accepted_invites_total == self.accepted_invites_total
+            && identity(&state) == (self.mode, self.drain_id.as_deref())
+    }
+}
+
+/// Reserve before writing configuration, without holding the lifecycle lock during I/O.
+pub(crate) fn request_reload(
+    app: AppState,
+    persist: impl FnOnce() -> Result<(), axum::response::Response>,
+) -> Result<(), axum::response::Response> {
+    use axum::response::IntoResponse;
+
+    {
+        let state = LIFECYCLE.lock();
+        if !matches!(state.mode, Mode::Running | Mode::Maintenance)
+            || app.reload_requested.swap(true, Ordering::Relaxed)
+        {
+            return Err(axum::http::StatusCode::CONFLICT.into_response());
+        }
+    }
+    if let Err(error) = persist() {
+        app.reload_requested.store(false, Ordering::Relaxed);
+        return Err(error);
+    }
+    // Allow the HTTP response to flush. A shutdown can supersede this reload.
+    crate::utils::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if app.reload_requested.load(Ordering::Relaxed) {
+            app.token().cancel();
+        }
+    });
+    Ok(())
+}
+
+pub(crate) fn start_drain(
+    app: &AppState,
+    boot: &str,
+    generation: u64,
+    operation: String,
+) -> Option<DrainStatus> {
+    let mut state = LIFECYCLE.lock();
+    if boot != BOOT_ID.as_str()
+        || app.token().is_cancelled()
+        || app.reload_requested.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    match &state.mode {
+        Mode::Running if state.generation == generation => {
+            app.sip_server().inner.data_context.drain_probes.reset();
+            state.generation += 1;
+            state.accept_invites = app.config().accept_invites_during_drain();
+            state.mode = Mode::Draining {
+                id: uuid::Uuid::new_v4().to_string(),
+                operation,
+            };
+            start_idle_eviction(app.sip_server().inner.clone(), app.token().clone());
+        }
+        Mode::Draining {
+            operation: current, ..
+        } if *current == operation
+            && generation.checked_add(1) == Some(state.generation)
+            && app
+                .sip_server()
+                .inner
+                .drain_eviction_started
+                .load(Ordering::SeqCst) => {}
+        _ => return None,
+    }
+    Some(snapshot(&mut state))
+}
+
+pub(crate) async fn release_drain(
+    app: &AppState,
+    boot: &str,
+    id: String,
+    operation: String,
+) -> Option<DrainStatus> {
+    if boot != BOOT_ID.as_str() || app.token().is_cancelled() {
+        return None;
+    }
+    let done = {
+        let mut state = LIFECYCLE.lock();
+        // An in-process app reload retires the old eviction worker.
+        // Never wait for its acknowledgement or reopen the new runtime.
+        if !matches!(state.mode, Mode::Running)
+            && !app
+                .sip_server()
+                .inner
+                .drain_eviction_started
+                .load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        match &state.mode {
+            Mode::Draining { id: current, .. } if current == &id => {
+                let done = CancellationToken::new();
+                state.mode = Mode::Releasing {
+                    id: id.clone(),
+                    operation: operation.clone(),
+                    done: done.clone(),
+                };
+                done
+            }
+            Mode::Releasing {
+                id: current,
+                operation: pending,
+                done,
+            } if current == &id && pending == &operation => done.clone(),
+            Mode::Running
+                if state.last_release.as_ref() == Some(&(id.clone(), operation.clone())) =>
+            {
+                return Some(snapshot(&mut state));
+            }
+            _ => return None,
+        }
+    };
+    // The worker owns the transition. A lost HTTP connection cannot leave
+    // the node permanently stuck half-way through a release.
+    done.cancelled().await;
+    let mut state = LIFECYCLE.lock();
+    (matches!(state.mode, Mode::Running) && state.last_release.as_ref() == Some(&(id, operation)))
+        .then(|| snapshot(&mut state))
+}
+
+fn finish_release(inner: &crate::proxy::server::SipServerInner) -> bool {
+    let mut state = LIFECYCLE.lock();
+    let Mode::Releasing {
+        id,
+        operation,
+        done,
+    } = &state.mode
+    else {
+        return false;
+    };
+    let receipt = (id.clone(), operation.clone());
+    done.cancel();
+    inner.drain_eviction_started.store(false, Ordering::SeqCst);
+    inner.data_context.drain_probes.reset();
+    state.last_release = Some(receipt);
+    state.mode = Mode::Running;
+    true
+}
+
+/// Startup maintenance must survive any operational release.
+pub fn enter_maintenance() {
+    let mut state = LIFECYCLE.lock();
+    if matches!(state.mode, Mode::Running) {
+        state.mode = Mode::Maintenance;
+    }
+}
 
 /// Poll interval of [`wait_until_drained`].
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -37,16 +429,27 @@ const DRAIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// teardown (BYE/ACK exchanges) completes before the exit.
 const DRAIN_SETTLE: Duration = Duration::from_secs(2);
 
-/// Enter draining mode. Returns `true` if this call performed the
-/// transition (i.e. the node was not already draining), `false`
-/// otherwise (idempotent repeat calls / already draining).
+/// Irreversibly take over a maintenance or operational drain.
 pub fn initiate() -> bool {
-    !DRAINING.swap(true, Ordering::SeqCst)
+    initiate_stop(None)
 }
 
-/// Whether the node is currently draining (graceful shutdown in progress).
+pub(crate) fn initiate_stop(app: Option<&AppState>) -> bool {
+    let mut state = LIFECYCLE.lock();
+    if let Some(app) = app {
+        app.reload_requested.store(false, Ordering::Relaxed);
+    }
+    match &state.mode {
+        Mode::Stopping => return false,
+        Mode::Releasing { done, .. } => done.cancel(),
+        _ => {}
+    }
+    state.mode = Mode::Stopping;
+    true
+}
+
 pub fn is_draining() -> bool {
-    DRAINING.load(Ordering::SeqCst)
+    !matches!(LIFECYCLE.lock().mode, Mode::Running)
 }
 
 /// Outcome of [`wait_until_drained`].
@@ -118,19 +521,26 @@ pub fn log_drain_outcome(outcome: DrainOutcome) {
 /// - CANCEL — CANCEL carries no To-tag; rejecting it leaves a pre-drain
 ///   INVITE ringing with no way to hang it up.
 ///
-/// Everything else out-of-dialog is rejected: OPTIONS with 500 (the load
-/// balancer / siprouted probe signal), the rest with 503. New calls are
-/// NOT accepted during a plain drain (deliberate divergence from the
-/// main tree, which admits INVITE for its rolling-handover window — here
-/// there is no successor, and every admitted call would extend the drain).
+/// Other OPTIONS return 500 during withdrawal. Count initial INVITE admissions
+/// under the same lock as drain transitions, including during propagation
+/// when enabled. Maintenance and final shutdown always reject new calls.
 pub fn drain_reject_code(
     method: &rsipstack::sip::Method,
     to_tag: Option<&str>,
 ) -> Option<rsipstack::sip::StatusCode> {
-    if !is_draining() || to_tag.is_some() {
+    use rsipstack::sip::Method;
+    if to_tag.is_some() {
         return None;
     }
-    use rsipstack::sip::Method;
+    let mut state = LIFECYCLE.lock();
+    if matches!(state.mode, Mode::Running)
+        || (*method == Method::Invite && state.withdrawing())
+    {
+        if *method == Method::Invite {
+            state.accepted_invites_total += 1;
+        }
+        return None;
+    }
     match method {
         Method::Register | Method::Cancel => None,
         Method::Options => Some(rsipstack::sip::StatusCode::ServerInternalError),
@@ -149,14 +559,16 @@ pub fn ws_upgrade_reject_code() -> Option<axum::http::StatusCode> {
 
 /// Wire Call-IDs of the INVITE dialogs the drain waits on. See
 /// [`crate::proxy::drain::live_invite_call_ids`].
-fn live_invite_call_ids(
-    inner: &crate::proxy::server::SipServerInner,
-) -> Vec<String> {
-    crate::proxy::drain::live_invite_call_ids(&inner.dialog_layer)
+pub(crate) fn live_invite_call_ids(inner: &crate::proxy::server::SipServerInner) -> Vec<String> {
+    let mut ids = Vec::new();
+    inner
+        .drain_conns
+        .visit_live_invites(&inner.dialog_layer, |id, _| ids.push(id));
+    ids
 }
 
 fn calls_drained(inner: &crate::proxy::server::SipServerInner) -> bool {
-    inner.active_call_registry.count() == 0 && live_invite_call_ids(inner).is_empty()
+    live_invite_call_ids(inner).is_empty() && inner.active_call_registry.count() == 0
 }
 
 /// Paced idle-connection eviction loop, started once when the node enters
@@ -174,7 +586,7 @@ pub fn start_idle_eviction(
 ) {
     // Drain mode can be entered from several entry points (signal, AMI
     // /shutdown which pre-initiates before spawning the drain, boot flag) —
-    // the loop must spawn exactly once per process.
+    // at most one loop can own eviction at any time.
     if inner
         .drain_eviction_started
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -189,6 +601,9 @@ pub fn start_idle_eviction(
             tokio::select! {
                 _ = token.cancelled() => return,
                 _ = ticker.tick() => {
+                    if finish_release(&inner) {
+                        return;
+                    }
                     if inner.active_call_registry.has_queued_calls() {
                         debug!("drain: eviction paused — queue has waiters (busy gate active)");
                         continue;
@@ -200,17 +615,14 @@ pub fn start_idle_eviction(
                         .evict_candidates(&live, crate::proxy::drain::EVICT_BATCH_CAP);
                     let mut evicted = 0usize;
                     for conn_id in candidates {
-                        // Fresh state per candidate: the batch walk sleeps
-                        // between slots, so the round-start snapshot is
-                        // seconds stale by the last slot. A dispatch INVITE
-                        // written in between must protect its connection,
-                        // so ownership and the queue gate are re-checked
-                        // immediately before the cancel — and there is no
-                        // await between the checks and the cancel.
-                        let live: HashSet<String> =
-                            live_invite_call_ids(&inner).into_iter().collect();
-                        let queue_busy = inner.active_call_registry.has_queued_calls();
-                        if inner.drain_conns.evict_one(conn_id, &live, queue_busy) {
+                        if token.is_cancelled() || finish_release(&inner) {
+                            return;
+                        }
+                        if inner.drain_conns.evict_if_idle(
+                            conn_id,
+                            || crate::proxy::drain::live_invite_call_ids(&inner.dialog_layer),
+                            || inner.active_call_registry.has_queued_calls(),
+                        ) {
                             evicted += 1;
                             info!(
                                 evicted,
@@ -244,7 +656,7 @@ pub fn start_idle_eviction(
 /// are hung up through their sessions (CDRs complete) before a short
 /// bounded re-drain and the exit.
 pub async fn drain_and_stop(state: &AppState, timeout: Option<Duration>) -> DrainOutcome {
-    let first = initiate();
+    let first = initiate_stop(Some(state));
     let inner = state.sip_server().inner.clone();
     if first {
         let active_calls = inner.active_call_registry.count();
@@ -284,12 +696,16 @@ pub async fn drain_and_stop(state: &AppState, timeout: Option<Duration>) -> Drai
     outcome
 }
 
-/// TEST-ONLY: clear the process-global draining flag. Never call this from
-/// production code — the in-process flag has no reset outside tests.
+/// Reset the process-wide lifecycle between serialized tests.
 #[doc(hidden)]
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
-    DRAINING.store(false, Ordering::SeqCst);
+    let mut state = LIFECYCLE.lock();
+    state.mode = Mode::Running;
+    state.generation = 0;
+    state.accepted_invites_total = 0;
+    state.accept_invites = false;
+    state.last_release = None;
 }
 
 /// TEST-ONLY lock serializing every test that flips the process-global
@@ -304,6 +720,82 @@ pub(crate) fn drain_state_lock() -> parking_lot::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn drain_probe_dedup_expires_and_does_not_evict_live_keys() {
+        use crate::proxy::tests::common::create_test_request;
+        use rsipstack::{sip::Method, transaction::key::TransactionRole};
+        let _guard = drain_state_lock();
+        reset_for_tests();
+        let probes = DrainProbes::default();
+        let peer = "192.0.2.10";
+        let ip = Some(peer.parse().unwrap());
+        probes.configure(vec![peer.into()]);
+        let new_key = || {
+            let req = create_test_request(Method::Options, "test", None, peer, None);
+            TransactionKey::from_request(&req, TransactionRole::Server).unwrap()
+        };
+        let lifetime = Duration::from_secs(32);
+        let first = new_key();
+        assert!(matches!(
+            probes.receive(ip, peer, Some(&first), lifetime),
+            ProbeAction::Observe(..)
+        ));
+        for _ in 1..32 {
+            assert!(matches!(
+                probes.receive(ip, peer, Some(&new_key()), lifetime),
+                ProbeAction::Observe(..)
+            ));
+        }
+        assert!(matches!(
+            probes.receive(ip, peer, Some(&new_key()), lifetime),
+            ProbeAction::Normal
+        ));
+        assert!(matches!(
+            probes.receive(ip, peer, Some(&first), lifetime),
+            ProbeAction::Normal
+        ));
+        {
+            let mut state = LIFECYCLE.lock();
+            state.accept_invites = true;
+            state.mode = Mode::Draining {
+                id: "test".into(),
+                operation: "start".into(),
+            };
+        }
+        probes.receive(ip, peer, Some(&new_key()), lifetime);
+        let snapshot = probes.snapshot().unwrap();
+        reset_for_tests();
+        assert_eq!(snapshot["sources"][0]["silent_received"], 1);
+        assert!(snapshot["sources"][0]["silent_unique"].is_null());
+        assert!(matches!(
+            probes.receive(ip, peer, Some(&first), Duration::ZERO),
+            ProbeAction::Observe(..)
+        ));
+    }
+
+    #[test]
+    fn drain_probe_after_gap_needs_two_fresh_replies() {
+        let _guard = drain_state_lock();
+        reset_for_tests();
+        let probes = DrainProbes::default();
+        let source = "192.0.2.10".to_owned();
+        let stale = Utc::now() - chrono::Duration::seconds(91);
+        probes.0.lock().insert(
+            source.clone(),
+            Some(ProbeTimes {
+                source: source.clone(),
+                first_ok_at: Some(stale),
+                last_ok_at: Some(stale),
+                ..Default::default()
+            }),
+        );
+        probes.replied(&source, 0, true);
+        let peers = probes.0.lock();
+        let evidence = peers[&source].as_ref().unwrap();
+        assert_ne!(evidence.last_ok_at, Some(stale));
+        assert_eq!(evidence.first_ok_at, evidence.last_ok_at);
+    }
 
     #[test]
     fn test_drain_reject_code_matrix() {
@@ -363,14 +855,14 @@ mod tests {
     fn test_initiate_and_is_draining() {
         let _guard = drain_state_lock();
         // Reset for test isolation.
-        DRAINING.store(false, Ordering::SeqCst);
+        reset_for_tests();
         assert!(!is_draining());
         assert!(initiate());
         assert!(is_draining());
         // Idempotent: second call returns false.
         assert!(!initiate());
         assert!(is_draining());
-        DRAINING.store(false, Ordering::SeqCst);
+        reset_for_tests();
         assert!(!is_draining());
     }
 

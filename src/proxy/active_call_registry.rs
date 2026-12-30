@@ -367,6 +367,76 @@ impl ActiveProxyCallRegistry {
         self.entries.len()
     }
 
+    pub(crate) fn direction_counts(&self) -> ((usize, usize, usize), bool) {
+        let mut counts = (0, 0, 0);
+        let mut ringing = false;
+        for entry in self.entries.iter() {
+            ringing |= entry.status == ActiveProxyCallStatus::Ringing;
+            match entry.direction.as_str() {
+                "inbound" => counts.0 += 1,
+                "outbound" => counts.1 += 1,
+                _ => counts.2 += 1,
+            }
+        }
+        (counts, ringing)
+    }
+
+    /// Count the entire direction but copy only the requested page. Do not
+    /// lock the metadata store while holding a registry shard.
+    pub(crate) fn direction_details(
+        &self,
+        direction: &str,
+        limit: usize,
+        metadata: Option<&crate::rwi::proto::CallMetaStore>,
+    ) -> (usize, Vec<String>) {
+        let inbound = direction == "inbound";
+        let mut total = 0;
+        let mut page = Vec::with_capacity(limit);
+        for entry in self.entries.iter().filter(|e| e.direction == direction) {
+            total += 1;
+            if page.len() < limit {
+                let party = if inbound {
+                    &entry.caller
+                } else {
+                    &entry.callee
+                };
+                page.push((entry.session_id.clone(), party.clone()));
+            }
+        }
+        let items = page
+            .into_iter()
+            .map(|(id, party)| {
+                // Prefer the original party through ringing and answer. The
+                // registry may be empty or contain a rewritten routing target.
+                let party = metadata
+                    .and_then(|store| store.get_sync(&id))
+                    .filter(|meta| meta.direction.as_deref().is_none_or(|d| d == direction))
+                    .and_then(|meta| if inbound { meta.caller } else { meta.callee })
+                    .or(party);
+                let Some(user) = party
+                    .as_deref()
+                    .and_then(crate::models::call_record::extract_sip_username)
+                else {
+                    return String::new();
+                };
+                let number = user
+                    .strip_prefix("+86")
+                    .or_else(|| user.strip_prefix("0086"))
+                    .unwrap_or(&user);
+                // The general masker passes extensions and arbitrary strings through.
+                if number.len() == 11
+                    && number.starts_with('1')
+                    && number.bytes().all(|b| b.is_ascii_digit())
+                {
+                    rustpbx_crypto::masking::DefaultMasker.mask(number)
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
+        (total, items)
+    }
+
     pub fn list_recent(&self, limit: usize) -> Vec<ActiveProxyCallEntry> {
         let mut entries: Vec<_> = self.entries.iter().map(|e| e.clone()).collect();
         entries.sort_by_key(|b| std::cmp::Reverse(b.started_at));
@@ -444,11 +514,20 @@ impl ActiveProxyCallRegistry {
     /// Register a unified session handle
     /// This is used by SipSession to register itself
     pub fn register_handle(&self, session_id: String, handle: SipSessionHandle) {
+        self.register_directed_handle(session_id, handle, &crate::call::DialDirection::Inbound);
+    }
+
+    pub(crate) fn register_directed_handle(
+        &self,
+        session_id: String,
+        handle: SipSessionHandle,
+        direction: &crate::call::DialDirection,
+    ) {
         let entry = ActiveProxyCallEntry {
             session_id: session_id.clone(),
             caller: None,
             callee: None,
-            direction: "inbound".to_string(),
+            direction: direction.to_string(),
             started_at: Utc::now(),
             answered_at: None,
             status: ActiveProxyCallStatus::Ringing,
@@ -525,6 +604,73 @@ mod tests {
             answered_at: None,
             status: ActiveProxyCallStatus::Ringing,
         }
+    }
+
+    #[test]
+    fn drain_details_mask_the_external_party_and_count_beyond_limit() {
+        let registry = ActiveProxyCallRegistry::new();
+        for (id, direction) in [("a", "inbound"), ("b", "outbound"), ("c", "internal")] {
+            let mut entry = make_entry(id);
+            entry.direction = direction.into();
+            entry.caller = Some("+8613512344860".into());
+            entry.callee = Some("sip:13923456789@example.test".into());
+            registry.upsert(entry, make_handle(id));
+        }
+        assert_eq!(
+            registry.direction_details("inbound", 1, None),
+            (1, vec!["135****4860".into()])
+        );
+        assert_eq!(
+            registry.direction_details("outbound", 1, None),
+            (1, vec!["139****6789".into()])
+        );
+        registry.upsert(make_entry("d"), make_handle("d"));
+        assert_eq!(registry.direction_details("outbound", 1, None).0, 2);
+        assert_eq!(registry.direction_details("outbound", 1, None).1.len(), 1);
+        registry.remove("b");
+        assert_eq!(
+            registry.direction_details("outbound", 50, None),
+            (1, vec![String::new()])
+        );
+        let store = crate::rwi::proto::CallMetaStore::new();
+        store.insert(
+            "d".into(),
+            crate::rwi::proto::CallMeta {
+                callee: Some("tel:13512344860".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            registry.direction_details("outbound", 50, Some(&store)).1,
+            ["135****4860"]
+        );
+        registry.update("d", |entry| entry.callee = Some("13923456789".into()));
+        assert_eq!(
+            registry.direction_details("outbound", 50, Some(&store)).1,
+            ["135****4860"]
+        );
+        for value in [
+            "1234",
+            "anonymous",
+            "免费13512344860",
+            "13512344860.example",
+        ] {
+            registry.update("d", |entry| entry.callee = Some(value.into()));
+            assert_eq!(registry.direction_details("outbound", 50, None).1, [""]);
+        }
+    }
+
+    #[test]
+    fn drain_counts_live_directions_after_replacement_and_removal() {
+        use crate::call::DialDirection::*;
+        let registry = ActiveProxyCallRegistry::new();
+        for (id, direction) in [("a", Inbound), ("b", Outbound), ("c", Internal)] {
+            registry.register_directed_handle(id.into(), make_handle(id), &direction);
+        }
+        assert_eq!(registry.direction_counts(), ((1, 1, 1), true));
+        registry.register_directed_handle("a".into(), make_handle("a"), &Outbound);
+        registry.remove("c");
+        assert_eq!(registry.direction_counts(), ((0, 2, 0), true));
     }
 
     /// Heartbeat lifecycle: touch refresh, age, backdate/clear, remove cleanup.

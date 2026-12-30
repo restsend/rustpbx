@@ -1,6 +1,7 @@
 use crate::auth::DynTokenValidator;
 use crate::console::ConsoleState;
 use crate::console::middleware::ApiTokenAuth;
+use crate::handler::middleware::extract_bearer_token;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -189,14 +190,6 @@ async fn api_auth_middleware(
         Json(json!({ "status": "error", "message": "authentication required" })),
     )
         .into_response()
-}
-
-fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|s| s.trim().to_string())
 }
 
 fn make_synthetic_user() -> crate::models::user::Model {

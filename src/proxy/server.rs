@@ -1100,6 +1100,7 @@ impl SipServerBuilder {
             }
         });
 
+        let inspector_server = Arc::new(OnceLock::new());
         endpoint_builder = endpoint_builder
             .with_target_locator(DialogTargetLocator::new(
                 locator.clone(),
@@ -1107,11 +1108,12 @@ impl SipServerBuilder {
                 cluster_enabled,
                 cluster_self_addr.clone(),
             ))
-            .with_transport_inspector(TransportInspectorLocator::new(
+            .with_transport_inspector(TransportInspectorLocator::with_server(
                 locator.clone(),
                 locator_events.clone(),
                 locator_event_lock.clone(),
                 stream_liveness.clone(),
+                inspector_server.clone(),
             ));
 
         let endpoint = endpoint_builder.build();
@@ -1416,6 +1418,7 @@ impl SipServerBuilder {
         });
 
         let inner_weak = Arc::downgrade(&inner);
+        let _ = inspector_server.set(inner_weak.clone());
         inner.locator.set_realm_checker(Arc::new(move |realm| {
             let inner = inner_weak.clone();
             let realm = realm.to_string();
@@ -1669,6 +1672,33 @@ impl SipServer {
                 .map(|transport| transport.to_string())
                 .unwrap_or_default();
 
+            let conference_options = tx.original.method == rsipstack::sip::Method::Options
+                && self.inner.is_conference_options(&tx.original).await;
+            // A withdrawal probe must not receive even a saturation reply.
+            // Silence is independent of the reporter. Only the actual UDP
+            // peer (never the Via) can contribute timing evidence.
+            use crate::shutdown::ProbeAction;
+            let probes = &self.inner.data_context.drain_probes;
+            let probe = if tx.original.method == rsipstack::sip::Method::Options
+                && !conference_options
+                && self.inner.proxy_config.load().silent_options_during_drain
+                && matches!(tx.original.to_header().and_then(|to| to.tag()), Ok(None))
+            {
+                let peer = source_ip.filter(|_| source_transport == Some(Transport::Udp));
+                probes.receive(
+                    peer,
+                    &source_addr,
+                    Some(&tx.key),
+                    self.inner.endpoint.inner.option.t1x64,
+                )
+            } else {
+                ProbeAction::Normal
+            };
+            if matches!(probe, ProbeAction::Silent) {
+                debug!(key = %tx.key, source = %source_addr, "withholding connectivity OPTIONS during drain");
+                continue;
+            }
+
             if let Some(max_concurrency) = self.inner.proxy_config.load().max_concurrency
                 && runnings_tx.load(Ordering::Relaxed) >= max_concurrency
             {
@@ -1678,11 +1708,23 @@ impl SipServer {
                     "max concurrency reached, not process this transaction"
                 );
                 crate::metrics::transaction::rejected("max_concurrency");
+                if let ProbeAction::Observe(source, generation) = probe {
+                    probes.replied(&source, generation, false);
+                }
                 tx.reply(rsipstack::sip::StatusCode::ServiceUnavailable)
                     .await
                     .ok();
                 continue;
             }
+            let call_id = tx
+                .original
+                .call_id_header()
+                .ok()
+                .map(|header| header.value().to_string());
+            let invite = call_id
+                .as_deref()
+                .filter(|_| tx.original.method == rsipstack::sip::Method::Invite)
+                .map(|id| self.inner.drain_conns.track_invite(id));
             // Graceful shutdown (drain): the decision matrix lives in
             // `shutdown::drain_reject_code` (unit-tested there). While
             // draining, REGISTER and CANCEL keep passing (a registration
@@ -1690,7 +1732,8 @@ impl SipServer {
             // client recycle its WebSocket and cut the call riding it;
             // CANCEL has no To-tag and must stay cancellable), in-dialog
             // requests keep flowing so active calls finish cleanly, and
-            // everything else out-of-dialog is rejected (OPTIONS with 500
+            // an operational drain may admit late initial INVITEs.
+            // Other out-of-dialog requests are rejected (OPTIONS with 500
             // signals the load balancer).
             if let Some(code) = crate::shutdown::drain_reject_code(
                 &tx.original.method,
@@ -1701,6 +1744,7 @@ impl SipServer {
                     .flatten()
                     .as_deref(),
             ) {
+                drop(invite);
                 crate::metrics::transaction::rejected("shutting_down");
                 warn!(
                     key = %tx.key,
@@ -1710,14 +1754,6 @@ impl SipServer {
                 tx.reply(code).await.ok();
                 continue;
             }
-            // Configured conference discovery is a service request, not an
-            // unsolicited out-of-dialog probe. It still passes through modules.
-            let conference_options = if tx.original.method == rsipstack::sip::Method::Options {
-                let uri = tx.original.uri.to_string();
-                self.inner.proxy_config.load().conference_factory_uri.as_deref() == Some(uri.as_str())
-                    || self.inner.conference_server.list_conferences_detail().await.iter()
-                        .any(|room| room.focus_uri.as_deref() == Some(uri.as_str()))
-            } else { false };
             // Spam protection for out-of-dialog requests
             if self.inner.ignore_out_of_dialog_request && !conference_options
                 && matches!(
@@ -1767,7 +1803,13 @@ impl SipServer {
                         };
                         if from_websocket || is_trunk || from_trusted_proxy {
                             info!(key = %tx.key, via_ip = %via_ip_str, source = %source_addr, transport = %source_transport_str, "responding 200 OK to connectivity OPTIONS");
-                            tx.reply(rsipstack::sip::StatusCode::OK).await.ok();
+                            let sent = tx.reply(rsipstack::sip::StatusCode::OK).await;
+                            if let ProbeAction::Observe(source, generation) = probe {
+                                probes.replied(&source, generation, sent.is_ok());
+                            }
+                            if let Err(error) = sent {
+                                warn!(key = %tx.key, %error, "failed to reply to connectivity OPTIONS");
+                            }
                             continue;
                         }
                         if matches!(
@@ -1782,6 +1824,9 @@ impl SipServer {
                             continue;
                         }
                     }
+                    if let ProbeAction::Observe(source, generation) = probe {
+                        probes.replied(&source, generation, false);
+                    }
                     debug!(key = %tx.key, via_ip = %via_ip_str, "ignoring out-of-dialog {} request", tx.original.method);
                     continue;
                 }
@@ -1789,7 +1834,7 @@ impl SipServer {
             crate::utils::spawn(async move {
                 runnings_tx.fetch_add(1, Ordering::Relaxed);
                 let start_time = Instant::now();
-                let call_id = tx.original.call_id_header().ok().map(|header| header.value().to_string());
+                let _invite = invite;
                 let cookie = TransactionCookie::from(&tx.key);
                 let guard = token.clone().drop_guard();
                 select! {
@@ -1896,6 +1941,40 @@ impl Drop for SipServerInner {
 }
 
 impl SipServerInner {
+    async fn is_conference_options(&self, req: &rsipstack::sip::Request) -> bool {
+        let uri = req.uri.to_string();
+        self.proxy_config.load().conference_factory_uri.as_deref() == Some(uri.as_str())
+            || self.conference_server.list_conferences_detail().await.iter()
+                .any(|room| room.focus_uri.as_deref() == Some(uri.as_str()))
+    }
+
+    pub(super) async fn silence_probe(&self, req: &rsipstack::sip::Request, peer: &SipAddr) -> bool {
+        if !self.proxy_config.load().silent_options_during_drain
+            || !crate::shutdown::is_draining()
+            || !matches!(req.to_header().and_then(|to| to.tag()), Ok(None))
+            || self.is_conference_options(req).await
+        {
+            return false;
+        }
+        use rsipstack::transaction::key::{TransactionKey, TransactionRole};
+        let Ok(key) = TransactionKey::from_request(req, TransactionRole::Server) else {
+            return true;
+        };
+        let ip = crate::proxy::routing::source_addr_ip(peer)
+            .filter(|_| peer.r#type == Some(Transport::Udp));
+        let cached = self.endpoint.inner.finished_transactions.contains_key(&key)
+            || self.endpoint.inner.transactions.contains_key(&key);
+        matches!(
+            self.data_context.drain_probes.receive(
+                ip,
+                &peer.addr.to_string(),
+                (!cached).then_some(&key),
+                self.endpoint.inner.option.t1x64,
+            ),
+            crate::shutdown::ProbeAction::Silent
+        )
+    }
+
     /// Re-read `routing_stack.toml` and refresh inspector priority/enabled/eval_mode.
     pub fn reapply_routing_stack_inspectors(&self, config: &crate::config::Config) {
         let file = crate::proxy::routing::stack::load_routing_stack_file(config);
@@ -2122,6 +2201,12 @@ impl SipServerInner {
         let old_proxy = self.proxy_config.load();
         let new_arc = Arc::new(new_proxy.clone());
 
+        // Trunks and proxy settings reload independently. Start with no
+        // observations when enabling the probe policy, even on the same peers.
+        if !old_proxy.silent_options_during_drain && new_proxy.silent_options_during_drain {
+            self.data_context.drain_probes.forget_sources();
+        }
+
         // Atomically swap the live proxy config.
         self.proxy_config.store(new_arc.clone());
 
@@ -2175,6 +2260,9 @@ impl SipServerInner {
 
         let mut parts: Vec<String> = Vec::new();
         let old = &old_proxy;
+        if old.silent_options_during_drain != new_proxy.silent_options_during_drain {
+            parts.push("silent_options_during_drain".to_string());
+        }
         if old.rtp_timeout != new_proxy.rtp_timeout {
             parts.push("rtp_timeout".to_string());
         }
@@ -2651,6 +2739,63 @@ mod contact_uri_tests {
     use super::*;
     use crate::config::{ClusterPeer, SipContactConfig};
     use rsipstack::sip::HostWithPort;
+
+    #[tokio::test]
+    async fn drain_protects_admitted_invite_before_dialog_creation() {
+        use crate::proxy::tests::common::{
+            create_test_request, create_test_server, create_transaction,
+        };
+
+        let _lock = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
+        let (inner, _) = create_test_server().await;
+        let proxy = SipServer {
+            modules: Arc::new(vec![]),
+            inner: inner.clone(),
+        };
+        let request = create_test_request(
+            rsipstack::sip::Method::Invite,
+            "alice",
+            None,
+            "example.test",
+            None,
+        );
+        let call_id = request.call_id_header().unwrap().value().to_string();
+        let (tx, _endpoint) = create_transaction(request).await;
+        let token = CancellationToken::new();
+        let owner = inner.drain_conns.register(token.clone());
+        let stale = crate::shutdown::live_invite_call_ids(&inner)
+            .into_iter()
+            .collect();
+        inner.drain_conns.note_call(&call_id, owner);
+        let (sender, incoming) = tokio::sync::mpsc::unbounded_channel();
+        sender.send(tx).unwrap();
+        drop(sender);
+
+        // On this current-thread runtime the ready channel drains before the
+        // spawned transaction runs. No dialog can have been created yet.
+        proxy.handle_incoming(incoming).await.unwrap();
+        let live = crate::shutdown::live_invite_call_ids(&inner)
+            .into_iter()
+            .collect();
+        assert!(!inner.drain_conns.evict_one(owner, &live, false));
+        assert!(!inner.drain_conns.evict_one(owner, &stale, false));
+        assert!(!token.is_cancelled());
+
+        // Without a call module the transaction fails without a dialog.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !crate::shutdown::live_invite_call_ids(&inner).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a failed INVITE must release the idle connection");
+        assert!(
+            inner
+                .drain_conns
+                .evict_one(owner, &Default::default(), false)
+        );
+    }
 
     #[tokio::test]
     async fn transaction_log_correlation_preserves_complete_sip_call_id() {

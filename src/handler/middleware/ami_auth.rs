@@ -1,7 +1,7 @@
 use crate::{app::AppState, handler::middleware::clientaddr::ClientAddr};
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -17,19 +17,44 @@ pub async fn ami_auth_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    #[allow(unused_mut)]
-    let mut allowed = state
-        .config()
-        .ami
-        .as_ref()
-        .is_some_and(|ami| ami.is_allowed(client_ip.ip().to_string().as_str()));
+    let allowed_ip = |ip: std::net::IpAddr| {
+        let addr = ip.to_string();
+        state
+            .config()
+            .ami
+            .as_ref()
+            .is_some_and(|ami| ami.is_allowed(&addr))
+            || state
+                .config()
+                .cluster
+                .as_ref()
+                .is_some_and(|cluster| cluster.peers.iter().any(|peer| peer.addr == addr))
+    };
+    let drain_method = match request.uri().path() {
+        "/drain" => Some("GET"),
+        "/drain/start" | "/drain/release" => Some("POST"),
+        _ => None,
+    };
+    // Legacy AMI uses ClientAddr. Only drain routes also require a trusted transport peer.
+    let mut allowed = allowed_ip(client_ip.ip())
+        && (drain_method.is_none()
+            || request
+                .extensions()
+                .get::<ConnectInfo<std::net::SocketAddr>>()
+                .is_some_and(|peer| peer.0.ip() == client_ip.ip() || allowed_ip(peer.0.ip())));
 
-    // Allow cluster peer nodes to access AMI endpoints
-    if !allowed {
-        if let Some(cluster) = state.config().cluster.as_ref() {
-            let client_ip_str = client_ip.ip().to_string();
-            allowed = cluster.peers.iter().any(|p| p.addr == client_ip_str);
-        }
+    if !allowed
+        && drain_method == Some(request.method().as_str())
+        && let Some(expected) = state
+            .config()
+            .ami
+            .as_ref()
+            .and_then(|ami| ami.drain_token_sha256.as_ref())
+        && let Some(token) = super::extract_bearer_token(request.headers())
+        && !token.is_empty()
+    {
+        use sha2::{Digest, Sha256};
+        allowed = hex::encode(Sha256::digest(token.as_bytes())) == *expected;
     }
 
     #[cfg(feature = "console")]
@@ -97,6 +122,7 @@ mod tests {
     #[test]
     fn ami_config_wildcard_allows_any_ip() {
         let cfg = AmiConfig {
+            drain_token_sha256: None,
             allows: Some(vec!["*".into()]),
         };
         assert!(cfg.is_allowed("203.0.113.42"));
@@ -107,6 +133,7 @@ mod tests {
     #[test]
     fn ami_config_explicit_list_allows_only_listed() {
         let cfg = AmiConfig {
+            drain_token_sha256: None,
             allows: Some(vec!["10.0.0.1".into(), "192.168.1.100".into()]),
         };
         assert!(cfg.is_allowed("10.0.0.1"));
@@ -118,6 +145,7 @@ mod tests {
     #[test]
     fn ami_config_cidr_allows_matching_ipv4_network() {
         let cfg = AmiConfig {
+            drain_token_sha256: None,
             allows: Some(vec!["10.20.0.0/16".into()]),
         };
         assert!(cfg.is_allowed("10.20.30.40"));
@@ -127,6 +155,7 @@ mod tests {
     #[test]
     fn ami_config_cidr_allows_matching_ipv6_network() {
         let cfg = AmiConfig {
+            drain_token_sha256: None,
             allows: Some(vec!["2001:db8::/32".into()]),
         };
         assert!(cfg.is_allowed("2001:db8::1"));
@@ -136,6 +165,7 @@ mod tests {
     #[test]
     fn ami_config_empty_allows_list_denies_all() {
         let cfg = AmiConfig {
+            drain_token_sha256: None,
             allows: Some(vec![]),
         };
         assert!(!cfg.is_allowed("127.0.0.1"));

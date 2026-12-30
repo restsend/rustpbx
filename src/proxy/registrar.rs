@@ -549,11 +549,17 @@ impl ProxyModule for RegistrarModule {
             }
 
             let event_guard = self.server.locator_event_lock.lock().await;
-            self.server
+            if self
+                .server
                 .locator
                 .unregister(user.username.as_str(), user.realm.as_deref())
                 .await
-                .ok();
+                .is_ok()
+            {
+                self.server
+                    .drain_conns
+                    .forget_registrations(&user.username, user.realm.as_deref());
+            }
 
             // P0: SIP unregistration metrics
             metrics::sip::unregistration(&realm);
@@ -692,6 +698,13 @@ impl ProxyModule for RegistrarModule {
                 &self.server.locator_event_lock,
             ).await {
                 Ok((_event_guard, is_refresh)) => {
+                    if let Some(rsipstack::transport::SipConnection::Channel(channel)) =
+                        &tx.connection
+                    {
+                        self.server
+                            .drain_conns
+                            .note_registration(channel, &location);
+                    }
                     metrics::sip::registration_succeeded(&realm);
                     if let Some(locator_events) = &self.server.locator_events {
                         if location.expires == 0 {

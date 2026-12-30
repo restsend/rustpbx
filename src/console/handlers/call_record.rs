@@ -6589,6 +6589,8 @@ mod cipher_view_tests {
         use axum::{Extension, body::Body, http::Request};
         use tower::ServiceExt;
 
+        let _guard = crate::shutdown::drain_state_lock();
+        crate::shutdown::reset_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
         std::fs::write(
@@ -6634,6 +6636,10 @@ mod cipher_view_tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
+        assert!(app.reload_requested.load(std::sync::atomic::Ordering::Relaxed));
+        tokio::time::timeout(std::time::Duration::from_secs(2), app.token().cancelled())
+            .await
+            .expect("masking must actually schedule the requested reload");
         let edited = std::fs::read_to_string(&config_path).unwrap();
         assert!(
             edited.contains("enabled = true"),
@@ -7812,12 +7818,13 @@ async fn update_call_record_masking(
         Err(response) => return response,
     };
     doc["cipher"]["masking"]["enabled"] = toml_edit::value(enabled);
-    if let Err(response) = crate::console::config_helpers::persist_document(&path, doc.to_string()) {
+    let Some(app) = state.app_state() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if let Err(response) = crate::shutdown::request_reload(app, || {
+        crate::console::config_helpers::persist_document(&path, doc.to_string())
+    }) {
         return response;
-    }
-    if let Some(app) = state.app_state() {
-        app.reload_requested
-            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
     (
         [(

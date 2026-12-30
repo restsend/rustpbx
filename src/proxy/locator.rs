@@ -881,6 +881,7 @@ impl TargetLocator for DialogTargetLocator {
 }
 
 pub struct TransportInspectorLocator {
+    server: Arc<std::sync::OnceLock<std::sync::Weak<super::server::SipServerInner>>>,
     locator_events: LocatorEventSender,
     locator: Arc<Box<dyn Locator>>,
     locator_event_lock: LocatorEventLock,
@@ -899,11 +900,28 @@ impl TransportInspectorLocator {
         locator_event_lock: LocatorEventLock,
         stream_liveness: StreamBindingLiveness,
     ) -> Box<dyn TransportEventInspector> {
+        Self::with_server(
+            locator,
+            locator_events,
+            locator_event_lock,
+            stream_liveness,
+            Default::default(),
+        )
+    }
+
+    pub(super) fn with_server(
+        locator: Arc<Box<dyn Locator>>,
+        locator_events: LocatorEventSender,
+        locator_event_lock: LocatorEventLock,
+        stream_liveness: StreamBindingLiveness,
+        server: Arc<std::sync::OnceLock<std::sync::Weak<super::server::SipServerInner>>>,
+    ) -> Box<dyn TransportEventInspector> {
         Box::new(Self {
             locator,
             locator_events,
             locator_event_lock,
             stream_liveness,
+            server,
         }) as Box<dyn TransportEventInspector>
     }
 }
@@ -911,6 +929,15 @@ impl TransportInspectorLocator {
 #[async_trait]
 impl TransportEventInspector for TransportInspectorLocator {
     async fn handle(&self, event: TransportEvent) -> Option<TransportEvent> {
+        // A completed UDP transaction can replay its cached response before
+        // reaching the normal request loop. Suppress keepalives here first.
+        if let TransportEvent::Incoming(rsipstack::sip::SipMessage::Request(req), _, peer) = &event
+            && req.method == rsipstack::sip::Method::Options
+            && let Some(server) = self.server.get().and_then(std::sync::Weak::upgrade)
+            && server.silence_probe(req, peer).await
+        {
+            return None;
+        }
         if let TransportEvent::Closed(conn) = &event {
             let addr = conn.get_remote_addr().unwrap_or_else(|| conn.get_addr());
             let _event_guard = self.locator_event_lock.lock().await;
