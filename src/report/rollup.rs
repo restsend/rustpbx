@@ -3,11 +3,11 @@
 //! department, and trunk.
 
 use chrono::{DateTime, Utc};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, ExprTrait, FromQueryResult, QueryFilter,
-    QuerySelect, Set, TransactionSession,
+    QuerySelect, Set,
 };
-use sea_orm::sea_query::Expr;
 
 use crate::models::call_record::{Column as CdrCol, Entity as CdrEntity};
 use crate::models::cdr_daily;
@@ -45,39 +45,26 @@ struct DailyAggRow {
 /// pooled connection.
 ///
 /// Returns the number of rollup rows written (0 when skipped for the lock).
-pub async fn rollup_cdr_daily<C>(conn: &C, day_start: DateTime<Utc>) -> anyhow::Result<usize>
-where
-    C: ConnectionTrait + sea_orm::TransactionTrait,
-{
-    let txn = conn.begin().await?;
-    match refresh_window_locked(&txn, day_start).await {
-        Ok(n) => {
-            txn.commit().await?;
-            Ok(n)
-        }
-        Err(e) => {
-            let _ = txn.rollback().await;
-            Err(e)
-        }
-    }
+pub async fn rollup_cdr_daily(
+    conn: &sea_orm::DatabaseConnection,
+    day_start: DateTime<Utc>,
+) -> anyhow::Result<usize> {
+    let db = crate::report::lock::ReportConnection::new(conn);
+    let result = rollup_day(&db, day_start).await;
+    db.close().await;
+    result
 }
 
 const ROLLUP_LOCK_NAME: &str = "rustpbx_cdr_daily_rollup";
 
-async fn refresh_window_locked<C: ConnectionTrait>(
-    txn: &C,
-    day_start: DateTime<Utc>,
+async fn rollup_day(
+    db: &crate::report::lock::ReportConnection,
+    day: DateTime<Utc>,
 ) -> anyhow::Result<usize> {
-    if !crate::report::lock::try_lock(txn, ROLLUP_LOCK_NAME).await? {
-        tracing::info!(
-            day = %day_start,
-            "cdr daily rollup skipped: another node holds the rollup lock"
-        );
-        return Ok(0);
-    }
-    let result = recompute_window(txn, day_start).await;
-    crate::report::lock::unlock(txn, ROLLUP_LOCK_NAME).await;
-    result
+    db.run(ROLLUP_LOCK_NAME, async |txn| {
+        recompute_window(txn, day).await
+    })
+    .await
 }
 
 async fn recompute_window<C: ConnectionTrait>(
@@ -177,15 +164,21 @@ async fn recompute_window<C: ConnectionTrait>(
 
 /// Rollup "today" and "yesterday" — the two windows whose aggregates can
 /// still change. Cheap enough to run every few minutes.
-pub async fn rollup_recent_days<C>(conn: &C) -> anyhow::Result<usize>
-where
-    C: ConnectionTrait + sea_orm::TransactionTrait,
-{
+pub async fn rollup_recent_days(conn: &sea_orm::DatabaseConnection) -> anyhow::Result<usize> {
+    let db = crate::report::lock::ReportConnection::new(conn);
+    let result = rollup_recent_days_on(&db).await;
+    db.close().await;
+    result
+}
+
+pub(crate) async fn rollup_recent_days_on(
+    db: &crate::report::lock::ReportConnection,
+) -> anyhow::Result<usize> {
     let now = Utc::now();
     let today = day_start(now);
     let yesterday = day_start(now - chrono::Duration::days(1));
-    let a = rollup_cdr_daily(conn, yesterday).await?;
-    let b = rollup_cdr_daily(conn, today).await?;
+    let a = rollup_day(db, yesterday).await?;
+    let b = rollup_day(db, today).await?;
     Ok(a + b)
 }
 
@@ -328,8 +321,9 @@ mod tests {
             row.outbound_sip_trunk_id = Set(outbound);
             row.insert(&tx).await.unwrap();
         }
+        // Keep the fixture and strict SQL mode on this uncommitted connection.
         for _ in 0..2 {
-            assert_eq!(rollup_cdr_daily(&tx, day_start(day)).await.unwrap(), 4);
+            assert_eq!(recompute_window(&tx, day_start(day)).await.unwrap(), 4);
             let rows = cdr_daily::Entity::find().all(&tx).await.unwrap();
             let merged = rows.iter().find(|r| r.direction == "outbound" && r.sip_trunk_id == Some(7)).unwrap();
             assert_eq!(merged.total_calls, 2);

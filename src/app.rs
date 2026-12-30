@@ -891,7 +891,7 @@ impl AppStateBuilder {
                 "scheduled reporting configuration"
             );
             let reporting_gate = app_state.reporting_gate.clone();
-            let rollup_db = crate::report::lock::lock_connection(app_state.db());
+            let rollup_db = crate::report::lock::ReportConnection::new(app_state.db());
             let rollup_cancel = core.token.child_token();
             let handle = crate::utils::spawn(async move {
                 crate::report::scheduler::run_periodic_report_job(
@@ -902,11 +902,11 @@ impl AppStateBuilder {
                     std::time::Duration::from_secs(300),
                     || {
                         let db = rollup_db.clone();
-                        async move { crate::report::rollup::rollup_recent_days(&db).await }
+                        async move { crate::report::rollup::rollup_recent_days_on(&db).await }
                     },
                 )
                 .await;
-                let _ = rollup_db.close().await;
+                rollup_db.close().await;
             });
             if let Ok(mut slot) = app_state.reporting_rollup_task.lock() {
                 *slot = Some(handle);

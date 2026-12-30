@@ -61,7 +61,8 @@ impl ReportingGate {
         let parsed: ReportingFile = match toml::from_str(&contents) {
             Ok(parsed) => parsed,
             Err(error) => {
-                self.note_error(format!("parse {path}: {error}"));
+                // TOML's Display includes the source line, which may contain credentials.
+                self.note_error(format!("parse {path}: invalid TOML at {:?}", error.span()));
                 return self.current();
             }
         };
@@ -127,10 +128,19 @@ mod tests {
         let gate = ReportingGate::new(true, Some(path.to_string_lossy().into_owned()));
         assert!(!gate.is_enabled().await);
 
-        std::fs::write(&path, "[reporting\nenabled = ").unwrap();
+        std::fs::write(&path, "password = 'synthetic-secret' !").unwrap();
         assert!(!gate.is_enabled().await, "invalid TOML keeps last value");
         assert!(!gate.current());
 
+        assert!(
+            !gate
+                .state
+                .lock()
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("synthetic-secret")
+        );
         std::fs::remove_file(&path).unwrap();
         assert!(!gate.is_enabled().await, "missing file keeps last value");
 
