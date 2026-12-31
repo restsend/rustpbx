@@ -904,13 +904,20 @@ pub async fn parse_call_record_ciphered(
 ) -> Result<CallRecord> {
     let mut value: serde_json::Value = serde_json::from_str(raw)?;
     transform_record_json_values(&mut value, cipher, false).await?;
-    // A decoder outage leaves envelopes intact. Replay must not quarantine them as bad JSON.
-    for key in ["metadata", "legTimeline"] {
-        anyhow::ensure!(
-            !value[key].as_str().is_some_and(|v| cipher.is_encoded(v)),
-            "CDR {key} still encrypted"
-        );
-    }
+    // A decoder outage leaves envelopes intact. Replay must neither
+    // quarantine them as bad JSON nor ingest them as field values: any
+    // sensitive target that still carries the envelope fails the parse.
+    let unresolved = collect_record_json_values(&value, cipher, false)
+        .await?
+        .into_iter()
+        .filter(|(_, text)| cipher.is_encoded(text))
+        .map(|(key, _)| key)
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        unresolved.is_empty(),
+        "CDR {} still encrypted",
+        unresolved.join(", ")
+    );
     Ok(serde_json::from_value(value)?)
 }
 

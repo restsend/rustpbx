@@ -492,6 +492,67 @@ mod tests {
         assert_eq!(count_rows(&db, "rustpbx_call_records").await, 0);
     }
 
+    /// A record whose envelopes the decoder cannot resolve right now (a
+    /// decoder outage leaves encoded values in place) is neither ingested —
+    /// that would store ciphertext as field values — nor quarantined as
+    /// corrupt: the scan keeps the archive for the next one.
+    #[tokio::test]
+    async fn a_decoder_outage_keeps_the_archive_for_the_next_scan() {
+        struct OutageCipher(bool);
+        #[async_trait::async_trait]
+        impl rustpbx_crypto::FieldCipher for OutageCipher {
+            fn is_encoded(&self, value: &str) -> bool {
+                value.starts_with("e1.cdr.")
+            }
+            async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+                Ok(values.iter().map(|v| format!("e1.cdr.{v}")).collect())
+            }
+            async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+                Ok(values
+                    .iter()
+                    .map(|v| {
+                        if self.0 {
+                            v.to_string()
+                        } else {
+                            v.strip_prefix("e1.cdr.").unwrap_or(v).to_string()
+                        }
+                    })
+                    .collect())
+            }
+        }
+        let (dir, db) = replay_db().await;
+        let date_dir = dir.path().join("20261223");
+        std::fs::create_dir_all(&date_dir).unwrap();
+        let path = date_dir.join("outage-1.json");
+        let content =
+            crate::callrecord::format_call_record_ciphered(&sample_record("outage"), &OutageCipher(false))
+                .await
+                .unwrap();
+        std::fs::write(&path, content).unwrap();
+        backdate(&path, 120);
+        let worker = |cipher: OutageCipher| {
+            FallbackReplayWorker::new(
+                dir.path().to_path_buf(),
+                db.clone(),
+                Arc::new(cipher),
+                Duration::from_secs(300),
+                200,
+            )
+        };
+
+        worker(OutageCipher(true)).scan_once().await;
+        assert!(path.exists(), "the archive is kept while the decoder is down");
+        assert!(
+            !PathBuf::from(format!("{}.bad", path.display())).exists(),
+            "an unresolved envelope is not corruption"
+        );
+        assert_eq!(count_rows(&db, "rustpbx_call_records").await, 0);
+
+        worker(OutageCipher(false)).scan_once().await;
+        assert_eq!(count_rows(&db, "rustpbx_call_records").await, 1);
+        assert!(!path.exists(), "consumed once the decoder resolves it");
+    }
+
     /// A clock step-back puts file mtimes into the future; the replay must
     /// treat them as due instead of silently stalling until the wall clock
     /// catches up.

@@ -4562,6 +4562,54 @@ mod exit_terminal_latch_tests {
             [("queue_left".to_string(), Some("abandoned".to_string()))]
         );
     }
+
+    /// The abandonment terminal closes the entry. A later error exit — the
+    /// loop died on a command failure after the caller's hangup was already
+    /// recorded — must not pair the join a second time: one join, one left.
+    #[tokio::test]
+    async fn an_error_exit_after_the_abandoned_terminal_adds_no_second_left() {
+        let gateway: crate::rwi::RwiGatewayRef = std::sync::Arc::new(parking_lot::RwLock::new(
+            crate::rwi::RwiGateway::new(),
+        ));
+        let mut tap = gateway.read().subscribe_events();
+        let mut app = QueueApp::new(
+            QueuePlan::default(),
+            QueueConfig {
+                name: "sg_latch".into(),
+                skill_group: Some("sg_latch".into()),
+                ..Default::default()
+            },
+        )
+        .with_call_id("call-late-error".into());
+        app.rwi_gateway = Some(gateway.clone());
+
+        app.on_exit(crate::call::app::ExitReason::RemoteHangup(None))
+            .await
+            .unwrap();
+        app.on_exit(crate::call::app::ExitReason::Error(
+            "command channel closed".to_string(),
+        ))
+        .await
+        .unwrap();
+
+        let mut seen = Vec::new();
+        while let Ok(entry) = tap.try_recv() {
+            seen.push((
+                entry.event.event_type.to_string(),
+                entry
+                    .event
+                    .payload
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            ));
+        }
+        assert_eq!(
+            seen,
+            [("queue_left".to_string(), Some("abandoned".to_string()))],
+            "the abandoned terminal already closed the entry"
+        );
+    }
 }
 
 /// Session-side completion of an entry whose app died with a bare error

@@ -3392,6 +3392,7 @@ async fn test_queue_set_priority_without_shared_db_still_succeeds() {
 #[cfg(feature = "addon-cc")]
 #[tokio::test]
 async fn test_queue_set_priority_updates_shared_queue_row() {
+    let qstate = std::sync::Arc::new(rustpbx::addons::cc::stats_writer::SharedQueueState::new());
     use sea_orm::Database;
     use sea_orm_migration::MigratorTrait;
 
@@ -3424,6 +3425,7 @@ async fn test_queue_set_priority_updates_shared_queue_row() {
     // The caller is parked in the shared queue (event-tap mirror / wait
     // retention) at the default tier.
     rustpbx::addons::cc::stats_writer::shared_enqueue(
+        &qstate,
         &db,
         "call-1",
         "support",

@@ -2137,6 +2137,116 @@ mod tests {
         );
     }
 
+    /// A selected relay (an addon's binding change that peers need even
+    /// with routine fan-out off) is additive, never a second copy: with the
+    /// full relay on, the routine fan-out already carries the event.
+    #[tokio::test]
+    async fn selected_relay_is_not_repeated_while_the_full_relay_is_on() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClusterLocatorMessage>();
+        async fn spy(
+            State(tx): State<tokio::sync::mpsc::UnboundedSender<ClusterLocatorMessage>>,
+            Json(msg): Json<ClusterLocatorMessage>,
+        ) -> axum::http::StatusCode {
+            let _ = tx.send(msg);
+            axum::http::StatusCode::OK
+        }
+        let route_path = format!("/cluster/event/{}", event_etags::LOCATOR);
+        let app: Router = Router::new().route(&route_path, post(spy)).with_state(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let (locator_tx, _) = tokio::sync::broadcast::channel(4);
+        let hub = Arc::new(ClusterEventHub::new(
+            locator_tx.clone(),
+            Arc::new(PresenceManager::new(None)),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        hub.set_relay_locator_presence_events(true);
+        hub.set_cluster_sync(crate::proxy::cluster_sync::ClusterSync::new(
+            reqwest::Client::new(),
+            vec![crate::proxy::cluster_sync::AmiPeer {
+                addr: "127.0.0.1".to_string(),
+                ami_port: port,
+                ami_path: String::new(),
+                sip_addr: "127.0.0.1".to_string(),
+            }],
+        ));
+        hub.clone().start().await;
+
+        let (_, event) = make_test_location("1001");
+        locator_tx.send(event.clone()).unwrap();
+        hub.relay_selected_locator_event(&event);
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(matches!(delivered, Ok(Some(_))), "the full relay carries the event");
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "exactly one copy reaches the peer"
+        );
+    }
+
+    /// The other cell of the same contract: with routine fan-out off, the
+    /// selected relay is the one path that still reaches peers.
+    #[tokio::test]
+    async fn selected_relay_reaches_peers_while_routine_fan_out_is_off() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClusterLocatorMessage>();
+        async fn spy(
+            State(tx): State<tokio::sync::mpsc::UnboundedSender<ClusterLocatorMessage>>,
+            Json(msg): Json<ClusterLocatorMessage>,
+        ) -> axum::http::StatusCode {
+            let _ = tx.send(msg);
+            axum::http::StatusCode::OK
+        }
+        let route_path = format!("/cluster/event/{}", event_etags::LOCATOR);
+        let app: Router = Router::new().route(&route_path, post(spy)).with_state(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let (locator_tx, _) = tokio::sync::broadcast::channel(4);
+        let hub = Arc::new(ClusterEventHub::new(
+            locator_tx,
+            Arc::new(PresenceManager::new(None)),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        hub.set_relay_locator_presence_events(false);
+        hub.set_cluster_sync(crate::proxy::cluster_sync::ClusterSync::new(
+            reqwest::Client::new(),
+            vec![crate::proxy::cluster_sync::AmiPeer {
+                addr: "127.0.0.1".to_string(),
+                ami_port: port,
+                ami_path: String::new(),
+                sip_addr: "127.0.0.1".to_string(),
+            }],
+        ));
+        hub.clone().start().await;
+
+        let (_, event) = make_test_location("1002");
+        hub.relay_selected_locator_event(&event);
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(delivered, Ok(Some(_))),
+            "a selected binding change still reaches peers with fan-out off"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(rx.try_recv().is_err(), "exactly one copy");
+    }
+
     /// The locator/presence gate must not over-block: AGENT_STATUS (the
     /// channel peers converge CC agent state from) still relays with the
     /// locator relay disabled.
