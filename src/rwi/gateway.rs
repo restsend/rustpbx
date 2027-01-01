@@ -332,8 +332,8 @@ impl RwiGateway {
         }
     }
 
-    /// Install an adopted leg's dispatched user data under its own
-    /// leg-private key `leg_key` and pin the key on the leg's meta, BEFORE
+    /// A distinct session owns its object directly. Install an adopted leg's
+    /// dispatched user data under its leg-private key `leg_key` and pin the key on the leg's meta, BEFORE
     /// the leg's first callback. The snapshot is the leg's own object for its
     /// whole lifetime: neither a late-arriving replica of the root's object
     /// nor any root-keyed write changes what this leg reports (vendor review
@@ -362,6 +362,12 @@ impl RwiGateway {
             );
             return;
         };
+        // A leg with its own session id must read back writes to that id.
+        if meta.session_id.as_ref().is_some_and(|root| root != session_id) {
+            self.user_data
+                .insert(session_id.clone(), SessionUserData::new(data));
+            return;
+        }
         self.user_data
             .insert(leg_key.to_string(), SessionUserData::new(data));
         meta.dispatch_data_key = Some(leg_key.to_string());
@@ -2328,6 +2334,33 @@ mod tests {
             gw.enrich_flat_event(&flat).payload["user_data"],
             serde_json::json!({})
         );
+    }
+
+    #[tokio::test]
+    async fn consult_dispatch_accepts_leg_updates_without_changing_root() {
+        let mut gw = RwiGateway::new();
+        let id = "consult".to_string();
+        let root = "root".to_string();
+        gw.meta_store.insert(
+            id.clone(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some(root.clone()),
+                child_leg_role: Some("consult".into()),
+                ..Default::default()
+            },
+        );
+        gw.apply_remote_user_data(&root, Some(serde_json::json!({"value": "root"})));
+        gw.install_dispatch_snapshot(&id, "private", serde_json::json!({"value": "initial"}));
+        assert_eq!(gw.get_user_data(&id)["value"], "initial");
+        for value in [
+            serde_json::json!({"value": "updated"}),
+            serde_json::json!({}),
+        ] {
+            let data = value.as_object().unwrap().clone();
+            gw.set_user_data(&id, data.clone()).unwrap();
+            assert_eq!(gw.get_user_data(&id), data);
+            assert_eq!(gw.get_user_data(&root)["value"], "root");
+        }
     }
 
     /// An adopted leg's dispatched object lives under its leg-private key and

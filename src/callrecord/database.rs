@@ -256,13 +256,22 @@ fn is_mysql_deadlock(error: &anyhow::Error) -> bool {
         .is_some_and(|code| matches!(code.as_ref(), "1213" | "40P01" | "40001"))
 }
 
+pub(super) fn episode_id(record: &CallRecord) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let key = format!("{}:{}", record.call_id, record.start_time.to_rfc3339());
+    let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(key));
+    format!("cdr-{digest}")
+}
+
 async fn persist_owned_episodes(
     db: &DatabaseConnection,
     records: &[CallRecord],
     owned: &[usize],
     mut models: Vec<rustpbx_models::call_record::ActiveModel>,
     mut roots: Vec<usize>,
-) -> anyhow::Result<Vec<(usize, String)>> {
+    replay: bool,
+) -> anyhow::Result<(Vec<(usize, String)>, bool)> {
     use rustpbx_models::call_record::{Column, Entity};
     use std::collections::HashMap;
 
@@ -274,7 +283,7 @@ async fn persist_owned_episodes(
     });
     let tx = db.begin().await?;
     // Insert first to serialize concurrent writers even when no root row exists yet.
-    Entity::insert_many(roots.iter().map(|&index| models[index].clone()))
+    let reservation = Entity::insert_many(roots.iter().map(|&index| models[index].clone()))
         .on_conflict_do_nothing_on([Column::CallId])
         .exec_without_returning(&tx)
         .await?;
@@ -322,18 +331,29 @@ async fn persist_owned_episodes(
             && (anchor_end.is_some_and(|end| record.start_time >= end)
                 || record.end_time <= anchor_start)
         {
-            use base64::Engine;
-            use sha2::{Digest, Sha256};
-            let key = format!("{}:{}", record.call_id, record.start_time.to_rfc3339());
-            let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(key));
-            let id = format!("cdr-{digest}");
+            let id = episode_id(record);
             models[index].call_id = Set(id.clone());
             episode_ids.push((owned[index], id));
         }
     }
-    upsert_call_record_models(&tx, models).await?;
+    // Replay only supplies missing rows. The reservation above already
+    // inserted the root, so only disjoint episodes still need an insert.
+    let inserted = if replay {
+        let result = if episode_ids.is_empty() {
+            reservation
+        } else {
+            Entity::insert_many(models)
+                .on_conflict_do_nothing_on([Column::CallId])
+                .exec_without_returning(&tx)
+                .await?
+        };
+        matches!(result, sea_orm::TryInsertResult::Inserted(n) if n > 0)
+    } else {
+        upsert_call_record_models(&tx, models).await?;
+        false
+    };
     tx.commit().await?;
-    Ok(episode_ids)
+    Ok((episode_ids, inserted))
 }
 
 /// Null out a FK id when the referenced row no longer exists (e.g. an
@@ -746,7 +766,7 @@ async fn persist_records(
         upsert_call_record_models(db, models).await?;
         Vec::new()
     } else {
-        persist_owned_episodes(db, records, &owned, models, roots).await?
+        persist_owned_episodes(db, records, &owned, models, roots, false).await?.0
     };
     wait_for_owner_rows(db, &carried, owner_wait).await;
     Ok(episode_ids)
@@ -872,14 +892,24 @@ pub(crate) async fn insert_call_record_if_absent(
     cipher: &dyn FieldCipher,
 ) -> anyhow::Result<bool> {
     use rustpbx_models::call_record::{Column, Entity};
-    use sea_orm::sea_query::OnConflict;
-    let enciphered = encipher_cdr_fields(std::slice::from_ref(record), cipher).await?;
+    if !record.owns_cdr_row() {
+        return Ok(false);
+    }
+    let records = std::slice::from_ref(record);
+    let enciphered = encipher_cdr_fields(records, cipher).await?;
     let model = build_active_model(db, record, &enciphered[0]).await?;
-    let inserted = Entity::insert(model)
-        .on_conflict(OnConflict::column(Column::CallId).do_nothing().to_owned())
+    if record.session_id.as_deref() == Some(record.call_id.as_str()) {
+        return Ok(
+            persist_owned_episodes(db, records, &[0], vec![model], vec![0], true)
+                .await?
+                .1,
+        );
+    }
+    let result = Entity::insert(model)
+        .on_conflict_do_nothing_on([Column::CallId])
         .exec_without_returning(db)
         .await?;
-    Ok(inserted > 0)
+    Ok(matches!(result, sea_orm::TryInsertResult::Inserted(n) if n > 0))
 }
 
 /// Wait until the rows of `records` exist — the nodes that minted their call

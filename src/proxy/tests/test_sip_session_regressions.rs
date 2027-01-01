@@ -3381,6 +3381,54 @@ async fn skill_group_empty_preresolve_still_injects_dial_kick() {
 }
 
 #[tokio::test]
+async fn queue_lifecycle_replacement_finishes_before_next_join() {
+    let gateway = Arc::new(parking_lot::RwLock::new(crate::rwi::RwiGateway::new()));
+    let mut tap = gateway.read().subscribe_events();
+    let (server, _) =
+        create_test_server_with_rwi_gateway(ProxyConfig::default(), gateway.clone()).await;
+    let (mut session, _handle, _rx) =
+        build_session_with_cmd_rx_on(server, build_dialplan_with_mode(MediaProxyMode::Auto)).await;
+    for queue in ["sip:a@example.com", "sip:b@example.com"] {
+        let result = session
+            .execute_command(
+                CallCommand::StartApp {
+                    app_name: "queue".into(),
+                    params: Some(serde_json::json!({"queue": queue})),
+                    auto_answer: false,
+                },
+                None,
+            )
+            .await;
+        assert!(result.success, "{result:?}");
+    }
+    session.app_runtime.stop_app(None).await.unwrap();
+    let events = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut events = Vec::new();
+        while events.len() < 4 {
+            let event = tap.recv().await.unwrap().event;
+            if matches!(event.event_type, "queue_joined" | "queue_left") {
+                events.push((
+                    event.event_type,
+                    event.payload["queue_id"].as_str().unwrap().to_owned(),
+                ));
+            }
+        }
+        events
+    })
+    .await
+    .expect("both entries must close");
+    assert_eq!(
+        events,
+        [
+            ("queue_joined", "sip:a@example.com".into()),
+            ("queue_left", "sip:a@example.com".into()),
+            ("queue_joined", "sip:b@example.com".into()),
+            ("queue_left", "sip:b@example.com".into()),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn queue_hold_music_real_ingress_respects_global_and_explicit_audio() {
     // (queue_hold_music, hold_music) — the wait audio prefers the queue-level
     // key and otherwise falls back to holding music, never the agent ringback

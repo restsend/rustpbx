@@ -4334,7 +4334,21 @@ async fn mysql_composes_concurrent_postcall_metadata_updates() {
         vec![serde_json::json!({"kind": "Recording", "message": "late upload", "detail": {"callee": "13812348000"}})],
         Some(cipher.as_ref()),
     );
-    let (persist, fragment, trace_append) = tokio::join!(persist, fragment, trace_append);
+    // Run the carrying node's real save phase before its concurrent hooks.
+    // Direct updates on a row that has not been inserted yet are no-ops.
+    let mut carried = record.clone();
+    carried.extensions.insert(CdrRowOwner(false));
+    let peer = async {
+        database::persist_call_records_with_cipher(
+            &db,
+            std::slice::from_ref(&carried),
+            cipher.as_ref(),
+        )
+        .await
+        .unwrap();
+        tokio::join!(fragment, trace_append)
+    };
+    let ((fragment, trace_append), persist) = tokio::join!(peer, persist);
     persist.unwrap();
     fragment.unwrap();
     trace_append.unwrap();
@@ -4653,6 +4667,7 @@ async fn test_save_failure_routes_batch_to_overflow_and_completed_hooks_still_ru
         track_queue_latency: false,
         cancel_token: CancellationToken::new(),
         receiver,
+        replay: None,
         saver: Box::new(FailingSaver),
         hooks: vec![Box::new(TrackingHook {
             enriched: enriched.clone(),

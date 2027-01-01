@@ -872,7 +872,7 @@ impl CallModule {
                 .await
             {
                 Ok(Some(user)) => (true, user.display_name),
-                Ok(None) => {
+                Ok(None) | Err(crate::proxy::auth::AuthError::NotFound) => {
                     let in_cluster = matches!(
                         self.inner.server.locator.lookup(&callee_uri).await,
                         Ok(locs) if !locs.is_empty()

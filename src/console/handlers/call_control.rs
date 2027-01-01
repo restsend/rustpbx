@@ -712,8 +712,8 @@ fn get_call_userdata_local(state: &Arc<ConsoleState>, session_id: &str) -> Respo
             .into_response();
     };
 
-    let data = gateway.read().get_user_data(&session_id.to_string());
-    Json(json!({ "data": serde_json::Value::Object(data) })).into_response()
+    let (status, body) = crate::handler::ami::apply_userdata_get_local(gateway, session_id);
+    (status, Json(body)).into_response()
 }
 
 /// Cluster peers configured on this node, if clustering is enabled.

@@ -9,7 +9,64 @@
 //! returns to the pool. SQLite has no cluster peers and no server-side named
 //! locks, so locking is a no-op there.
 
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
+
+/// The scheduler owns only the dedicated server pool. SQLite shares the
+/// application's connection, including the lifetime of an in-memory DB.
+#[derive(Clone)]
+pub(crate) struct ReportConnection {
+    db: DatabaseConnection,
+    owned: bool,
+}
+
+impl ReportConnection {
+    pub fn new(db: &DatabaseConnection) -> Self {
+        match dedicated_pool(db) {
+            Some(pool) => Self {
+                db: pool,
+                owned: true,
+            },
+            None => Self {
+                db: db.clone(),
+                owned: false,
+            },
+        }
+    }
+
+    pub async fn close(self) {
+        if self.owned {
+            let _ = self.db.close().await;
+        }
+    }
+
+    /// Keep the lock until COMMIT/ROLLBACK. The dedicated pool's after_release
+    /// hook also handles a dropped future and never runs on the application pool.
+    pub async fn run(
+        &self,
+        name: &str,
+        job: impl AsyncFnOnce(&sea_orm::DatabaseTransaction) -> anyhow::Result<usize>,
+    ) -> anyhow::Result<usize> {
+        let txn = self.db.begin().await?;
+        if !try_lock(&txn, name).await? {
+            txn.rollback().await?;
+            tracing::info!(
+                lock = name,
+                "report refresh skipped: another node holds the lock"
+            );
+            return Ok(0);
+        }
+        match job(&txn).await {
+            Ok(rows) => {
+                txn.commit().await?;
+                Ok(rows)
+            }
+            Err(err) => {
+                txn.rollback().await?;
+                Err(err)
+            }
+        }
+    }
+}
 
 /// Try to acquire a cross-node advisory lock on `conn` without waiting.
 ///
@@ -75,6 +132,10 @@ pub async fn unlock<C: ConnectionTrait>(conn: &C, name: &str) {
 /// Build a dedicated connection whose pooled sessions release all advisory
 /// locks on return. Used by scheduled jobs that may be cancelled mid-flight.
 pub fn lock_connection(db: &DatabaseConnection) -> DatabaseConnection {
+    ReportConnection::new(db).db
+}
+
+fn dedicated_pool(db: &DatabaseConnection) -> Option<DatabaseConnection> {
     match db.get_database_backend() {
         DatabaseBackend::MySql if !db.is_mock_connection() => {
             let source = db.get_mysql_connection_pool();
@@ -89,7 +150,7 @@ pub fn lock_connection(db: &DatabaseConnection) -> DatabaseConnection {
                     })
                 })
                 .connect_lazy_with((*source.connect_options()).clone());
-            sea_orm::SqlxMySqlConnector::from_sqlx_mysql_pool(pool)
+            Some(sea_orm::SqlxMySqlConnector::from_sqlx_mysql_pool(pool))
         }
         DatabaseBackend::Postgres if !db.is_mock_connection() => {
             let source = db.get_postgres_connection_pool();
@@ -104,9 +165,9 @@ pub fn lock_connection(db: &DatabaseConnection) -> DatabaseConnection {
                     })
                 })
                 .connect_lazy_with((*source.connect_options()).clone());
-            sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool)
+            Some(sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool))
         }
-        _ => db.clone(),
+        _ => None,
     }
 }
 
@@ -114,6 +175,25 @@ pub fn lock_connection(db: &DatabaseConnection) -> DatabaseConnection {
 mod tests {
     use super::*;
     use sea_orm::Database;
+
+    #[tokio::test]
+    async fn stopping_report_jobs_keeps_sqlite_available() {
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ..Default::default()
+            })
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let job = app.reporting_rollup_task.lock().unwrap().take().unwrap();
+        app.token().cancel();
+        job.await.unwrap();
+        let txn = app.db().begin().await.unwrap();
+        txn.execute_unprepared("SELECT 1").await.unwrap();
+        txn.rollback().await.unwrap();
+    }
 
     #[tokio::test]
     async fn sqlite_lock_is_a_noop_and_lock_connection_works() {

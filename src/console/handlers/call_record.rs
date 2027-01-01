@@ -1449,6 +1449,10 @@ fn uploaded_segment_url<'a>(owner: &'a CallRecordModel, id: &str) -> Option<&'a 
         .as_array()?
         .iter()
         .find(|segment| segment["uniqueId"].as_str() == Some(id))?;
+    let http = |url: &&str| url.starts_with("https://") || url.starts_with("http://");
+    if let Some(url) = segment["upload_url"].as_str().filter(http) {
+        return Some(url);
+    }
     let path = segment.get("path")?.as_str().filter(|s| !s.is_empty())?;
     metadata
         .get("trace")?
@@ -1460,9 +1464,7 @@ fn uploaded_segment_url<'a>(owner: &'a CallRecordModel, id: &str) -> Option<&'a 
             if matches!(event["code"].as_str(), Some(UPLOADED | RETRY_SUCCEEDED))
                 && detail["path"].as_str() == Some(path)
             {
-                return detail["url"]
-                    .as_str()
-                    .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+                return detail["url"].as_str().filter(http);
             }
             None
         })
@@ -3138,9 +3140,8 @@ async fn build_recording_segments_payload(
                 urlencoding::encode(selector)
             )))
         } else {
-            match extra
-                .and_then(|bag| bag.get("uploadUrl"))
-                .and_then(|value| value.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            match uploaded_segment_url(record, selector)
+                .or_else(|| extra?.get("uploadUrl")?.as_str().map(str::trim))
             {
                 Some(upload_url)
                     if upload_url.starts_with("http://") || upload_url.starts_with("https://") =>
@@ -5600,6 +5601,24 @@ pub(crate) mod tests {
             None,
             "calls with fewer than two segments must not grow a segments list"
         );
+
+        let mut record = record;
+        record.metadata = Some(json!({
+            "recording_segments": [
+                {"uniqueId":cdr.record.recorder[0].unique_id,"path":first,"upload_url":"https://media/a"},
+                {"uniqueId":cdr.record.recorder[1].unique_id,"path":second,"upload_url":"file:///b.wav"}
+            ],
+            "trace":[{"code":"recording.uploaded","detail":{"path":second,"url":"https://media/b"}}]
+        }));
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+        for source in [None, Some(&cdr)] {
+            let playback = build_recording_segments_payload(&state, &record, source)
+                .await
+                .unwrap();
+            assert_eq!(playback[0]["playback_url"], "https://media/a");
+            assert_eq!(playback[1]["playback_url"], "https://media/b");
+        }
     }
 
     // ── session_id primary/child predicates ─────────────────────────────────────

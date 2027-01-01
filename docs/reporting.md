@@ -23,10 +23,10 @@
   改文件后下一轮询生效，无需重启；解析失败或文件缺失保留上一次的值。
 - 两个任务仍各带单次 advisory lock（MySQL `GET_LOCK` / PG advisory lock）兜底，
   防止配置误开多节点时并发重写；锁名按当前 database/schema 隔离，同机多库互不
-  阻塞。只有调度任务使用的专用锁连接（`after_release` 执行
-  `RELEASE_ALL_LOCKS` / `pg_advisory_unlock_all`）保证事务取消/连接归还时释放锁；
-  直接用普通池连接调用 `rollup_cdr_daily` / `calibrate_hourly_stats` 的外部代码
-  不享有该保证。
+  阻塞。日汇总与小时校准持锁到事务提交或回滚，专用连接归还时通过
+  `after_release` 清锁，任务取消时同样生效。SQLite 复用应用连接池，
+  调度任务退出时不会关闭共享池。直接调用汇总入口时传入 `DatabaseConnection`，
+  由汇总入口管理事务和专用连接。
 - `cc_skill_group_hourly_stats` 是全局聚合表：校准按 `(queue_id, hour)` upsert
   （不再按本机 `instance_id` 匹配），写入/更新时 `instance_id = NULL`；换启用
   节点不会产生重复行，历史重复行在下次校准时合并。

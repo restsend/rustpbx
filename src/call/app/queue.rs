@@ -472,6 +472,57 @@ impl PendingAgentOffer {
 /// its app (bare-error exit) still owes the abandoned terminal.
 pub const QUEUE_TERMINAL_VAR: &str = "queue_terminal";
 
+/// One queue invocation. Only replacement waits for cleanup. A caller BYE
+/// and a command failure can arrive in either order, including during release.
+#[derive(Default)]
+pub(crate) struct QueueEntry {
+    pub(crate) invocation_id: Option<u64>,
+    pub(crate) finished: tokio_util::sync::CancellationToken,
+    exit: parking_lot::Mutex<QueueExit>,
+}
+
+#[derive(Default)]
+struct QueueExit {
+    hungup_at: Option<chrono::DateTime<chrono::Utc>>,
+    failed: Option<FailedQueue>,
+}
+
+struct FailedQueue {
+    display_id: String,
+    dispatch_id: Option<String>,
+    groups: Vec<String>,
+    enqueued_at: Option<Instant>,
+}
+
+impl QueueEntry {
+    pub(crate) async fn caller_hung_up(
+        &self,
+        ctx: &ApplicationContext,
+        registry: Option<&Arc<dyn AgentRegistry>>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let failed = {
+            let mut exit = self.exit.lock();
+            exit.hungup_at.get_or_insert(at);
+            exit.failed.take()
+        };
+        if let Some(queue) = failed {
+            complete_open_entry_on_caller_hangup(
+                &ctx.session_vars,
+                ctx.rwi_gateway.as_ref(),
+                registry,
+                &ctx.call_info.session_id,
+                &queue.display_id,
+                queue.dispatch_id.as_deref(),
+                &queue.groups,
+                queue.enqueued_at.map_or(0, |t| t.elapsed().as_secs()),
+                at,
+            )
+            .await;
+        }
+    }
+}
+
 /// Complete a queue entry whose app died with a bare error before emitting
 /// a terminal, now that the caller has hung up: the entry is an abandonment.
 /// The [`QUEUE_TERMINAL_VAR`] marker is claimed atomically — `true` when
@@ -485,17 +536,19 @@ pub(crate) async fn complete_open_entry_on_caller_hangup(
     registry: Option<&Arc<dyn AgentRegistry>>,
     call_id: &str,
     queue_id: &str,
+    dispatch_id: Option<&str>,
     skill_groups: &[String],
     waited_secs: u64,
     hungup_at: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    // Atomic claim: the swap returns the previous marker; only an entry that
-    // is still `open` is completed here. The marker is left CLOSED (never
-    // removed) so the app's own exit — in any order — sees a closed entry.
-    let previous = session_vars.insert(QUEUE_TERMINAL_VAR.to_string(), "abandoned".to_string());
-    if previous.as_deref() != Some("open") {
+    let Some(mut marker) = session_vars.get_mut(QUEUE_TERMINAL_VAR) else {
+        return false;
+    };
+    if marker.as_str() != "open" {
         return false;
     }
+    *marker = "abandoned".into();
+    drop(marker);
     if let Some(gateway) = gateway {
         gateway.read().broadcast_at(
             &crate::rwi::event::QueueLeft {
@@ -507,9 +560,9 @@ pub(crate) async fn complete_open_entry_on_caller_hangup(
             hungup_at,
         );
     }
-    if let Some(registry) = registry {
+    if let (Some(registry), Some(dispatch_id)) = (registry, dispatch_id) {
         registry
-            .notify_call_abandoned_at(call_id, queue_id, waited_secs, skill_groups, Some(hungup_at))
+            .notify_call_abandoned_at(call_id, dispatch_id, waited_secs, skill_groups, Some(hungup_at))
             .await;
     }
     true
@@ -588,6 +641,8 @@ pub struct QueueApp {
     /// tell an entry that still owes a terminal (the app died with a bare
     /// error before emitting one) from one that already closed.
     session_vars: Option<Arc<DashMap<String, String>>>,
+    /// Dropping the app releases the replacement barrier even on a failed start.
+    entry: Option<(Arc<QueueEntry>, tokio_util::sync::DropGuard)>,
     /// Business time of the lifecycle cause that ended this entry (the
     /// caller's BYE instant for an abandonment), handed over by the event
     /// loop through `on_exit_at`. Terminal events are stamped with it so
@@ -701,6 +756,7 @@ impl QueueApp {
             stage_started_at: None,
             rwi_gateway: None,
             session_vars: None,
+            entry: None,
             terminal_at: None,
             transfer_prompt_played: false,
             transfer_prompt_enabled: true,
@@ -755,6 +811,17 @@ impl QueueApp {
     /// recorded for the session (see [`QUEUE_TERMINAL_VAR`]).
     pub fn with_session_vars(mut self, vars: Arc<DashMap<String, String>>) -> Self {
         self.session_vars = Some(vars);
+        self
+    }
+
+    pub(crate) fn with_queue_entry(mut self, ctx: &ApplicationContext) -> Self {
+        let entry = Arc::new(QueueEntry {
+            invocation_id: ctx.invocation.as_ref().map(|app| app.app_execution_id),
+            ..Default::default()
+        });
+        ctx.session_extensions.write().insert(entry.clone());
+        let guard = entry.finished.clone().drop_guard();
+        self.entry = Some((entry, guard));
         self
     }
 
@@ -4337,36 +4404,49 @@ impl CallApp for QueueApp {
             self.release_phantom_agents(None).await;
         }
 
-        // Resource cleanup above is unconditional; BUSINESS abandonment is
-        // not. A bare `Error` means the loop died on a command failure with
-        // no caller hangup recorded (full/closed session channel, system
-        // fault) — the caller may still be on the line, so no abandoned
-        // terminal and no counter increment. A caller hangup that raced the
-        // error arrives as the recorded `RemoteHangup` and is handled below
-        // (vendor review 2026-12-28, Q1: a full command channel was counted
-        // as a caller abandon 3/3).
-        if matches!(reason, super::ExitReason::Error(_)) {
-            // Pair the join without closing the entry: the app is gone and
-            // nobody will dispatch this caller, so the entry ends for the
-            // queue's consumers — but it is NOT an abandonment. The marker
-            // stays `open`, so a later caller hangup still completes it as
-            // one (vendor Q2, third shape).
-            self.emit_queue_left_pairing(self.config.name.clone(), "error");
-            self.state = QueueState::Done;
-            return Ok(());
-        }
+        if !was_connected
+            && !self.abandoned_recorded
+            && matches!(
+                reason,
+                super::ExitReason::Error(_) | super::ExitReason::Cancelled
+            )
+        {
+            if self.skill_events_enabled()
+                && let Some(registry) = &self.agent_registry
+            {
+                registry.clear_queue_wait(&self.call_id).await;
+            }
+            if matches!(reason, super::ExitReason::Cancelled) {
+                self.emit_queue_left_terminal(self.config.name.clone(), "cancelled");
+                self.state = QueueState::Done;
+                return Ok(());
+            }
 
-        // A SYSTEM cancel with no recorded caller hangup — node shutdown,
-        // session drop, a server-side stop to re-route the call — is not an
-        // abandonment either (operator decision 2026-12-28): the join is
-        // paired with `queue_left{reason:"cancelled"}`, no dispatcher
-        // notification, no counter. A cancel that follows a recorded hangup
-        // arrives as the recorded `RemoteHangup`, not here. The terminal
-        // closes the entry (the call is leaving the queue for good).
-        if matches!(reason, super::ExitReason::Cancelled) {
-            self.emit_queue_left_terminal(self.config.name.clone(), "cancelled");
-            self.state = QueueState::Done;
-            return Ok(());
+            // The loop sampled Error before async cleanup. If the BYE arrived
+            // meanwhile, finish here. Otherwise leave the exact routing snapshot
+            // for the session to complete when the caller hangs up.
+            if let Some((entry, _)) = &self.entry {
+                let mut exit = entry.exit.lock();
+                self.terminal_at = exit.hungup_at;
+                if self.terminal_at.is_none() {
+                    // Publish the error before making the snapshot claimable.
+                    self.emit_queue_left_pairing(self.config.name.clone(), "error");
+                    exit.failed = Some(FailedQueue {
+                        display_id: self.config.name.clone(),
+                        dispatch_id: self
+                            .skill_events_enabled()
+                            .then(|| self.skill_queue_id().to_owned()),
+                        groups: self.all_skill_groups(),
+                        enqueued_at: self.enqueued_at,
+                    });
+                }
+            } else {
+                self.emit_queue_left_pairing(self.config.name.clone(), "error");
+            }
+            if self.terminal_at.is_none() {
+                self.state = QueueState::Done;
+                return Ok(());
+            }
         }
 
         // Update statistics if call was not connected (abandoned).
@@ -4529,6 +4609,7 @@ mod complete_open_entry_tests {
                 Some(&registry),
                 "call-1",
                 "sg-1",
+                Some("sg-1"),
                 &["sg-1".to_string()],
                 7,
                 hungup_at,
@@ -4544,6 +4625,7 @@ mod complete_open_entry_tests {
                 Some(&registry),
                 "call-1",
                 "sg-1",
+                Some("sg-1"),
                 &["sg-1".to_string()],
                 7,
                 hungup_at,
@@ -4624,6 +4706,7 @@ mod complete_open_entry_tests {
             Some(&registry),
             "call-1",
             "sg-1",
+            Some("sg-1"),
             &["sg-1".to_string()],
             3,
             chrono::Utc::now(),
@@ -4678,6 +4761,7 @@ mod complete_open_entry_tests {
             None,
             "call-1",
             "sg-1",
+            Some("sg-1"),
             &[],
             0,
             chrono::Utc::now(),
@@ -4691,6 +4775,7 @@ mod complete_open_entry_tests {
             None,
             "call-1",
             "sg-1",
+            Some("sg-1"),
             &[],
             0,
             chrono::Utc::now(),

@@ -12,7 +12,7 @@ use object_store::{Attribute, Attributes, PutOptions};
 use serde_json::json;
 use tracing::{info, warn};
 
-use super::recording_artifacts::upload_success_marker_path;
+use super::recording_artifacts::{upload_success_marker_path, write_upload_marker};
 
 use crate::{
     call_errors::{ErrSeverity, TraceEvent, TraceKind, append_trace},
@@ -523,6 +523,14 @@ pub(crate) struct PendingRecordingUpload {
     /// marker when the queued upload fails (see `SegmentReadySnapshot`).
     pub segment: Option<crate::callrecord::SegmentReadySnapshot>,
 }
+
+// S3 URLs are assigned before enqueue, so they cannot prove handoff.
+#[derive(Clone, Default)]
+struct QueuedS3(Vec<usize>);
+
+// HTTP uploads run serially. Only this segment can be awaiting write-back.
+#[derive(Clone)]
+struct UploadedHttp(usize, String);
 
 pub struct RecordingUploadHook {
     /// Late-bound `[recording]` policy + upload storage; re-resolved on every
@@ -1205,6 +1213,142 @@ async fn sweep_uploaded_locals(root: &Path, cutoff: std::time::Duration) -> Resu
     Ok(())
 }
 
+/// Associate an upload with its episode even when a different segment
+/// becomes the main recording URL before the failed CDR is replayed.
+async fn mark_upload_retry(
+    record: &CallRecord,
+    media: &CallRecordMedia,
+    address: &str,
+    elapsed_ms: u64,
+    error: Option<&str>,
+    uploaded_url: Option<&str>,
+) {
+    let mut pending_rows = Vec::new();
+    if record.owns_cdr_row()
+        && record
+            .extensions
+            .get::<super::DatabaseSaveFailed>()
+            .is_some_and(|s| s.await_replay)
+    {
+        pending_rows.push(record.call_id.clone());
+        if record.session_id.as_deref() == Some(record.call_id.as_str()) {
+            pending_rows.push(super::database::episode_id(record));
+        }
+    }
+    if let Err(err) = write_upload_marker(
+        Path::new(&media.path),
+        address,
+        elapsed_ms,
+        error,
+        record.database_writeback_id(),
+        Some(&media_source_tag(media)),
+        pending_rows,
+        Some(segment_ready_snapshot(record, media)),
+        uploaded_url,
+    )
+    .await
+    {
+        warn!(call_id = %record.call_id, session_id = ?record.session_id, path = %media.path, %err,
+              "failed to write recording upload retry marker");
+    }
+}
+
+/// Keep the reporter's segment order and identity through upload and replay.
+/// Only the first audio success replaces the local playback path.
+fn merge_uploaded_segment(
+    segments: &mut serde_json::Value,
+    media: &CallRecordMedia,
+    url: &str,
+    current: Option<&str>,
+) -> bool {
+    let Some(items) = segments.as_array_mut() else {
+        return false;
+    };
+    if let Some(item) = items.iter_mut().find(|s| s["path"] == media.path) {
+        item["upload_url"] = json!(url);
+        if item["uniqueId"].is_null() && media.unique_id.is_some() {
+            item["uniqueId"] = json!(media.unique_id);
+        }
+    } else {
+        items.push(json!({
+            "path": media.path, "track_id": media.track_id, "size": media.size,
+            "uniqueId": media.unique_id, "upload_url": url,
+        }));
+    }
+    // The policy may have changed since S3 preassigned this segment's URL.
+    let planned = media
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.get("uploadUrl"));
+    media.track_id != "signaling"
+        && current.is_none_or(|old| {
+            old.is_empty()
+                || items.iter().any(|s| s["path"] == old)
+                || planned.is_some_and(|url| url == old)
+        })
+}
+
+/// Serialize the segment merge with other post-call writers.
+async fn store_uploaded_segment(
+    db: &sea_orm::DatabaseConnection,
+    call_id: &str,
+    media: &CallRecordMedia,
+    url: &str,
+    replay_start: Option<&str>,
+    duration: Option<i32>,
+) -> Result<()> {
+    use crate::models::call_record::{ActiveModel, Column, Entity};
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, DbBackend, EntityTrait, QueryFilter, QuerySelect, Set,
+        TransactionTrait,
+    };
+    let tx = db.begin().await?;
+    let query = Entity::find().filter(Column::CallId.eq(call_id));
+    let query = if db.get_database_backend() == DbBackend::Sqlite {
+        query
+    } else {
+        query.lock_exclusive()
+    };
+    let Some(mut row) = query.one(&tx).await? else {
+        tx.rollback().await?;
+        anyhow::ensure!(
+            replay_start.is_none(),
+            "replayed CDR disappeared during upload"
+        );
+        return Ok(());
+    };
+    let mut metadata = row
+        .metadata
+        .take()
+        .filter(|m| m.is_object())
+        .unwrap_or_else(|| json!({}));
+    if let Some(start) = replay_start {
+        anyhow::ensure!(
+            metadata["start_time"] == start,
+            "replayed CDR changed during upload"
+        );
+    }
+    let segments = metadata
+        .as_object_mut()
+        .unwrap()
+        .entry("recording_segments")
+        .or_insert_with(|| json!([]));
+    anyhow::ensure!(segments.is_array(), "invalid recording_segments");
+    let replace_main = merge_uploaded_segment(segments, media, url, row.recording_url.as_deref());
+    let mut active: ActiveModel = row.into();
+    if replace_main {
+        active.recording_url = Set(Some(url.to_owned()));
+        if duration.is_some() {
+            active.recording_duration_secs = Set(duration);
+        }
+    }
+    active.metadata = Set(Some(metadata));
+    active.updated_at = Set(chrono::Utc::now());
+    active.update_without_returning(&tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 impl RecordingRetryWorker {
     pub fn with_runtime(runtime: Arc<RecordingUploadRuntime>) -> Self {
         Self {
@@ -1337,7 +1481,7 @@ impl RecordingRetryWorker {
         }
         let mut marker: UploadFailedMarker =
             serde_json::from_slice(&tokio::fs::read(marker_path).await?)?;
-        if marker.attempts >= max_attempts {
+        if marker.uploaded_url.is_none() && marker.attempts >= max_attempts {
             // Budget exhausted. A long storage outage should not strand the
             // recording forever: once the marker has been quiet for
             // `[recording] retry_revival_after_secs`, revive the budget and
@@ -1385,25 +1529,97 @@ impl RecordingRetryWorker {
             RecordingType::S3 => "s3",
             _ => return Ok(()),
         };
-        crate::metrics::recording::retry_attempt(dest);
         let started = std::time::Instant::now();
-        match self
-            .upload_source(
-                policy,
-                targets,
-                &source,
-                marker.call_id.as_deref(),
-                marker.source.as_deref(),
-            )
-            .await
-        {
+        let upload = if let Some(url) = &marker.uploaded_url {
+            Ok(Some(url.clone()))
+        } else {
+            crate::metrics::recording::retry_attempt(dest);
+            self.upload_source(policy, targets, &source, &marker).await
+        };
+        match upload {
             Ok(uploaded_url) => {
                 let latency =
                     marker_age_secs(&marker).unwrap_or_else(|| started.elapsed().as_secs_f64());
-                crate::metrics::recording::upload_success(dest);
-                crate::metrics::recording::upload_latency_seconds(latency, dest);
-                if latency > policy.effective_upload_sla_secs() as f64 {
-                    crate::metrics::recording::upload_sla_breach(dest);
+                if marker.uploaded_url.is_none() {
+                    crate::metrics::recording::upload_success(dest);
+                    crate::metrics::recording::upload_latency_seconds(latency, dest);
+                    if latency > policy.effective_upload_sla_secs() as f64 {
+                        crate::metrics::recording::upload_sla_breach(dest);
+                    }
+                    let ready_url = uploaded_url.clone().or_else(|| {
+                        s3_object_url(policy, targets, &source, marker.source.as_deref())
+                    });
+                    if !marker.pending_rows.is_empty()
+                        || (uploaded_url.is_some() && marker.call_id.is_some() && self.db.is_some())
+                    {
+                        // Persist the receipt before consulting a possibly unavailable DB.
+                        marker.uploaded_url = ready_url.clone();
+                        let tmp =
+                            source.with_file_name(format!(".receipt.{}", uuid::Uuid::new_v4()));
+                        tokio::fs::write(&tmp, serde_json::to_vec(&marker)?).await?;
+                        tokio::fs::rename(tmp, marker_path).await?;
+                    }
+                    if let (Some(snapshot), Some(url), Some(gateway)) = (
+                        marker.segment.as_ref(),
+                        ready_url.as_deref(),
+                        self.rwi_gateway.as_ref(),
+                    ) {
+                        let (record, media) = call_record_from_snapshot(snapshot.clone());
+                        if let Some(event) = segment_metadata_event(&record, &media, url) {
+                            gateway.read().broadcast_event(&event);
+                        }
+                    }
+                }
+                // Replay retains the precise start time in metadata even when the
+                // SQL timestamps are rounded. Older markers only have the local path.
+                if !marker.pending_rows.is_empty() {
+                    use crate::models::call_record::{Column, Entity};
+                    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+                    let Some(db) = self.db.as_ref() else {
+                        return Ok(());
+                    };
+                    marker.call_id = Entity::find()
+                        .select_only()
+                        .columns([Column::CallId, Column::RecordingUrl, Column::Metadata])
+                        .filter(Column::CallId.is_in(marker.pending_rows.clone()))
+                        .into_tuple::<(String, Option<String>, Option<serde_json::Value>)>()
+                        .all(db)
+                        .await?
+                        .into_iter()
+                        .find(|(_, recording, metadata)| match &marker.segment {
+                            Some(segment) => metadata.as_ref().is_some_and(|m| {
+                                m["start_time"] == segment.start_time.to_rfc3339()
+                            }),
+                            None => recording.as_deref() == Some(source.to_string_lossy().as_ref()),
+                        })
+                        .map(|(id, _, _)| id);
+                    if marker.call_id.is_none() {
+                        return Ok(());
+                    }
+                }
+                // Keep the marker and local audio until the write-back succeeds.
+                if let (Some(url), Some(db), Some(call_id)) = (
+                    marker.uploaded_url.as_deref().or(uploaded_url.as_deref()),
+                    self.db.as_ref(),
+                    marker.call_id.as_deref(),
+                ) {
+                    if let Some(segment) = &marker.segment {
+                        let start = (!marker.pending_rows.is_empty())
+                            .then(|| segment.start_time.to_rfc3339());
+                        let duration =
+                            (segment.end_time - segment.start_time).num_seconds().max(0) as i32;
+                        store_uploaded_segment(
+                            db,
+                            call_id,
+                            &segment.media,
+                            url,
+                            start.as_deref(),
+                            Some(duration),
+                        )
+                        .await?;
+                    } else {
+                        crate::models::call_record::set_recording_url(db, call_id, url).await?;
+                    }
                 }
                 settle_uploaded_local(
                     policy.effective_keep_local_days(),
@@ -1438,35 +1654,6 @@ impl RecordingRetryWorker {
                     )],
                 )
                 .await;
-                // The CDR row still points at the (now removed) local file
-                // when the initial attempt failed: write the final URL back.
-                if let (Some(url), Some(db), Some(call_id)) = (
-                    uploaded_url.as_deref(),
-                    self.db.as_ref(),
-                    marker.call_id.as_deref(),
-                ) && let Err(err) =
-                    crate::models::call_record::set_recording_url(db, call_id, url).await
-                {
-                    warn!(call_id, %err, "failed to write back recording_url after retry");
-                }
-                // The initial attempt only notifies on success: re-emit the
-                // segment's ready notification now that the file is in
-                // storage, or the recording index never hears of it. The
-                // HTTP upload returns its URL; an S3 upload does not, so its
-                // object URL is derived the same way the upload manager does.
-                let ready_url = uploaded_url.clone().or_else(|| {
-                    s3_object_url(policy, targets, &source, marker.source.as_deref())
-                });
-                if let (Some(snapshot), Some(url), Some(gateway)) = (
-                    marker.segment.as_ref(),
-                    ready_url.as_deref(),
-                    self.rwi_gateway.as_ref(),
-                ) {
-                    let (record, media) = call_record_from_snapshot(snapshot.clone());
-                    if let Some(event) = segment_metadata_event(&record, &media, url) {
-                        gateway.read().broadcast_event(&event);
-                    }
-                }
             }
             Err(err) => {
                 crate::metrics::recording::upload_failure(dest);
@@ -1520,8 +1707,7 @@ impl RecordingRetryWorker {
         policy: &RecordingPolicy,
         targets: &RecordingTargets,
         source: &Path,
-        call_id: Option<&str>,
-        source_tag: Option<&str>,
+        marker: &UploadFailedMarker,
     ) -> Result<Option<String>> {
         let data = tokio::fs::read(source).await?;
         match policy.effective_recording_type() {
@@ -1529,35 +1715,27 @@ impl RecordingRetryWorker {
                 let storage = targets
                     .http_storage()
                     .ok_or_else(|| anyhow!("HTTP storage unavailable for retry"))?;
-                let file_name = source
-                    .file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("recording.wav"))
-                    .to_string_lossy()
-                    .to_string();
-                let request = crate::storage::UploadRequest {
-                    key: file_name.clone(),
-                    file_name: Some(file_name.clone()),
-                    content_type: None,
-                    file_field: None,
-                    body_field: None,
-                    vars: HashMap::from([
-                        ("call_id".to_string(), call_id.unwrap_or("retry").to_string()),
-                        ("track_id".to_string(), "retry".to_string()),
-                        ("filename".to_string(), file_name),
-                    ]),
-                    bytes: Bytes::from(data),
+                let (call_id, track_id) = match marker.segment.as_ref() {
+                    Some(s) => (s.call_id.as_str(), s.media.track_id.as_str()),
+                    None => (
+                        marker
+                            .call_id
+                            .as_ref()
+                            .or(marker.pending_rows.first())
+                            .map_or("retry", String::as_str),
+                        "retry",
+                    ),
                 };
-                let uploaded = storage.upload(request).await?;
-                Ok(Some(uploaded.url.unwrap_or_else(|| {
-                    policy.url.clone().unwrap_or_else(|| "http".to_string())
-                })))
+                RecordingUploadHook::upload_http(storage, policy, call_id, track_id, source, data)
+                    .await
+                    .map(Some)
             }
             RecordingType::S3 => {
                 // Retry the source's own target; markers written before the
                 // per-source routing existed (no `source` field) retry into
                 // the default bucket.
                 let spec = targets
-                    .spec_for_tag(source_tag)
+                    .spec_for_tag(marker.source.as_deref())
                     .ok_or_else(|| anyhow!("S3 storage unavailable for retry"))?;
                 let key = RecordingUploadHook::storage_key_with_prefix(
                     policy,
@@ -1695,16 +1873,15 @@ impl RecordingUploadHook {
     }
 
     async fn upload_http(
-        &self,
         storage: &Storage,
         policy: &RecordingPolicy,
-        record: &CallRecord,
+        call_id: &str,
         track_id: &str,
-        media_path: &str,
+        media_path: &Path,
         data: Vec<u8>,
     ) -> Result<String> {
         let url = Self::required(&policy.url, "url")?;
-        let file_name = Path::new(media_path)
+        let file_name = media_path
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new("recording.wav"))
             .to_string_lossy()
@@ -1716,7 +1893,7 @@ impl RecordingUploadHook {
             file_field: None,
             body_field: None,
             vars: HashMap::from([
-                ("call_id".to_string(), record.call_id.clone()),
+                ("call_id".to_string(), call_id.to_owned()),
                 ("track_id".to_string(), track_id.to_string()),
                 ("filename".to_string(), file_name),
             ]),
@@ -1882,6 +2059,15 @@ fn build_segment_recording_metadata(
             }
         }
     }
+    if record.extensions.get::<UploadedHttp>().is_some()
+        || extra
+            .as_ref()
+            .is_some_and(|bag| bag.contains_key("uploadUrl"))
+    {
+        extra
+            .get_or_insert_with(HashMap::new)
+            .insert("uploadUrl".into(), url.to_owned());
+    }
     let filename = Path::new(&media.path)
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -1994,6 +2180,42 @@ impl CallRecordHook for RecordingUploadHook {
             }
         }
         Ok(())
+    }
+
+    async fn on_record_interrupted(&self, records: &[CallRecord]) {
+        let Some(policy) = self.runtime.policy() else {
+            return;
+        };
+        let address = match policy.effective_recording_type() {
+            RecordingType::Http => policy.url.as_deref().unwrap_or("http"),
+            RecordingType::S3 => policy.bucket.as_deref().unwrap_or("s3"),
+            _ => return,
+        };
+        for record in records {
+            let queued = record.extensions.get::<QueuedS3>();
+            for (index, media) in record.recorder.iter().enumerate() {
+                let path = Path::new(&media.path);
+                if queued.is_some_and(|items| items.0.contains(&index))
+                    || !path.is_file()
+                    || upload_success_marker_path(path).exists()
+                {
+                    continue;
+                }
+                let uploaded = record
+                    .extensions
+                    .get::<UploadedHttp>()
+                    .filter(|receipt| receipt.0 == index)
+                    .map(|receipt| receipt.1.as_str());
+                // Cancellation can interrupt the marker write itself.
+                let marker = crate::callrecord::upload_failed_marker_path(path);
+                if let Ok(bytes) = tokio::fs::read(&marker).await
+                    && serde_json::from_slice::<UploadFailedMarker>(&bytes).is_ok()
+                {
+                    continue;
+                }
+                mark_upload_retry(record, media, address, 0, None, uploaded).await;
+            }
+        }
     }
 
     async fn on_record_completed(&self, records: &mut [CallRecord]) -> anyhow::Result<()> {
@@ -2177,6 +2399,11 @@ impl CallRecordHook for RecordingUploadHook {
                                 .map(|media| segment_ready_snapshot(record, media)),
                         }) {
                         Ok(()) => {
+                            record
+                                .extensions
+                                .get_or_insert_default::<QueuedS3>()
+                                .0
+                                .push(index);
                             info!(
                                 call_id = %record.call_id,
                                 track_id,
@@ -2351,9 +2578,15 @@ impl CallRecordHook for RecordingUploadHook {
                             .ok_or_else(|| {
                                 anyhow!("recording http upload is not configured (missing url?)")
                             })?;
-                        let upload = self
-                            .upload_http(storage, &policy, record, &track_id, &path, data)
-                            .await;
+                        let upload = Self::upload_http(
+                            storage,
+                            &policy,
+                            &record.call_id,
+                            &track_id,
+                            Path::new(&path),
+                            data,
+                        )
+                        .await;
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         match upload {
                             Ok(url) => {
@@ -2372,6 +2605,29 @@ impl CallRecordHook for RecordingUploadHook {
                                         crate::metrics::recording::upload_sla_breach("http");
                                     }
                                 }
+                                // Shutdown can interrupt any DB await. Publish the receipt and
+                                // notification before yielding so replay never needs another POST.
+                                record.extensions.insert(UploadedHttp(index, url.clone()));
+                                let media = &record.recorder[index];
+                                let segments = record
+                                    .details
+                                    .metadata
+                                    .get_or_insert_with(HashMap::new)
+                                    .entry("recording_segments".into())
+                                    .or_insert_with(|| json!([]));
+                                let duration = (record.end_time - record.start_time)
+                                    .num_seconds()
+                                    .max(0) as i32;
+                                if merge_uploaded_segment(
+                                    segments,
+                                    media,
+                                    &url,
+                                    record.details.recording_url.as_deref(),
+                                ) {
+                                    record.details.recording_url = Some(url.clone());
+                                    record.details.recording_duration_secs = Some(duration);
+                                }
+                                self.emit_segment_metadata(record, media, &url);
                                 trace_post_save(
                                     record,
                                     self.cipher.as_deref(),
@@ -2392,38 +2648,35 @@ impl CallRecordHook for RecordingUploadHook {
                                     ),
                                 )
                                 .await;
-                                // The CDR row was persisted before this hook
-                                // ran and still points at the local file:
-                                // write the final URL back.
-                                if let (Some(db), Some(stored_call_id)) =
+                                let media = &record.recorder[index];
+                                if let (Some(db), Some(id)) =
                                     (self.db.as_ref(), record.database_writeback_id())
+                                    && let Err(err) = store_uploaded_segment(
+                                        db,
+                                        id,
+                                        media,
+                                        &url,
+                                        None,
+                                        Some(duration),
+                                    )
+                                    .await
                                 {
-                                    let duration_secs =
-                                        (record.end_time - record.start_time).num_seconds().max(0)
-                                            as i32;
-                                    if let Err(err) =
-                                        crate::models::call_record::update_recording_url(
-                                            db,
-                                            stored_call_id,
-                                            &url,
-                                            duration_secs,
-                                        )
-                                        .await
-                                    {
-                                        warn!(
-                                            call_id = %record.call_id,
-                                            %err,
-                                            "failed to write back recording_url after HTTP upload"
-                                        );
-                                    }
+                                    warn!(call_id = %record.call_id, session_id = ?record.session_id, %err, "failed to store HTTP recording");
+                                    mark_upload_retry(
+                                        record,
+                                        media,
+                                        &address,
+                                        elapsed_ms,
+                                        Some(&err.to_string()),
+                                        Some(&url),
+                                    )
+                                    .await;
+                                    continue;
                                 }
-                                if first_uploaded_url.is_none() && track_id != "signaling" {
-                                    first_uploaded_url = Some(url.clone());
-                                }
-                                if let Some(media) = record.recorder.get_mut(index) {
-                                    let extra = media.extra.get_or_insert_with(HashMap::new);
-                                    extra.insert("uploadUrl".to_string(), json!(url));
-                                }
+                                record.recorder[index]
+                                    .extra
+                                    .get_or_insert_with(HashMap::new)
+                                    .insert("uploadUrl".into(), json!(url));
                                 // Only delete local file after a successful remote upload —
                                 // unless `[recording].keep_local_days` defers cleanup to the
                                 // retry worker's retention sweep.
@@ -2433,15 +2686,6 @@ impl CallRecordHook for RecordingUploadHook {
                                     Some(&record.call_id),
                                 )
                                 .await;
-                                segment_summaries.push(json!({
-                                    "path": path,
-                                    "track_id": track_id,
-                                    "size": data_len,
-                                    "upload_url": url,
-                                }));
-                                if let Some(media) = record.recorder.get(index) {
-                                    self.emit_segment_metadata(record, media, &url);
-                                }
                             }
                             Err(err) => {
                                 warn!(
@@ -2471,28 +2715,15 @@ impl CallRecordHook for RecordingUploadHook {
                                     ),
                                 )
                                 .await;
-                                if let Err(write_err) =
-                                    crate::callrecord::write_upload_failed_marker_with_segment(
-                                        Path::new(&path),
-                                        &address,
-                                        elapsed_ms,
-                                        &err.to_string(),
-                                        record.database_writeback_id(),
-                                        Some(&source_tag),
-                                        record
-                                            .recorder
-                                            .get(index)
-                                            .map(|media| segment_ready_snapshot(record, media)),
-                                    )
-                                    .await
-                                {
-                                    warn!(
-                                        call_id = %record.call_id,
-                                        path,
-                                        %write_err,
-                                        "failed to write upload failure marker"
-                                    );
-                                }
+                                mark_upload_retry(
+                                    record,
+                                    &record.recorder[index],
+                                    &address,
+                                    elapsed_ms,
+                                    Some(&err.to_string()),
+                                    None,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -2970,6 +3201,12 @@ mod tests {
         );
         assert!(Path::new(&record.recorder[0].path).exists());
         assert!(!recording.exists());
+        hook.on_record_interrupted(std::slice::from_ref(&record))
+            .await;
+        assert!(
+            crate::callrecord::upload_failed_marker_path(Path::new(&record.recorder[0].path))
+                .exists()
+        );
     }
 
     #[tokio::test]
@@ -4194,6 +4431,8 @@ mod tests {
             error: "boom".into(),
             attempts: 1,
             call_id: Some("c1".into()),
+            pending_rows: Vec::new(),
+            uploaded_url: None,
             source: Some("agent".into()),
             segment: None,
         };
@@ -4814,6 +5053,9 @@ mod tests {
             "recording_url must be written back after a successful upload"
         );
         assert_eq!(row.recording_duration_secs, Some(8));
+        let segment = &row.metadata.as_ref().unwrap()["recording_segments"][0];
+        assert_eq!(segment["uniqueId"], UUID);
+        assert_eq!(segment["upload_url"], UPLOADED_URL);
         let trace = stored_trace(&db, &stored_id).await;
         let entry = trace_entry(&trace, "recording.uploaded");
         // Successful uploads are neutral `recording` timeline entries, not
@@ -4947,6 +5189,9 @@ mod tests {
                 .expect("hook");
             stored_trace(&db, "s3-queued-trace").await
         };
+        hook.on_record_interrupted(std::slice::from_ref(&record))
+            .await;
+        assert!(!crate::callrecord::upload_failed_marker_path(&path).exists());
         let queued = trace_entry(&trace, "recording.queued");
         assert_eq!(queued["kind"], "recording");
         assert_eq!(queued["severity"], "info");
@@ -5243,6 +5488,12 @@ mod tests {
             .await
             .expect("scan");
         assert!(!marker.exists(), "marker cleared after retry success");
+
+        let row = stored_row(&db, "retry-notify-call").await;
+        let segments = &row.metadata.unwrap()["recording_segments"];
+        assert_eq!(segments[0]["upload_url"], format!("http://{addr}/recording"));
+        assert_eq!(segments[0]["track_id"], "segment:agent:1");
+        assert_eq!(segments[0]["uniqueId"], "uid-retry");
 
         let mut seen = 0u32;
         let deadline = std::time::Duration::from_millis(500);
