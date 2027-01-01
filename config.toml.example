@@ -910,6 +910,20 @@ subdirs = "daily"  # "none" | "daily" | "hourly"
 # retry_interval_secs = 5
 # hold_audio = "sounds/phone-calling.wav"
 
+# ── Phonebook Addon ───────────────────────────────────────────────────────────
+# Remote phonebook for desk phones (add "phonebook" to [proxy].addons):
+#   /phonebook/yealink.xml (Fanvil: fanvil.xml), /phonebook/snom.xml,
+#   /phonebook/grandstream/phonebook.xml, /phonebook/phonebook.csv
+# Phones authenticate with their own SIP username/password (HTTP Basic).
+# Tokens (>= 16 chars) work only from allowed_ips. See
+# docs/config/07-addons-admin-storage.md.
+#
+# [addons.phonebook]
+# sip_auth = true
+# allowed_ips = ["192.168.10.0/24"]
+# tokens = []
+# require_tls = false
+
 # ── Commercial Addon Licenses ─────────────────────────────────────────────────
 # Map each commercial addon to a named license key, then supply the actual key
 # values under [licenses.keys].  The UI's "Verify" button on the Addon detail

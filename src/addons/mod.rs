@@ -468,6 +468,8 @@ pub mod observability;
 
 #[cfg(feature = "addon-acme")]
 pub mod acme;
+#[cfg(feature = "addon-phonebook")]
+pub mod phonebook;
 #[cfg(feature = "addon-archive")]
 pub mod archive;
 #[cfg(feature = "addon-transcript")]
