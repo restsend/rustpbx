@@ -61,6 +61,8 @@ pub struct ExtensionPayload {
     pub login_disabled: Option<bool>,
     pub voicemail_disabled: Option<bool>,
     pub allow_guest_calls: Option<bool>,
+    /// Do-Not-Disturb. Stored on the extension and shown as presence `dnd`.
+    pub do_not_disturb: Option<bool>,
 }
 
 #[derive(Deserialize, Default, Clone)]

@@ -33,6 +33,7 @@ pub mod cluster_session;
 pub mod m20260917_000001_cluster_session_target_session_id;
 pub mod m20261012_000001_config_entries_mediumtext;
 pub mod m20261026_000001_extension_voicemail_default_off;
+pub mod m20261211_000001_extension_do_not_disturb;
 pub mod config_entry;
 pub mod department;
 pub mod extension;
