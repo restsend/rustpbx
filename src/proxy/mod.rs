@@ -21,6 +21,7 @@ pub mod data;
 pub mod dialog_auth_cache;
 pub mod emergency;
 pub mod error_catalog;
+mod message_webhook;
 pub mod locator;
 pub mod locator_db;
 pub mod locator_error_catalog;
