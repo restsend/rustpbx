@@ -570,6 +570,7 @@ async fn queue_overflow_escalation_agent_invite_carries_screenpop_headers() -> R
             acd_policy: None,
             overflow_mode: None,
             overflow_after_secs: None,
+            metadata: None,
         },
     );
     cache.groups.insert(
@@ -585,6 +586,7 @@ async fn queue_overflow_escalation_agent_invite_carries_screenpop_headers() -> R
             acd_policy: None,
             overflow_mode: None,
             overflow_after_secs: None,
+            metadata: None,
         },
     );
 

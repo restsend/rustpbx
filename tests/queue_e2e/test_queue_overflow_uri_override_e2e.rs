@@ -60,6 +60,7 @@ mod overflow_uri_e2e {
             acd_policy: None,
             overflow_mode: None,
             overflow_after_secs: None,
+            metadata: None,
         }
     }
 

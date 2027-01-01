@@ -56,6 +56,7 @@ mod escalation_e2e {
             acd_policy: None,
             overflow_mode: None,
             overflow_after_secs: None,
+            metadata: None,
         }
     }
 
@@ -805,6 +806,7 @@ mod escalation_e2e {
                 acd_policy: None,
                 overflow_mode: Some("sequential".to_string()),
                 overflow_after_secs: Some(2),
+                metadata: None,
             },
         );
         cache.groups.insert(
