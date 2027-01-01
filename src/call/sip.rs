@@ -265,7 +265,7 @@ fn location_matches_contact(location: &crate::call::Location, contact: &str) -> 
             .is_some_and(|d| host.eq_ignore_ascii_case(&d.addr.to_string()))
 }
 
-async fn send_pager_to_location(
+pub(crate) async fn send_pager_to_location(
     server: &crate::proxy::server::SipServerInner,
     location: &crate::call::Location,
     from: rsipstack::sip::Uri,

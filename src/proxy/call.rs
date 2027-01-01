@@ -3620,9 +3620,8 @@ impl CallModule {
     pub(crate) async fn handle_message(
         &self,
         tx: &mut Transaction,
-        _cookie: &TransactionCookie,
+        cookie: &TransactionCookie,
     ) -> Result<()> {
-        let body = String::from_utf8_lossy(tx.original.body());
         let content_type = tx.original.headers.iter().find_map(|h| match h {
             rsipstack::sip::Header::ContentType(ct) => Some(ct.value().to_string()),
             rsipstack::sip::Header::Other(name, value)
@@ -3633,6 +3632,14 @@ impl CallModule {
             _ => None,
         });
 
+        if super::text_rooms::handle_message(&self.inner.server, tx, cookie).await? {
+            return Ok(());
+        }
+        if super::message_webhook::handle(&self.inner.server, tx, cookie, content_type.as_deref()).await? {
+            return Ok(());
+        }
+
+        let body = String::from_utf8_lossy(tx.original.body());
         // Admin relays carry client credentials; never include their envelope in logs.
         let logged_body = if content_type.as_deref() == Some(crate::call::sip::ADMIN_CMD_RELAY_CT) {
             "[redacted admin command]"
@@ -3785,6 +3792,18 @@ impl ProxyModule for CallModule {
     ) -> Result<ProxyAction> {
         if cookie.get_user().is_none() {
             cookie.set_user(SipUser::try_from(&*tx)?);
+        }
+        if tx.original.method == rsipstack::sip::Method::Options
+            && super::text_rooms::handle_options(tx).await? {
+            return Ok(ProxyAction::Abort);
+        }
+        if tx.original.method == rsipstack::sip::Method::Invite
+            && super::text_rooms::handle_invite(&self.inner.server, tx, &cookie).await? {
+            return Ok(ProxyAction::Abort);
+        }
+        if tx.original.method == rsipstack::sip::Method::Refer
+            && super::text_rooms::handle_refer(&self.inner.server, tx, &cookie).await? {
+            return Ok(ProxyAction::Abort);
         }
         let dialog_id =
             DialogId::try_from((&tx.original, TransactionRole::Server)).map_err(|e| anyhow!(e))?;
